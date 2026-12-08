@@ -1,0 +1,95 @@
+# chief-orchestrator: Temporal control plane (Phase 0). Persistence + visibility live in
+# separate databases (temporal, temporal_visibility) on the existing Kaneo Postgres SERVER
+# (agent-squads-postgres-1); Kaneo's own database is untouched. Secrets come from the macOS
+# keychain at `bin/up.sh` time; nothing secret is stored in this repo.
+name: chief-orch
+networks:
+  kaneo:
+    external: true
+    name: agent-squads_default
+x-db-env: &dbenv
+  DB: postgres12
+  DB_PORT: "5432"
+  POSTGRES_SEEDS: postgres
+  POSTGRES_USER: temporal_orch
+  POSTGRES_PWD: ${TEMPORAL_DB_PWD:?set by bin/up.sh from keychain}
+  SQL_PASSWORD: ${TEMPORAL_DB_PWD:?set by bin/up.sh from keychain}
+services:
+  temporal-schema:
+    profiles: ["setup"]
+    image: temporalio/admin-tools:1.32.2
+    container_name: chief-orch-temporal-schema
+    restart: "no"
+    networks: [kaneo]
+    environment: *dbenv
+    mem_limit: 256m
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        T="temporal-sql-tool --plugin postgres12 --ep postgres -u temporal_orch -p 5432"
+        $$T --db temporal setup-schema -v 0.0 || true
+        $$T --db temporal update-schema -d /etc/temporal/schema/postgresql/v12/temporal/versioned
+        $$T --db temporal_visibility setup-schema -v 0.0 || true
+        $$T --db temporal_visibility update-schema -d /etc/temporal/schema/postgresql/v12/visibility/versioned
+        echo schema-ok
+  temporal:
+    image: temporalio/server:1.32.2
+    container_name: chief-orch-temporal
+    restart: unless-stopped
+    networks: [kaneo]
+    environment:
+      <<: *dbenv
+      BIND_ON_IP: 0.0.0.0
+      NUM_HISTORY_SHARDS: "4"
+      SQL_MAX_CONNS: "8"
+      SQL_MAX_IDLE_CONNS: "4"
+      SQL_VIS_MAX_CONNS: "4"
+      SQL_VIS_MAX_IDLE_CONNS: "2"
+      DYNAMIC_CONFIG_FILE_PATH: config/dynamicconfig/development-sql.yaml
+      GOMEMLIMIT: 350MiB
+    volumes:
+      - ./config/dynamicconfig:/etc/temporal/config/dynamicconfig:ro
+    ports:
+      - "127.0.0.1:7233:7233"
+    mem_limit: 448m
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "7233"]
+      interval: 10s
+      timeout: 3s
+      start_period: 30s
+      retries: 30
+  temporal-setup-ns:
+    profiles: ["setup"]
+    image: temporalio/admin-tools:1.32.2
+    container_name: chief-orch-temporal-setup-ns
+    restart: "no"
+    networks: [kaneo]
+    mem_limit: 128m
+    depends_on:
+      temporal: { condition: service_healthy }
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -u
+        temporal operator namespace describe -n agentops >/dev/null 2>&1 || temporal operator namespace create -n agentops --retention 30d
+        for sa in Chief CardKey Mvp CardState KpiStatus SecurityStatus Program; do
+          temporal operator search-attribute create -n agentops --name $$sa --type Keyword 2>/dev/null || true; done
+        for sa in Coverage; do temporal operator search-attribute create -n agentops --name $$sa --type Double 2>/dev/null || true; done
+        for sa in Violations CveHighCritical StallNudges; do temporal operator search-attribute create -n agentops --name $$sa --type Int 2>/dev/null || true; done
+        temporal operator search-attribute list -n agentops
+  temporal-ui:
+    image: temporalio/ui:2.56.1
+    container_name: chief-orch-temporal-ui
+    restart: unless-stopped
+    networks: [kaneo]
+    depends_on:
+      temporal: { condition: service_healthy }
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+      TEMPORAL_DEFAULT_NAMESPACE: agentops
+    ports:
+      - "127.0.0.1:8233:8080"
+    mem_limit: 128m

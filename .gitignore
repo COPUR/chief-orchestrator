@@ -1,0 +1,27 @@
+# secrets / env
+.env
+.env.*
+*.env
+tokens.env
+*.pem
+*.key
+*.p12
+*.pfx
+id_*
+*secret*
+*credential*
+# runtime + build
+var/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+dist/
+build/
+coverage/
+.coverage
+htmlcov/
+*.log
+*.pid
+node_modules/
+.DS_Store

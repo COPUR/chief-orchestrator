@@ -1,0 +1,13 @@
+limit.maxIDLength:
+  - value: 255
+    constraints: {}
+system.forceSearchAttributesCacheRefreshOnRead:
+  - value: true
+    constraints: {}
+# Worker Versioning (deployments + build IDs) for canary / blue-green
+frontend.workerVersioningWorkflowAPIs:
+  - value: true
+frontend.workerVersioningDataAPIs:
+  - value: true
+system.enableDeploymentVersions:
+  - value: true
