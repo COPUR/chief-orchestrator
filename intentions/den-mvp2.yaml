@@ -1,0 +1,7 @@
+# DEN MVP-2 intention: success KPIs are the acceptance metric for every card in this MVP.
+mvp: MVP-2
+chief: DEN
+kpis:
+  - {name: "line coverage (real, no exclusions)", measure: coverage_lines, op: ">=", target: 85.0}
+  - {name: "inherited regression tests missing",  measure: inherited_missing, op: "==", target: 0}
+  - {name: "cumulative manifest pass ratio",      measure: cumulative_pass_ratio, op: ">=", target: 1.0}

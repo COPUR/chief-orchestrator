@@ -1,0 +1,26 @@
+# DEN gate policy (NON-NEGOTIABLE TDD + Lead merge rules). Changing this file needs Ali's yes.
+repo: COPUR/daily-ev-news-agent
+suites:
+  unit:        {kind: vitest,  globs: ["nodejs/tests/*.test.ts", "nodejs/tests/**/*.test.ts"], exclude_regex: "(Integration|Contract)|/e2e/"}
+  functional:  {kind: gherkin, globs: ["nodejs/tests/features/**/*.feature"]}
+  integration: {kind: vitest,  globs: ["nodejs/tests/**/*Integration*.test.ts", "nodejs/tests/**/*Contract*.test.ts"], also_files: ["nodejs/tests/e2e/**"]}
+renamed_tests_block: false   # rewritten test (same file count kept) is recorded, not blocking; flip to true for strict
+manifest_glob: "regression/*.manifest"
+impl_globs: ["nodejs/src/**", "nodejs/public/**"]
+coverage:
+  threshold_lines: 85.0
+  config_files: ["nodejs/vitest.config.ts", "nodejs/vitest.*.config.ts", "nodejs/.c8rc*", "nodejs/.nycrc*"]
+paths_deny: []
+ci:
+  ok_conclusions: [SUCCESS, SKIPPED, NEUTRAL]
+  test_first_check: "Test-First Evidence"
+approvals:
+  required_roles: [cicd-devsecops]
+  bdat_roles: [business, data, application, technology]
+  min_bdat: 2
+security:
+  block_severities: [HIGH, CRITICAL]
+merge:
+  method: squash
+  match_head_commit: true
+  admin: false

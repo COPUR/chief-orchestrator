@@ -1,0 +1,233 @@
+"""Temporal workflows: ChiefWorkflow (long-lived, continue-as-new, WIP cap), CardWorkflow
+(card lifecycle), child programs (TDD gate, Security, Policy) and a Sweep for Schedules."""
+from __future__ import annotations
+import asyncio
+from datetime import timedelta
+from temporalio import workflow
+from temporalio.common import RetryPolicy, SearchAttributeKey
+from temporalio.exceptions import ApplicationError
+
+with workflow.unsafe.imports_passed_through():
+    from . import activities as A
+
+CHIEF = SearchAttributeKey.for_keyword("Chief")
+CARD = SearchAttributeKey.for_keyword("CardKey")
+MVP = SearchAttributeKey.for_keyword("Mvp")
+STATE = SearchAttributeKey.for_keyword("CardState")
+KPI = SearchAttributeKey.for_keyword("KpiStatus")
+SEC = SearchAttributeKey.for_keyword("SecurityStatus")
+PROGRAM = SearchAttributeKey.for_keyword("Program")
+COV = SearchAttributeKey.for_float("Coverage")
+VIOL = SearchAttributeKey.for_int("Violations")
+CVE = SearchAttributeKey.for_int("CveHighCritical")
+NUDGES = SearchAttributeKey.for_int("StallNudges")
+
+RETRY = RetryPolicy(initial_interval=timedelta(seconds=2), backoff_coefficient=2.0,
+                    maximum_interval=timedelta(minutes=1), maximum_attempts=4)
+
+
+def act(fn, *args, minutes=10, heartbeat=None):
+    return workflow.execute_activity(fn, args=list(args), start_to_close_timeout=timedelta(minutes=minutes),
+                                     heartbeat_timeout=timedelta(seconds=heartbeat) if heartbeat else None,
+                                     retry_policy=RETRY)
+
+
+async def _program(name: str, fn, args, heartbeat=None):
+    workflow.upsert_search_attributes([PROGRAM.value_set(name)])
+    res = await act(fn, *args, minutes=20, heartbeat=heartbeat)
+    workflow.upsert_search_attributes([VIOL.value_set(len(res.get("violations", [])))])
+    return res
+
+
+@workflow.defn
+class TddGateProgram:
+    @workflow.run
+    async def run(self, a: dict) -> dict:
+        res = await _program("tdd-gate", A.tdd_gate, [a["chief"], a["repo"], a["snap"], a["intention"]])
+        m = res["metrics"]
+        sa = [KPI.value_set(m.get("kpi_status", "undefined"))]
+        if m.get("coverage_lines") is not None:
+            sa.append(COV.value_set(float(m["coverage_lines"])))
+        workflow.upsert_search_attributes(sa)
+        return res
+
+
+@workflow.defn
+class SecurityProgram:
+    @workflow.run
+    async def run(self, a: dict) -> dict:
+        res = await _program("security", A.security_scan, [a["chief"], a["repo"], a["snap"]], heartbeat=300)
+        workflow.upsert_search_attributes([SEC.value_set("clean" if res["ok"] else "blocked"),
+                                           CVE.value_set(int(res["metrics"]["cve"]["new_count"]))])
+        return res
+
+
+@workflow.defn
+class PolicyProgram:
+    @workflow.run
+    async def run(self, a: dict) -> dict:
+        return await _program("policy", A.policy_gate, [a["chief"], a["repo"], a["snap"]])
+
+
+@workflow.defn
+class CardWorkflow:
+    def __init__(self):
+        self.steps, self.state, self.report, self.nudges, self.approved_by_human = [], "new", None, 0, None
+        self.aborted = False
+
+    # -------- Queries / Updates / Signals
+    @workflow.query
+    def status(self) -> dict:
+        return {"state": self.state, "steps": [s["step"] for s in self.steps], "nudges": self.nudges}
+
+    @workflow.update
+    async def chief_report(self, rep: dict) -> dict:
+        self.report = rep
+        return {"accepted": True, "state": self.state}
+
+    @chief_report.validator
+    def _validate_report(self, rep: dict) -> None:
+        if not isinstance(rep, dict) or not ({"pr", "note"} & rep.keys()):
+            raise ValueError("chief_report needs pr or note")
+
+    @workflow.signal
+    def human_approval(self, who: str) -> None:
+        self.approved_by_human = who
+
+    @workflow.signal
+    def abort(self, why: str) -> None:
+        self.aborted = True
+
+    def _set(self, state):
+        self.state = state
+        workflow.upsert_search_attributes([STATE.value_set(state)])
+
+    def _step(self, step, **kw):
+        self.steps.append({"step": step, **kw})
+
+    async def _wait_for_report(self, inp):
+        stall = inp.get("stall_seconds", 1800); mx = inp.get("max_nudges", 3)
+        while self.report is None and not self.aborted:
+            try:
+                await workflow.wait_condition(lambda: self.report is not None or self.aborted,
+                                              timeout=timedelta(seconds=stall))
+            except asyncio.TimeoutError:
+                self.nudges += 1
+                workflow.upsert_search_attributes([NUDGES.value_set(self.nudges)])
+                await act(A.nudge, inp["chief"], inp["card_key"], self.nudges, minutes=2)
+                if self.nudges >= mx:
+                    await act(A.escalate, inp["chief"], inp["card_key"], f"stalled after {self.nudges} nudges", minutes=2)
+                    self._set("blocked")
+                    return False
+        self._step("chief_report", report=self.report)
+        return not self.aborted
+
+    @workflow.run
+    async def run(self, inp: dict) -> dict:
+        chief, repo, dry = inp["chief"], inp["repo"], True  # Phase 0: always dry run
+        workflow.upsert_search_attributes([CHIEF.value_set(chief), CARD.value_set(inp["card_key"]),
+                                           MVP.value_set(inp.get("mvp", "veri-yok"))])
+        self._set("spec")
+        card = await act(A.kaneo_card, inp["card_key"], minutes=2)
+        self._step("kaneo_card", status=card["status"], title=card["title"][:120])
+        spec = await act(A.render_spec, card, inp.get("intention", "den-mvp2"), minutes=2)
+        self._step("spec", dir=spec["dir"], kpis=len(spec["kpis"]))
+        self._set("dispatched")
+        d = await act(A.dispatch, chief, card, spec, dry, minutes=5, heartbeat=60)
+        self._step("dispatch", action=d["action"], gui_lock=d["gui_lock"])
+        pr = inp.get("pr")
+        if inp.get("mode") == "durability" or pr is None:
+            self._set("waiting_chief")
+            ok = await self._wait_for_report(inp)
+            if inp.get("mode") == "durability" or not ok:
+                if ok:
+                    self._set("done_dry_run")
+                return self._result()
+            pr = self.report.get("pr")
+        self._set("pr_watch")
+        snap = await act(A.pr_snapshot, chief, repo, pr, minutes=3)
+        self._step("pr_watch", pr=pr, head=snap["head"], state=snap["state"], gh_identity=snap["gh_identity"])
+        ci = await act(A.evaluate_ci, snap, chief, minutes=1)
+        self._step("ci_green", ok=ci["ok"], total=ci["total"], failing=ci["failing"])
+        ap = await act(A.evaluate_approvals, snap, chief, minutes=1)
+        self._step("architect_approvals", ok=ap["ok"], roles=ap["approved_roles"])
+        self._set("gating")
+        a = {"chief": chief, "repo": repo, "snap": snap, "intention": inp.get("intention", "den-mvp2")}
+        wid = workflow.info().workflow_id
+        tdd, sec, pol = await asyncio.gather(
+            workflow.execute_child_workflow(TddGateProgram.run, a, id=f"{wid}-tdd"),
+            workflow.execute_child_workflow(SecurityProgram.run, a, id=f"{wid}-sec"),
+            workflow.execute_child_workflow(PolicyProgram.run, a, id=f"{wid}-pol"))
+        self._step("tdd_gate", ok=tdd["ok"], violations=tdd["violations"], metrics=tdd["metrics"])
+        self._step("security", ok=sec["ok"], violations=sec["violations"], metrics=sec["metrics"])
+        self._step("policy", ok=pol["ok"], violations=pol["violations"])
+        kpi = tdd["metrics"].get("kpi_status", "undefined")
+        self.kpi_status, self.kpis = kpi, tdd["metrics"].get("kpis", [])
+        cov = tdd["metrics"].get("coverage_lines")
+        sa = [KPI.value_set(kpi), SEC.value_set("clean" if sec["ok"] else "blocked"),
+              CVE.value_set(int(sec["metrics"]["cve"]["new_count"])),
+              VIOL.value_set(len(tdd["violations"]) + len(sec["violations"]) + len(pol["violations"]))]
+        if cov is not None:
+            sa.append(COV.value_set(float(cov)))
+        workflow.upsert_search_attributes(sa)
+        verdicts = {"ci": ci["ok"], "approvals": ap["ok"], "tdd": tdd["ok"], "security": sec["ok"], "policy": pol["ok"],
+                    "coverage>=85": cov is not None and cov >= 85.0}
+        if workflow.patched("human-approval-optional-v1") and inp.get("require_human"):
+            await workflow.wait_condition(lambda: self.approved_by_human is not None, timeout=timedelta(days=2))
+        md = await act(A.merge_decision, chief, repo, snap, verdicts, dry, minutes=1)
+        self._step("merge_decision", action=md["action"], head=snap["head"], blocking=md["blocking"])
+        if md["action"] != "would_merge":
+            await act(A.escalate, chief, inp["card_key"], f"merge blocked: {md['blocking']}", minutes=1)
+            self._set("blocked")
+            return self._result()
+        kd = await act(A.kaneo_done, card, dry, minutes=1)
+        self._step("kaneo_done", action=kd["action"], card=kd["card"])
+        self._set("done_dry_run")
+        return self._result()
+
+    def _result(self):
+        return {"state": self.state, "steps": self.steps, "nudges": self.nudges, "bot_involved": False,
+                "kpi_status": getattr(self, "kpi_status", "n/a"), "kpis": getattr(self, "kpis", [])}
+
+
+@workflow.defn
+class ChiefWorkflow:
+    """Long-lived per-chief loop: WIP-capped child CardWorkflows; continue-as-new keeps history small."""
+    def __init__(self):
+        self.queue, self.running, self.done = [], 0, 0
+
+    @workflow.signal
+    def enqueue(self, card: dict) -> None:
+        self.queue.append(card)
+
+    @workflow.query
+    def board(self) -> dict:
+        return {"queued": [c["card_key"] for c in self.queue], "running": self.running, "done": self.done}
+
+    async def _run_card(self, c, chief):
+        self.running += 1
+        try:
+            await workflow.execute_child_workflow(CardWorkflow.run, {**c, "chief": chief}, id=f"card-{c['card_key']}-{workflow.uuid4().hex[:6]}")
+        finally:
+            self.running -= 1; self.done += 1
+
+    @workflow.run
+    async def run(self, a: dict) -> None:
+        chief, wip = a["chief"], a.get("wip", 2)
+        self.queue = a.get("queue", [])
+        workflow.upsert_search_attributes([CHIEF.value_set(chief), PROGRAM.value_set("chief-loop")])
+        while not workflow.info().is_continue_as_new_suggested():
+            await workflow.wait_condition(lambda: bool(self.queue) and self.running < wip)
+            c = self.queue.pop(0)
+            asyncio.ensure_future(self._run_card(c, chief))
+        await workflow.wait_condition(lambda: self.running == 0)
+        workflow.continue_as_new({"chief": chief, "wip": wip, "queue": self.queue})
+
+
+@workflow.defn
+class SweepWorkflow:
+    """Started by a Temporal Schedule (no cron loops): mac_guard check, then a read-only status sweep."""
+    @workflow.run
+    async def run(self, a: dict) -> dict:
+        g = await act(A.mac_guard, minutes=2)
+        return {"guard": g, "chief": a.get("chief")}
