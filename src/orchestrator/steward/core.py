@@ -318,7 +318,7 @@ class Steward:
         self.audit = audit or AU.store(c)
         self.registry = Registry(self.lc, self.ctx)
         self.pins = set(pins if pins is not None else self._pins())
-        self.var = pathlib.Path(c["paths"]["var_dir"]) / "steward"
+        self.var = pathlib.Path((c.get("steward") or {}).get("var_dir") or pathlib.Path(c["paths"]["var_dir"]) / "steward")
 
     def _pins(self):
         from . import pins as P
@@ -368,6 +368,27 @@ class Steward:
         rep["ts"] = AU.now()
         self._persist(rep)
         return rep
+
+    def execute_approved(self, refs, actor="ali"):
+        """Delete approval-gated items that a release-manager approved in the GUI. Still fully guarded and audited."""
+        f = self.var / "approvals.json"
+        pending = json.loads(f.read_text()) if f.exists() else []
+        want = set(refs)
+        ev = Event("safety_sweep", data={"approved_by": actor})
+        ops = Ops(Guard(self.lc, self.ctx, self.pins), self.audit, self.ctx, ev, dry_run=False)
+        done, rest = [], []
+        for d in pending:
+            if d["ref"] in want:
+                fields = {f.name for f in dataclasses.fields(Item)}
+                it = Item(**{"reason": "approved in the GUI", **{k: v for k, v in d.items() if k in fields}})
+                self.audit.append(AU.build("approve", module=it.module, kind=it.kind, artifact=it.ref, size=it.size, owner=it.owner,
+                                           event="approval", rule=it.rule, outcome="approved", detail={"actor": actor}))
+                done.append(ops.delete(it))
+            else:
+                rest.append(d)
+        self.var.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps(rest, default=str))
+        return {"executed": done, "remaining": len(rest), "deleted_bytes": sum(r["item"]["size"] for r in done if r["outcome"] == "deleted")}
 
     def handle_many(self, events, dry_run=True):
         """One batch (e.g. a GitHub poll): each module discovers once for the whole batch."""

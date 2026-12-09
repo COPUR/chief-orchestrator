@@ -24,8 +24,31 @@ async function boot() {
   $('#canvas').href = rs.canvas_url || '#'; await refresh(); }
 async function refresh() {
   const q = '?repo=' + encodeURIComponent(repo());
-  const [tl, pk, mx, lb, ev, ln, fd] = await Promise.all(['/api/timeline' + q, '/api/packages' + q, '/api/matrix' + q, '/api/leaderboard', '/api/events' + q, '/api/lanes', '/api/findings'].map(p => api(p).catch(e => ({ error: e.message }))));
-  renderLeaderboard(lb); renderLanes(ln); renderTimeline(tl); renderPackages(pk); renderMatrix(mx); renderPlanner(tl); renderEvents(ev); renderFindings(fd); }
+  const [tl, pk, mx, lb, ev, ln, fd, dk] = await Promise.all(['/api/timeline' + q, '/api/packages' + q, '/api/matrix' + q, '/api/leaderboard', '/api/events' + q, '/api/lanes', '/api/findings', '/api/disk'].map(p => api(p).catch(e => ({ error: e.message }))));
+  renderLeaderboard(lb); renderLanes(ln); renderTimeline(tl); renderPackages(pk); renderMatrix(mx); renderPlanner(tl); renderEvents(ev); renderFindings(fd); renderDisk(dk); }
+const gib = (b) => (b / 1073741824).toFixed(2) + ' GiB';
+function renderDisk(d) {
+  if (d.error) { $('#disk-gauge').replaceChildren(el('p', { class: 'muted' }, d.error)); return; }
+  const h = d.host, pct = Math.round(100 * (1 - h.free_bytes / Math.max(1, h.total_bytes)));
+  $('#disk-meta').textContent = `Artifact Steward ${d.version} · rules ${d.lifecycle_schema} · ${d.platform}`;
+  $('#disk-gauge').replaceChildren(el('div', {}, el('b', {}, `Host free ${h.free_gib} GiB `), badge(h.status === 'ok' ? 'above threshold' : 'below threshold', h.status === 'ok' ? 'green' : 'red'),
+    el('span', { class: 'muted' }, ` threshold ${h.threshold_gib} GiB · heavy jobs refused below ${h.refuse_heavy_gib} GiB`)),
+    el('div', { class: 'xpbar', title: pct + '% used' }, el('i', { style: `width:${pct}%;background:${h.status === 'ok' ? 'var(--acc)' : 'var(--bad)'}` })),
+    el('p', { class: 'muted' }, d.docker.error ? `Docker: ${d.docker.error}` : `Docker VM: images ${gib(d.docker.images_bytes)} · volumes ${gib(d.docker.volumes_bytes)} · build cache ${gib(d.docker.build_cache_bytes)}. ${d.docker_vm_disk.note}`));
+  const st = Object.entries(d.per_stack || {}).sort((a, b) => b[1] - a[1]);
+  $('#disk-stacks').replaceChildren(el('table', {}, el('tr', {}, el('th', {}, 'Stack / rule'), el('th', {}, 'Size')), st.slice(0, 15).map(([k, v]) => el('tr', {}, el('td', {}, k), el('td', {}, gib(v))))));
+  $('#disk-weekly').textContent = `reclaimed in the last 7 days: ${gib(d.weekly_reclaimed_bytes || 0)} · audit chain ${d.audit_chain.ok ? 'ok' : 'BROKEN'}`;
+  $('#disk-deletes').replaceChildren(d.recent_deletes.length ? el('table', {}, d.recent_deletes.map(r => el('tr', {}, el('td', {}, r.ts.slice(0, 19)), el('td', {}, r.module), el('td', {}, r.event), el('td', {}, r.artifact), el('td', {}, gib(r.size))))) : el('p', { class: 'muted' }, 'no deletes yet'));
+  $('#disk-unknown').replaceChildren(d.unknown.length ? el('table', {}, d.unknown.map(u => el('tr', {}, el('td', {}, badge(u.type, 'built')), el('td', {}, u.path), el('td', {}, gib(u.bytes))))) : el('p', { class: 'muted' }, 'none'));
+  $('#disk-approvals').replaceChildren(d.awaiting_approval.length ? el('table', {}, d.awaiting_approval.map(a => el('tr', {}, el('td', {}, a.module), el('td', {}, a.ref), el('td', {}, gib(a.size)),
+    el('td', {}, el('button', { disabled: !ME.can_plan, onclick: () => stewardPost('/api/steward/approve', { approve: [a.ref] }, `Approve deleting ${a.ref}?`) }, 'Approve'))))) : el('p', { class: 'muted' }, 'nothing waiting'));
+  $('#disk-reportonly').replaceChildren(el('table', {}, Object.entries(d.report_only || {}).flatMap(([m, ps]) => Object.entries(ps).map(([p, b]) => el('tr', {}, el('td', {}, m), el('td', {}, p), el('td', {}, gib(b)))))));
+  $('#disk-dry').disabled = $('#disk-run').disabled = !ME.can_plan; }
+async function stewardPost(path, body, question) {
+  if (!confirm(question)) return;
+  try { const j = await api(path, { method: 'POST', body: JSON.stringify({ ...body, confirm: true }) }); $('#disk-out').textContent = JSON.stringify(j); } catch (e) { $('#disk-out').textContent = e.message; } }
+$('#disk-dry').addEventListener('click', () => stewardPost('/api/steward/run', { dry_run: true }, 'Start a steward dry-run?'));
+$('#disk-run').addEventListener('click', () => stewardPost('/api/steward/run', { dry_run: false }, 'Run the steward within policy (auto rules only)?'));
 function renderLeaderboard(lb) {
   const max = Math.max(1, ...(lb.rows || []).map(r => r.xp)); $('#seed').textContent = lb.seed_as_of ? `seed ${lb.seed_as_of}` : '';
   $('#leaderboard').replaceChildren(el('table', {}, el('tr', {}, el('th', {}, '#'), el('th', {}, 'Chief'), el('th', {}, 'XP'), el('th', {}, 'release XP'), el('th', {}, '')),

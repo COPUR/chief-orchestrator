@@ -200,3 +200,19 @@ def test_du_counts_bytes_without_following_symlinks(tmp_path):
 def test_platform_disk_reports_free_bytes(env):
     d = env.ctx.platform.disk(env.root)
     assert d["free"] > 0 and d["total"] >= d["free"] and env.ctx.platform.name == env.plat
+
+
+def test_platform_host_guard_parses_json_falls_back_and_skips_when_absent(tmp_path):
+    from orchestrator.steward import platform as PF
+    import types
+    lc = {"vars": {"work_root": str(tmp_path)}, "platform": "darwin"}
+    script = tmp_path / "guard.sh"; script.write_text("#!/bin/sh\n"); script.chmod(0o755)
+    ok = PF.ConfigPathTable(lc, guard_cmd=str(script), run=lambda cmd: types.SimpleNamespace(stdout='noise\n{"ok": false, "reason": "swap"}\n', returncode=1))
+    assert ok.guard() == {"ok": False, "reason": "swap"}
+    bad = PF.ConfigPathTable(lc, guard_cmd=str(script), run=lambda cmd: types.SimpleNamespace(stdout="", returncode=0))
+    assert bad.guard() == {"ok": True, "reason": "unparsed guard output"}
+    assert PF.ConfigPathTable(lc, guard_cmd=None).guard()["ok"] is True
+    assert PF.ConfigPathTable(lc, guard_cmd=str(tmp_path / "missing")).guard()["reason"] == "no host guard on this platform"
+    assert PF.from_config({"lifecycle": {**lc, "platform": "linux"}, "paths": {"mac_guard": str(script)}}).guard_cmd is None
+    assert PF.from_config({"lifecycle": lc, "paths": {"mac_guard": str(script)}}).guard_cmd == str(script)
+    assert PF.ConfigPathTable(lc).disk(tmp_path / "not/yet/there")["free"] > 0

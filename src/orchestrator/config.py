@@ -33,7 +33,7 @@ DEFAULTS = {
     "steward": {"version": "0.1.0", "queue": None, "mode": "enforce", "audit_store": "pg", "schema": "artifact_steward",
                 "var_dir": "var/steward", "watch_interval_s": 300, "watch_iterations": 48, "inventory_min_mib": 100,
                 "nightly_schedule_id": "artifact-steward-nightly", "watch_workflow_id": "artifact-steward-watch",
-                "github_poll_limit": 50},
+                "github_poll_limit": 50, "metrics_token_env": "CHIEF_METRICS_TOKEN"},
     "canary": {"build_id": "unversioned", "fail": False},
     "repos": [],
 }

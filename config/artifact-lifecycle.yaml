@@ -111,8 +111,8 @@ modules:
   python:
     action: auto
     producer: "pytest/venv/uv in orchestrator, jeff, den-x-test, shift-left"
-    roots: ["${user_cache}", "${work_root}/den-x-test", "${work_root}/worktrees"]
-    patterns: ["**/.venv", "**/__pycache__", "**/.pytest_cache", ".cache/*-venv"]
+    roots: ["${work_root}/worktrees", "${home}/squad-worktrees"]
+    patterns: ["**/.venv", "**/__pycache__", "**/.pytest_cache"]   # orphan ~/.cache/*-venv are flagged by the inventory, not deleted
     global_caches: {uv: "${user_cache}/uv", max_age_days: 30}
     protect_paths: ["${work_root}/chief-orchestrator/.venv", "${work_root}/worktrees/chief-orch-runtime/.venv"]   # live runtime
     obsolete_on: {pr_closed: "venvs/caches inside that worktree", lockfile_changed: "old venv of that branch", inventory_tick: "uv cache past max_age_days; orphan *-venv under ${user_cache}"}

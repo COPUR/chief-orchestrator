@@ -52,9 +52,24 @@ def temporal_lanes(c):
         return {"error": f"temporal: {type(e).__name__}"}
 
 
+def steward_start(c, args):
+    """Start a one-shot StewardRun on the steward queue (Temporal choreography; the GUI never deletes by itself)."""
+    from . import client as CL
+    from .steward import workflows as SW
+    import uuid
+
+    async def go():
+        cl = await CL.connect()
+        wid = f"artifact-steward-gui-{uuid.uuid4().hex[:8]}"
+        await cl.start_workflow(SW.StewardRun.run, args, id=wid, task_queue=c["steward"]["queue"])
+        return wid
+    return asyncio.run_coroutine_threadsafe(go(), _loop()).result(timeout=15)
+
+
 class App:
-    def __init__(self, c, users, store, lanes):
+    def __init__(self, c, users, store, lanes, steward=None, starter=None):
         self.c, self.users, self.s, self.lanes = c, users, store, lanes
+        self._steward, self.starter = steward, starter or steward_start
         self.sessions = A.Sessions(c["web"]["session_ttl_s"])
         self.fails, self.lock = {}, threading.Lock()
         self.enabled = [r["slug"] for r in c["repos"] if r["enabled"]]
@@ -163,6 +178,39 @@ class App:
         repo = self.repo(q); rows = self.s.read(repo)
         return {"repo": repo, "chain": E.verify_chain(rows), "events": [r["event"] | {"seq": r["seq"], "hash": r["hash"][:12]} for r in rows][-200:]}
 
+    # ---- Artifact Steward ("Disk" tab, /metrics)
+    def steward(self):
+        if self._steward is None:
+            from .steward import audit as AU, core as K
+            self._steward = (K.Context(self.c), AU.store(self.c))
+        return self._steward
+
+    def v_disk(self, q):
+        from .steward import views as SV
+        ctx, audit = self.steward()
+        return SV.disk(self.c, ctx, audit)
+
+    def metrics(self):
+        from .steward import views as SV
+        ctx, audit = self.steward()
+        return SV.metrics(self.c, ctx, audit)
+
+    def steward_run(self, sess, body):
+        if body.get("confirm") is not True:
+            return 400, {"error": "confirmation required (confirm: true)"}
+        args = {"trigger": "gui", "dry_run": body.get("dry_run", True) is not False, "actor": sess["user"]}
+        if body.get("approve"):
+            args["approve"] = [str(x) for x in body["approve"]][:200]
+        try:
+            wid = self.starter(self.c, args)
+        except Exception as e:
+            return 503, {"error": f"temporal: {type(e).__name__}"}
+        ctx, audit = self.steward()
+        from .steward import audit as AU
+        audit.append(AU.build("approve" if args.get("approve") else "run", artifact=wid, event="gui", outcome="started",
+                              detail={"actor": sess["user"], "role": sess["role"], "dry_run": args["dry_run"], "approve": args.get("approve", [])}))
+        return 200, {"workflow_id": wid, **{k: args[k] for k in ("dry_run",)}}
+
     # ---- planner (release-manager only)
     def plan(self, sess, body):
         if body.get("confirm") is not True:
@@ -198,7 +246,8 @@ class App:
 
 
 GETS = {"/api/repos": "v_repos", "/api/timeline": "v_timeline", "/api/packages": "v_packages", "/api/matrix": "v_matrix",
-        "/api/leaderboard": "v_leaderboard", "/api/findings": "v_findings", "/api/events": "v_events", "/api/report": "v_report"}
+        "/api/leaderboard": "v_leaderboard", "/api/findings": "v_findings", "/api/events": "v_events", "/api/report": "v_report",
+        "/api/disk": "v_disk"}
 
 
 def handler(app):
@@ -244,6 +293,16 @@ def handler(app):
                 url, verifier = A.oidc_authorize_url(app.c["auth"]["oidc"], secrets.token_urlsafe(16))
                 return self._send(501, {"error": "OIDC callback (code exchange + JWKS verification) not enabled yet", "authorize": url.split("?")[0]})
             sess, _ = self._sess()
+            if u.path == "/metrics":   # Prometheus: a viewer session or the scrape bearer token (env named in config); never anonymous
+                tok_env = app.c["steward"].get("metrics_token_env") or "CHIEF_METRICS_TOKEN"
+                import os
+                tok = os.environ.get(tok_env, "")
+                bearer = self.headers.get("Authorization", "")
+                ok_tok = bool(tok) and secrets.compare_digest(bearer, f"Bearer {tok}")
+                ident = {"user": sess["user"], "role": sess["role"], "via": "gui"} if sess else {"user": "prometheus", "role": "viewer" if ok_tok else None, "via": "metrics"}
+                if not D.decide(ident, "read", "/metrics"):
+                    return self._send(401, {"error": "login or scrape token required"})
+                return self._send(200, raw=app.metrics().encode(), ctype="text/plain; version=0.0.4")
             if not sess:
                 return self._send(401, {"error": "login required"})
             ident = {"user": sess["user"], "role": sess["role"], "via": "gui"}
@@ -276,6 +335,17 @@ def handler(app):
             if u.path == "/api/logout":
                 app.sessions.drop(sid)
                 return self._send(200, {"ok": True}, cookie="sid=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+            if u.path in ("/api/steward/run", "/api/steward/approve"):
+                action = "steward_approve" if u.path.endswith("approve") else "steward_run"
+                if not D.decide({"user": sess["user"], "role": sess["role"], "via": "gui"}, action, u.path):
+                    return self._send(403, {"error": "release-manager role required"})
+                b = dict(body or {})
+                if action == "steward_approve" and not b.get("approve"):
+                    return self._send(400, {"error": "approve: list of artifact refs required"})
+                if action == "steward_approve":
+                    b["dry_run"] = False
+                code, obj = app.steward_run(sess, b)
+                return self._send(code, obj)
             if u.path == "/api/plan":
                 if not D.decide({"user": sess["user"], "role": sess["role"], "via": "gui"}, "plan", (body or {}).get("repo")):
                     return self._send(403, {"error": "release-manager role required"})
@@ -285,12 +355,13 @@ def handler(app):
     return H
 
 
-def make_server(c, users=None, store=None, lanes=None, port=None):
+def make_server(c, users=None, store=None, lanes=None, port=None, steward=None, starter=None):
     if users is None:
         users = A.Users(A.load_users(c["auth"]["keychain_service"]))
-    app = App(c, users, store if store is not None else E.store(c), lanes or temporal_lanes)
+    app = App(c, users, store if store is not None else E.store(c), lanes or temporal_lanes, steward=steward, starter=starter)
     srv = ThreadingHTTPServer((c["web"]["host"], c["web"]["port"] if port is None else port), handler(app))
     srv.daemon_threads = True
+    srv.app = app
     return srv
 
 

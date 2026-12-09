@@ -21,6 +21,13 @@
   <section class="card"><h2>Next-package planner</h2><div id="planner"></div>
     <label>MVP <input id="plan-mvp" placeholder="latest"></label>
     <button id="plan-submit" class="act">Plan package…</button><pre id="plan-out"></pre></section>
+  <section class="card wide" id="disk-card"><h2>💾 Disk <small id="disk-meta"></small></h2>
+    <div id="disk-gauge"></div><div id="disk-stacks"></div>
+    <h3>Recent deletes <small id="disk-weekly"></small></h3><div id="disk-deletes"></div>
+    <h3>Unknown artifacts <small>flagged, never deleted</small></h3><div id="disk-unknown"></div>
+    <h3>Waiting for approval</h3><div id="disk-approvals"></div>
+    <h3>Report-only areas</h3><div id="disk-reportonly"></div>
+    <div id="disk-actions"><button id="disk-dry" class="act">Dry-run now…</button> <button id="disk-run" class="act">Run within policy…</button><pre id="disk-out"></pre></div></section>
   <section class="card wide"><h2>Event log <small id="chain"></small></h2><div id="events"></div></section>
   <footer>Shareable snapshot: <a id="canvas" target="_blank" rel="noopener">canvas dashboard</a></footer>
 </main>

@@ -10,9 +10,14 @@ with workflow.unsafe.imports_passed_through():
     from .. import config as C
 
 
+def _c():
+    """The single config loader (one indirection so tests can point the activities at a fake machine)."""
+    return C.cfg()
+
+
 def _steward():
     from . import core as K
-    return K.Steward(C.cfg())
+    return K.Steward(_c())
 
 
 def _summary(rep):
@@ -21,13 +26,13 @@ def _summary(rep):
 
 
 def _state_file():
-    return pathlib.Path(C.cfg()["steward"]["var_dir"]) / "state.json"
+    return pathlib.Path(_c()["steward"]["var_dir"]) / "state.json"
 
 
 @activity.defn
 def steward_poll(a: dict) -> dict:
     from . import sources as S
-    evs, errs = S.poll_all(S.default_sources(C.cfg()))
+    evs, errs = S.poll_all(S.default_sources(_c()))
     return {"events": [e.to_dict() for e in evs], "errors": errs}
 
 
@@ -43,7 +48,7 @@ def steward_handle(a: dict) -> dict:
 
 @activity.defn
 def steward_threshold(a: dict) -> dict:
-    st, c = _steward(), C.cfg()
+    st, c = _steward(), _c()
     tr = c["lifecycle"]["triggers"]
     f = _state_file(); s = json.loads(f.read_text()) if f.exists() else {}
     free = st.free_gib()
@@ -75,7 +80,13 @@ def steward_inventory(a: dict) -> dict:
     return {"unknown": len(inv["unknown"]), "new_unknown": len(inv["new_unknown"]), "alerts": [x["kind"] for x in al]}
 
 
-ACTIVITIES = [steward_poll, steward_handle, steward_threshold, steward_sweep, steward_inventory]
+@activity.defn
+def steward_approve(a: dict) -> dict:
+    r = _steward().execute_approved(a["approve"], actor=a.get("actor", "gui"))
+    return {"deleted_bytes": r["deleted_bytes"], "remaining": r["remaining"], "outcomes": [x["outcome"] for x in r["executed"]]}
+
+
+ACTIVITIES = [steward_approve, steward_poll, steward_handle, steward_threshold, steward_sweep, steward_inventory]
 RETRY = RetryPolicy(maximum_attempts=3, initial_interval=dt.timedelta(seconds=10))
 
 
@@ -105,6 +116,8 @@ class StewardWatch:
                 since_inv = 0
             await workflow.sleep(dt.timedelta(seconds=interval))
             since_inv += interval
+        if a.get("once"):          # one bounded pass (operators, tests); the persistent watch never sets it
+            return {"handled": handled, "since_inventory_s": since_inv}
         workflow.continue_as_new({**a, "since_inventory_s": since_inv})
 
 
@@ -112,6 +125,8 @@ class StewardWatch:
 class StewardRun:
     @workflow.run
     async def run(self, a: dict) -> dict:
+        if a.get("approve"):
+            return {"trigger": "approval", **(await _act(steward_approve, {"approve": a["approve"], "actor": a.get("actor")}, 30))}
         if a.get("event"):
             r = await _act(steward_handle, {"events": [a["event"]], "dry_run": a.get("dry_run", True)}, 30)
             return {"trigger": a.get("trigger", "event"), **r}
@@ -145,7 +160,7 @@ async def ensure_watch(client, c, queue):
 async def ensure_schedule(client, c, queue=None):
     """Nightly safety net (03:30 Asia/Dubai by default, from the lifecycle triggers)."""
     from temporalio.client import Schedule, ScheduleActionStartWorkflow, ScheduleSpec, ScheduleCalendarSpec, ScheduleRange, ScheduleUpdate
-    from temporalio.service import RPCError
+    from temporalio.client import ScheduleAlreadyRunningError
     st, n = c["steward"], c["lifecycle"]["triggers"]["nightly_safety_net"]
     minute, hour = (int(x) for x in n["cron"].split()[:2])
     sched = Schedule(action=ScheduleActionStartWorkflow(StewardRun.run, {"trigger": "nightly", "dry_run": st["mode"] != "enforce"},
@@ -155,9 +170,7 @@ async def ensure_schedule(client, c, queue=None):
     try:
         await client.create_schedule(st["nightly_schedule_id"], sched)
         return {"schedule": st["nightly_schedule_id"], "created": True}
-    except RPCError as e:
-        if "already" not in str(e).lower():
-            raise
+    except ScheduleAlreadyRunningError:
         h = client.get_schedule_handle(st["nightly_schedule_id"])
         await h.update(lambda inp: ScheduleUpdate(schedule=sched))
         return {"schedule": st["nightly_schedule_id"], "created": False, "updated": True}

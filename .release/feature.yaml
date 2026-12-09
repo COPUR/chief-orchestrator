@@ -1,0 +1,13 @@
+# Artifact Steward 0.1.0: release-managed package (see docs/artifact-steward.md "Release")
+features:
+  - id: STEWARD-1
+    change: added
+    mvp: MVP-1
+    package: artifact-steward
+    version: 0.1.0
+    lifecycle_schema: 0.1.0          # config/artifact-lifecycle.yaml schema_version (major = breaking rule change, minor = new module)
+    tests: [tests/unit/test_steward_contract_units.py, tests/functional/test_steward_journey_functional.py,
+            tests/integration/test_steward_workflows.py]
+    paths: [src/orchestrator/steward/, config/artifact-lifecycle.yaml, bin/runner-post-job.sh]
+    image: {name: chief-orch, tags: ["artifact-steward-0.1.0", "artifact-steward-<git-sha>"], digest: null, sbom: null}
+    migrations: {up: "python -m orchestrator.steward.cli init-audit", down: null}   # down: append-only audit is never dropped
