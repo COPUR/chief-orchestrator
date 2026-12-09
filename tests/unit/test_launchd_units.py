@@ -59,7 +59,7 @@ def test_security_cve_plist_uses_the_rescan_module_and_its_own_queue_env(tmp_pat
     assert d["EnvironmentVariables"]["CVE_RESCAN_QUEUE"] == "security-cve" and "CHIEF_QUEUE" not in d["EnvironmentVariables"]
 
 
-def test_plists_never_carry_secrets_or_secret_shaped_values(tmp_path):
+def test_plists_hold_no_credential_shaped_values(tmp_path):
     c = conf(tmp_path)
     for w in L.workers(c):
         raw = L.render(c, w).decode()
@@ -201,17 +201,102 @@ def test_status_shows_not_installed(tmp_path, rt):
     assert st["den"]["state"] == "not-installed" and st["den"]["pid"] is None
 
 
-def test_restart_kickstarts_loaded_workers_and_bootstraps_missing_ones(tmp_path, rt):
+def test_restart_kickstarts_loaded_workers_and_skips_uninstalled_ones(tmp_path, rt):
     ctl = FakeCtl(); a = api(tmp_path, ctl); a.install(only="den"); ctl.calls.clear()
-    res = {r["slug"]: r["action"] for r in a.restart()}
-    assert res == {"den": "restarted"} or res.get("den") == "restarted"
+    assert {r["slug"]: r["action"] for r in a.restart()} == {"den": "restarted", "security-cve": "not-installed"}
     assert ["kickstart", "-k", "gui/501/com.copur.chief-orch.den"] in [c[1:] for c in ctl.calls]
 
 
-def test_cli_prints_json_and_exit_codes(tmp_path, rt, monkeypatch, capsys):
+def test_restart_bootstraps_an_installed_but_unloaded_worker(tmp_path, rt):
+    ctl = FakeCtl(); a = api(tmp_path, ctl); a.install(); ctl.loaded.clear(); ctl.calls.clear()
+    assert {r["action"] for r in a.restart()} == {"bootstrapped"} and ctl.verbs().count("bootstrap") == 2
+
+
+def test_cli_prints_json_and_exit_codes(tmp_path, rt, capsys):
     ctl = FakeCtl()
-    monkeypatch.setattr(L, "Launchd", lambda c, **k: L.Launchd.__wrapped__(c, runner=ctl, uid=501, guard=lambda: {"ok": True},
-                                                                       verify_runtime=lambda c, r: None) if False else api(tmp_path, ctl))
-    assert L.main(["status"]) == 0
+    assert L.main(["status"], factory=lambda: api(tmp_path, ctl)) == 0
     assert "den" in capsys.readouterr().out
-    assert L.main(["bogus"]) == 2
+    assert L.main(["bogus"], factory=lambda: api(tmp_path, ctl)) == 2
+    assert L.main(["install"], factory=lambda: api(tmp_path, ctl)) == 0
+    bad = L.Launchd(conf(tmp_path), runner=ctl, uid=501, guard=lambda: {"ok": False, "reason": "swap"}, verify_runtime=lambda c, r: None)
+    assert L.main(["restart"], factory=lambda: bad) == 0
+    assert L.main(["install"], factory=lambda: bad) == 3
+
+
+def test_status_check_exits_1_unless_every_enabled_worker_runs(tmp_path, rt, capsys):
+    ctl = FakeCtl()
+    assert L.main(["status", "--check"], factory=lambda: api(tmp_path, ctl)) == 1       # nothing installed yet
+    a = api(tmp_path, ctl); a.install()
+    assert L.main(["status", "--check"], factory=lambda: a) == 0
+    ctl.loaded.discard("com.copur.chief-orch.den")
+    assert L.main(["status", "--check"], factory=lambda: a) == 1
+
+
+def test_runtime_not_ready_exit_code_is_4(tmp_path, capsys):
+    assert L.main(["install"], factory=lambda: api(tmp_path, FakeCtl())) == 4
+    assert "runtime_not_ready" in capsys.readouterr().out
+
+
+def test_unknown_only_worker_is_a_value_error(tmp_path, rt):
+    with pytest.raises(ValueError):
+        api(tmp_path, FakeCtl()).install(only="nope")
+
+
+def test_bootstrap_failure_raises_with_masked_detail(tmp_path, rt):
+    class Bad(FakeCtl):
+        def __call__(self, argv, **kw):
+            if len(argv) > 1 and argv[1] == "bootstrap":
+                return subprocess.CompletedProcess(argv, 5, "", "Bootstrap failed token=abcdefabcdef1234 Input/output error")
+            return super().__call__(argv, **kw)
+    with pytest.raises(RuntimeError) as e:
+        api(tmp_path, Bad()).install()
+    assert "bootstrap failed (5)" in str(e.value) and "abcdefabcdef1234" not in str(e.value)
+
+
+def test_plutil_failure_aborts_without_leaving_a_plist(tmp_path, rt):
+    class BadLint(FakeCtl):
+        def __call__(self, argv, **kw):
+            if argv[0].endswith("plutil"):
+                return subprocess.CompletedProcess(argv, 1, "bad plist", "")
+            return super().__call__(argv, **kw)
+    with pytest.raises(RuntimeError, match="plutil -lint failed"):
+        api(tmp_path, BadLint()).install()
+    assert list((tmp_path / "LA").glob("*")) == []
+
+
+def test_unloaded_but_identical_plist_is_just_loaded(tmp_path, rt):
+    ctl = FakeCtl(); a = api(tmp_path, ctl); a.install(); ctl.loaded.clear(); ctl.calls.clear()
+    assert {r["action"] for r in a.install()} == {"loaded"} and ctl.verbs().count("bootstrap") == 2
+
+
+def test_state_link_conflicts_and_retargeting(tmp_path, rt):
+    (rt / "var").mkdir()
+    with pytest.raises(L.RuntimeNotReady, match="not the symlink"):
+        api(tmp_path, FakeCtl()).install()
+    (rt / "var").rmdir()
+    (tmp_path / "elsewhere").mkdir(); (rt / "var").symlink_to(tmp_path / "elsewhere")
+    api(tmp_path, FakeCtl()).install()
+    assert (rt / "var").resolve() == (tmp_path / "state/var").resolve()
+
+
+def test_missing_venv_python_is_not_ready(tmp_path, rt):
+    (rt / ".venv/bin/python").unlink()
+    with pytest.raises(L.RuntimeNotReady, match="venv"):
+        api(tmp_path, FakeCtl()).install()
+
+
+def test_backup_names_never_collide(tmp_path, rt):
+    a = api(tmp_path, FakeCtl()); p = tmp_path / "LA/x.plist"; p.parent.mkdir(); p.write_text("a")
+    first, second = a._backup(p), a._backup(p)
+    assert first != second and first.exists() and second.exists()
+
+
+def test_runtime_sha_none_for_an_empty_repo_and_a_sha_after_commit(tmp_path, rt):
+    assert L.runtime_sha(rt) is None
+    subprocess.run(["git", "-C", str(rt), "-c", "user.email=t@x.invalid", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+    assert len(L.runtime_sha(rt)) == 40
+    assert api(tmp_path, FakeCtl()).status()[0]["runtime_sha"] == L.runtime_sha(rt)
+
+
+def test_status_only_filters(tmp_path, rt):
+    assert [s["slug"] for s in api(tmp_path, FakeCtl()).status(only="den")] == ["den"]

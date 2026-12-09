@@ -25,3 +25,7 @@ htmlcov/
 *.pid
 node_modules/
 .DS_Store
+
+# runtime worktree: var is a symlink to the shared state dir (see docs/launchd-workers.md)
+var
+.runtime-sha
