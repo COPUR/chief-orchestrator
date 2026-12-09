@@ -355,7 +355,8 @@ def test_image_scan_runs_prebuild_first_and_fails_closed(tmp_path):
     assert c["prebuild"] == "./gradlew --no-daemon :svc:bootJar" and cfg()["prebuild"] == ""
     run = Fake((0, "", ""), (0, "", ""), (0, '{"Results": []}', ""), (0, "{}", ""))
     r = S.image_scan(tmp_path, c, set(), tmp_path / "sb", run)
-    assert run.calls[0]["cmd"] == ["bash", "-c", "./gradlew --no-daemon :svc:bootJar"] and run.calls[0]["cwd"] == str(tmp_path)
+    # no shell: the configured command is split into argv (foxguard py/no-command-injection hardening, 9 Dec 2026)
+    assert run.calls[0]["cmd"] == ["./gradlew", "--no-daemon", ":svc:bootJar"] and run.calls[0]["cwd"] == str(tmp_path)
     assert r["verdict"] == "pass" and r["prebuild"] == "ok"
     with pytest.raises(S.ScanError):
         S.image_scan(tmp_path, c, set(), tmp_path / "sb", Fake((1, "", "gradle failed")))
@@ -374,3 +375,9 @@ def test_image_scan_removes_the_built_image_afterwards(tmp_path):
     run = Fake((0, "", ""), (0, '{"Results": []}', ""), (0, "{}", ""), (0, "", ""))
     S.image_scan(tmp_path, cfg(SHIFT_LEFT_IMAGES="api=.:Dockerfile"), set(), tmp_path / "sb", run)
     assert run.calls[-1]["cmd"] == ["docker", "image", "rm", "-f", "shift-left-scan/api:local"]
+
+
+def test_default_runner_refuses_anything_but_an_argv_list():
+    for bad in ("echo hi", ["echo", 1], [], None):
+        with pytest.raises(TypeError):
+            S._default_run(bad)
