@@ -1,0 +1,4 @@
+{"name": "Payments", "version": "4001", "document": {"id": "0:0", "type": "DOCUMENT", "children": [
+  {"id": "0:1", "type": "CANVAS", "name": "Page 1", "children": [
+    {"id": "12:34", "type": "FRAME", "name": "Invoice list", "devStatus": {"type": "READY_FOR_DEV"}},
+    {"id": "12:35", "type": "FRAME", "name": "Draft screen"}]}]}}

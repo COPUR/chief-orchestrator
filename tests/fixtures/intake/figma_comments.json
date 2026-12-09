@@ -1,0 +1,7 @@
+{"comments": [
+  {"id": "900001", "file_key": "FIGMAFAKEFILE0000000", "parent_id": "", "message": "#chief OPF Checkout summary card\n```gherkin\nFeature: Checkout summary\n  Scenario: totals shown\n    Given a basket with 2 items\n    When I open checkout\n    Then I see the total\n```\nKPI: lighthouse_a11y >= 95",
+   "created_at": "2026-12-09T08:00:00Z", "resolved_at": null, "user": {"id": "111", "handle": "designer-a"}, "client_meta": {"node_id": "5:7", "node_offset": {"x": 1, "y": 2}}},
+  {"id": "900002", "file_key": "FIGMAFAKEFILE0000000", "parent_id": "", "message": "Looks good to me", "created_at": "2026-12-09T08:10:00Z", "resolved_at": null, "user": {"id": "112", "handle": "designer-b"}},
+  {"id": "900003", "file_key": "FIGMAFAKEFILE0000000", "parent_id": "900001", "message": "#chief OPF reply should be ignored", "created_at": "2026-12-09T08:20:00Z", "resolved_at": null, "user": {"id": "113", "handle": "x"}},
+  {"id": "900004", "file_key": "FIGMAFAKEFILE0000000", "parent_id": "", "message": "#chief old resolved request", "created_at": "2026-12-09T07:00:00Z", "resolved_at": "2026-12-09T07:30:00Z", "user": {"id": "114", "handle": "y"}}
+]}
