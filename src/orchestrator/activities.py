@@ -14,7 +14,6 @@ from . import config as _config
 _C = _config.cfg()   # the one config loader
 ROOT = pathlib.Path(_C["root"])
 VAR = pathlib.Path(_C["paths"]["var_dir"])
-GUARD = pathlib.Path(_C["paths"]["mac_guard"])
 GUI_LOCK = pathlib.Path(_C["paths"]["gui_lock"])
 PQC = pathlib.Path(_C["paths"]["pqc_probe"])
 MIRRORS = {r["repo"]: pathlib.Path(r["mirror"]) for r in _C["repos"]}
@@ -44,13 +43,20 @@ def load_intention(name):
     return yaml.safe_load(open(p)) if p.exists() else {}
 
 
+def _platform():
+    """The host adapter (darwin / linux / container) chosen by config; commands go through this module's _run."""
+    from . import platforms
+    return platforms.current().with_runner(lambda cmd, **k: _run(cmd, **k))
+
+
 def _gh_env(chief):
-    """Prefer the chief's own fine-grained PAT from the keychain; fall back to the existing gh login (read-only use)."""
+    """Prefer the chief's own fine-grained PAT from the platform's secret source (keychain on darwin, /run/secrets in a
+    container); fall back to the existing gh login (read-only use)."""
     env = dict(os.environ)
     svc = yaml.safe_load(open(ROOT / "policy/chiefs.yaml"))["chiefs"][chief]["keychain_service"]
-    rc, out, _ = _run(["security", "find-generic-password", "-s", svc, "-w"])
-    if rc == 0 and out.strip():
-        env["GH_TOKEN"] = out.strip()
+    tok = _platform().secret(svc)
+    if tok:
+        env["GH_TOKEN"] = tok
         return env, f"keychain:{svc}"
     return env, "gh-login(read-only)"
 
@@ -65,11 +71,8 @@ def _gh(chief, args):
 
 @activity.defn
 def mac_guard() -> dict:
-    rc, out, _ = _run([str(GUARD)], timeout=60)
-    try:
-        return json.loads(out.strip().splitlines()[-1])
-    except Exception:
-        return {"ok": rc == 0, "reason": "unparsed"}
+    """Heavy-work guard of the platform this worker runs on (name kept: the mac_guard JSON contract is shared by all)."""
+    return _platform().guard()
 
 
 @activity.defn

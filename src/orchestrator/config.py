@@ -45,6 +45,31 @@ DEFAULTS = {
     "acceptance": {"queue_prefix": "chief-acceptance",
                    "live_queues": ["chief-den", "security-cve", "release", "chief-den-canary"],
                    "worker_start_wait_s": 5},
+    # Platform adapter (src/orchestrator/platforms): auto|darwin|linux|container (env CHIEF_PLATFORM). `secrets` are the names
+    # the services need; on the host they are read from the platform's secret source (keychain on darwin) and handed to the
+    # container runtime, inside a container they are files under secrets_dir. Never values here.
+    "platform": {"kind": "auto", "secrets_dir": "/run/secrets",
+                 "limits": {"load_max": 80.0, "mem_free_min_pct": 25.0, "swap_free_min_mb": 256.0},
+                 "secrets": ["chief.den.github-pat", "chief.orch.web-users@local", "chief.orch.temporal-db"]},
+    # Services (Ali 9 Dec 2026 10:23: platform independent, services + choreography). Each runs as
+    # `python -m orchestrator.service run <name>`; profile `essential` starts by default (restart-runbook rule).
+    "services": {
+        "den": {"kind": "worker", "module": "orchestrator.worker", "queue": "chief-den", "queue_env": "CHIEF_QUEUE",
+                "profile": "essential", "enabled": True},
+        "security-cve": {"kind": "worker", "module": "orchestrator.rescan_worker", "queue": "security-cve",
+                         "queue_env": "CVE_RESCAN_QUEUE", "profile": "essential", "enabled": True},
+        # Release lanes run today on each repo's chief-<slug> queue inside that repo's worker; this dedicated release
+        # worker is enabled once release routing moves to its own queue (owned by the release-management branch).
+        "release": {"kind": "worker", "module": "orchestrator.worker", "queue": "release", "queue_env": "CHIEF_QUEUE",
+                    "profile": "release", "enabled": False},
+        # Disk/artifact janitor: enabled when feature/disk-janitor lands orchestrator.janitor_worker.
+        "janitor": {"kind": "worker", "module": "orchestrator.janitor_worker", "queue": "ops-janitor", "queue_env": "CHIEF_QUEUE",
+                    "profile": "janitor", "enabled": False},
+        "web": {"kind": "web", "module": "orchestrator.web", "profile": "gui", "enabled": True},
+    },
+    # Host-side inputs for bin/services.sh (bind mounts and the image tag); exported as CHIEF_<KEY> unless already set.
+    "deploy": {"state_dir": "~/grok-handover/chief-orchestrator", "locks_dir": "~/grok-handover/locks",
+               "pqc_dir": "~/grok-handover/security/pqc", "image": "chief-orch:local", "project": "chief-orch-services"},
     "repos": [],
 }
 REPO_DEFAULTS = {"enabled": False, "keychain_service": None, "features": {}, "chief": None,
@@ -66,6 +91,8 @@ def _merge(base, over):
 
 
 def _abs(p):
+    if p is None:
+        return None
     q = pathlib.Path(os.path.expanduser(str(p)))
     return str(q if q.is_absolute() else ROOT / q)
 
@@ -91,6 +118,7 @@ def _apply_env(c, env):
     if env.get("CHIEF_ACCEPTANCE_QUEUE"):
         c["acceptance"]["queue"] = env["CHIEF_ACCEPTANCE_QUEUE"]
     c["worker"]["log"]["file"] = env.get("CHIEF_LOG_FILE") or c["worker"]["log"]["file"]
+    c["platform"]["kind"] = env.get("CHIEF_PLATFORM", c["platform"]["kind"])
     c["launchd"]["agents_dir"] = env.get("CHIEF_LAUNCHD_DIR", c["launchd"]["agents_dir"])
     c["launchd"]["launchctl"] = env.get("CHIEF_LAUNCHCTL", c["launchd"]["launchctl"])
     c["canary"] = {"build_id": env.get("CHIEF_BUILD_ID", c["canary"]["build_id"]),
@@ -126,10 +154,40 @@ def _validate_boot(c):
             raise ConfigError(f"launchd.extra_workers entry invalid: {w.get('slug')}")
 
 
+PLATFORM_KINDS = ("auto", "darwin", "linux", "container")
+SVC_KINDS = ("worker", "web")
+PROFILE_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+
+
+def _resolved_platform(c):
+    k = c["platform"]["kind"]
+    if k != "auto":
+        return k
+    from .platforms import detect   # OS neutral
+    try:
+        return detect()
+    except Exception:   # noqa: BLE001
+        return "unknown"
+
+
+def _validate_services(c):
+    if c["platform"]["kind"] not in PLATFORM_KINDS:
+        raise ConfigError(f"platform.kind must be one of {PLATFORM_KINDS}")
+    for name, s in c["services"].items():
+        s.setdefault("enabled", True); s.setdefault("profile", "essential"); s.setdefault("queue_env", "CHIEF_QUEUE")
+        s["name"] = name
+        if not SLUG_RE.match(name) or s.get("kind") not in SVC_KINDS or not MODULE_RE.match(str(s.get("module", ""))) \
+                or not PROFILE_RE.match(str(s["profile"])) or not ENV_RE.match(s["queue_env"]):
+            raise ConfigError(f"services.{name} is invalid")
+        if s["kind"] == "worker" and not s.get("queue"):
+            raise ConfigError(f"services.{name}: a worker needs a queue")
+
+
 def _validate(c):
+    _validate_services(c)
     w = c["web"]
-    if w["host"] not in LOOPBACK:
-        raise ConfigError("web.host must be a loopback address")
+    if w["host"] not in LOOPBACK and _resolved_platform(c) != "container":
+        raise ConfigError("web.host must be a loopback address (only a container may bind wider; its port is published on loopback)")
     if not isinstance(w["port"], int) or not 1024 <= w["port"] <= 65535:
         raise ConfigError("web.port must be 1024..65535")
     if c["auth"]["mode"] not in ("local", "oidc"):
@@ -180,6 +238,8 @@ def load(path=None, env=None) -> dict:
     env = dict(os.environ) if env is None else env
     path = path or env.get("CHIEF_CONFIG") or DEFAULT_FILE
     doc = yaml.safe_load(pathlib.Path(path).read_text()) or {}
+    if env.get("CHIEF_CONFIG_OVERLAY"):   # e.g. deploy/config/container.yaml mounted into the service containers
+        doc = _merge(doc, yaml.safe_load(pathlib.Path(env["CHIEF_CONFIG_OVERLAY"]).read_text()) or {})
     c = _merge(DEFAULTS, doc)
     _apply_env(c, env)
     c["repos"] = [_merge(REPO_DEFAULTS, r) for r in c["repos"]]
@@ -187,6 +247,9 @@ def load(path=None, env=None) -> dict:
     for k in ("mac_guard", "gui_lock", "pqc_probe", "var_dir"):
         c["paths"][k] = _abs(c["paths"][k])
     c["limiter"]["lock_dir"] = _abs(c["limiter"]["lock_dir"])
+    for k in ("state_dir", "locks_dir", "pqc_dir"):
+        if c["deploy"].get(k):
+            c["deploy"][k] = os.path.expanduser(str(c["deploy"][k]))
     for k in ("agents_dir", "runtime_root", "state_dir", "log_dir"):
         c["launchd"][k] = str(pathlib.Path(os.path.expanduser(str(c["launchd"][k]))).absolute())
     r = c["release"]

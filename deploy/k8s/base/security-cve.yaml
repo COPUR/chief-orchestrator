@@ -1,0 +1,35 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: chief-orch-security-cve, labels: {app: chief-orch-security-cve}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: chief-orch-security-cve}}
+  template:
+    metadata: {labels: {app: chief-orch-security-cve}}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001}
+      containers:
+        - name: security-cve
+          image: chief-orch
+          command: ["python", "-m", "orchestrator.service", "run", "security-cve"]
+          env:
+            - {name: CHIEF_SERVICE, value: "security-cve"}
+            - {name: CHIEF_CONFIG_OVERLAY, value: /etc/chief-orch/k8s.yaml}
+          securityContext: {readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {cpu: "2", memory: 2Gi}}
+          livenessProbe: {exec: {command: ["python", "-m", "orchestrator.health", "security-cve"]}, periodSeconds: 30, timeoutSeconds: 20, initialDelaySeconds: 60}
+          readinessProbe: {exec: {command: ["python", "-m", "orchestrator.health", "security-cve"]}, periodSeconds: 30, timeoutSeconds: 20}
+          volumeMounts:
+            - {name: overlay, mountPath: /etc/chief-orch, readOnly: true}
+            - {name: secrets, mountPath: /run/secrets, readOnly: true}
+            - {name: state, mountPath: /app/var}
+            - {name: cache, mountPath: /cache}
+            - {name: tmp, mountPath: /tmp}
+            - {name: home, mountPath: /home/chief}
+      volumes:
+        - {name: overlay, configMap: {name: chief-orch-overlay}}
+        - {name: secrets, secret: {secretName: chief-orch-secrets, optional: true}}
+        - {name: state, emptyDir: {}}
+        - {name: cache, emptyDir: {}}
+        - {name: tmp, emptyDir: {}}
+        - {name: home, emptyDir: {}}

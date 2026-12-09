@@ -1,0 +1,13 @@
+# Overlay for the service containers (merged by src/orchestrator/config.py when CHIEF_CONFIG_OVERLAY points here).
+# Host independent: no host paths, no secrets. Relative paths (var/...) resolve under /app, where the state volume is mounted.
+platform: {kind: container, secrets_dir: /run/secrets}
+temporal: {target: "chief-orch-temporal:7233", namespace: agentops}
+paths:
+  mac_guard: null                 # the container adapter computes the guard from cgroup + /proc
+  gui_lock: /locks/gui.lock       # the GUI lock directory is mounted from the host
+  pqc_probe: /opt/pqc/pqc_probe.sh
+release:
+  pg_host: postgres               # the Kaneo Postgres server on the shared network (same server Temporal uses)
+  pg_port: 5432
+  pg_secret: chief.orch.temporal-db
+web: {host: 0.0.0.0}              # inside the container only; compose publishes it on 127.0.0.1

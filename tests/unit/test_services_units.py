@@ -43,7 +43,8 @@ def test_container_overlay_is_host_independent_and_valid():
     assert "/Users/" not in raw and "Library" not in raw and "~" not in raw and "keychain" not in raw.lower()
     c = C.load(env={"CHIEF_CONFIG_OVERLAY": str(OVERLAY)})
     assert c["platform"]["kind"] == "container" and c["temporal"]["target"] == "chief-orch-temporal:7233"
-    assert c["paths"]["var_dir"].startswith("/var/lib/chief-orch") and c["web"]["host"] == "0.0.0.0"
+    assert c["paths"]["var_dir"] == str(C.ROOT / "var") and c["web"]["host"] == "0.0.0.0"   # /app/var in the image (state volume)
+    assert c["paths"]["mac_guard"] is None and c["release"]["pg_host"] and c["release"]["pg_secret"] == "chief.orch.temporal-db"
     assert c["platform"]["secrets_dir"] == "/run/secrets"
 
 
@@ -69,13 +70,15 @@ def test_service_run_dispatches_to_the_module_main_with_its_queue(monkeypatch):
         import os
         seen["q"] = os.environ.get("CHIEF_QUEUE")
     monkeypatch.setattr(S, "_load_main", lambda mod: fake_main)
-    monkeypatch.delenv("CHIEF_QUEUE", raising=False)
+    monkeypatch.setenv("CHIEF_QUEUE", "placeholder"); monkeypatch.delenv("CHIEF_QUEUE")   # restored (removed) after the test
+    monkeypatch.setenv("CHIEF_SERVICE", "placeholder"); monkeypatch.delenv("CHIEF_SERVICE")
     assert S.main(["run", "den"]) == 0 and seen["q"] == "chief-den"
 
 
 def test_service_run_web_calls_a_sync_main(monkeypatch):
     called = []
     monkeypatch.setattr(S, "_load_main", lambda mod: (lambda: called.append(mod)))
+    monkeypatch.setenv("CHIEF_SERVICE", "placeholder"); monkeypatch.delenv("CHIEF_SERVICE")
     assert S.main(["run", "web"]) == 0 and called == ["orchestrator.web"]
 
 
@@ -127,3 +130,29 @@ def test_health_cli_exit_codes(monkeypatch, capsys):
     monkeypatch.setattr(H, "check", fake)
     assert H.main(["den"]) == 0 and H.main(["security-cve"]) == 1 and H.main(["nope"]) == 2
     assert json.loads(capsys.readouterr().out.strip().splitlines()[0])["ok"] is True
+
+
+def test_pg_store_uses_tcp_psql_with_the_password_only_in_env_when_pg_host_is_set(monkeypatch):
+    from orchestrator import events as E, platforms as P
+    seen = {}
+
+    class R:
+        returncode, stdout, stderr = 0, "1\x1fabc\n", ""
+
+    def fake_run(cmd, **k):
+        seen["cmd"], seen["env"] = cmd, k.get("env"); return R()
+    monkeypatch.setattr(E.subprocess, "run", fake_run)
+
+    class Sec:
+        def secret(self, name, account=None):
+            return "pw-123456789"
+    monkeypatch.setattr(P, "current", lambda: Sec())
+    c = C.load(env={"CHIEF_CONFIG_OVERLAY": str(OVERLAY)})
+    st = E.PgStore(c); st._psql(["-v", "repo=x"], "select 1")
+    assert seen["cmd"][:5] == ["psql", "-h", c["release"]["pg_host"], "-p", str(c["release"]["pg_port"])]
+    assert "pw-123456789" not in " ".join(seen["cmd"]) and seen["env"]["PGPASSWORD"] == "pw-123456789"
+    st = E.PgStore(C.load(env={})); st._psql([], "select 1")
+    assert seen["cmd"][:3] == ["docker", "exec", "-i"] and seen["env"] is None
+    c2 = C.load(env={"CHIEF_CONFIG_OVERLAY": str(OVERLAY)}); c2["release"]["pg_secret"] = None
+    E.PgStore(c2)._psql([], "select 1")
+    assert "PGPASSWORD" not in seen["env"] or seen["env"]["PGPASSWORD"] != "pw-123456789"

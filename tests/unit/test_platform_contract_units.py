@@ -31,11 +31,11 @@ def darwin_runner(free_pct, swap_free_mb, load=3.5, secrets=None):
 
 def linux_root(tmp_path, avail_kb, swap_free_kb, load=3.5, secrets=None, total_kb=32 * 1024 * 1024):
     r = tmp_path / "linuxroot"
-    (r / "proc").mkdir(parents=True)
+    (r / "proc").mkdir(parents=True, exist_ok=True)
     (r / "proc/loadavg").write_text(f"{load} 2.00 1.00 2/300 12345\n")
     (r / "proc/meminfo").write_text(f"MemTotal: {total_kb} kB\nMemFree: 100 kB\nMemAvailable: {avail_kb} kB\n"
                                     f"SwapTotal: 2097152 kB\nSwapFree: {swap_free_kb} kB\n")
-    sd = r / "run/secrets"; sd.mkdir(parents=True)
+    sd = r / "run/secrets"; sd.mkdir(parents=True, exist_ok=True)
     for k, v in (secrets or {}).items():
         (sd / k).write_text(v + "\n")
     return r
@@ -43,7 +43,7 @@ def linux_root(tmp_path, avail_kb, swap_free_kb, load=3.5, secrets=None, total_k
 
 def container_root(tmp_path, limit, current, swap_max="max", swap_cur=0, load=3.5, secrets=None):
     r = linux_root(tmp_path, avail_kb=30 * 1024 * 1024, swap_free_kb=2_000_000, load=load, secrets=secrets)
-    cg = r / "sys/fs/cgroup"; cg.mkdir(parents=True)
+    cg = r / "sys/fs/cgroup"; cg.mkdir(parents=True, exist_ok=True)
     (cg / "memory.max").write_text(f"{limit}\n"); (cg / "memory.current").write_text(f"{current}\n")
     (cg / "memory.swap.max").write_text(f"{swap_max}\n"); (cg / "memory.swap.current").write_text(f"{swap_cur}\n")
     return r
@@ -55,7 +55,7 @@ def make(kind, tmp_path, healthy=True, secrets=None):
     if kind == "linux":
         return P.linux.Linux(root=linux_root(tmp_path, avail_kb=(20 if healthy else 2) * 1024 * 1024, swap_free_kb=2_000_000 if healthy else 100,
                                              secrets=secrets), env={})
-    return P.container.Container(root=container_root(tmp_path, limit=4 * GiB, current=(1 if healthy else 3.8) * GiB, secrets=secrets), env={})
+    return P.container.Container(root=container_root(tmp_path, limit=4 * GiB, current=int((1 if healthy else 3.8) * GiB), secrets=secrets), env={})
 
 
 KINDS = ["darwin", "linux", "container"]
@@ -131,9 +131,9 @@ def test_darwin_uses_the_tuned_mac_guard_script_when_configured(tmp_path):
     seen = []
     d = P.darwin.Darwin(run=lambda cmd, **k: (seen.append(cmd) or (0, 'noise\n{"ok":true,"reason":"safe: x"}\n', "")), guard_script=str(s))
     g = d.guard(LIMITS)
-    assert seen == [[str(s)]] and g["ok"] is True and g["platform"] == "darwin"
+    assert seen == [[str(s)]] and g == {"ok": True, "reason": "safe: x"}     # the script's own JSON, unchanged (parity)
     d = P.darwin.Darwin(run=lambda cmd, **k: (3, "garbage", ""), guard_script=str(s))
-    assert d.guard(LIMITS) == {"ok": False, "reason": "unparsed", "platform": "darwin"}
+    assert d.guard(LIMITS) == {"ok": False, "reason": "unparsed"}
 
 
 def test_darwin_keychain_command_is_exact_with_and_without_account():
@@ -202,3 +202,40 @@ def test_guard_cli_prints_the_mac_guard_json_contract(tmp_path, capsys, monkeypa
     assert P.main(["guard"]) == 3
     assert P.main(["describe"]) == 0 and P.main(["nope"]) == 2
     P.reset()
+
+
+def test_base_adapter_is_abstract_and_runner_neutral(tmp_path):
+    b = P.Platform()
+    for call in (lambda: b.resources(), lambda: b.secret("x"), lambda: P.Platform.from_config({})):
+        with pytest.raises(NotImplementedError):
+            call()
+    assert b.with_runner(lambda *a, **k: None) is b and b.guard()["ok"] is False and "probe failed" in b.guard()["reason"]
+    assert repr(b) == "<Platform platform=base>"
+
+
+def test_linux_and_container_from_config_and_runner_are_neutral():
+    c = {"platform": {"kind": "linux", "secrets_dir": "/s", "limits": {"load_max": 5.0}}, "paths": {}}
+    a = P.linux.Linux.from_config(c)
+    assert a.secrets_dir == "/s" and a.limits["load_max"] == 5.0 and a.with_runner(None) is a
+    d = P.darwin.Darwin.from_config({"platform": {}, "paths": {"mac_guard": "/x"}})
+    assert d.guard_script == "/x" and d.with_runner(lambda *a, **k: (0, "", "")).guard_script == "/x"
+
+
+def test_export_env_quotes_values_and_skips_missing_and_preset(monkeypatch):
+    tok = "github_pat_" + "Q1" * 15
+    fake = P.darwin.Darwin(run=darwin_runner(60, 1500, secrets={"chief.den.github-pat": tok, "chief.orch.web-users": "{\"a\": 1}"}),
+                           guard_script=None)
+    monkeypatch.setenv("CHIEF_LOCKS_DIR", "/preset")
+    c = {"deploy": {"state_dir": "/s d", "locks_dir": "/l"},
+         "platform": {"secrets": ["chief.den.github-pat", "chief.orch.web-users@local", "chief.none"]}}
+    lines = P.export_env(c, fake)
+    assert "export CHIEF_STATE_DIR='/s d'" in lines and not any(l.startswith("export CHIEF_LOCKS_DIR") for l in lines)
+    assert f"export CHIEF_SECRET_CHIEF_DEN_GITHUB_PAT={tok}" in lines
+    assert any(l.startswith("export CHIEF_SECRET_CHIEF_ORCH_WEB_USERS='") for l in lines)
+    assert not any("CHIEF_NONE" in l for l in lines)
+
+
+def test_export_env_cli(monkeypatch, capsys, tmp_path):
+    monkeypatch.setattr(P, "current", lambda: P.linux.Linux(root=linux_root(tmp_path, 1, 1, secrets={"chief.den.github-pat": "v1"}), env={}))
+    assert P.main(["export-env"]) == 0
+    assert "export CHIEF_SECRET_CHIEF_DEN_GITHUB_PAT=v1" in capsys.readouterr().out

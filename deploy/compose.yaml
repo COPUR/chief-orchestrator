@@ -1,0 +1,70 @@
+# chief-orch services (Ali 9 Dec 2026 10:23: platform independent, only services + choreography through Temporal).
+# Runs next to chief-orch-temporal (compose.yml at the repo root) on the shared network. Start with bin/services.sh, which
+# reads the host paths from the one config loader and the secrets from the host's secret source into ITS OWN environment only.
+# Services without `profiles` are the essential ones and start by default; gui / release / janitor are opt-in profiles.
+name: chief-orch-services
+x-service: &service
+  image: ${CHIEF_IMAGE:-chief-orch:local}
+  init: true
+  restart: unless-stopped
+  read_only: true
+  user: "10001:10001"
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: [/tmp, /home/chief]
+  networks: [kaneo]
+  mem_limit: 2g
+  cpus: 2
+x-volumes: &volumes
+  - ${CHIEF_STATE_DIR:?run bin/services.sh}/var:/app/var
+  - ${CHIEF_LOCKS_DIR:?run bin/services.sh}:/locks
+  - ${CHIEF_PQC_DIR:?run bin/services.sh}:/opt/pqc:ro
+  - chief-orch-cache:/cache
+services:
+  den:
+    <<: *service
+    command: ["python", "-m", "orchestrator.service", "run", "den"]
+    environment: {CHIEF_CONFIG_OVERLAY: /app/deploy/config/container.yaml, CHIEF_SERVICE: den, CHIEF_QUEUE: "${CHIEF_DEN_QUEUE:-chief-den}"}
+    volumes: *volumes
+    secrets: [chief.den.github-pat, chief.orch.temporal-db]
+    healthcheck: {test: ["CMD", "python", "-m", "orchestrator.health", "den"], interval: 30s, timeout: 20s, start_period: 60s, retries: 3}
+  security-cve:
+    <<: *service
+    command: ["python", "-m", "orchestrator.service", "run", "security-cve"]
+    environment: {CHIEF_CONFIG_OVERLAY: /app/deploy/config/container.yaml, CHIEF_SERVICE: security-cve, CVE_RESCAN_QUEUE: "${CHIEF_CVE_QUEUE:-security-cve}"}
+    volumes: *volumes
+    secrets: [chief.den.github-pat]
+    healthcheck: {test: ["CMD", "python", "-m", "orchestrator.health", "security-cve"], interval: 30s, timeout: 20s, start_period: 60s, retries: 3}
+  release:
+    <<: *service
+    profiles: [release]
+    command: ["python", "-m", "orchestrator.service", "run", "release"]
+    environment: {CHIEF_CONFIG_OVERLAY: /app/deploy/config/container.yaml, CHIEF_SERVICE: release}
+    volumes: *volumes
+    secrets: [chief.den.github-pat, chief.orch.temporal-db]
+    healthcheck: {test: ["CMD", "python", "-m", "orchestrator.health", "release"], interval: 30s, timeout: 20s, start_period: 60s, retries: 3}
+  janitor:
+    <<: *service
+    profiles: [janitor]
+    command: ["python", "-m", "orchestrator.service", "run", "janitor"]
+    environment: {CHIEF_CONFIG_OVERLAY: /app/deploy/config/container.yaml, CHIEF_SERVICE: janitor}
+    volumes: *volumes
+    healthcheck: {test: ["CMD", "python", "-m", "orchestrator.health", "janitor"], interval: 30s, timeout: 20s, start_period: 60s, retries: 3}
+  web:
+    <<: *service
+    profiles: [gui]
+    command: ["python", "-m", "orchestrator.service", "run", "web"]
+    environment: {CHIEF_CONFIG_OVERLAY: /app/deploy/config/container.yaml, CHIEF_SERVICE: web}
+    volumes: *volumes
+    ports: ["127.0.0.1:8765:8765"]
+    secrets: [chief.orch.web-users, chief.orch.temporal-db]
+    healthcheck: {test: ["CMD", "python", "-m", "orchestrator.health", "web"], interval: 30s, timeout: 20s, start_period: 30s, retries: 3}
+secrets:
+  chief.den.github-pat: {environment: CHIEF_SECRET_CHIEF_DEN_GITHUB_PAT}
+  chief.orch.web-users: {environment: CHIEF_SECRET_CHIEF_ORCH_WEB_USERS}
+  chief.orch.temporal-db: {environment: CHIEF_SECRET_CHIEF_ORCH_TEMPORAL_DB}
+volumes:
+  chief-orch-cache: {}
+networks:
+  kaneo:
+    external: true
+    name: agent-squads_default

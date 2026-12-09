@@ -6,7 +6,7 @@ import asyncio, json, os, pathlib, subprocess, sys, time, uuid
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 from orchestrator.client import connect
-from orchestrator import launchd as L   # pollers helper only (pure Temporal API)
+from orchestrator.temporal_probe import pollers
 
 PROJECT = f"chief-orch-journey-{uuid.uuid4().hex[:6]}"
 
@@ -63,12 +63,12 @@ def test_essential_services_run_a_den_sweep_and_survive_a_kill():
 
         den = cid_of("den")
         before = int(sh("docker", "inspect", "-f", "{{.RestartCount}}", den).stdout.strip())
-        sh("docker", "exec", den, "sh", "-c", "kill -9 $(pgrep -f 'orchestrator.service run den' | grep -v '^1$' | head -1)")
+        sh("docker", "exec", den, "pkill", "-9", "-f", "^python -m orchestrator.service run den")
         assert wait(lambda: int(sh("docker", "inspect", "-f", "{{.RestartCount}}", den).stdout.strip()) > before, 120)
         assert wait(lambda: health(den) == "healthy", 240)
 
         async def polled():
-            return await L.pollers(await connect(), env["CHIEF_DEN_QUEUE"])
+            return await pollers(await connect(), env["CHIEF_DEN_QUEUE"])
         assert wait(lambda: (lambda p: p["workflow"] and any(i.endswith("@" + host) for i in p["workflow"]))(asyncio.run(polled())), 120)
     finally:
         sh("bin/services.sh", "down", "--project", PROJECT, env=env, check=False)

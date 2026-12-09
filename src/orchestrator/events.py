@@ -4,7 +4,7 @@ Event store backends: PgStore (canonical, proposed: Postgres `temporal` DB, sche
 temporal_orch, per-repo advisory lock, hash computed in SQL, UPDATE/DELETE rejected by trigger) and FileStore
 (jsonl with the same chain; tests and the `.release/events.jsonl` export)."""
 from __future__ import annotations
-import datetime as dt, hashlib, json, pathlib, re, subprocess
+import datetime as dt, hashlib, json, os, pathlib, re, subprocess
 
 FEATURE_TYPES = {"FeatureAdded", "FeatureChanged", "FeatureRemoved", "FeaturePaused", "FeatureReplayed", "FeatureRolledBack"}
 PACKAGE_TYPES = {"PackagePlanned", "PackageBuilt", "PackageVerified", "PackageRejected"}
@@ -89,17 +89,28 @@ class FileStore:
 
 
 class PgStore:
-    """Postgres via `docker exec psql` on the existing server (no host port, socket trust inside the container).
-    Values only travel as psql variables (:'name'), never interpolated into SQL text."""
+    """Postgres. On the host: `docker exec psql` on the existing server (no host port, socket trust inside the container).
+    As a service (release.pg_host set, e.g. in a container on the same network): psql over TCP, password from the platform's
+    secret source (release.pg_secret) handed over in PGPASSWORD only. Values only travel as psql variables (:'name'),
+    never interpolated into SQL text."""
 
     def __init__(self, c):
         r = c["release"]
         self.container, self.db, self.user, self.schema = r["pg_container"], r["pg_db"], r["pg_user"], r["schema"]
+        self.host, self.port, self.pg_secret = r.get("pg_host"), r.get("pg_port", 5432), r.get("pg_secret")
+
+    def _cmd_env(self, args):
+        common = ["-X", "-q", "-v", "ON_ERROR_STOP=1", "-U", self.user, "-d", self.db, "-At", "-F", "\x1f", *args]
+        if not self.host:
+            return ["docker", "exec", "-i", self.container, "psql", *common], None
+        from . import platforms
+        pw = platforms.current().secret(self.pg_secret) if self.pg_secret else None
+        env = {**os.environ, **({"PGPASSWORD": pw} if pw else {})}
+        return ["psql", "-h", self.host, "-p", str(self.port), *common], env
 
     def _psql(self, args, sql, timeout=60):
-        cmd = ["docker", "exec", "-i", self.container, "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-U", self.user,
-               "-d", self.db, "-At", "-F", "\x1f", *args]
-        p = subprocess.run(cmd, input=sql, text=True, capture_output=True, timeout=timeout)
+        cmd, env = self._cmd_env(args)
+        p = subprocess.run(cmd, input=sql, text=True, capture_output=True, timeout=timeout, env=env)
         if p.returncode != 0:
             msg = p.stderr.strip()[-300:]
             raise EventError(("append-only: " if "append-only" in msg else "psql failed: ") + msg)

@@ -1,0 +1,44 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: chief-orch-web, labels: {app: chief-orch-web}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: chief-orch-web}}
+  template:
+    metadata: {labels: {app: chief-orch-web}}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001}
+      containers:
+        - name: web
+          image: chief-orch
+          command: ["python", "-m", "orchestrator.service", "run", "web"]
+          env:
+            - {name: CHIEF_SERVICE, value: "web"}
+            - {name: CHIEF_CONFIG_OVERLAY, value: /etc/chief-orch/k8s.yaml}
+          securityContext: {readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {cpu: "2", memory: 2Gi}}
+          livenessProbe: {exec: {command: ["python", "-m", "orchestrator.health", "web"]}, periodSeconds: 30, timeoutSeconds: 20, initialDelaySeconds: 60}
+          readinessProbe: {exec: {command: ["python", "-m", "orchestrator.health", "web"]}, periodSeconds: 30, timeoutSeconds: 20}
+          volumeMounts:
+            - {name: overlay, mountPath: /etc/chief-orch, readOnly: true}
+            - {name: secrets, mountPath: /run/secrets, readOnly: true}
+            - {name: state, mountPath: /app/var}
+            - {name: cache, mountPath: /cache}
+            - {name: tmp, mountPath: /tmp}
+            - {name: home, mountPath: /home/chief}
+          ports: [{containerPort: 8765, name: http}]
+      volumes:
+        - {name: overlay, configMap: {name: chief-orch-overlay}}
+        - {name: secrets, secret: {secretName: chief-orch-secrets, optional: true}}
+        - {name: state, emptyDir: {}}
+        - {name: cache, emptyDir: {}}
+        - {name: tmp, emptyDir: {}}
+        - {name: home, emptyDir: {}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: chief-orch-web}
+spec:
+  type: ClusterIP
+  selector: {app: chief-orch-web}
+  ports: [{port: 8765, targetPort: http}]

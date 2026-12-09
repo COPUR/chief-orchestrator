@@ -1,4 +1,7 @@
-"""LaunchAgents for the orchestrator's Temporal workers (Ali approved exactly these, 9 Dec 2026 09:38 Dubai).
+"""OPTIONAL LEGACY, darwin only (Ali 9 Dec 2026 10:23: the orchestration is platform independent; services run as containers,
+see docs/platform-independence.md). Never add a new launchd job. Kept with its tests for a host-process fallback on macOS.
+
+LaunchAgents for the orchestrator's Temporal workers (Ali approved exactly these, 9 Dec 2026 09:38 Dubai).
 
 One agent per USED task queue: every enabled repo in config/orchestrator.yaml (queue chief-<slug>) plus launchd.extra_workers
 (security-cve for the nightly cve-rescan). Disabled repos are reported as off and get no agent. The agents run from a dedicated,
@@ -258,17 +261,7 @@ class Launchd:
         return out
 
 
-async def pollers(client, queue: str) -> dict:
-    """Pollers Temporal currently sees on a task queue: {"workflow": [identity...], "activity": [identity...]}."""
-    from temporalio.api.enums.v1 import TaskQueueType
-    from temporalio.api.taskqueue.v1 import TaskQueue
-    from temporalio.api.workflowservice.v1 import DescribeTaskQueueRequest
-    out = {}
-    for kind, t in (("workflow", TaskQueueType.TASK_QUEUE_TYPE_WORKFLOW), ("activity", TaskQueueType.TASK_QUEUE_TYPE_ACTIVITY)):
-        r = await client.workflow_service.describe_task_queue(
-            DescribeTaskQueueRequest(namespace=client.namespace, task_queue=TaskQueue(name=queue), task_queue_type=t))
-        out[kind] = [p.identity for p in r.pollers]
-    return out
+from .temporal_probe import pollers   # noqa: E402,F401  (moved to the OS-neutral module; re-exported for callers)
 
 
 def poller_report(c=None) -> list:

@@ -1,0 +1,12 @@
+.git
+.venv
+var
+**/__pycache__
+tests
+hooks-draft
+docs
+*.log
+.env
+.env.*
+*.pem
+*.key

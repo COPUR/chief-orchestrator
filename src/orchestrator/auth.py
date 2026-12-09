@@ -46,9 +46,11 @@ class Users:
 
 
 def load_users(service):
-    rc, out, _ = _run(["security", "find-generic-password", "-s", service, "-a", "local", "-w"])
-    if rc != 0 or not out.strip():
-        raise AuthError(f"keychain entry {service} not readable (run bin/web-users.sh)")
+    """User hashes from the platform's secret source: the keychain (account `local`) on darwin, /run/secrets in a container."""
+    from . import platforms
+    out = platforms.current().with_runner(lambda cmd, **k: _run(cmd)).secret(service, account="local")
+    if not out:
+        raise AuthError(f"secret {service} not readable (keychain: run bin/web-users.sh; container: mount it under /run/secrets)")
     return json.loads(out)
 
 

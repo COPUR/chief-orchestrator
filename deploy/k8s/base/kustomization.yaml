@@ -1,0 +1,16 @@
+# Kubernetes skeleton for the same services (kubectl apply -k deploy/k8s/base, or an overlay that sets the image registry).
+# Secrets are NOT here: create Secret `chief-orch-secrets` out of band (keys: chief.den.github-pat, chief.orch.web-users,
+# chief.orch.temporal-db), e.g. from a vault via External Secrets. Essential services: den and security-cve.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: chief-orch
+labels:
+  - pairs: {app.kubernetes.io/part-of: chief-orch}
+resources:
+  - configmap.yaml
+  - den.yaml
+  - security-cve.yaml
+  - web.yaml
+images:
+  - name: chief-orch
+    newTag: local
