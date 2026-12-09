@@ -128,6 +128,8 @@ DEFAULTS = {
         # Widened by Ali, 9 Dec 2026 15:31 Dubai (step C): list a configured project's cards, create cards, post comments and
         # move a card's status. Active only with writes_enabled (off by default); configured projects only; every call audited.
         "writes_enabled": False,
+        "list_page_limit": 100,     # Kaneo caps a list at 50 by default and at 100 per page
+        "list_max_pages": 50,
         "write_operations": [
             {"method": "GET", "path": "/api/task/tasks/{projectId}"},
             {"method": "POST", "path": "/api/task/{projectId}"},
@@ -325,6 +327,8 @@ def _validate_live(c):
         _req(not r.get("live") or r.get("enabled") is True, f"repos.{r.get('slug')}: live needs enabled")
     k = c["kaneo"]
     _req(isinstance(k.get("writes_enabled"), bool), "kaneo.writes_enabled must be true or false")
+    _req(isinstance(k.get("list_page_limit"), int) and 1 <= k["list_page_limit"] <= 100, "kaneo.list_page_limit must be 1..100")
+    _req(isinstance(k.get("list_max_pages"), int) and k["list_max_pages"] >= 1, "kaneo.list_max_pages must be >= 1")
     ch = c["chiefs"]
     _req(isinstance(ch["heartbeat_ttl_s"], int) and ch["heartbeat_ttl_s"] >= 30, "chiefs.heartbeat_ttl_s must be >= 30")
     _req(isinstance(ch["health_check_s"], int) and 1 <= ch["health_check_s"] < ch["heartbeat_ttl_s"],
