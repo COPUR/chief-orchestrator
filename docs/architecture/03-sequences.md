@@ -152,3 +152,122 @@ sequenceDiagram
 Background: on 9 Dec 2026 the acceptance test restarted the live Temporal five times (10:40 to 11:01 Dubai) because it
 shared the live container. Ali approved the isolated Temporal at 11:16 (commits `dc15c38`, `1d038a9`). The measurement script
 uses `chief-measure-#lt;pid#gt;` for the workers that tests start.
+
+## 3.7 Intake: Kaneo card to work item (`intake` queue, Phase 0)
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as IntakePollWorkflow
+  participant A as activities.py (intake)
+  participant K as kaneo-postgres
+  participant I as IntakeWorkflow
+  participant S as store.py
+  P->>A: intake_poll (kaneo)
+  A->>K: SELECT cards of configured projects (read-only transaction)
+  A-->>P: canonical WorkItems + cursor
+  loop one child per item (id = item id + content key)
+    P->>I: IntakeWorkflow
+    I->>A: intake_normalize, intake_dedupe
+    I->>A: intake_lint_gherkin, intake_check_kpis, intake_validate
+    alt no Gherkin or no KPIs
+      I->>S: needs_refinement (never dispatched)
+    else ready
+      I->>A: intake_link_card (the card itself: card_linked)
+      I->>A: intake_handoff: would_start_card_workflow on chief-<slug> (recorded, dry_run)
+    end
+    I->>A: intake_mirror_status: kaneo sink would_write (Kaneo is assign-only, comments refused live)
+  end
+  P->>A: intake_commit_cursor
+```
+
+## 3.8 Intake: Jira Cloud issue (poll or webhook)
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant J as jira-cloud
+  participant H as server.py
+  participant A as activities.py (intake)
+  participant I as IntakeWorkflow
+  J->>H: POST /webhooks/jira (X-Hub-Signature sha256 HMAC)
+  H->>H: verify signature, else 401 and audit
+  H->>I: start IntakeWorkflow on intake
+  Note over A,J: or the poll path: intake_poll runs POST /rest/api/3/search/jql with nextPageToken
+  A->>J: acceptance from custom field, description block, or attached .feature (GET only)
+  I->>A: lint, KPI check, validate
+  I->>A: intake_link_card: would_create_card (not on the assign-only allowlist)
+  I->>A: intake_handoff (recorded)
+  I->>A: intake_mirror_status: comment + transition = would_write while dry_run
+```
+
+## 3.9 Intake: Figma design request
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant F as figma-api
+  participant H as server.py
+  participant A as activities.py (intake)
+  participant I as IntakeWorkflow
+  F->>H: Webhooks V2 FILE_COMMENT or DEV_MODE_STATUS_UPDATE (passcode checked)
+  H->>I: start IntakeWorkflow on intake
+  Note over A,F: poll path: comments since cursor, versions, file nodes with Ready for dev
+  A->>F: GET /v1/images (export URL only, nothing downloaded)
+  I->>A: validate: a "#chief <family>" comment with Gherkin + KPIs is ready, a bare frame is needs_refinement
+  I->>A: intake_mirror_status: reply on the comment thread = would_write while dry_run
+```
+
+## 3.10 Intake: chat panel in the web GUI
+
+```mermaid
+sequenceDiagram
+  autonumber
+  actor U as release manager
+  participant W as web.py
+  participant C as chat.py
+  participant S as core.py
+  participant I as IntakeWorkflow
+  U->>W: POST /api/intake/chat (session cookie + X-CSRF-Token, role needs intake.submit)
+  W->>C: turn: template refiner fills the draft
+  C-->>U: next question until title, family, Gherkin and KPIs are present
+  U->>W: POST /api/intake/confirm with confirm true (browser confirm dialog)
+  W->>S: submit (validated, stored)
+  S->>I: start IntakeWorkflow on intake (TemporalStarter)
+  I-->>S: handed_off or needs_refinement in the store, shown in the panel
+```
+
+## 3.11 Intake: MCP agent
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant G as mcp-clients
+  participant H as server.py
+  participant M as mcp.py
+  participant S as core.py
+  participant I as IntakeWorkflow
+  G->>H: POST /mcp initialize (no auth needed), Origin must be loopback
+  G->>H: tools/call submit_work_item with Authorization Bearer token
+  H->>M: token hash looked up in the registry (constant-time compare)
+  M->>M: role check per tool (default deny, audited)
+  M->>S: submit
+  S->>I: start IntakeWorkflow on intake
+  G->>H: tools/call get_work_item_status (intake.read)
+```
+
+## 3.12 Reports out through sinks
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant R as ReportWorkflow
+  participant A as activities.py (intake)
+  participant D as reports/model.py
+  participant K as sinks
+  R->>A: report_build (audience engineering_daily, po_weekly or stakeholder_weekly)
+  A->>D: numbers only from records, missing source = value null + reason (never estimated)
+  A->>D: role check: report.engineering, report.po, report.stakeholder
+  R->>A: report_deliver
+  A->>K: file and json written locally, email draft .eml only (never sent), Kaneo/Jira/Figma comment = would_write
+```

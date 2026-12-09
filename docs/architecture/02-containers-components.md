@@ -115,3 +115,66 @@ flowchart LR
 | `cverescan.py`, `cve_schedule.py`, `rescan_worker.py`, `rescan_workflows.py`, `shiftleft.py` | `feature/shift-left-cve` | Nightly CVE rescan, shift-left pre-push gate |
 | `steward/` | `feature/disk-janitor` | Artifact Steward: event-driven artifact lifecycle deletion |
 | `aaa/` | `feature/agent-aaa` | Agent identities, RBAC, hash-chained IAM audit (audit mode) |
+
+## 2.4 Multi-source intake and reports (this branch → `main` with PR `feature/multi-source-intake`)
+
+Ali, 9 Dec 2026 13:38 and 13:45 Dubai: work comes in from Kaneo, Jira, Figma, a chat panel and an MCP server, and reports go
+out through pluggable sinks. Everything runs as container services (`deploy/intake/compose.yaml`, opt-in profile `intake`)
+talking only through Temporal; no launchd. Every source and every external sink is **disabled by default** and Phase 0
+dry run applies (`intake.dry_run: true`).
+
+```mermaid
+flowchart LR
+  subgraph srcs["Sources (SourcePort 1.0)"]
+    kaneo["kaneo<br/>read-only SQL via kaneo-postgres"]
+    jc["jira-cloud<br/>JQL poll + HMAC webhook"]
+    fa["figma-api<br/>comments, versions, Ready for dev + passcode webhook"]
+    chat["web.py chat panel<br/>session + CSRF + intake.submit"]
+    mc["mcp-clients<br/>stdio or 127.0.0.1:8770/mcp, hashed tokens"]
+  end
+  subgraph ih["intake-http container (server.py)"]
+    srv["server.py<br/>webhooks, MCP streamable HTTP, healthz"]
+    m["mcp.py<br/>5 tools, RBAC default deny"]
+    core["core.py<br/>IntakeService, TemporalStarter"]
+  end
+  subgraph iw["intake-worker container (worker.py) on queue intake"]
+    wf["IntakeWorkflow, IntakePollWorkflow, ReportWorkflow"]
+    ia["activities.py (intake)<br/>intake_normalize ... intake_mirror_status"]
+    st["store.py<br/>items + hash-chained audit"]
+    lint["gherkin_lint.py<br/>official Gherkin parser"]
+  end
+  subgraph sinks["Sinks (SinkPort 1.0)"]
+    ss["status write-back<br/>kaneo / jira-cloud / figma-api / store"]
+    rs["reports<br/>md + html file, json, email draft, Kaneo/Jira/Figma comment"]
+  end
+  tsrv["temporal<br/>chief-orch-temporal"]
+  ol["ollama<br/>optional, off"]
+  jc --> srv
+  fa --> srv
+  mc --> srv
+  srv --> m --> core
+  chat --> core
+  core -- "start IntakeWorkflow on intake" --> tsrv
+  wf --> tsrv
+  wf --> ia
+  ia --> st
+  ia --> lint
+  ia -- "intake_poll" --> kaneo
+  ia -- "intake_poll" --> jc
+  ia -- "intake_poll" --> fa
+  ia -- "intake_mirror_status (would_write in dry run)" --> ss
+  ia -- "report_deliver" --> rs
+  chat -. "refiner" .-> ol
+```
+
+| Module | Responsibility |
+|---|---|
+| `intake/model.py` | Canonical `WorkItem`: stable id, idempotency key, Gherkin + KPI extraction, strict validation (`ready` or `needs_refinement`) |
+| `intake/gherkin_lint.py` | Real Gherkin parse (gherkin-official 43.1.0) plus rules: Then required, Given/When required, outlines need Examples, no skip tags |
+| `intake/ports.py` | Versioned `SourcePort` / `SinkPort`, plugin `Registry` (built-ins, registry modules, entry points), `build`, `emit` (dry run + report RBAC) |
+| `intake/contract_kit.py` | Reusable contract tests every adapter must pass (idempotent poll, no DELETE/PATCH, default-deny webhooks, no secret leak, dry run without I/O) |
+| `intake/adapters/kaneo.py`, `jira.py`, `figma.py`, `local.py` | First adapters: Kaneo, Jira Cloud, Figma, chat/MCP sources; store, file, json and email-draft sinks |
+| `intake/core.py`, `chat.py`, `mcp.py`, `tokens.py`, `server.py`, `service.py` | Entry points: service API, chat sessions (template refiner, optional local Ollama), MCP JSON-RPC, token minting, HTTP, CLI |
+| `intake/activities.py`, `workflows.py`, `worker.py` | Temporal side: activities, the three workflows, the guarded worker builder |
+| `intake/store.py`, `vault.py`, `httpclient.py` | Atomic item store with hash-chained audit; secret lookup (file → env via loader → keychain); JSON client with Retry-After backoff |
+| `reports/model.py`, `render.py` | Canonical Report built only from records (release log, Kaneo, KPI, CVE sweep, steward audit, journeys); md/html/text renderers |

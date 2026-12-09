@@ -184,6 +184,72 @@ modules:
     file: src/orchestrator/aaa/audit.py
     status: branch
     branch: feature/agent-aaa
+  intake/model:
+    file: src/orchestrator/intake/model.py
+    status: main
+  intake/gherkin_lint:
+    file: src/orchestrator/intake/gherkin_lint.py
+    status: main
+  intake/vault:
+    file: src/orchestrator/intake/vault.py
+    status: main
+  intake/httpclient:
+    file: src/orchestrator/intake/httpclient.py
+    status: main
+  intake/store:
+    file: src/orchestrator/intake/store.py
+    status: main
+  intake/ports:
+    file: src/orchestrator/intake/ports.py
+    status: main
+  intake/contract_kit:
+    file: src/orchestrator/intake/contract_kit.py
+    status: main
+  intake/core:
+    file: src/orchestrator/intake/core.py
+    status: main
+  intake/chat:
+    file: src/orchestrator/intake/chat.py
+    status: main
+  intake/mcp:
+    file: src/orchestrator/intake/mcp.py
+    status: main
+  intake/tokens:
+    file: src/orchestrator/intake/tokens.py
+    status: main
+  intake/activities:
+    file: src/orchestrator/intake/activities.py
+    status: main
+  intake/workflows:
+    file: src/orchestrator/intake/workflows.py
+    status: main
+  intake/worker:
+    file: src/orchestrator/intake/worker.py
+    status: main
+  intake/server:
+    file: src/orchestrator/intake/server.py
+    status: main
+  intake/service:
+    file: src/orchestrator/intake/service.py
+    status: main
+  intake/adapters/kaneo:
+    file: src/orchestrator/intake/adapters/kaneo.py
+    status: main
+  intake/adapters/jira:
+    file: src/orchestrator/intake/adapters/jira.py
+    status: main
+  intake/adapters/figma:
+    file: src/orchestrator/intake/adapters/figma.py
+    status: main
+  intake/adapters/local:
+    file: src/orchestrator/intake/adapters/local.py
+    status: main
+  reports/model:
+    file: src/orchestrator/reports/model.py
+    status: main
+  reports/render:
+    file: src/orchestrator/reports/render.py
+    status: main
 workflows:
   CardWorkflow:
     module: workflows
@@ -211,6 +277,12 @@ workflows:
     module: steward/workflows
   StewardRun:
     module: steward/workflows
+  IntakeWorkflow:
+    module: intake/workflows
+  IntakePollWorkflow:
+    module: intake/workflows
+  ReportWorkflow:
+    module: intake/workflows
 activities:
   mac_guard:
     module: activities
@@ -276,6 +348,32 @@ activities:
     module: steward/workflows
   steward_approve:
     module: steward/workflows
+  intake_normalize:
+    module: intake/activities
+  intake_dedupe:
+    module: intake/activities
+  intake_lint_gherkin:
+    module: intake/activities
+  intake_check_kpis:
+    module: intake/activities
+  intake_validate:
+    module: intake/activities
+  intake_record_status:
+    module: intake/activities
+  intake_link_card:
+    module: intake/activities
+  intake_handoff:
+    module: intake/activities
+  intake_mirror_status:
+    module: intake/activities
+  intake_poll:
+    module: intake/activities
+  intake_commit_cursor:
+    module: intake/activities
+  report_build:
+    module: intake/activities
+  report_deliver:
+    module: intake/activities
 queues:
   chief-<slug>:
     status: main
@@ -311,6 +409,10 @@ queues:
     branch: feature/disk-janitor
     file: src/orchestrator/config.py
     needle: '"queue": "janitor"'
+  intake:
+    status: main
+    file: src/orchestrator/config.py
+    needle: '"queue": "intake"'
 external:
   kaneo:
     where: agent-squads-kaneo-1 (Docker, port 5173)
@@ -342,6 +444,18 @@ external:
   keychain:
     where: 'macOS keychain (container: /run/secrets)'
     status: external
+  jira-cloud:
+    where: '<site>.atlassian.net (Jira Cloud REST v3; off until Ali provides site and token)'
+    status: external
+  figma-api:
+    where: api.figma.com (REST v1 and Webhooks V2; off until Ali provides a token)
+    status: external
+  ollama:
+    where: 127.0.0.1:11434 (optional local model for the chat refiner; off by default)
+    status: external
+  mcp-clients:
+    where: agent processes speaking MCP over stdio or 127.0.0.1:8770/mcp
+    status: external
 terms:
   kai_task_events: 'external: Kaneo database trigger table read by kaneo-task-listener'
   chief_release: main
@@ -355,3 +469,20 @@ terms:
   merged_on_github: main
   would_merge: main
   would_move: main
+  needs_refinement: main
+  handed_off: main
+  card_linked: main
+  would_create_card: main
+  would_start_card_workflow: main
+  child_card_workflow: main
+  would_write: main
+  submit_work_item: main
+  refine_work_item: main
+  get_work_item_status: main
+  list_work_items: main
+  attach_design_ref: main
+  engineering_daily: main
+  po_weekly: main
+  stakeholder_weekly: main
+  ready_for_dev: main
+  dry_run: main
