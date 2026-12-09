@@ -15,7 +15,8 @@ class ConfigError(ValueError):
 DEFAULTS = {
     "temporal": {"target": "127.0.0.1:7233", "namespace": "agentops"},
     "paths": {"mac_guard": "~/grok-handover/tools/mac_guard.sh", "gui_lock": "~/grok-handover/locks/gui.lock",
-              "pqc_probe": "~/grok-handover/security/pqc/pqc_probe.sh", "var_dir": "var"},
+              "pqc_probe": "~/grok-handover/security/pqc/pqc_probe.sh", "var_dir": "var",
+              "lifecycle": "config/artifact-lifecycle.yaml"},
     "limiter": {"slots_max": 2, "slots_under_pressure": 1, "swap_pressure_mb": 12000, "stale_seconds": 900,
                 "lock_dir": "var/locks/heavy", "wait_s": 3600, "poll_s": 15},
     "release": {"store": "pg", "pg_container": "agent-squads-postgres-1", "pg_db": "temporal", "pg_user": "temporal_orch",
@@ -111,6 +112,91 @@ def _validate(c):
             raise ConfigError(f"repo {r['slug']}: test_runner command needs test_command (or set test_runner: manifest for the pre-check only)")
 
 
+# ---- artifact lifecycle (disk janitor): config/artifact-lifecycle.yaml, loaded and validated here and nowhere else.
+# Platform independence (Ali, 9 Dec 10:23): the core and the modules see only logical ${vars}; the YAML's `platforms` table maps them
+# per platform (darwin | linux | container) and THIS loader picks the table. No OS path lives in code.
+LIFECYCLE_ACTIONS = ("auto", "approval", "report_only")
+PLATFORMS = ("darwin", "linux", "container")
+MANDATORY_DENY = ("${home}/kaneo-pm-work", "${home}/brain", "${keychain_dir}", "${home}/Documents", "${home}/Desktop", "${home}/Downloads")
+HEAVY_REFUSE_FLOOR_GIB = 20
+_VAR_RE = re.compile(r"\$\{(\w+)\}")
+
+
+def detect_platform(env=None, sys_platform=None, dockerenv="/.dockerenv") -> str:
+    """CHIEF_PLATFORM wins; else container (CHIEF_IN_CONTAINER=1 or /.dockerenv), else darwin/linux from the OS."""
+    import sys
+    env = os.environ if env is None else env
+    want = env.get("CHIEF_PLATFORM")
+    if want:
+        if want not in PLATFORMS:
+            raise ConfigError(f"CHIEF_PLATFORM must be one of {PLATFORMS}")
+        return want
+    if env.get("CHIEF_IN_CONTAINER") == "1" or pathlib.Path(dockerenv).exists():
+        return "container"
+    return "darwin" if (sys_platform or sys.platform) == "darwin" else "linux"
+
+
+def _home_abs(p):
+    return str(pathlib.Path(os.path.expanduser(str(p))))
+
+
+def _subst(node, table):
+    if isinstance(node, str):
+        def one(m):
+            if m.group(1) not in table:
+                raise ConfigError(f"lifecycle: unknown path variable ${{{m.group(1)}}}")
+            return table[m.group(1)]
+        return _VAR_RE.sub(one, node)
+    if isinstance(node, list):
+        return [_subst(x, table) for x in node]
+    if isinstance(node, dict):
+        return {k: _subst(v, table) for k, v in node.items()}
+    return node
+
+
+def load_lifecycle(path=None, platform=None, env=None) -> dict:
+    lc = yaml.safe_load(pathlib.Path(path or ROOT / "config/artifact-lifecycle.yaml").read_text()) or {}
+    for k in ("platforms", "safety", "triggers", "events", "modules"):
+        if not isinstance(lc.get(k), dict) or not lc[k]:
+            raise ConfigError(f"lifecycle: section '{k}' missing")
+    plat = platform or detect_platform(env)
+    if plat not in lc["platforms"]:
+        raise ConfigError(f"lifecycle: no path table for platform {plat}")
+    table = {k: _home_abs(v) for k, v in lc["platforms"][plat].items()}
+    table["platform"] = plat
+    lc = {k: (v if k == "platforms" else _subst(v, table)) for k, v in lc.items()}
+    lc["platform"], lc["vars"] = plat, table
+    sf = lc["safety"]
+    if not sf.get("denylist_paths"):
+        raise ConfigError("lifecycle: safety.denylist_paths must not be empty (denylist cannot be removed)")
+    if not sf.get("denylist_docker_volumes"):
+        raise ConfigError("lifecycle: safety.denylist_docker_volumes must not be empty (Docker volumes are never deleted)")
+    if sf.get("protect", {}).get("rollback_pins") is not True:
+        raise ConfigError("lifecycle: safety.protect.rollback_pins must stay true")
+    if sf.get("require_clean_worktree") is not True:
+        raise ConfigError("lifecycle: safety.require_clean_worktree must stay true (clean + pushed worktrees only)")
+    sf["denylist_paths"] = sorted({_home_abs(p) for p in sf["denylist_paths"]} | {_subst(m, table) for m in MANDATORY_DENY})
+    guard_floor = sf.get("mac_guard", {}).get("refuse_heavy_below_free_gib", HEAVY_REFUSE_FLOOR_GIB)
+    sf.setdefault("mac_guard", {})["refuse_heavy_below_free_gib"] = guard_floor
+    if lc["triggers"].get("threshold_free_gib", 0) <= guard_floor:
+        raise ConfigError("lifecycle: triggers.threshold_free_gib must be above the heavy-job refusal level")
+    for name, m in lc["modules"].items():
+        if m.get("action") not in LIFECYCLE_ACTIONS:
+            raise ConfigError(f"lifecycle module {name}: action must be one of {LIFECYCLE_ACTIONS}")
+        ob = m.setdefault("obsolete_on", {})
+        if m["action"] == "report_only" and ob:
+            raise ConfigError(f"lifecycle module {name}: report_only modules cannot declare obsolete_on events")
+        if m["action"] != "report_only" and not ob:
+            raise ConfigError(f"lifecycle module {name}: needs at least one obsolete_on event")
+        for ev in ob:
+            if ev not in lc["events"]:
+                raise ConfigError(f"lifecycle module {name}: unknown event {ev}")
+        for k in ("roots", "paths", "protect_paths"):
+            if k in m:
+                m[k] = [_home_abs(p) for p in m[k]]
+    return lc
+
+
 def load(path=None, env=None) -> dict:
     env = dict(os.environ) if env is None else env
     path = path or env.get("CHIEF_CONFIG") or DEFAULT_FILE
@@ -119,8 +205,9 @@ def load(path=None, env=None) -> dict:
     _apply_env(c, env)
     c["repos"] = [_merge(REPO_DEFAULTS, r) for r in c["repos"]]
     _validate(c)
-    for k in ("mac_guard", "gui_lock", "pqc_probe", "var_dir"):
+    for k in ("mac_guard", "gui_lock", "pqc_probe", "var_dir", "lifecycle"):
         c["paths"][k] = _abs(c["paths"][k])
+    c["lifecycle"] = load_lifecycle(c["paths"]["lifecycle"], env=env)
     c["limiter"]["lock_dir"] = _abs(c["limiter"]["lock_dir"])
     r = c["release"]
     r["file_dir"], r["var_dir"], r["export_dir"] = _abs(r["file_dir"]), _abs(r["var_dir"]), _abs(r["export_dir"])
