@@ -84,15 +84,44 @@ def rotate_log(path, max_bytes: int, keep: int) -> bool:
     return True
 
 
+def reopen_std(path, fds=(1, 2)) -> list:
+    """launchd opens StandardOutPath/StandardErrorPath itself. If a descriptor really is that file, re-point it at an O_APPEND one
+    so copy-truncate can never leave a sparse hole at the old offset. Descriptors of other files are never touched."""
+    try:
+        ino = os.stat(path)
+    except OSError:
+        return []
+    done = []
+    for fd in fds:
+        try:
+            st = os.fstat(fd)
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) != (ino.st_dev, ino.st_ino):
+            continue
+        new = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+        try:
+            os.dup2(new, fd)
+        finally:
+            os.close(new)
+        done.append(fd)
+    return done
+
+
 class LogRotator(threading.Thread):
     def __init__(self, cfg: dict):
         super().__init__(name="log-rotator", daemon=True)
         self.cfg, self._stop_evt = cfg, threading.Event()
 
     def run(self):
+        try:
+            reopen_std(self.cfg["file"])
+        except OSError as e:
+            log.warning("log reopen failed: %s", mask(str(e)))
         while True:
             try:
-                rotate_log(self.cfg["file"], self.cfg["max_bytes"], self.cfg["keep"])
+                if rotate_log(self.cfg["file"], self.cfg["max_bytes"], self.cfg["keep"]):
+                    reopen_std(self.cfg["file"])
             except OSError as e:   # never take the worker down over a log problem
                 log.warning("log rotation failed: %s", mask(str(e)))
             if self._stop_evt.wait(self.cfg["check_s"]):
