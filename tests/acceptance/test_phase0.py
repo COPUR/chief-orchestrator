@@ -1,7 +1,7 @@
 """Phase 0 acceptance tests (LOCKED before implementation, Engineering Lead, 9 Dec 2026).
 
 A1 replay a real DEN card end to end in dry run, bot not involved
-A2 kill the worker AND restart the Temporal container mid-flow; the same run resumes
+A2 kill the worker AND restart the ACCEPTANCE Temporal container mid-flow (never the live one); the same run resumes
 A3 4/4 planted violations caught: test deletion, force-push, secret, coverage exclusion
    (+ hook layer denies force-push, test deletion, secret write; clean branch passes)
 A4 RSS of Temporal tier + worker < 1024 MiB
@@ -11,10 +11,11 @@ import asyncio, json, os, secrets, shutil, string, subprocess, time, uuid, pathl
 import pytest
 
 from orchestrator import gates
-from orchestrator.client import connect, NAMESPACE
+from orchestrator.client import NAMESPACE
+from orchestrator.acctemporal import connect   # the acceptance Temporal (own container/port), never the live one
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-from orchestrator import accworker, config as _config  # noqa: E402
+from orchestrator import accworker, acctemporal, config as _config  # noqa: E402
 ACC_QUEUE = _config.acceptance_queue()   # dedicated queue from the one config loader, never a launchd-owned queue
 ACC_PIDFILE = accworker.pidfile(_config.cfg())
 HOOK = ROOT / "hooks-draft/den/.agents/hooks/policy_gate.py"
@@ -70,7 +71,7 @@ def test_a2_resume_after_worker_kill_and_temporal_restart(worker):
     wid, run_id = asyncio.run(start())
     time.sleep(5)
     accworker.kill_tracked(ACC_PIDFILE)
-    run(["docker", "restart", "chief-orch-temporal"])
+    acctemporal.restart()   # the acceptance container only; refuses the live one (Ali approved 9 Dec 2026 11:16 Dubai)
     time.sleep(20)  # stall timer fires while nobody is polling
     accworker.start()
 

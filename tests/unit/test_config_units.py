@@ -120,3 +120,61 @@ def test_live_queues_cover_repo_queues_and_known_launchd_queues():
     c = C.load(env={})
     live = C.live_queues(c)
     assert {"chief-den", "security-cve", "release"} <= live and {r["queue"] for r in c["repos"]} <= live
+
+
+# ---- acceptance Temporal: its own container on its own port; never the live endpoint (Ali, 9 Dec 2026 11:16 Dubai) ----
+def _live_port(c):
+    return int(c["temporal"]["target"].rsplit(":", 1)[1])
+
+
+def test_acceptance_temporal_defaults_resolve_to_a_target_that_is_not_the_live_endpoint():
+    c = C.load(env={})
+    t = C.acceptance_temporal(c)
+    assert t["host"] == "127.0.0.1" and t["target"] == f"127.0.0.1:{t['port']}"
+    assert t["port"] != _live_port(c) and t["target"] != c["temporal"]["target"]
+    assert t["container"] != "chief-orch-temporal" and t["project"] != "chief-orch"
+    assert t["namespace"] == c["temporal"]["namespace"]
+    assert t["compose_file"].endswith("compose.acceptance.yml") and t["lock_file"].startswith("/")
+
+
+@pytest.mark.parametrize("env", [
+    {"CHIEF_ACC_TEMPORAL_PORT": "7233"},                                     # the live port
+    {"CHIEF_ACC_TEMPORAL_CONTAINER": "chief-orch-temporal"},                 # the live container
+    {"CHIEF_ACC_TEMPORAL_CONTAINER": "chief-orch-temporal-ui"},              # a live sibling
+    {"CHIEF_ACC_TEMPORAL_PROJECT": "chief-orch"},                            # the live compose project
+    {"CHIEF_ACC_TEMPORAL_HOST": "0.0.0.0"},                                  # not loopback
+    {"CHIEF_ACC_TEMPORAL_PORT": "80"},                                       # privileged
+    {"CHIEF_ACC_TEMPORAL_PORT": "abc"},                                      # not a number
+    {"CHIEF_ORCH_TARGET": "127.0.0.1:7243"},                                 # live target moved onto the acceptance port
+    {"CHIEF_ACC_TEMPORAL_PROJECT": "Bad Name!"},
+], ids=["live-port", "live-container", "live-ui-container", "live-project", "non-loopback", "privileged-port", "not-a-number",
+        "live-target-on-acc-port", "unsafe-project-name"])
+def test_loader_rejects_live_or_unsafe_acceptance_temporal_settings(env):
+    with pytest.raises(C.ConfigError):
+        C.load(env=env)
+
+
+def test_acceptance_temporal_env_overrides_and_yaml_are_honoured(tmp_path):
+    env = {"CHIEF_ACC_TEMPORAL_PORT": "7300", "CHIEF_ACC_TEMPORAL_CONTAINER": "x-acc", "CHIEF_ACC_TEMPORAL_PROJECT": "x-proj"}
+    t = C.acceptance_temporal(C.load(env=env))
+    assert (t["port"], t["container"], t["project"], t["target"]) == (7300, "x-acc", "x-proj", "127.0.0.1:7300")
+    p = write(tmp_path, {"acceptance": {"temporal": {"port": 7301}}})
+    assert C.acceptance_temporal(C.load(path=p, env={}))["port"] == 7301
+
+
+def test_acceptance_temporal_db_container_is_derived_and_never_a_live_container():
+    t = C.acceptance_temporal(C.load(env={"CHIEF_ACC_TEMPORAL_CONTAINER": "abc"}))
+    assert t["db_container"] == "abc-db"
+    with pytest.raises(C.ConfigError):
+        C.load(env={"CHIEF_ACC_TEMPORAL_CONTAINER": "chief-orch-temporal-ui"})
+
+
+def test_acceptance_worker_mode_accepts_only_the_acceptance_target_as_its_temporal_target():
+    t = C.acceptance_temporal(C.load(env={}))
+    ok = C.load(env={"CHIEF_ACCEPTANCE_WORKER": "1", "CHIEF_ORCH_TARGET": t["target"]})
+    assert ok["temporal"]["target"] == t["target"]
+    for bad in ("127.0.0.1:" + str(_live_port(C.load(env={}))), "10.0.0.5:7243", "localhost:7243"):
+        with pytest.raises(C.ConfigError, match="acceptance worker"):
+            C.load(env={"CHIEF_ACCEPTANCE_WORKER": "1", "CHIEF_ORCH_TARGET": bad})
+    with pytest.raises(C.ConfigError, match="acceptance worker"):
+        C.load(env={"CHIEF_ACCEPTANCE_WORKER": "1"})                    # default (live) target in worker mode: refused

@@ -44,7 +44,16 @@ DEFAULTS = {
     # workers (com.copur.chief-orch.*) and must never be used or disturbed by a test.
     "acceptance": {"queue_prefix": "chief-acceptance",
                    "live_queues": ["chief-den", "security-cve", "release", "chief-den-canary"],
-                   "worker_start_wait_s": 5},
+                   "worker_start_wait_s": 5,
+                   # The acceptance tests' OWN Temporal (compose.acceptance.yml): its own container, compose project, volume
+                   # and loopback port. It may be restarted by A2; the live chief-orch-temporal must never be touched.
+                   "live_containers": ["chief-orch-temporal", "chief-orch-temporal-ui", "chief-orch-temporal-schema",
+                                       "chief-orch-temporal-setup-ns"],
+                   "live_projects": ["chief-orch", "chief-orch-services"],
+                   "temporal": {"host": "127.0.0.1", "port": 7243, "container": "chief-orch-acc-temporal",
+                                "db_container": None, "project": "chief-orch-acc-temporal",
+                                "compose_file": "compose.acceptance.yml", "startup_wait_s": 240,
+                                "lock_file": "~/grok-handover/locks/acceptance-temporal.lock", "lock_wait_s": 3600}},
     # Platform adapter (src/orchestrator/platforms): auto|darwin|linux|container (env CHIEF_PLATFORM). `secrets` are the names
     # the services need; on the host they are read from the platform's secret source (keychain on darwin) and handed to the
     # container runtime, inside a container they are files under secrets_dir. Never values here.
@@ -80,6 +89,7 @@ REPO_DEFAULTS = {"enabled": False, "keychain_service": None, "features": {}, "ch
 RUNNERS = ("command", "manifest")
 RESULT_FORMATS = ("lines", "junit", "cucumber-json")
 LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,62}$")
 SCHEMA_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 
 
@@ -121,6 +131,11 @@ def _apply_env(c, env):
     c["platform"]["kind"] = env.get("CHIEF_PLATFORM", c["platform"]["kind"])
     c["launchd"]["agents_dir"] = env.get("CHIEF_LAUNCHD_DIR", c["launchd"]["agents_dir"])
     c["launchd"]["launchctl"] = env.get("CHIEF_LAUNCHCTL", c["launchd"]["launchctl"])
+    at = c["acceptance"]["temporal"]
+    at["host"] = env.get("CHIEF_ACC_TEMPORAL_HOST", at["host"]); at["port"] = _int(env, "CHIEF_ACC_TEMPORAL_PORT", at["port"])
+    at["container"] = env.get("CHIEF_ACC_TEMPORAL_CONTAINER", at["container"])
+    at["project"] = env.get("CHIEF_ACC_TEMPORAL_PROJECT", at["project"])
+    c["acceptance"]["worker_mode"] = env.get("CHIEF_ACCEPTANCE_WORKER") == "1"      # set by accworker for the worker it spawns
     c["canary"] = {"build_id": env.get("CHIEF_BUILD_ID", c["canary"]["build_id"]),
                    "fail": env.get("CHIEF_CANARY_FAIL", "1" if c["canary"]["fail"] else "0") == "1"}
 
@@ -205,6 +220,7 @@ def _validate(c):
     if c["limiter"]["wait_s"] < 0 or c["limiter"]["poll_s"] < 1:
         raise ConfigError("limiter.wait_s must be >= 0 and limiter.poll_s >= 1")
     _validate_boot(c)
+    _validate_acceptance_temporal(c)
     seen = set()
     for r in c["repos"]:
         if not r.get("slug") or not re.match(r"^[a-z0-9-]+$", r["slug"]):
@@ -218,6 +234,45 @@ def _validate(c):
             raise ConfigError(f"repo {r['slug']}: results_format must be one of {RESULT_FORMATS}")
         if r["enabled"] and r["test_runner"] == "command" and not r["test_command"]:
             raise ConfigError(f"repo {r['slug']}: test_runner command needs test_command (or set test_runner: manifest for the pre-check only)")
+
+
+def _validate_acceptance_temporal(c):
+    """The acceptance Temporal must be provably NOT the live one: other port, other container, other compose project."""
+    a = c["acceptance"]; t = a["temporal"]
+    live_target = str(c["temporal"]["target"])
+    live_port = live_target.rsplit(":", 1)[-1]
+    if t["host"] not in LOOPBACK:
+        raise ConfigError("acceptance.temporal.host must be a loopback address")
+    if not isinstance(t["port"], int) or not 1024 <= t["port"] <= 65535:
+        raise ConfigError("acceptance.temporal.port must be 1024..65535")
+    if a.get("worker_mode"):
+        # The acceptance worker's own process: its temporal.target IS the acceptance server and nothing else.
+        if live_target != f"{t['host']}:{t['port']}" or live_target.endswith(":7233") or t["port"] == 7233:
+            raise ConfigError(f"acceptance worker must connect to the acceptance Temporal {t['host']}:{t['port']}, not {live_target}")
+    elif str(t["port"]) in (live_port, "7233") or f"{t['host']}:{t['port']}" == live_target:
+        raise ConfigError(f"acceptance.temporal.port {t['port']} is the live Temporal endpoint ({live_target}); refusing")
+    db = t.get("db_container") or f"{t['container']}-db"
+    live_names = set(a["live_containers"])
+    for what, name in (("container", t["container"]), ("db_container", db)):
+        if not NAME_RE.match(str(name)):
+            raise ConfigError(f"acceptance.temporal.{what} is not a safe container name")
+        if name in live_names:
+            raise ConfigError(f"acceptance.temporal.{what} {name!r} is a live container; refusing")
+    if t["container"] == db:
+        raise ConfigError("acceptance.temporal.container and db_container must differ")
+    if not NAME_RE.match(str(t["project"])) or t["project"] in set(a["live_projects"]):
+        raise ConfigError(f"acceptance.temporal.project {t['project']!r} is invalid or a live compose project")
+
+
+def acceptance_temporal(c=None) -> dict:
+    """Where the acceptance tests' own Temporal lives: host, port, target, container names, project, files."""
+    c = c or cfg()
+    t = dict(c["acceptance"]["temporal"])
+    t["db_container"] = t.get("db_container") or f"{t['container']}-db"
+    t["target"] = f"{t['host']}:{t['port']}"
+    t["namespace"] = c["temporal"]["namespace"]
+    t["compose_file"] = _abs(t["compose_file"]); t["lock_file"] = _abs(t["lock_file"])
+    return t
 
 
 def live_queues(c) -> set:
