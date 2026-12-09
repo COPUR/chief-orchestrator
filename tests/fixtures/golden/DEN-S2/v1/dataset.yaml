@@ -1,0 +1,5 @@
+# Golden sample for feature DEN-S2 (publishing secret guardrail). Format: inputs.jsonl = one JSON input per line.
+# Changing inputs.jsonl requires a new dataset version directory and a new sha256 here.
+version: v1
+sha256: 9032d4879eb952768cc39b65a383ac8494c2d640279780ba74d5b842d82bd721
+volatile: [ts, id, createdAt, updatedAt]
