@@ -17,8 +17,9 @@ CLI = ["docker", "run", "--rm", "--network", "agent-squads_default", "temporalio
 
 @activity.defn
 def whoami() -> dict:
-    b = os.environ.get("CHIEF_BUILD_ID", "unversioned")
-    return {"build": b, "kpi_met": os.environ.get("CHIEF_CANARY_FAIL") != "1"}
+    from . import config
+    k = config.load()["canary"]
+    return {"build": k["build_id"], "kpi_met": not k["fail"]}
 
 
 @workflow.defn(versioning_behavior=VersioningBehavior.PINNED)

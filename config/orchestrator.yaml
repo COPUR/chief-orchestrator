@@ -1,0 +1,56 @@
+# chief-orchestrator: the ONE configuration file (Ali's standing rule). Loaded, defaulted and validated ONLY by
+# src/orchestrator/config.py; env overrides (CHIEF_*) are applied there too. No secrets here: tokens, DB passwords
+# and web credentials live in the macOS keychain (services named below).
+temporal: {target: "127.0.0.1:7233", namespace: agentops}
+paths:
+  mac_guard: ~/grok-handover/tools/mac_guard.sh
+  gui_lock: ~/grok-handover/locks/gui.lock
+  pqc_probe: ~/grok-handover/security/pqc/pqc_probe.sh
+  var_dir: var
+limiter: {slots_max: 2, slots_under_pressure: 1, swap_pressure_mb: 12000, stale_seconds: 900, lock_dir: var/locks/heavy}
+release:
+  store: pg                      # pg (canonical, proposed) | file
+  pg_container: agent-squads-postgres-1
+  pg_db: temporal
+  pg_user: temporal_orch
+  schema: chief_release
+  file_dir: var/events
+  var_dir: var/release
+  backfill: {den: release/den-backfill.yaml}
+web: {host: 127.0.0.1, port: 8765, session_ttl_s: 28800}
+auth:
+  mode: local                    # local (keychain PBKDF2) until the ELMS Keycloak realm runs locally, then oidc
+  keychain_service: chief.orch.web-users
+  oidc:
+    issuer: http://127.0.0.1:8180/realms/elms
+    client_id: chief-orchestrator
+    redirect_uri: http://127.0.0.1:8765/auth/oidc/callback
+    role_claim: realm_access.roles
+    role_map: {release-manager: release-manager, viewer: viewer}
+xp:
+  verified_package: 40
+  rejected_package: -20
+  green_inherited_test: 5
+  green_inherited_cap: 50
+  clean_rollback: 30
+  # Canvas dashboard snapshot (Sef Arenasi, 9 Dec 2026 00:25 Dubai): base XP per chief, same XP model.
+  seed: {as_of: "2026-12-09T00:25+04:00", chiefs: {OPF: 1090, LEND: 1040, MSF: 950, CON: 925, DEN: 910, PLT: 785, CBDC: 315}}
+  canvas_url: https://cursor.com/canvas/store-57e2dd75-90f6-450e-a8e5-a3be58fd1697/30815d1c-d7fd-4484-9012-780499ff4922
+repos:
+  - slug: den
+    chief: DEN
+    repo: COPUR/daily-ev-news-agent
+    enabled: true
+    keychain_service: chief.den.github-pat
+    test_runner: manifest
+    features:
+      DEN-S2:
+        paths: [nodejs/src/services/newsPublishing/guardrails.ts]
+        probe: {module: nodejs/src/services/newsPublishing/guardrails.ts, functions: [containsPublishingSecret, redactPublishingData]}
+        golden: tests/fixtures/golden/DEN-S2/v1
+  - {slug: con, chief: CON, repo: COPUR/EV_PnC_Consent_decision, enabled: false}
+  - {slug: opf, chief: OPF, repo: COPUR/OPF_Agentive_Platform_V4, enabled: false}
+  - {slug: msf, chief: MSF, repo: COPUR/MasruFi_Framework, enabled: false}
+  - {slug: lend, chief: LEND, repo: COPUR/enhanced-loan-management, enabled: false}
+  - {slug: cbdc, chief: CBDC, repo: COPUR/enterprise-loan-management-system, enabled: false}
+  - {slug: plt, chief: PLT, repo: COPUR/n8n-mcp, enabled: false}

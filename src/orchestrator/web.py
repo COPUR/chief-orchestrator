@@ -1,0 +1,249 @@
+"""Chief Arena: local gamified release GUI. Stdlib HTTP server bound to loopback (host/port from the config loader),
+reads live from the event store, package files and Temporal. Login: local users hashed with PBKDF2 (stored in the macOS keychain), OIDC for Keycloak wired
++ RBAC (viewer / release-manager), server-side sessions, HttpOnly SameSite=Strict cookie, CSRF header, confirmation
+and an AuditAction event for every planner action. No secrets are ever sent to the browser."""
+from __future__ import annotations
+import asyncio, http.cookies, json, pathlib, secrets, threading, time, urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from . import auth as A, config as C, events as E, gamify as G, packages as P, release as R
+
+UI = pathlib.Path(__file__).with_name("webui")
+STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+          "/app.css": ("app.css", "text/css; charset=utf-8")}
+CSP = "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+
+
+def temporal_lanes(c):
+    """Recent release workflows per enabled repo (ids are namespaced <repo>/...)."""
+    from .client import connect
+
+    async def go():
+        cl = await connect(); out = {}
+        for r in c["repos"]:
+            if not r["enabled"]:
+                continue
+            q = f'WorkflowId STARTS_WITH "{r["slug"]}/"'
+            out[r["slug"]] = [{"id": w.id, "type": w.workflow_type, "status": w.status.name if w.status else None,
+                               "start": w.start_time.isoformat() if w.start_time else None}
+                              async for w in cl.list_workflows(q, limit=20)]
+        return out
+    try:
+        return asyncio.run(go())
+    except Exception as e:  # Temporal down must not take the GUI down
+        return {"error": f"temporal: {type(e).__name__}"}
+
+
+class App:
+    def __init__(self, c, users, store, lanes):
+        self.c, self.users, self.s, self.lanes = c, users, store, lanes
+        self.sessions = A.Sessions(c["web"]["session_ttl_s"])
+        self.fails, self.lock = {}, threading.Lock()
+        self.enabled = [r["slug"] for r in c["repos"] if r["enabled"]]
+
+    def repo(self, q):
+        r = (q.get("repo") or [self.enabled[0] if self.enabled else ""])[0]
+        if r not in self.enabled:
+            raise KeyError(r)
+        return r
+
+    def evs(self, repo):
+        return [r["event"] for r in self.s.read(repo)]
+
+    def verdicts(self, repo):
+        v = {}
+        for e in self.evs(repo):
+            if e["type"] in ("PackageVerified", "PackageRejected"):
+                v[e["data"]["package_id"]] = ("verified" if e["type"] == "PackageVerified" else "rejected", e["data"])
+        return v
+
+    # ---- read views
+    def v_repos(self, q):
+        return {"repos": [{"slug": r["slug"], "chief": r.get("chief"), "enabled": r["enabled"], "queue": r["queue"]} for r in self.c["repos"]],
+                "canvas_url": self.c["xp"].get("canvas_url")}
+
+    def v_timeline(self, q):
+        repo = self.repo(q); evs = self.evs(repo); proj = E.project(evs)
+        feats = {k: {"versions": [h["version"] for h in v["history"]], "version": v["version"], "status": v["status"],
+                     "paused": v["paused"], "pinned": v["pinned"], "first_mvp": v["first_mvp"], "tests": len(v["tests"]),
+                     "history": [{"version": h["version"], "mvp": h["mvp"], "pr": h["pr"], "commit": (h["commit"] or "")[:12]} for h in v["history"]]}
+                 for k, v in sorted(proj.items())}
+        return {"repo": repo, "features": feats,
+                "events": [{k: e.get(k) for k in ("type", "feature", "version", "mvp", "ts", "actor")} for e in evs if e.get("feature")]}
+
+    def v_packages(self, q):
+        repo = self.repo(q); vd = self.verdicts(repo); out = []
+        for p in P.load_packages(self.c["release"]["packages_dir"], repo):
+            b, d = vd.get(p["package_id"], ("built", {}))
+            out.append({k: p[k] for k in ("package_id", "semver", "mvp", "source_sha", "paused", "rolled_back", "excluded_tests", "created")}
+                       | {"features": [{"id": f["id"], "version": f["version"], "pinned": f["pinned"]} for f in p["features"]],
+                          "tests": len(p["test_manifest"]), "badge": b, "against": d.get("against"),
+                          "records": d.get("records", []), "regression": d.get("regression"),
+                          "report": f"/api/report?repo={repo}&package={p['package_id']}" if b != "built" else None})
+        return {"repo": repo, "packages": out}
+
+    def v_report(self, q):
+        repo = self.repo(q); pid = (q.get("package") or [""])[0]
+        p = pathlib.Path(self.c["release"]["var_dir"]) / repo / f"{pid}.verification.json"
+        if "/" in pid or not p.exists():
+            raise KeyError(pid)
+        return json.loads(p.read_text())
+
+    def v_matrix(self, q):
+        repo = self.repo(q); rows = []
+        for p in P.load_packages(self.c["release"]["packages_dir"], repo):
+            f = pathlib.Path(self.c["release"]["var_dir"]) / repo / f"{p['package_id']}.regression.json"
+            if f.exists():
+                m = json.loads(f.read_text())["matrix"]
+                if m:
+                    rows.append({"package": p["package_id"], "cells": m})
+        return {"repo": repo, "rows": rows}
+
+    def v_leaderboard(self, q):
+        evs = [e for r in self.enabled for e in self.evs(r)]
+        rel = G.release_xp(evs, self.c["xp"])
+        chiefs = {r["slug"]: r.get("chief") or r["slug"].upper() for r in self.c["repos"]}
+        return {"repos": rel, "rows": G.leaderboard(rel, self.c["xp"]["seed"], chiefs), "seed_as_of": self.c["xp"]["seed"].get("as_of")}
+
+    def v_events(self, q):
+        repo = self.repo(q); rows = self.s.read(repo)
+        return {"repo": repo, "chain": E.verify_chain(rows), "events": [r["event"] | {"seq": r["seq"], "hash": r["hash"][:12]} for r in rows][-200:]}
+
+    # ---- planner (release-manager only)
+    def plan(self, sess, body):
+        if body.get("confirm") is not True:
+            return 400, {"error": "confirmation required (confirm: true)"}
+        repo = body.get("repo")
+        if repo not in self.enabled:
+            return 422, {"error": f"unknown or disabled repo {repo}"}
+        rb = {k: (None if v in (None, "") else int(v)) for k, v in (body.get("rollback") or {}).items()}
+        mvp = body.get("mvp") or max((e["mvp"] for e in self.evs(repo) if e.get("mvp")), key=E.mvp_num, default=None)
+        if not mvp:
+            return 422, {"error": f"{repo}: no MVP in the event log"}
+        try:
+            p = R.plan(self.c, self.s, repo, mvp, replay=list(body.get("replay") or []), pause=list(body.get("pause") or []),
+                       rollback=rb, actor=sess["user"])
+        except (P.PlanError, R.ReleaseError, E.EventError) as e:
+            return 422, {"error": str(e)}
+        self.s.append(E.make_event("AuditAction", repo, actor=sess["user"], mvp=mvp,
+                                   data={"action": "plan", "role": sess["role"], "plan_id": p["plan_id"],
+                                         "request": {k: body.get(k) for k in ("pause", "replay", "rollback")}}))
+        return 200, {"plan": {k: v for k, v in p.items() if k != "events_view"}}
+
+    def login(self, body):
+        u, pw = str(body.get("user", "")), str(body.get("password", ""))
+        with self.lock:
+            f = [t for t in self.fails.get(u, []) if t > time.time() - 300]
+            self.fails[u] = f
+            if len(f) >= 5:
+                return 429, {"error": "too many attempts, wait 5 minutes"}, None
+        role = self.users.authenticate(u, pw)
+        if not role:
+            with self.lock:
+                self.fails[u].append(time.time())
+            return 401, {"error": "invalid credentials"}, None
+        sid, csrf = self.sessions.create(u, role)
+        return 200, {"user": u, "role": role, "csrf": csrf}, sid
+
+
+GETS = {"/api/repos": "v_repos", "/api/timeline": "v_timeline", "/api/packages": "v_packages", "/api/matrix": "v_matrix",
+        "/api/leaderboard": "v_leaderboard", "/api/events": "v_events", "/api/report": "v_report"}
+
+
+def handler(app):
+    class H(BaseHTTPRequestHandler):
+        server_version = "ChiefArena"
+        sys_version = ""
+
+        def log_message(self, *a):  # no request logging to stderr (paths may carry ids)
+            pass
+
+        def _send(self, code, obj=None, ctype="application/json", raw=None, cookie=None):
+            body = raw if raw is not None else json.dumps(obj, default=str).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Security-Policy", CSP); self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer"); self.send_header("Cache-Control", "no-store")
+            if cookie is not None:
+                self.send_header("Set-Cookie", cookie)
+            self.end_headers(); self.wfile.write(body)
+
+        def _sess(self):
+            ck = http.cookies.SimpleCookie(self.headers.get("Cookie", ""))
+            return app.sessions.get(ck["sid"].value) if "sid" in ck else None, (ck["sid"].value if "sid" in ck else None)
+
+        def _body(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            if n <= 0 or n > 65536:
+                return None
+            try:
+                b = json.loads(self.rfile.read(n))
+                return b if isinstance(b, dict) else None
+            except ValueError:
+                return None
+
+        def do_GET(self):
+            u = urllib.parse.urlparse(self.path); q = urllib.parse.parse_qs(u.query)
+            if u.path in STATIC:
+                f, ct = STATIC[u.path]
+                return self._send(200, raw=(UI / f).read_bytes(), ctype=ct)
+            if u.path == "/auth/oidc/login":
+                if app.c["auth"]["mode"] != "oidc":
+                    return self._send(503, {"error": "OIDC is not active: auth.mode is local until the ELMS Keycloak realm runs"})
+                url, verifier = A.oidc_authorize_url(app.c["auth"]["oidc"], secrets.token_urlsafe(16))
+                return self._send(501, {"error": "OIDC callback (code exchange + JWKS verification) not enabled yet", "authorize": url.split("?")[0]})
+            sess, _ = self._sess()
+            if not sess:
+                return self._send(401, {"error": "login required"})
+            if u.path == "/api/me":
+                return self._send(200, {"user": sess["user"], "role": sess["role"], "can_plan": A.can(sess["role"], "plan")})
+            if u.path == "/api/lanes":
+                return self._send(200, app.lanes(app.c))
+            if u.path not in GETS:
+                return self._send(404, {"error": "not found"})
+            try:
+                return self._send(200, getattr(app, GETS[u.path])(q))
+            except KeyError as e:
+                return self._send(404, {"error": f"unknown {e}"})
+
+        def do_POST(self):
+            u = urllib.parse.urlparse(self.path); body = self._body()
+            if u.path == "/api/login":
+                if body is None:
+                    return self._send(400, {"error": "json body required"})
+                code, obj, sid = app.login(body)
+                ck = f"sid={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={app.c['web']['session_ttl_s']}" if sid else None
+                return self._send(code, obj, cookie=ck)
+            sess, sid = self._sess()
+            if not sess:
+                return self._send(401, {"error": "login required"})
+            if not secrets.compare_digest(self.headers.get("X-CSRF-Token", ""), sess["csrf"]):
+                return self._send(403, {"error": "csrf"})
+            if u.path == "/api/logout":
+                app.sessions.drop(sid)
+                return self._send(200, {"ok": True}, cookie="sid=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+            if u.path == "/api/plan":
+                if not A.can(sess["role"], "plan"):
+                    return self._send(403, {"error": "release-manager role required"})
+                code, obj = app.plan(sess, body or {})
+                return self._send(code, obj)
+            return self._send(404, {"error": "not found"})
+    return H
+
+
+def make_server(c, users=None, store=None, lanes=None, port=None):
+    if users is None:
+        users = A.Users(A.load_users(c["auth"]["keychain_service"]))
+    app = App(c, users, store if store is not None else E.store(c), lanes or temporal_lanes)
+    srv = ThreadingHTTPServer((c["web"]["host"], c["web"]["port"] if port is None else port), handler(app))
+    srv.daemon_threads = True
+    return srv
+
+
+def main():
+    c = C.cfg(); srv = make_server(c)
+    print(f"Chief Arena on http://{c['web']['host']}:{srv.server_address[1]}/", flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,17 @@
+:root{--bg:#0f1220;--card:#181c2f;--fg:#e8eaf6;--mut:#8a90b2;--ok:#34d399;--bad:#f87171;--warn:#fbbf24;--acc:#818cf8}
+*{box-sizing:border-box}body{margin:0;font:14px/1.45 -apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--fg)}
+header{display:flex;gap:16px;align-items:center;padding:14px 22px;border-bottom:1px solid #262b45}
+h1{font-size:20px;margin:0;flex:1}h1 small,h2 small{color:var(--mut);font-weight:400;font-size:12px}h2{font-size:15px;margin:0 0 10px}
+main{display:grid;grid-template-columns:1fr 1fr;gap:16px;padding:16px 22px}.card{background:var(--card);border-radius:12px;padding:14px 16px}
+.wide{grid-column:1/-1}#login{max-width:380px;margin:60px auto}#login label{display:block;margin:8px 0}
+input,select{background:#0c0f1c;color:var(--fg);border:1px solid #2c3253;border-radius:6px;padding:6px 8px}
+button{background:var(--acc);color:#0b0d18;border:0;border-radius:6px;padding:6px 12px;font-weight:600;cursor:pointer}
+button:disabled{background:#3a3f5c;color:#8a90b2;cursor:not-allowed}.muted{color:var(--mut)}.err{color:var(--bad)}
+table{width:100%;border-collapse:collapse}td,th{padding:5px 6px;border-bottom:1px solid #262b45;text-align:left;font-size:13px}
+.badge{display:inline-block;border-radius:999px;padding:1px 9px;font-size:12px;font-weight:600;margin:2px}
+.verified,.green{background:#064e3b;color:var(--ok)}.rejected,.red,.lost{background:#4c1d1d;color:var(--bad)}.built,.na{background:#3b3a1f;color:var(--warn)}
+.feature{display:flex;justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px dashed #262b45}
+.ver{background:#262b45;border-radius:4px;padding:0 6px;margin-left:3px}.pkg{display:inline-block;vertical-align:top;width:300px;margin:6px;padding:10px;border:1px solid #2c3253;border-radius:10px}
+.xpbar{height:8px;background:#262b45;border-radius:4px}.xpbar i{display:block;height:8px;background:var(--acc);border-radius:4px}
+#planner .row{display:flex;gap:6px;align-items:center;padding:4px 0}#planner .row b{flex:1}pre{white-space:pre-wrap;font-size:12px;color:var(--mut)}
+footer{grid-column:1/-1;color:var(--mut)}a{color:var(--acc)}

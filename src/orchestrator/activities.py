@@ -10,12 +10,14 @@ from temporalio import activity
 from . import gates, zerosec
 from .mask import mask
 
-ROOT = pathlib.Path(__file__).resolve().parents[2]
-VAR = ROOT / "var"
-GUARD = pathlib.Path.home() / "grok-handover/tools/mac_guard.sh"
-GUI_LOCK = pathlib.Path.home() / "grok-handover/locks/gui.lock"
-PQC = pathlib.Path.home() / "grok-handover/security/pqc/pqc_probe.sh"
-MIRRORS = {"COPUR/daily-ev-news-agent": VAR / "mirrors/den"}
+from . import config as _config
+_C = _config.cfg()   # the one config loader
+ROOT = pathlib.Path(_C["root"])
+VAR = pathlib.Path(_C["paths"]["var_dir"])
+GUARD = pathlib.Path(_C["paths"]["mac_guard"])
+GUI_LOCK = pathlib.Path(_C["paths"]["gui_lock"])
+PQC = pathlib.Path(_C["paths"]["pqc_probe"])
+MIRRORS = {r["repo"]: pathlib.Path(r["mirror"]) for r in _C["repos"]}
 
 
 def now():
