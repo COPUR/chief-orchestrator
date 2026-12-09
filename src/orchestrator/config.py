@@ -462,6 +462,15 @@ def env_secret(name, env=None):
     return env.get(str(name)) or None
 
 
+RESCAN_QUEUE_ENV = "CVE_RESCAN_QUEUE"
+
+
+def rescan_queue(env=None, default=None):
+    """Task queue for the security-cve rescan worker: the launchd env override (named here), else the policy default."""
+    env = os.environ if env is None else env
+    return env.get(RESCAN_QUEUE_ENV) or default
+
+
 def acceptance_temporal(c=None) -> dict:
     """Where the acceptance tests' own Temporal lives: host, port, target, container names, project, files."""
     c = c or cfg()

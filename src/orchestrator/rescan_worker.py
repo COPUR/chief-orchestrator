@@ -1,8 +1,8 @@
 """Worker for the security-cve task queue (nightly cve-rescan). Separate from the chief-den worker so the two never block
 each other. Runs under launchd (bin/launchd.sh, label ...security-cve); bin/rescan-worker.sh is the manual nohup fallback."""
-import asyncio, concurrent.futures, logging, os
+import asyncio, concurrent.futures, logging
 from temporalio.worker import Worker
-from . import workerboot as WB
+from . import workerboot as WB, config as CF
 from . import activities as A, cverescan as C
 from .rescan_workflows import CveRescanWorkflow
 
@@ -14,7 +14,7 @@ ACTS = [A.mac_guard, A.dispatch, A.escalate, C.rescan_targets, C.rescan_repo, C.
 async def main():
     rot = WB.boot()   # masked logging, capped launchd log, wait-and-retry for Temporal (same boot as the chief worker)
     try:
-        q = os.environ.get("CVE_RESCAN_QUEUE") or C.load_targets()["schedule"]["task_queue"]
+        q = CF.rescan_queue(default=C.load_targets()["schedule"]["task_queue"])
         c = await WB.connect_with_retry()
         logging.getLogger("orchestrator.rescan_worker").info("rescan worker polling task queue %s", q)
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
