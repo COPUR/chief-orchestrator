@@ -44,7 +44,7 @@ def test_plist_has_the_required_launchd_keys_and_paths(tmp_path):
     assert d["ProgramArguments"] == [f"{rt}/.venv/bin/python", "-u", "-m", "orchestrator.worker"]
     assert d["WorkingDirectory"] == rt
     assert d["RunAtLoad"] is True and d["KeepAlive"] == {"SuccessfulExit": False}
-    assert d["ThrottleInterval"] >= 30 and d["ProcessType"] == "Background" and d["LowPriorityIO"] is True
+    assert d["ThrottleInterval"] >= 30 and d["ProcessType"] == "Standard" and d["Nice"] == 5 and d["LowPriorityIO"] is True
     log = str(tmp_path / "state/var/log/launchd-den.log")
     assert d["StandardOutPath"] == log and d["StandardErrorPath"] == log
     assert d["EnvironmentVariables"] == {"PATH": c["launchd"]["path"], "PYTHONPATH": f"{rt}/src",
@@ -115,7 +115,8 @@ def rt(tmp_path):
 
 
 def api(tmp_path, ctl, **kw):
-    return L.Launchd(conf(tmp_path), runner=ctl, uid=501, guard=lambda: {"ok": True}, verify_runtime=lambda c, r: None, **kw)
+    return L.Launchd(conf(tmp_path), runner=ctl, uid=501, guard=lambda: {"ok": True}, verify_runtime=lambda c, r: None,
+                     sleep=lambda s: None, **kw)
 
 
 def test_install_writes_lints_bootstraps_and_kickstarts_each_enabled_worker(tmp_path, rt):
@@ -300,3 +301,69 @@ def test_runtime_sha_none_for_an_empty_repo_and_a_sha_after_commit(tmp_path, rt)
 
 def test_status_only_filters(tmp_path, rt):
     assert [s["slug"] for s in api(tmp_path, FakeCtl()).status(only="den")] == ["den"]
+
+
+class SlowBootout(FakeCtl):
+    """bootout is asynchronous on a loaded Mac: the job stays visible for a few `print` calls, and bootstrap answers
+    'Input/output error' (5) until it is really gone."""
+    def __init__(self, lag=3, **kw):
+        super().__init__(**kw); self.lag, self.dying = lag, {}
+
+    def __call__(self, argv, **kw):
+        if argv[0].endswith("plutil"):
+            return super().__call__(argv, **kw)
+        a = argv[1:]
+        if a[0] == "bootout":
+            self.calls.append(list(argv)); self.dying[a[1].rsplit("/", 1)[1]] = self.lag
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if a[0] == "print" and a[1].rsplit("/", 1)[1] in self.dying:
+            lbl = a[1].rsplit("/", 1)[1]; self.calls.append(list(argv))
+            if self.dying[lbl] > 0:
+                self.dying[lbl] -= 1
+                return subprocess.CompletedProcess(argv, 0, f"{a[1]} = {{\n\tstate = running\n\tpid = 9\n}}", "")
+            self.loaded.discard(lbl); self.dying.pop(lbl)
+            return subprocess.CompletedProcess(argv, 113, "", "")
+        if a[0] == "bootstrap" and pathlib.Path(a[2]).stem in self.dying:
+            self.calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 5, "", "Bootstrap failed: 5: Input/output error")
+        return super().__call__(argv, **kw)
+
+
+def test_update_waits_for_the_old_job_to_leave_before_bootstrapping(tmp_path, rt):
+    ctl = SlowBootout(lag=3); a = api(tmp_path, ctl); a.install()
+    p = tmp_path / "LA/com.copur.chief-orch.den.plist"; old = plistlib.loads(p.read_bytes()); old["ThrottleInterval"] = 5
+    p.write_bytes(plistlib.dumps(old)); ctl.calls.clear()
+    assert {r["slug"]: r["action"] for r in a.install()}["den"] == "updated"
+    verbs = ctl.verbs(); assert verbs.index("bootout") < verbs.index("bootstrap")
+    assert "gui/501/com.copur.chief-orch.den" in ctl.loaded or "com.copur.chief-orch.den" in ctl.loaded
+
+
+def test_bootstrap_retries_input_output_error_then_succeeds(tmp_path, rt):
+    class Flaky(FakeCtl):
+        n = 0
+
+        def __call__(self, argv, **kw):
+            if len(argv) > 1 and argv[1] == "bootstrap" and self.n < 2:
+                self.n += 1; self.calls.append(list(argv))
+                return subprocess.CompletedProcess(argv, 5, "", "Bootstrap failed: 5: Input/output error")
+            return super().__call__(argv, **kw)
+    ctl = Flaky(); res = api(tmp_path, ctl).install(only="den")
+    assert res[0]["action"] == "installed" and ctl.verbs().count("bootstrap") == 3
+
+
+def test_a_job_that_never_leaves_after_bootout_is_an_error(tmp_path, rt):
+    ctl = SlowBootout(lag=10_000); a = api(tmp_path, ctl); a.install()
+    p = tmp_path / "LA/com.copur.chief-orch.den.plist"; old = plistlib.loads(p.read_bytes()); old["ThrottleInterval"] = 5
+    p.write_bytes(plistlib.dumps(old))
+    with pytest.raises(RuntimeError, match="still loaded"):
+        a.install()
+
+
+def test_process_type_and_nice_come_from_config(tmp_path):
+    c = conf(tmp_path, process_type="Standard", nice=5); w = {x["slug"]: x for x in L.workers(c)}["den"]
+    d = plistlib.loads(L.render(c, w))
+    assert d["ProcessType"] == "Standard" and d["Nice"] == 5
+    c = conf(tmp_path, nice=0); d = plistlib.loads(L.render(c, w)); assert "Nice" not in d
+    for bad in ({"process_type": "Turbo"}, {"nice": 99}, {"nice": "x"}):
+        with pytest.raises(C.ConfigError):
+            conf(tmp_path, **bad)

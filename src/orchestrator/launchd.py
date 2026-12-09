@@ -41,7 +41,7 @@ def render(c: dict, w: dict) -> bytes:
     rt = ld["runtime_root"]
     env = {"PATH": ld["path"], "PYTHONPATH": f"{rt}/src", "CHIEF_CONFIG": f"{rt}/config/orchestrator.yaml",
            w["queue_env"]: w["queue"], "CHIEF_LOG_FILE": w["log"]}
-    return plistlib.dumps({
+    d = {
         "Label": w["label"],
         "ProgramArguments": [f"{rt}/.venv/bin/python", "-u", "-m", w["module"]],
         "WorkingDirectory": rt,
@@ -49,11 +49,14 @@ def render(c: dict, w: dict) -> bytes:
         "RunAtLoad": True,
         "KeepAlive": {"SuccessfulExit": False},
         "ThrottleInterval": ld["throttle_s"],
-        "ProcessType": "Background",
+        "ProcessType": ld["process_type"],
         "LowPriorityIO": True,
         "StandardOutPath": w["log"],
         "StandardErrorPath": w["log"],
-    })
+    }
+    if ld["nice"]:
+        d["Nice"] = ld["nice"]
+    return plistlib.dumps(d)
 
 
 def _guard(c):
@@ -83,11 +86,12 @@ def runtime_sha(rt):
 
 
 class Launchd:
-    def __init__(self, c=None, runner=subprocess.run, uid=None, guard=None, verify_runtime=None):
+    def __init__(self, c=None, runner=subprocess.run, uid=None, guard=None, verify_runtime=None, sleep=time.sleep):
         self.c = c or config.load()
         self.run, self.uid = runner, os.getuid() if uid is None else uid
         self.guard = guard or (lambda: _guard(self.c))
         self.verify_runtime = verify_runtime or _verify_runtime
+        self.sleep = sleep
         self.ld = self.c["launchd"]
 
     # ---- launchctl
@@ -96,6 +100,21 @@ class Launchd:
         if check and r.returncode:
             raise RuntimeError(f"launchctl {a[0]} failed ({r.returncode}): {mask((r.stderr or r.stdout or '').strip()[-300:])}")
         return r
+
+    def _wait_unloaded(self, label, tries=60):
+        """bootout is asynchronous (slow on a loaded Mac): wait until launchd really forgot the job."""
+        for _ in range(tries):
+            if self._print(label) is None:
+                return
+            self.sleep(1)
+        raise RuntimeError(f"{label} is still loaded {tries}s after bootout")
+
+    def _bootstrap(self, plist, tries=5):
+        for i in range(tries):
+            r = self._ctl("bootstrap", self._domain(), str(plist), check=i == tries - 1)
+            if not r.returncode:
+                return
+            self.sleep(2)   # 5 = Input/output error: the previous instance is still being torn down
 
     def _domain(self):
         return f"gui/{self.uid}"
@@ -185,10 +204,10 @@ class Launchd:
                 if plist.exists():
                     self._backup(plist); action = "updated"
                 if loaded:
-                    self._ctl("bootout", f"{self._domain()}/{w['label']}"); loaded = False
+                    self._ctl("bootout", f"{self._domain()}/{w['label']}"); self._wait_unloaded(w["label"]); loaded = False
                 tmp.replace(plist)
             if not loaded:
-                self._ctl("bootstrap", self._domain(), str(plist))
+                self._bootstrap(plist)
             self._ctl("kickstart", f"{self._domain()}/{w['label']}")
             out.append({"slug": w["slug"], "label": w["label"], "action": action, "runtime_sha": runtime_sha(rt)})
         return out
@@ -200,7 +219,7 @@ class Launchd:
             if not plist.exists() and not w["enabled"]:
                 continue
             if self._print(w["label"]) is not None:
-                self._ctl("bootout", f"{self._domain()}/{w['label']}", check=False)
+                self._ctl("bootout", f"{self._domain()}/{w['label']}", check=False); self._wait_unloaded(w["label"])
             if plist.exists():
                 self._backup(plist); plist.unlink(); act = "removed"
             else:
@@ -230,7 +249,7 @@ class Launchd:
             if not pathlib.Path(w["plist"]).exists():
                 act = "not-installed"
             elif self._print(w["label"]) is None:
-                self._ctl("bootstrap", self._domain(), w["plist"]); act = "bootstrapped"
+                self._bootstrap(w["plist"]); act = "bootstrapped"
             else:
                 self._ctl("kickstart", "-k", f"{self._domain()}/{w['label']}"); act = "restarted"
             out.append({"slug": w["slug"], "label": w["label"], "action": act})

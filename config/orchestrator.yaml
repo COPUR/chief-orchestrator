@@ -68,5 +68,9 @@ launchd:
   state_dir: ~/grok-handover/chief-orchestrator      # shared var/ (locks, mirrors, release state); runtime_root/var links here
   log_dir: ~/grok-handover/chief-orchestrator/var/log
   throttle_s: 30
+  # Standard + Nice 5 + LowPriorityIO: polite, but still scheduled. ProcessType Background starved the worker for minutes at load ~55
+  # (it needed 3 min of wall clock for 2 s of CPU and never reached Temporal), so it is not used.
+  process_type: Standard
+  nice: 5
   extra_workers:
     - {slug: security-cve, module: orchestrator.rescan_worker, queue: security-cve, queue_env: CVE_RESCAN_QUEUE}
