@@ -214,18 +214,31 @@ class KaneoClient(AssignOnlyKaneoClient):
         return f"{owner['project']}-{task.get('number')}", task
 
     def list_tasks(self, slug: str, statuses) -> list:
+        """Every card of the given statuses, paged per status (Kaneo returns only 50 cards when no limit is given)."""
         pid = self.project_id(slug)
-        st, doc = self.request("GET", f"/api/task/tasks/{pid}")
-        if st != 200:
-            raise RuntimeError(f"kaneo list failed: HTTP {st}")
-        d = doc.get("data", doc) if isinstance(doc, dict) else {}
-        out = []
-        for col in d.get("columns") or []:
-            if col.get("slug") not in statuses:
-                continue
-            for t in col.get("tasks") or []:
-                out.append({"id": t["id"], "number": t.get("number"), "title": t.get("title") or "", "description": t.get("description") or "",
-                            "status": col["slug"], "slug": str(slug).upper(), "assignee": t.get("assigneeId") or t.get("userId")})
+        limit, max_pages = int(self.k.get("list_page_limit", 100)), int(self.k.get("list_max_pages", 50))
+        out, seen = [], set()
+        for status in statuses:
+            if not re.fullmatch(r"[a-z0-9-]{1,40}", str(status)):
+                raise OperationRefused("invalid status slug")
+            for page in range(1, max_pages + 1):
+                st, doc = self.request("GET", f"/api/task/tasks/{pid}?status={status}&limit={limit}&page={page}")
+                if st != 200:
+                    raise RuntimeError(f"kaneo list failed: HTTP {st}")
+                d = doc.get("data", doc) if isinstance(doc, dict) else {}
+                got = 0
+                for col in d.get("columns") or []:
+                    if col.get("slug") != status:
+                        continue
+                    for t in col.get("tasks") or []:
+                        got += 1
+                        if t["id"] in seen:
+                            continue
+                        seen.add(t["id"])
+                        out.append({"id": t["id"], "number": t.get("number"), "title": t.get("title") or "", "description": t.get("description") or "",
+                                    "status": col["slug"], "slug": str(slug).upper(), "assignee": t.get("assigneeId") or t.get("userId")})
+                if got < limit:
+                    break
         return out
 
     def _write(self, base: dict, ok_result: str, dry_run: bool, method: str, path: str, body: dict, extra=None):

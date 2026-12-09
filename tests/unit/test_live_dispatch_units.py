@@ -350,3 +350,47 @@ def test_kaneo_done_live_moves_card_to_done(live):
     assert r["action"] == "moved" and live.t.calls[-1] == ("PUT", "/api/task/status/t-den-5", {"status": "done"})
     live.c["intake"]["dry_run"] = True
     assert A.kaneo_done_live(CARD, "DEN")["action"] == "planned"
+
+
+class PagedT(FakeT):
+    """Kaneo pages /api/task/tasks/{projectId}: default limit 50 across columns, ?status=&limit=&page= filter and page."""
+    def __init__(self, n=130):
+        super().__init__()
+        self.todo = [{"id": f"t-{i}", "number": i, "title": f"C{i}", "description": "", "assigneeId": None} for i in range(1, n + 1)]
+
+    def __call__(self, method, path, body=None):
+        if method == "GET" and path.startswith("/api/task/tasks/"):
+            self.calls.append((method, path, body))
+            from urllib.parse import urlsplit, parse_qs
+            q = {k: v[0] for k, v in parse_qs(urlsplit(path).query).items()}
+            limit, page = int(q.get("limit", 50)), int(q.get("page", 1))
+            todo = self.todo if q.get("status", "to-do") == "to-do" else []
+            chunk = todo[(page - 1) * limit: page * limit]
+            return 200, {"data": {"id": DEN_PID, "columns": [{"slug": "to-do", "tasks": chunk}, {"slug": "done", "tasks": []}]}}
+        return super().__call__(method, path, body)
+
+
+def test_list_tasks_pages_through_every_card_of_a_status(tmp_path):
+    """Live bug 9 Dec 2026: Kaneo returns 50 cards by default, so a 64-card Backlog hid new cards (DEN-107) from intake."""
+    t = PagedT(130)
+    k = KA.KaneoClient(kcfg(tmp_path), transport=t)
+    rows = k.list_tasks("DEN", ["to-do"])
+    assert [r["number"] for r in rows] == list(range(1, 131))
+    lists = [p for m, p, _ in t.calls if p.startswith("/api/task/tasks/")]
+    assert all("status=to-do" in p and "limit=100" in p for p in lists)
+    assert [p.rsplit("page=", 1)[1] for p in lists] == ["1", "2"]
+
+
+def test_list_tasks_stops_at_the_configured_page_cap(tmp_path):
+    c = kcfg(tmp_path)
+    c["kaneo"]["list_max_pages"] = 1
+    k = KA.KaneoClient(c, transport=PagedT(130))
+    assert len(k.list_tasks("DEN", ["to-do"])) == 100
+
+
+def test_list_paging_settings_come_from_the_loader_and_are_validated():
+    d = C.load(env={})
+    assert d["kaneo"]["list_page_limit"] == 100 and d["kaneo"]["list_max_pages"] >= 1
+    for bad in ({"list_page_limit": 0}, {"list_page_limit": 101}, {"list_max_pages": 0}):
+        with pytest.raises(C.ConfigError):
+            C._validate_live({**d, "kaneo": {**d["kaneo"], **bad}})
