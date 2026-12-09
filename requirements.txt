@@ -1,0 +1,7 @@
+# Runtime dependencies of the Temporal workers (the launchd runtime worktree's .venv is built from this file).
+temporalio==1.37.0
+PyYAML==6.0.4
+protobuf==7.36.2
+nexus-rpc==1.5.0
+typing_extensions==4.16.0
+types-protobuf==7.35.1.20261122

@@ -1,0 +1,261 @@
+{
+ "feature/agent-aaa": {
+  "commit": "7ee7fcef7fa857b96fb86bf9bdf6ac2e69f9ffbf",
+  "files": {
+   "src/orchestrator/aaa/audit.py": [
+    "AuditError",
+    "FileStore",
+    "PgStore",
+    "_s",
+    "build_event",
+    "canonical",
+    "chain_hash",
+    "fingerprint",
+    "now",
+    "record",
+    "store",
+    "verify"
+   ],
+   "src/orchestrator/aaa/authz.py": [
+    "Decision",
+    "Denied",
+    "decide",
+    "parse_role",
+    "require"
+   ],
+   "src/orchestrator/aaa/identity.py": [
+    "DelegationError",
+    "Identity",
+    "UnknownIdentity",
+    "_repo_name",
+    "acting_as",
+    "catalog",
+    "current",
+    "delegated",
+    "from_header",
+    "to_header",
+    "verify_delegation"
+   ]
+  }
+ },
+ "feature/disk-janitor": {
+  "commit": "31f4e2b29621cdd1c67b337cbb5b1ed7918dfe7b",
+  "files": {
+   "src/orchestrator/steward/audit.py": [
+    "AuditError",
+    "FileAudit",
+    "PgAudit",
+    "_mask_obj",
+    "build",
+    "canonical",
+    "chain_hash",
+    "now",
+    "reclaimed_since",
+    "records",
+    "store",
+    "verify",
+    "weekly_reclaimed"
+   ],
+   "src/orchestrator/steward/core.py": [
+    "ArtifactCollector",
+    "Context",
+    "Event",
+    "Git",
+    "Guard",
+    "Item",
+    "Ops",
+    "Registry",
+    "Steward",
+    "_rm_path",
+    "_within",
+    "du",
+    "register"
+   ],
+   "src/orchestrator/steward/sources.py": [
+    "GitHubPoller",
+    "ReleaseSource",
+    "ScannerSource",
+    "SpoolSource",
+    "_load",
+    "_save",
+    "default_sources",
+    "gh_fetch",
+    "poll_all"
+   ],
+   "src/orchestrator/steward/workflows.py": [
+    "StewardRun",
+    "StewardWatch",
+    "_act",
+    "_c",
+    "_state_file",
+    "_steward",
+    "_summary",
+    "check_queue",
+    "ensure_schedule",
+    "ensure_watch",
+    "steward_approve",
+    "steward_handle",
+    "steward_inventory",
+    "steward_poll",
+    "steward_sweep",
+    "steward_threshold",
+    "watch_args"
+   ]
+  }
+ },
+ "feature/kaneo-assign-only": {
+  "commit": "b8427bef9629abf8daa403678b6f7f778e6fa273",
+  "files": {
+   "src/orchestrator/kaneo_assign.py": [
+    "AssignOnlyKaneoClient",
+    "AssigneeRefused",
+    "OperationRefused",
+    "_canon",
+    "_compile",
+    "_last_hash",
+    "_now",
+    "append_audit",
+    "container_transport",
+    "main",
+    "verify_audit_chain"
+   ]
+  }
+ },
+ "feature/launchd-workers": {
+  "commit": "bc3954f1b2b808c5f15f85c3160807acd094c4e0",
+  "files": {
+   "src/orchestrator/launchd.py": [
+    "Deferred",
+    "Launchd",
+    "RuntimeNotReady",
+    "_git",
+    "_guard",
+    "_verify_runtime",
+    "main",
+    "poller_report",
+    "pollers",
+    "render",
+    "runtime_sha",
+    "workers"
+   ],
+   "src/orchestrator/workerboot.py": [
+    "LogRotator",
+    "MaskedStreamHandler",
+    "MaskingFormatter",
+    "backoff_delays",
+    "boot",
+    "connect_with_retry",
+    "reopen_std",
+    "rotate_log",
+    "setup_logging",
+    "start_log_rotation"
+   ]
+  }
+ },
+ "feature/platform-services": {
+  "commit": "a36925ed84c63a4ec789ebebb4351e93ff20c0c2",
+  "files": {
+   "src/orchestrator/health.py": [
+    "_http",
+    "check",
+    "main"
+   ],
+   "src/orchestrator/platforms/base.py": [
+    "Platform",
+    "PlatformError",
+    "default_run",
+    "evaluate"
+   ],
+   "src/orchestrator/platforms/container.py": [
+    "Container"
+   ],
+   "src/orchestrator/platforms/darwin.py": [
+    "Darwin",
+    "_mb"
+   ],
+   "src/orchestrator/platforms/linux.py": [
+    "Linux"
+   ],
+   "src/orchestrator/service.py": [
+    "_load_main",
+    "main"
+   ]
+  }
+ },
+ "feature/shift-left-cve": {
+  "commit": "c97c0e705f3b8bea02e5158ccd0412824a950a45",
+  "files": {
+   "src/orchestrator/cve_schedule.py": [
+    "_field",
+    "cron_of",
+    "ensure",
+    "main",
+    "set_paused",
+    "status"
+   ],
+   "src/orchestrator/cverescan.py": [
+    "_run",
+    "_sbom_scan",
+    "image_owner",
+    "load_targets",
+    "record_rescan",
+    "rescan_diff",
+    "rescan_images",
+    "rescan_repo",
+    "rescan_targets",
+    "slug",
+    "var_dir",
+    "write_fix_spec"
+   ],
+   "src/orchestrator/rescan_worker.py": [
+    "main"
+   ],
+   "src/orchestrator/rescan_workflows.py": [
+    "CveRescanWorkflow"
+   ],
+   "src/orchestrator/shiftleft.py": [
+    "ConfigError",
+    "ScanError",
+    "_default_guard",
+    "_default_run",
+    "_emit",
+    "_git_out",
+    "_introduced",
+    "_is_namespace",
+    "_lock_findings_at",
+    "_norm_sev",
+    "_push_base",
+    "_sev_count",
+    "_sevs",
+    "_verdict_code",
+    "_walk",
+    "_worst",
+    "check_images",
+    "dockerfile_bases",
+    "evaluate",
+    "find_dockerfiles",
+    "find_lockfiles",
+    "gitleaks_range",
+    "image_scan",
+    "k8s_inputs",
+    "kind_gate",
+    "load_baseline",
+    "load_config",
+    "lockfile_for",
+    "main",
+    "mask",
+    "osv_scan",
+    "parse_osv",
+    "parse_prepush",
+    "parse_pushes",
+    "parse_trivy",
+    "precheck",
+    "prepush",
+    "severity_from_score",
+    "validate_argv",
+    "write_baseline",
+    "zerosec_diff"
+   ]
+  }
+ }
+}
