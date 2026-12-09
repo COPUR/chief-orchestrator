@@ -97,7 +97,7 @@ modules:
     producer: "Gradle builds in worktrees and runner containers"
     roots: ["${work_root}/worktrees", "${home}/squad-worktrees", "${home}/kaneo-agents/workspaces"]
     patterns: ["**/build", "**/.gradle"]
-    global_caches: {path: "${home}/.gradle/caches", max_age_days: 14, daemons: "${home}/.gradle/daemon", daemon_max_age_days: 3, wrapper: "${home}/.gradle/wrapper", wrapper_keep_last: 3}
+    global_caches: {path: "${home}/.gradle/caches", max_age_days: 14, daemons: "${home}/.gradle/daemon", daemon_max_age_days: 3, wrapper: "${home}/.gradle/wrapper", wrapper_keep_last: 3}   # dists named gradle-*; any dist a checkout pins is kept
     obsolete_on: {pr_closed: "that worktree's build/ and .gradle/", pr_merged: "same", head_pushed: "that branch's build/ older than new head", inventory_tick: "global caches past max_age_days"}
     measured: {worktree_outputs_mib: 330, gradle_home_gib: 8.0, caches_gib: 3.35, wrapper_gib: 3.58, jdks_gib: 0.84, daemon_gib: 0.15}
   node:
@@ -124,9 +124,9 @@ modules:
     obsolete_on: {pr_closed: "images labelled with that PR / branch", pr_merged: "same", head_pushed: "images of older head SHAs of that branch", package_verified: "older package images; rollback pins + last N verified kept by the core", package_rolled_back: "images of the rolled-back package unless pinned"}
     measured: {images: 76, size_gb: 28.27, reclaimable_gb: 11.61, dangling_gb: 6.2, kind_node_images_gb: 2.6, stale_kubernetes_images_gb: 3.6}
   docker_containers:
-    action: auto
+    action: approval   # 0.1.0: stopped dev/demo stacks are stopped on purpose (restart runbook); <0.2 GB to gain, so Ali approves in the Disk tab
     producer: "compose dev/demo stacks (<repo>-dev, deliverable-*, con-mvp, cbdc-mvp ...)"
-    essential_projects: [agent-squads, chief-orchestrator, chief-orch, ci-runners, temporal, kaneo]
+    essential_projects: [agent-squads, chief-orchestrator, chief-orch, ci-runners, temporal, kaneo, "*desktop-extension*"]
     max_age_days: 3
     obsolete_on: {inventory_tick: "stopped > max_age_days, non-essential project; volumes untouched (v=0)"}
     measured: {exited: 43, created: 1, writable_layers_gb: 0.16}

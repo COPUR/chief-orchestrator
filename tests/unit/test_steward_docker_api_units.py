@@ -25,6 +25,8 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, [{"Id": "c1"}])
         if self.path == "/exec/e1/json":
             return self._send(200, {"ExitCode": 0})
+        if self.path == "/containers/c1/json":
+            return self._send(200, {"Id": "c1", "State": {"FinishedAt": "2026-12-01T00:00:00.5Z"}})
         if self.path == "/system/df":
             return self._send(200, {"BuildCache": []})
         return self._send(404, {"message": "no such thing"})
@@ -97,3 +99,8 @@ def test_unreachable_socket():
 
 def test_ids_are_quoted():
     assert D._q("a/b c") == "a%2Fb%20c"
+
+
+def test_inspect_container(sock):
+    assert D.DockerAPI(sock).inspect_container("c1")["State"]["FinishedAt"].startswith("2026-12-01")
+    assert ("GET", "/containers/c1/json") in SEEN

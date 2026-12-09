@@ -59,6 +59,7 @@ class FakeDocker:
     def __init__(self):
         self.images_, self.containers_, self.removed, self.execs, self.pruned = [], [], [], [], []
         self.build_cache = 0
+        self.finished_ = {}
 
     def ping(self):
         return True
@@ -66,9 +67,13 @@ class FakeDocker:
     def add_image(self, iid, size, labels=None, tags=None, created=0):
         self.images_.append({"Id": iid, "Size": size, "Labels": labels or {}, "RepoTags": tags or ["<none>:<none>"], "Created": created})
 
-    def add_container(self, cid, image_id, labels=None, state="exited", name=None, created=0, size=0):
+    def add_container(self, cid, image_id, labels=None, state="exited", name=None, created=0, size=0, mounts=None, finished=None):
         self.containers_.append({"Id": cid, "ImageID": image_id, "Labels": labels or {}, "State": state,
-                                 "Names": [f"/{name or cid}"], "Created": created, "SizeRw": size})
+                                 "Names": [f"/{name or cid}"], "Created": created, "SizeRw": size, "Mounts": mounts or []})
+        self.finished_[cid] = finished or "0001-01-01T00:00:00Z"
+
+    def inspect_container(self, cid):
+        return {"Id": cid, "State": {"FinishedAt": self.finished_[cid]}}
 
     def images(self):
         return copy.deepcopy(self.images_)

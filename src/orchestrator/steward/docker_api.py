@@ -58,6 +58,9 @@ class DockerAPI:
     def containers(self, all=True):
         return self._req("GET", f"/containers/json?all={1 if all else 0}")
 
+    def inspect_container(self, cid):
+        return self._req("GET", f"/containers/{_q(cid)}/json")
+
     def system_df(self):
         return self._req("GET", "/system/df")
 

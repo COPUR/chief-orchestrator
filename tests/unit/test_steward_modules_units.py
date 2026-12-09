@@ -42,6 +42,18 @@ def test_gradle_tick_ages_global_caches_and_keeps_newest_wrappers(w):
     assert got == ["8.10", "gradle-8.1", "old"]
 
 
+def test_gradle_wrapper_dists_referenced_by_a_checkout_are_kept(w):
+    """A dist dir's mtime is when it was downloaded, not when it was last used: any wrapper a checkout still pins stays."""
+    props = pathlib.Path(w.v["work_root"], "worktrees/den-x/gradle/wrapper/gradle-wrapper.properties")
+    props2 = pathlib.Path(w.v["work_root"], "some-repo/gradle/wrapper/gradle-wrapper.properties")
+    jfx.put(props, "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.1-bin.zip\n")
+    jfx.put(props2, "distributionBase=GRADLE_USER_HOME\n")
+    try:
+        assert names(w.m["gradle"].plan(K.Event("inventory_tick"))) == ["8.10", "old"]
+    finally:
+        props.unlink(); props2.unlink()
+
+
 def test_node_pr_closed_lockfile_and_head_pushed(w):
     assert names(w.m["node"].plan(K.Event("pr_closed", repo=REPO, branch="feature/x"))) == [".next", "coverage", "dist", "node_modules"]
     assert names(w.m["node"].plan(K.Event("lockfile_changed", repo=REPO, branch="feature/x"))) == ["node_modules"]
@@ -96,6 +108,46 @@ def test_docker_images_by_pr_head_and_package(w):
 
 def test_docker_containers_only_old_stopped_non_essential(w):
     assert [i.ref for i in w.m["docker_containers"].plan(K.Event("inventory_tick"))] == ["old-stack"]
+
+
+def test_docker_containers_desktop_extensions_match_essential_globs(w):
+    w.d.add_container("ext-svc", "sha256:e", labels={"com.docker.compose.project": "virag_redis-enterprise-docker-extension-desktop-extension"},
+                      created=jfx.OLD, finished="2020-01-01T00:00:00Z")
+    assert "ext-svc" not in [i.ref for i in w.m["docker_containers"].plan(K.Event("inventory_tick"))]
+
+
+def test_docker_containers_need_approval_in_0_1_0(w):
+    assert w.c["lifecycle"]["modules"]["docker_containers"]["action"] == "approval"
+
+
+def test_gradle_wrapper_marker_files_are_never_planned(w):
+    tag = pathlib.Path(w.v["home"], ".gradle/wrapper/dists/CACHEDIR.TAG"); jfx.put(tag, "Signature: 8a477f597d28d172789f06886806bc55", age=jfx.OLD)
+    try:
+        assert "CACHEDIR.TAG" not in names(w.m["gradle"].plan(K.Event("inventory_tick")))
+    finally:
+        tag.unlink()
+
+
+def test_docker_containers_never_orphan_a_volume(w):
+    """A stopped postgres/mongo of an idle stack keeps its data in a volume: removing the container would orphan an anonymous
+    volume (compose up then starts empty). Containers with volume mounts are never planned."""
+    w.d.add_container("old-db", "sha256:pg", labels={"com.docker.compose.project": "con-mvp"}, created=jfx.OLD,
+                      mounts=[{"Type": "volume", "Name": "a" * 64, "Destination": "/var/lib/postgresql/data"}])
+    w.d.add_container("old-app-bind", "sha256:a", labels={"com.docker.compose.project": "con-mvp"}, created=jfx.OLD,
+                      mounts=[{"Type": "bind", "Source": "/tmp/x", "Destination": "/x"}])
+    refs = [i.ref for i in w.m["docker_containers"].plan(K.Event("inventory_tick"))]
+    assert "old-db" not in refs and "old-app-bind" in refs
+
+
+def test_docker_containers_age_counts_from_when_it_stopped(w):
+    """Created long ago but stopped an hour ago (an idle stack paused this morning) is not old."""
+    import datetime as dt
+    recent = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
+    w.d.add_container("paused-today", "sha256:a", labels={"com.docker.compose.project": "lend-dev"}, created=jfx.OLD, finished=recent)
+    w.d.add_container("stopped-long-ago", "sha256:a", labels={"com.docker.compose.project": "lend-dev"}, created=jfx.OLD,
+                      finished="2020-01-01T00:00:00Z")
+    refs = [i.ref for i in w.m["docker_containers"].plan(K.Event("inventory_tick"))]
+    assert "paused-today" not in refs and "stopped-long-ago" in refs
 
 
 def test_buildx_cache_over_cap(w):
