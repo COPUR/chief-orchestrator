@@ -465,6 +465,7 @@ def image_scan(root, c: dict, baseline: set, out_dir, run=None) -> dict:
         sb = out_dir / f"{im['name']}.cdx.json"
         run([c["bins"]["trivy"], "image", "--quiet", "--format", "cyclonedx", "--output", str(sb), tag], timeout=c["timeout"] * 15)
         sboms.append(str(sb))
+        run([c["bins"]["docker"], "image", "rm", "-f", tag], timeout=120)   # keep runner/Mac disks free
         res.append({"name": im["name"], "critical": _sev_count(fs, "CRITICAL"), "high": _sev_count(fs, "HIGH"),
                     "new_blocking": [f["key"] for f in ev["blocking"]], "findings": fs})
     return {"verdict": "block" if blocking else "pass", "prebuild": pre, "images": res, "sboms": sboms}

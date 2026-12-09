@@ -368,3 +368,9 @@ def test_osv_scan_skips_network_resolution_unless_configured(tmp_path):
     assert "--no-resolve" in run.calls[0]["cmd"] and "--no-resolve" not in run.calls[1]["cmd"]
     with pytest.raises(S.ConfigError):
         cfg(SHIFT_LEFT_OSV_RESOLVE="maybe")
+
+
+def test_image_scan_removes_the_built_image_afterwards(tmp_path):
+    run = Fake((0, "", ""), (0, '{"Results": []}', ""), (0, "{}", ""), (0, "", ""))
+    S.image_scan(tmp_path, cfg(SHIFT_LEFT_IMAGES="api=.:Dockerfile"), set(), tmp_path / "sb", run)
+    assert run.calls[-1]["cmd"] == ["docker", "image", "rm", "-f", "shift-left-scan/api:local"]
