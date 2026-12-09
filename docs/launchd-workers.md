@@ -14,10 +14,15 @@ One LaunchAgent per **used** task queue, derived from `config/orchestrator.yaml`
 Repos with `enabled: false` (con, opf, msf, lend, cbdc, plt) have no agent and no worker: nothing is scheduled on their queues.
 Enabling a repo in the config is the only step needed; `bin/launchd.sh install` then adds its agent.
 
-Each plist: `RunAtLoad`, `KeepAlive {SuccessfulExit: false}`, `ThrottleInterval 30`, `ProcessType Background`, `LowPriorityIO`,
+Each plist: `RunAtLoad`, `KeepAlive {SuccessfulExit: false}`, `ThrottleInterval 30`, `ProcessType Standard`, `Nice 5`, `LowPriorityIO`,
 stdout and stderr to `var/log/launchd-<slug>.log`. The environment holds only `PATH`, `PYTHONPATH`, `CHIEF_CONFIG`, the queue
 (`CHIEF_QUEUE`, or `CVE_RESCAN_QUEUE` for the rescan worker) and `CHIEF_LOG_FILE`. **No token ever goes into a plist, a log or git**:
 PATs are read from the macOS keychain at run time, and every log line passes through `mask`.
+
+**Why not `ProcessType Background`:** it was the first choice, but on the loaded Mac (load average ~55, swap full) macOS gave the
+Background worker about 1% of a CPU: 2 s of CPU in 3 minutes, no log line and no poller on the queue. Anything that polls Temporal
+must stay scheduled exactly when the Mac is busy, so the agents use `Standard` + `Nice 5` + `LowPriorityIO` (polite, not starved).
+Both values are config (`launchd.process_type`, `launchd.nice`).
 
 ## The runtime worktree
 

@@ -34,6 +34,7 @@ DEFAULTS = {
     "launchd": {"label_prefix": "com.copur.chief-orch", "agents_dir": "~/Library/LaunchAgents",
                 "runtime_root": "~/grok-handover/worktrees/chief-orch-runtime", "state_dir": "~/grok-handover/chief-orchestrator",
                 "log_dir": "~/grok-handover/chief-orchestrator/var/log", "throttle_s": 30,
+                "process_type": "Standard", "nice": 5,   # Background starved the worker for minutes at load ~55 (9 Dec 2026)
                 "path": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "launchctl": "launchctl",
                 "extra_workers": [{"slug": "security-cve", "module": "orchestrator.rescan_worker", "queue": "security-cve",
                                    "queue_env": "CVE_RESCAN_QUEUE"}]},
@@ -98,6 +99,10 @@ def _validate_boot(c):
         raise ConfigError("worker.log: need max_bytes >= 1024, keep >= 0, check_s > 0")
     if ld["throttle_s"] < 30:
         raise ConfigError("launchd.throttle_s must be >= 30 (no crash loop)")
+    if ld["process_type"] not in ("Background", "Standard", "Adaptive", "Interactive"):
+        raise ConfigError("launchd.process_type must be Background, Standard, Adaptive or Interactive")
+    if not isinstance(ld["nice"], int) or not 0 <= ld["nice"] <= 20:
+        raise ConfigError("launchd.nice must be 0..20")
     if not LABEL_RE.match(ld["label_prefix"]):
         raise ConfigError("launchd.label_prefix is not a safe label")
     for w in ld["extra_workers"]:
