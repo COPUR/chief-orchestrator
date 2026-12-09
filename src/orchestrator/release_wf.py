@@ -59,8 +59,12 @@ def rel_build(a: dict) -> dict:
 @activity.defn
 def rel_regress(a: dict) -> dict:
     c, s, R = _ctx()
+    from . import config as CF
+    name = a.get("runner") or CF.repo(c, a["repo"])["test_runner"]
+    if name in R.HEAVY:       # the command runner takes (and waits for) its own slot; a second one here would deadlock
+        return {**R.regress(c, s, a["repo"], a["package_id"], runner=a.get("runner")), "slot": None}
     with heavy_slot(f"{a['repo']}:regress") as slot:
-        return {**R.regress(c, s, a["repo"], a["package_id"]), "slot": slot}
+        return {**R.regress(c, s, a["repo"], a["package_id"], runner=a.get("runner")), "slot": slot}
 
 
 @activity.defn
@@ -81,8 +85,8 @@ class BuildPackage:
     async def run(self, inp: dict) -> dict:
         b = await workflow.execute_activity(rel_build, {k: inp.get(k) for k in ("repo", "mvp", "source_sha", "plan_id")},
                                             start_to_close_timeout=dt.timedelta(minutes=5), retry_policy=ONCE)
-        rg = await workflow.execute_activity(rel_regress, {"repo": inp["repo"], "package_id": b["package_id"]},
-                                             start_to_close_timeout=dt.timedelta(minutes=15), retry_policy=SLOT_RETRY)
+        rg = await workflow.execute_activity(rel_regress, {"repo": inp["repo"], "package_id": b["package_id"], "runner": inp.get("runner")},
+                                             start_to_close_timeout=dt.timedelta(hours=3), retry_policy=SLOT_RETRY)
         v = await workflow.execute_activity(rel_verify, {"repo": inp["repo"], "package_id": b["package_id"], "against": inp.get("against")},
                                             start_to_close_timeout=dt.timedelta(minutes=15), retry_policy=SLOT_RETRY)
         return {"package_id": b["package_id"], "semver": b["semver"], "regression": rg, "verdict": v["verdict"],

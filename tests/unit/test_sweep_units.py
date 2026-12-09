@@ -43,3 +43,16 @@ def test_policy_lists_report_only_prs_and_activity_returns_them(monkeypatch):
 def test_split_modes():
     assert sweep.is_report_only(31, [30, 31]) and not sweep.is_report_only(18, [30, 31])
     assert sweep.merge_report_only([30], [31, 30]) == [30, 31]
+
+
+# ---- 9 Dec 2026 (Ali's decision 5): critical blocks, high is recorded and shown
+def test_findings_summary_separates_blocking_critical_from_recorded_high():
+    from orchestrator.sweep import findings_summary
+    sec = {"zerosec": {"foxguard": {"new_critical": 2, "new_high": 3, "review": [{"rule": "js/xss", "file": "a.js", "line": 7, "severity": "high"}]},
+                       "sbom": {"new_high_critical": 4, "new_high": 3, "new_critical": 1}, "agent_config": {"new_total": 1, "new_high": 1}},
+           "cve": {"new_count": 1, "new_review_count": 2, "new_review": ["CVE-8|p|HIGH", "CVE-9|q|HIGH"]}}
+    f = findings_summary(sec)
+    assert f["critical"] == 2 + 1 + 1 and f["high"] == 3 + 3 + 1 + 2 and f["blocking_severity"] == "critical"
+    assert f["details"][0] == {"source": "foxguard", "id": "js/xss", "where": "a.js:7"}
+    assert {"source": "trivy", "id": "CVE-8|p|HIGH", "where": ""} in f["details"]
+    assert findings_summary({}) == {"critical": 0, "high": 0, "blocking_severity": "critical", "details": []}

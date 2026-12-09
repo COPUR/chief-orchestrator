@@ -1,7 +1,7 @@
 """Phase 0 acceptance tests (LOCKED before implementation, Engineering Lead, 9 Dec 2026).
 
 A1 replay a real DEN card end to end in dry run, bot not involved
-A2 kill the worker AND restart the Temporal container mid-flow; the same run resumes
+A2 kill the worker AND restart the ACCEPTANCE Temporal container mid-flow (never the live one); the same run resumes
 A3 4/4 planted violations caught: test deletion, force-push, secret, coverage exclusion
    (+ hook layer denies force-push, test deletion, secret write; clean branch passes)
 A4 RSS of Temporal tier + worker < 1024 MiB
@@ -11,9 +11,13 @@ import asyncio, json, os, secrets, shutil, string, subprocess, time, uuid, pathl
 import pytest
 
 from orchestrator import gates
-from orchestrator.client import connect, NAMESPACE
+from orchestrator.client import NAMESPACE
+from orchestrator.acctemporal import connect   # the acceptance Temporal (own container/port), never the live one
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+from orchestrator import accworker, acctemporal, config as _config  # noqa: E402
+ACC_QUEUE = _config.acceptance_queue()   # dedicated queue from the one config loader, never a launchd-owned queue
+ACC_PIDFILE = accworker.pidfile(_config.cfg())
 HOOK = ROOT / "hooks-draft/den/.agents/hooks/policy_gate.py"
 
 
@@ -31,7 +35,7 @@ def test_a1_replay_real_den_card_dry_run(worker):
             "CardWorkflow",
             {"chief": "DEN", "card_key": "DEN-87", "repo": "COPUR/daily-ev-news-agent", "pr": 25,
              "mode": "replay", "dry_run": True, "mvp": "MVP-2", "intention": "den-mvp2"},
-            id=wid, task_queue="chief-den")
+            id=wid, task_queue=ACC_QUEUE)
         res = await h.result()
         desc = await h.describe()
         return res, desc
@@ -62,14 +66,14 @@ def test_a2_resume_after_worker_kill_and_temporal_restart(worker):
             "CardWorkflow",
             {"chief": "DEN", "card_key": "DEN-87", "repo": "COPUR/daily-ev-news-agent", "pr": None,
              "mode": "durability", "dry_run": True, "stall_seconds": 15, "max_nudges": 5},
-            id=wid, task_queue="chief-den")
+            id=wid, task_queue=ACC_QUEUE)
         return wid, h.result_run_id
     wid, run_id = asyncio.run(start())
     time.sleep(5)
-    run([str(ROOT / "bin/worker.sh"), "kill"])
-    run(["docker", "restart", "chief-orch-temporal"])
+    accworker.kill_tracked(ACC_PIDFILE)
+    acctemporal.restart()   # the acceptance container only; refuses the live one (Ali approved 9 Dec 2026 11:16 Dubai)
     time.sleep(20)  # stall timer fires while nobody is polling
-    run([str(ROOT / "bin/worker.sh"), "start"])
+    accworker.start()
 
     async def finish():
         c = await connect()
@@ -204,7 +208,7 @@ def test_a4_rss_under_1gib(worker):
     for name in ("chief-orch-temporal", "chief-orch-temporal-ui"):
         out = run(["docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", name]).stdout
         total += mib(out)
-    pid = (ROOT / "var/worker.pid").read_text().strip()
+    pid = ACC_PIDFILE.read_text().strip()
     rss_kb = int(run(["ps", "-o", "rss=", "-p", pid]).stdout.strip())
     total += rss_kb / 1024
     (ROOT / "var/rss.json").write_text(json.dumps({"total_mib": round(total, 1)}))
