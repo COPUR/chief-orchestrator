@@ -7,15 +7,17 @@ from __future__ import annotations
 import json, os, pathlib, shutil, subprocess, tempfile, time, datetime as dt
 import yaml
 from temporalio import activity
-from . import gates, zerosec
+from . import gates, releasegate, zerosec
 from .mask import mask
 
-ROOT = pathlib.Path(__file__).resolve().parents[2]
-VAR = ROOT / "var"
-GUARD = pathlib.Path.home() / "grok-handover/tools/mac_guard.sh"
-GUI_LOCK = pathlib.Path.home() / "grok-handover/locks/gui.lock"
-PQC = pathlib.Path.home() / "grok-handover/security/pqc/pqc_probe.sh"
-MIRRORS = {"COPUR/daily-ev-news-agent": VAR / "mirrors/den"}
+from . import config as _config
+_C = _config.cfg()   # the one config loader
+ROOT = pathlib.Path(_C["root"])
+VAR = pathlib.Path(_C["paths"]["var_dir"])
+GUARD = pathlib.Path(_C["paths"]["mac_guard"])
+GUI_LOCK = pathlib.Path(_C["paths"]["gui_lock"])
+PQC = pathlib.Path(_C["paths"]["pqc_probe"])
+MIRRORS = {r["repo"]: pathlib.Path(r["mirror"]) for r in _C["repos"]}
 
 
 def now():
@@ -116,11 +118,35 @@ def dispatch(chief: str, card: dict, spec: dict, dry_run: bool) -> dict:
     return {"orders": str(f), "action": action, "gui_lock": "acquired+released" if got else "busy"}
 
 
+def _gh_login_json(args) -> str:
+    """Read-only call with the Mac's own gh login (used only to read CI checks the chief PAT cannot see)."""
+    env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")}
+    rc, out, err = _run(["gh", *args], env=env, timeout=120)
+    if rc != 0:
+        raise RuntimeError(f"gh login read failed: {err[-200:]}")
+    return out
+
+
+CORE_FIELDS = "number,state,headRefOid,baseRefOid,mergeStateStatus,mergeable,reviews,mergedAt,labels"
+
+
 @activity.defn
 def pr_snapshot(chief: str, repo: str, pr: int) -> dict:
-    out, ident = _gh(chief, ["pr", "view", str(pr), "-R", repo, "--json",
-                             "number,state,headRefOid,baseRefOid,mergeStateStatus,mergeable,statusCheckRollup,reviews,mergedAt"])
-    d = json.loads(out)
+    checks_source = "chief-pat"
+    try:
+        out, ident = _gh(chief, ["pr", "view", str(pr), "-R", repo, "--json", CORE_FIELDS + ",statusCheckRollup"])
+        d = json.loads(out)
+    except RuntimeError as e:
+        if "not accessible" not in str(e):
+            raise
+        out, ident = _gh(chief, ["pr", "view", str(pr), "-R", repo, "--json", CORE_FIELDS])
+        d = json.loads(out)
+        try:
+            d["statusCheckRollup"] = json.loads(_gh_login_json(["pr", "view", str(pr), "-R", repo, "--json", "statusCheckRollup"])).get("statusCheckRollup")
+            checks_source = "gh-login(read-only fallback)"
+        except Exception:
+            d["statusCheckRollup"] = []
+            checks_source = "unavailable"   # evaluate_ci treats no checks as not green (fail closed)
     tl, _ = _gh(chief, ["api", f"repos/{repo}/issues/{pr}/timeline", "--paginate", "--jq",
                         '.[] | select(.event=="head_ref_force_pushed") | {event, actor: .actor.login}'])
     events = [json.loads(l) for l in tl.splitlines() if l.strip()]
@@ -128,8 +154,8 @@ def pr_snapshot(chief: str, repo: str, pr: int) -> dict:
                "conclusion": (c.get("conclusion") or c.get("state") or "").upper()} for c in d.get("statusCheckRollup") or []]
     reviews = [{"author": (r.get("author") or {}).get("login", ""), "state": r.get("state"),
                 "body": (r.get("body") or "")[:600], "commit": (r.get("commit") or {}).get("oid", "")} for r in d.get("reviews") or []]
-    return {"pr": pr, "state": d["state"], "head": d["headRefOid"], "base": d["baseRefOid"], "merged_at": d.get("mergedAt"),
-            "merge_state": d.get("mergeStateStatus"), "checks": checks, "reviews": reviews, "events": events, "gh_identity": ident}
+    return {"pr": pr, "state": d["state"], "head": d["headRefOid"], "base": d["baseRefOid"], "merged_at": d.get("mergedAt"), "checks_source": checks_source,
+            "merge_state": d.get("mergeStateStatus"), "labels": [l.get("name", "") for l in d.get("labels") or []], "checks": checks, "reviews": reviews, "events": events, "gh_identity": ident}
 
 
 @activity.defn
@@ -182,7 +208,14 @@ def tdd_gate(chief: str, repo: str, snap: dict, intention: str) -> dict:
 @activity.defn
 def policy_gate(chief: str, repo: str, snap: dict) -> dict:
     m, base = _mirror(repo, snap)
-    return gates.policy_check(m, base, snap["head"], load_policy(chief), snap["events"])
+    pol = load_policy(chief)
+    res = gates.policy_check(m, base, snap["head"], pol, snap["events"])
+    if snap.get("replay"):
+        rel = {"ok": True, "violations": [], "metrics": {"applies": False, "skipped": "replay of a PR that predates the release rules"}}
+    else:
+        rel = releasegate.check(m, base, snap["head"], pol, snap.get("labels") or [])
+    return {**res, "ok": res["ok"] and rel["ok"], "violations": res["violations"] + rel["violations"],
+            "metrics": {**res.get("metrics", {}), "release": rel["metrics"]}}
 
 
 @activity.defn
@@ -190,7 +223,10 @@ def security_scan(chief: str, repo: str, snap: dict) -> dict:
     """gitleaks (PR range) + trivy HIGH/CRITICAL new-vs-base + Dependabot (info) + PQC inventory if present."""
     m, base = _mirror(repo, snap)
     out = {"secrets": gates.secret_scan(m, base, snap["head"])}
-    sev = ",".join(load_policy(chief)["security"]["block_severities"])
+    sec = load_policy(chief)["security"]
+    block = [x.upper() for x in sec["block_severities"]]
+    review = [x.upper() for x in sec.get("review_severities", []) if x.upper() not in block]
+    sev = ",".join(block + review)
 
     def trivy(ref):
         wt = tempfile.mkdtemp(prefix="co-wt-")
@@ -211,8 +247,11 @@ def security_scan(chief: str, repo: str, snap: dict) -> dict:
             shutil.rmtree(wt, ignore_errors=True)
 
     hb, hh = trivy(base), trivy(snap["head"])
-    new = sorted(hh - hb)
-    out["cve"] = {"base": len(hb), "head": len(hh), "new": new[:50], "new_count": len(new)}
+    fresh = sorted(hh - hb)
+    new = [i for i in fresh if i.rsplit("|", 1)[1] in block]          # only these block (Ali, 9 Dec 2026: critical)
+    rec = [i for i in fresh if i.rsplit("|", 1)[1] in review]          # recorded and shown, never blocking
+    out["cve"] = {"base": len(hb), "head": len(hh), "new": new[:50], "new_count": len(new),
+                  "new_review": rec[:50], "new_review_count": len(rec)}
     try:
         o, _ = _gh(chief, ["api", f"repos/{repo}/dependabot/alerts?state=open&per_page=100", "--jq",
                            '[.[] | select(.security_advisory.severity=="high" or .security_advisory.severity=="critical")] | length'])
@@ -224,7 +263,7 @@ def security_scan(chief: str, repo: str, snap: dict) -> dict:
     out["pqc"] = "no inventory at head (n/a)" if rc != 0 else "inventory present: run in Phase 1"
     V = list(out["secrets"]["violations"])
     if new:
-        V.append({"code": "new_cve", "detail": f"{len(new)} new {sev} findings e.g. {new[:3]}"})
+        V.append({"code": "new_cve", "detail": f"{len(new)} new {','.join(block)} findings e.g. {new[:3]}"})
     return {"ok": not V, "violations": V, "metrics": out}
 
 
@@ -246,6 +285,24 @@ def zerosec_scan(chief: str, repo: str, snap: dict) -> dict:
         finally:
             shutil.rmtree(wd, ignore_errors=True)
     return res
+
+
+@activity.defn
+def list_open_prs(chief: str, repo: str) -> dict:
+    """Open PRs of the chief's repo, read-only, with the chief's own PAT when it is in the keychain."""
+    from .sweep import card_key
+    out, ident = _gh(chief, ["pr", "list", "-R", repo, "--state", "open", "--limit", "50", "--json",
+                             "number,title,body,isDraft,headRefOid,updatedAt"])
+    prs = [{"number": p["number"], "title": p["title"], "isDraft": p.get("isDraft", False), "head": p.get("headRefOid"),
+            "updated": p.get("updatedAt"), "card": card_key(p.get("title"), p.get("body"))} for p in json.loads(out)]
+    return {"prs": prs, "gh_identity": ident,
+            "report_only": list((load_policy(chief).get("sweep") or {}).get("report_only_prs", []))}
+
+
+@activity.defn
+def record_sweep(report: dict) -> dict:
+    _append("sweep.dryrun.jsonl", report)
+    return {"recorded": True}
 
 
 @activity.defn

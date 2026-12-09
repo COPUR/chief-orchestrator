@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Release management CLI: bin/release <backfill|build|regress|verify|plan|rollback|events|demo> ...
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}" exec "$ROOT/.venv/bin/python" -m orchestrator.release_cli "$@"

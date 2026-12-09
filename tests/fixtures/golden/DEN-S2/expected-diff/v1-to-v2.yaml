@@ -1,0 +1,10 @@
+# DEN-S2 v1 -> v2 (PR #25, edc2206): KNOWN_TOKEN_RE gained a lookbehind, so a token-like
+# substring glued to a preceding word with '-' is no longer treated as a secret. Declared by the change.
+feature: DEN-S2
+from_version: 1
+to_version: 2
+diffs:
+  - {index: 5, function: containsPublishingSecret, old: true, new: false}
+  - {index: 5, function: redactPublishingData, old: "[REDACTED]", new: "build-sk-AAAAAAAAAAAAAAAA-id"}
+  - {index: 6, function: containsPublishingSecret, old: true, new: false}
+  - {index: 6, function: redactPublishingData, old: "[REDACTED]", new: "draft-sk-BBBBBBBBBBBBBBBB"}

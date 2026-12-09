@@ -1,0 +1,21 @@
+# DEN feature history backfill (from the real repo): regression/MVP-2.manifest test ids + git history.
+# Same contract as .release/feature.yaml; chiefs emit these declarations in their PRs from now on.
+repo: den
+entries:
+  - pr: 21
+    commit: fc646d6da2613a583e492aa7ab21d48e27a728ef
+    ts: "2026-12-06T05:05:35Z"
+    actor: backfill
+    mvp: MVP-1
+    features:
+      - {id: DEN-J1, change: added, tests: [DEN-J1-S1], paths: [nodejs/tests/features/den/00_mvp_operator_journey.feature]}
+      - {id: DEN-S1, change: added, tests: [DEN-S1-S1, DEN-S1-S2, DEN-S1-S3], paths: [nodejs/src/infrastructure/robots/robotsService.ts, nodejs/src/services/connectors/rss.ts]}
+      - {id: DEN-S2, change: added, tests: [DEN-S2-S1, DEN-S2-S2, DEN-S2-S3-120, DEN-S2-S3-600], paths: [nodejs/src/services/newsPublishing/guardrails.ts]}
+  - pr: 25
+    commit: edc2206a6055af186c77b421209f632646e785aa
+    ts: "2026-12-08T19:03:54Z"
+    actor: backfill
+    mvp: MVP-2
+    features:
+      - {id: DEN-S2, change: changed, tests: [DEN-S2-S1, DEN-S2-S2, DEN-S2-S3-120, DEN-S2-S3-600], paths: [nodejs/src/services/newsPublishing/guardrails.ts], expected_diff: tests/fixtures/golden/DEN-S2/expected-diff/v1-to-v2.yaml}
+      - {id: DEN-J7-APPROVE, change: added, tests: [DEN-J7-APPROVE-S1, DEN-J7-APPROVE-S2-X, DEN-J7-APPROVE-S2-YT, DEN-J7-APPROVE-S3], paths: [nodejs/tests/features/den/10_den_j7_approve.feature]}

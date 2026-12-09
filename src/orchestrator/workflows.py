@@ -4,11 +4,13 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 from temporalio import workflow
+from temporalio.exceptions import ChildWorkflowError
 from temporalio.common import RetryPolicy, SearchAttributeKey
 from temporalio.exceptions import ApplicationError
 
 with workflow.unsafe.imports_passed_through():
     from . import activities as A
+    from .sweep import select_prs, is_report_only, merge_report_only, findings_summary
 
 CHIEF = SearchAttributeKey.for_keyword("Chief")
 CARD = SearchAttributeKey.for_keyword("CardKey")
@@ -157,6 +159,8 @@ class CardWorkflow:
         ap = await act(A.evaluate_approvals, snap, chief, minutes=1)
         self._step("architect_approvals", ok=ap["ok"], roles=ap["approved_roles"])
         self._set("gating")
+        if workflow.patched("release-replay-v1") and inp.get("mode") == "replay":
+            snap = {**snap, "replay": True}   # a replayed historical PR predates the release rules: recorded, not enforced
         a = {"chief": chief, "repo": repo, "snap": snap, "intention": inp.get("intention", "den-mvp2")}
         wid = workflow.info().workflow_id
         tdd, sec, pol = await asyncio.gather(
@@ -232,9 +236,81 @@ class ChiefWorkflow:
 
 
 @workflow.defn
-class SweepWorkflow:
-    """Started by a Temporal Schedule (no cron loops): mac_guard check, then a read-only status sweep."""
+class PrGateWorkflow:
+    """One PR: snapshot -> CI + architect approvals -> TDD / Security / Policy child programs -> dry-run merge verdict."""
     @workflow.run
     async def run(self, a: dict) -> dict:
+        chief, repo, pr, dry = a["chief"], a["repo"], a["pr"], True
+        workflow.upsert_search_attributes([CHIEF.value_set(chief), CARD.value_set(a.get("card") or f"PR-{pr}")])
+        snap = await act(A.pr_snapshot, chief, repo, pr, minutes=3)
+        ci = await act(A.evaluate_ci, snap, chief, minutes=1)
+        ap = await act(A.evaluate_approvals, snap, chief, minutes=1)
+        g = {"chief": chief, "repo": repo, "snap": snap, "intention": a.get("intention", "den-mvp2")}
+        wid = workflow.info().workflow_id
+        tdd, sec, pol = await asyncio.gather(
+            workflow.execute_child_workflow(TddGateProgram.run, g, id=f"{wid}-tdd"),
+            workflow.execute_child_workflow(SecurityProgram.run, g, id=f"{wid}-sec"),
+            workflow.execute_child_workflow(PolicyProgram.run, g, id=f"{wid}-pol"))
+        m = tdd["metrics"]; cov = m.get("coverage_lines")
+        verdicts = {"ci": ci["ok"], "approvals": ap["ok"], "tdd": tdd["ok"], "security": sec["ok"], "policy": pol["ok"],
+                    "coverage>=85": cov is not None and cov >= 85.0}
+        report_only = bool(a.get("report_only"))
+        if report_only:   # READ-ONLY: record what the gates say, never produce a merge decision or any action
+            bl = sorted(k for k, v in verdicts.items() if not v)
+            md = {"action": "report_only", "blocking": bl}
+        else:
+            md = await act(A.merge_decision, chief, repo, snap, verdicts, dry, minutes=1)
+        zs = sec["metrics"].get("zerosec", {})
+        viol = lambda res: [v["code"] for v in res["violations"]]
+        return {"pr": pr, "card": a.get("card"), "title": a.get("title", "")[:100], "head": snap["head"], "pr_state": snap.get("state"),
+                "merge_state": snap.get("merge_state"), "gh_identity": snap.get("gh_identity"), "checks_source": snap.get("checks_source"),
+                "decision": md["action"], "blocking": md["blocking"], "mode": "report_only" if report_only else "normal",
+                "actions": [], **({"would_block": md["blocking"]} if report_only else {}),
+                "gates": {"ci": ci["ok"], "approvals": ap["ok"], "tdd": tdd["ok"], "security": sec["ok"], "policy": pol["ok"],
+                          "coverage>=85": verdicts["coverage>=85"]},
+                "violations": {"ci": [c["name"] for c in ci["failing"]], "tdd": viol(tdd), "security": viol(sec), "policy": viol(pol)},
+                "recorded": {"coverage_lines": cov, "kpi_status": m.get("kpi_status", "undefined"),
+                             "inherited_missing": m.get("inherited_missing"),
+                             "tests_base": m.get("tests_base"), "tests_head": m.get("tests_head"),
+                             "foxguard_critical_new": zs.get("foxguard", {}).get("new_critical"),
+                             "foxguard_high_new": zs.get("foxguard", {}).get("new_high"),
+                             "sbom_new_high_critical": zs.get("sbom", {}).get("new_high_critical"),
+                             "findings": findings_summary(sec["metrics"])}}
+
+
+@workflow.defn
+class SweepWorkflow:
+    """Started by the den-sweep Schedule: mac_guard, list open PRs, gate each (child PrGateWorkflow), record a dry-run report.
+    Never merges, never writes to GitHub."""
+    @workflow.run
+    async def run(self, a: dict) -> dict:
+        chief = a.get("chief", "DEN")
+        repo = a.get("repo", "COPUR/daily-ev-news-agent")
         g = await act(A.mac_guard, minutes=2)
-        return {"guard": g, "chief": a.get("chief")}
+        base = {"chief": chief, "repo": repo, "guard": g, "dry_run": True, "merged_on_github": False, "prs": []}
+        workflow.upsert_search_attributes([CHIEF.value_set(chief), PROGRAM.value_set("sweep")])
+        if not g.get("ok", False):
+            return {**base, "state": "deferred"}
+        lst = await act(A.list_open_prs, chief, repo, minutes=3)
+        chosen = select_prs(lst["prs"], a.get("only"), a.get("cap", 10))
+        ro = merge_report_only(lst.get("report_only"), a.get("report_only"))
+        wid = workflow.info().workflow_id
+        results = []
+        for p in chosen:  # sequential: keeps Mac load and memory bounded
+            try:
+                r = await workflow.execute_child_workflow(
+                    PrGateWorkflow.run, {"chief": chief, "repo": repo, "pr": p["number"], "card": p.get("card"), "title": p.get("title", ""),
+                                         "intention": a.get("intention", "den-mvp2"),
+                                         "report_only": is_report_only(p["number"], ro)},
+                    id=f"{wid}-pr{p['number']}")
+            except ChildWorkflowError as e:   # one unreadable PR must not hide the others
+                cause = e
+                while getattr(cause, "cause", None) is not None:
+                    cause = cause.cause
+                r = {"pr": p["number"], "card": p.get("card"), "decision": "error", "blocking": [], "actions": [],
+                     "error": str(getattr(cause, "message", cause))[:300]}
+            results.append(r)
+        rep = {**base, "state": "done_dry_run", "gh_identity": lst["gh_identity"], "open_prs_seen": [p["number"] for p in lst["prs"]], "report_only_prs": ro,
+               "prs": results}
+        await act(A.record_sweep, rep, minutes=1)
+        return rep

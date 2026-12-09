@@ -98,7 +98,17 @@ def s_guard() -> dict:
     return {"ok": True, "reason": "stub"}
 
 
-STUBS = [s_kaneo, s_spec, s_dispatch, s_snap, s_ci, s_ap, s_tdd, s_sec, s_zs, s_pol, s_merge, s_done, s_nudge, s_esc, s_guard]
+@activity.defn(name="list_open_prs")
+def s_list(chief: str, repo: str) -> dict:
+    return {"prs": [{"number": 25, "title": "[DEN-87] stub", "card": "DEN-87"}], "gh_identity": "stub"}
+
+
+@activity.defn(name="record_sweep")
+def s_record(report: dict) -> dict:
+    return {"recorded": True}
+
+
+STUBS = [s_list, s_record, s_kaneo, s_spec, s_dispatch, s_snap, s_ci, s_ap, s_tdd, s_sec, s_zs, s_pol, s_merge, s_done, s_nudge, s_esc, s_guard]
 INP = {"chief": "DEN", "card_key": "DEN-1", "repo": "x/y", "pr": 7, "mode": "replay", "mvp": "MVP-2", "intention": "den-mvp2"}
 
 
@@ -219,10 +229,15 @@ def test_chief_workflow_runs_cards_within_wip_and_reports_board():
 
 
 def test_sweep_workflow_checks_mac_guard():
+    fresh()
+
     async def fn(c, q):
         return await c.execute_workflow("SweepWorkflow", {"chief": "DEN"}, id=f"sw-{uuid.uuid4().hex[:6]}", task_queue=q)
     r = scenario_runner(fn)
-    assert r == {"guard": {"ok": True, "reason": "stub"}, "chief": "DEN"}
+    assert r["guard"] == {"ok": True, "reason": "stub"} and r["chief"] == "DEN"   # same check as before
+    # Phase 1: the sweep now also gates every open PR (dry run, never merges)
+    assert r["state"] == "done_dry_run" and r["dry_run"] is True and r["merged_on_github"] is False
+    assert [p["pr"] for p in r["prs"]] == [25]
 
 
 def test_durability_mode_finishes_after_report_without_pr_steps():

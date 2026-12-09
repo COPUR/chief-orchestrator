@@ -19,20 +19,32 @@ approvals:
   bdat_roles: [business, data, application, technology]
   min_bdat: 2
 security:
-  block_severities: [HIGH, CRITICAL]
+  # Ali (9 Dec 2026): only CRITICAL blocks; HIGH findings are recorded and shown in the dashboard.
+  block_severities: [CRITICAL]
+  review_severities: [HIGH]
   # 0security toolset (0sec-labs/0security v0.49.0 release binaries, no model, free) + decide-CVE adapter.
   zerosec:
     enabled: true
     foxguard:            # SAST leads (0security docs call pattern hits leads, not verified)
-      block_severities: [critical]   # Ali may flip to [critical, high]; PR #25 has 2 high innerHTML leads
-      review_severities: [high]      # recorded for the dashboard, not blocking
+      block_severities: [critical]   # decided by Ali 9 Dec 2026; PR #25 has 2 high innerHTML leads (recorded)
+      review_severities: [high]      # recorded for the dashboard, not blocking (Ali, 9 Dec 2026: only critical blocks)
     sbom:                # OSV advisories per lockfile component, NEW vs base only
-      block_severities: [high, critical]
+      block_severities: [critical]
+      review_severities: [high]
       block_malicious: true
     agent_config:        # AI-tool rule / MCP / settings files, NEW vs base only
-      block_severities: [high, critical]
+      block_severities: [critical]
+      review_severities: [high]
     decide_cve:
       decider: null      # path to an Xpsd-compatible binary; null = off. Verdicts can only mark 'waivable', never unblock.
+release:                # Ali (9 Dec 2026): feature declarations are mandatory for chief PRs
+  require_declaration: true   # .release/feature.yaml changed in the PR (impl files or a feature:<ID>:<change> label apply the rule)
+  require_export: true        # .release/events.jsonl: deterministic export of the canonical log, chain-valid, no secrets
+  declaration: .release/feature.yaml
+  export: .release/events.jsonl
+sweep:
+  # PRs another worker is actively changing (Ali 9 Dec 07:57): the sweep only READS and records them; no merge decision, no write, no dispatch.
+  report_only_prs: [30, 31, 32, 33]   # 33 = #32 recreated on feature/den-native-macos-mongodb (9 Dec 07:54)
 merge:
   method: squash
   match_head_commit: true

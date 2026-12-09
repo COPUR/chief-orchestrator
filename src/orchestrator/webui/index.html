@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chief Arena · Release</title><link rel="stylesheet" href="/app.css"></head>
+<body>
+<header><h1>🏟️ Chief Arena <small>release management</small></h1><span id="whoami"></span>
+  <select id="repo" aria-label="repo"></select><button id="logout-btn" hidden>Log out</button></header>
+<section id="login" class="card">
+  <h2>Sign in</h2>
+  <label>User <input id="user" autocomplete="username"></label>
+  <label>Password <input id="password" type="password" autocomplete="current-password"></label>
+  <button id="login-btn">Sign in</button> <a href="/auth/oidc/login" class="muted">Keycloak (ELMS) SSO</a>
+  <p id="login-err" class="err"></p>
+</section>
+<main id="app" hidden>
+  <section class="card wide"><h2>Leaderboard <small id="seed"></small></h2><div id="leaderboard"></div><div id="badges"></div></section>
+  <section class="card"><h2>Repo lanes</h2><div id="lanes"></div></section>
+  <section class="card"><h2>Feature timeline</h2><div id="timeline"></div></section>
+  <section class="card wide"><h2>Packages</h2><div id="packages"></div></section>
+  <section class="card wide"><h2>Security findings <small id="findings-note">critical blocks · high is recorded</small></h2><div id="findings"></div></section>
+  <section class="card"><h2>Regression matrix <small>inherited tests of shared features</small></h2><div id="matrix"></div></section>
+  <section class="card"><h2>Next-package planner</h2><div id="planner"></div>
+    <label>MVP <input id="plan-mvp" placeholder="latest"></label>
+    <button id="plan-submit" class="act">Plan package…</button><pre id="plan-out"></pre></section>
+  <section class="card wide"><h2>Event log <small id="chain"></small></h2><div id="events"></div></section>
+  <footer>Shareable snapshot: <a id="canvas" target="_blank" rel="noopener">canvas dashboard</a></footer>
+</main>
+<script src="/app.js"></script>
+</body></html>
