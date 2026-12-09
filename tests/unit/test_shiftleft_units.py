@@ -298,16 +298,19 @@ def test_kind_gate_skips_defers_runs_and_always_tears_down(tmp_path):
     assert S.kind_gate(repo, cfg(), Fake(), lambda: {"ok": False, "reason": "swap"})["state"] == "deferred"
 
     def by_cmd(cmd):
-        if cmd[0] == "trivy":
-            pathlib.Path(cmd[cmd.index("--output") + 1]).write_text(TRIVY_K8S)
+        if cmd[0] == "trivy":   # the empty-cluster (platform) scan sees kind's own objects only; the repo adds KSV-0001
+            out = cmd[cmd.index("--output") + 1]
+            pathlib.Path(out).write_text('{"Resources": []}' if "platform" in out else TRIVY_K8S)
         return (0, "", "")
-    run = Fake(*([by_cmd] * 10))
+    run = Fake(*([by_cmd] * 12))
     r = S.kind_gate(repo, cfg(SHIFT_LEFT_KOMPOSE_BIN="/nonexistent/kompose"), run, lambda: {"ok": True})
+    kc = run.calls[0]["cmd"][run.calls[0]["cmd"].index("--kubeconfig") + 1]
+    assert all("--kubeconfig" in c["cmd"] and kc in c["cmd"] for c in run.calls if c["cmd"][0] in ("kubectl", "trivy"))
     tools = [c["cmd"][0] for c in run.calls]
     assert r["state"] == "block" and r["applied"] == 2 and r["compose"] == "skipped: kompose not installed"
     assert tools[0] == "kind" and run.calls[0]["cmd"][1:3] == ["create", "cluster"] and run.calls[-1]["cmd"][1:3] == ["delete", "cluster"]
     assert "trivy" in tools and "helm" in tools
-    run = Fake(*([by_cmd] * 10))
+    run = Fake(*([by_cmd] * 12))
     r = S.kind_gate(repo, cfg(), run, lambda: {"ok": True}, baseline={"misconfig:default/Deployment/api|KSV-0001"})
     assert r["state"] == "pass"
     run = Fake((1, "", "no docker"))
@@ -381,3 +384,26 @@ def test_default_runner_refuses_anything_but_an_argv_list():
     for bad in ("echo hi", ["echo", 1], [], None):
         with pytest.raises(TypeError):
             S._default_run(bad)
+
+
+def test_kind_gate_applies_namespaces_first_records_errors_and_ignores_platform_findings(tmp_path):
+    (tmp_path / "k").mkdir()
+    (tmp_path / "k/a-deploy.yaml").write_text("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: d\n  namespace: ns\n")
+    (tmp_path / "k/z-ns.yaml").write_text("apiVersion: v1\nkind: Namespace\nmetadata:\n  name: ns\n")
+
+    def by_cmd(cmd):
+        if cmd[0] == "trivy":
+            pathlib.Path(cmd[cmd.index("--output") + 1]).write_text(TRIVY_K8S)   # same findings before and after: platform only
+        if cmd[0] == "kubectl" and cmd[-1].endswith("a-deploy.yaml"):
+            return (1, "", "error: no matches for kind token=abcdefghijklmnop")
+        return (0, "", "")
+    run = Fake(*([by_cmd] * 12))
+    r = S.kind_gate(tmp_path, cfg(), run, lambda: {"ok": True}, baseline=set())
+    applies = [c["cmd"][-1] for c in run.calls if c["cmd"][0] == "kubectl"]
+    assert applies[0].endswith("z-ns.yaml") and r["applied"] == 1 and r["apply_failed"][0]["file"] == "k/a-deploy.yaml"
+    assert "abcdefghijklmnop" not in r["apply_failed"][0]["error"]
+    assert r["state"] == "incomplete" and r["platform_findings"] == 2 and r["new_blocking"] == []
+
+
+def test_verdict_code_maps_error_and_incomplete_to_2_never_to_pass():
+    assert [S._verdict_code(v) for v in ("pass", "skipped", "deferred", "block", "error", "incomplete")] == [0, 0, 0, 1, 2, 2]

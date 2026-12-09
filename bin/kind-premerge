@@ -3,6 +3,7 @@
 # Skips cleanly when the repo has no k8s manifests. The cluster is ALWAYS deleted. Usage: bin/kind-premerge <repo-checkout>
 set -euo pipefail
 cd "$(dirname "$0")/.."
-repo="$1"; shift
-if [ -f "$repo/scripts/security/shift-left-init.sh" ]; then . "$repo/scripts/security/shift-left-init.sh"; fi
+repo="$(cd "$1" && pwd)"; shift
+here="$(pwd)"
+if [ -f "$repo/scripts/security/shift-left-init.sh" ]; then cd "$repo" && . scripts/security/shift-left-init.sh && cd "$here"; fi
 exec env PYTHONPATH=src .venv/bin/python -m orchestrator.shiftleft kind-gate "$repo"
