@@ -1,6 +1,6 @@
 """The worker that the Phase 0 acceptance tests start for themselves (Ali approved 9 Dec 2026 09:58 Dubai).
 
-It listens on the dedicated acceptance queue (config.acceptance_queue(), default chief-acceptance-<pytest pid>).
+It connects to the acceptance Temporal (acctemporal: own container and port) and listens on the dedicated acceptance queue (config.acceptance_queue(), default chief-acceptance-<pytest pid>).
 Its pid is tracked in var/acceptance-worker-<pytest pid>.pid. kill_tracked() sends SIGKILL only to that tracked pid and
 only after reading CHIEF_QUEUE from the process environment: a worker on a live queue (chief-den, security-cve, release,
 chief-den-canary, any repo queue) is never touched. bin/worker.sh is not used: its pidfile is filled by pgrep, which can
@@ -52,7 +52,9 @@ def start(c=None, owner=None) -> int:
     if pid and alive(pid) and process_queue(pid) == q:
         return pid
     root = pathlib.Path(c["root"])
-    env = {**os.environ, "CHIEF_QUEUE": q, "PYTHONPATH": str(root / "src")}
+    t = C.acceptance_temporal(c)       # the worker serves the acceptance Temporal, never the live one
+    env = {**os.environ, "CHIEF_QUEUE": q, "PYTHONPATH": str(root / "src"),
+           "CHIEF_ORCH_TARGET": t["target"], "CHIEF_ORCH_NAMESPACE": t["namespace"], "CHIEF_ACCEPTANCE_WORKER": "1"}
     log = pf.with_suffix(".log")
     log.parent.mkdir(parents=True, exist_ok=True)
     with open(log, "ab") as fh:
