@@ -7,7 +7,7 @@ from __future__ import annotations
 import json, os, pathlib, shutil, subprocess, tempfile, time, datetime as dt
 import yaml
 from temporalio import activity
-from . import gates, zerosec
+from . import gates, releasegate, zerosec
 from .mask import mask
 
 from . import config as _config
@@ -127,7 +127,7 @@ def _gh_login_json(args) -> str:
     return out
 
 
-CORE_FIELDS = "number,state,headRefOid,baseRefOid,mergeStateStatus,mergeable,reviews,mergedAt"
+CORE_FIELDS = "number,state,headRefOid,baseRefOid,mergeStateStatus,mergeable,reviews,mergedAt,labels"
 
 
 @activity.defn
@@ -155,7 +155,7 @@ def pr_snapshot(chief: str, repo: str, pr: int) -> dict:
     reviews = [{"author": (r.get("author") or {}).get("login", ""), "state": r.get("state"),
                 "body": (r.get("body") or "")[:600], "commit": (r.get("commit") or {}).get("oid", "")} for r in d.get("reviews") or []]
     return {"pr": pr, "state": d["state"], "head": d["headRefOid"], "base": d["baseRefOid"], "merged_at": d.get("mergedAt"), "checks_source": checks_source,
-            "merge_state": d.get("mergeStateStatus"), "checks": checks, "reviews": reviews, "events": events, "gh_identity": ident}
+            "merge_state": d.get("mergeStateStatus"), "labels": [l.get("name", "") for l in d.get("labels") or []], "checks": checks, "reviews": reviews, "events": events, "gh_identity": ident}
 
 
 @activity.defn
@@ -208,7 +208,14 @@ def tdd_gate(chief: str, repo: str, snap: dict, intention: str) -> dict:
 @activity.defn
 def policy_gate(chief: str, repo: str, snap: dict) -> dict:
     m, base = _mirror(repo, snap)
-    return gates.policy_check(m, base, snap["head"], load_policy(chief), snap["events"])
+    pol = load_policy(chief)
+    res = gates.policy_check(m, base, snap["head"], pol, snap["events"])
+    if snap.get("replay"):
+        rel = {"ok": True, "violations": [], "metrics": {"applies": False, "skipped": "replay of a PR that predates the release rules"}}
+    else:
+        rel = releasegate.check(m, base, snap["head"], pol, snap.get("labels") or [])
+    return {**res, "ok": res["ok"] and rel["ok"], "violations": res["violations"] + rel["violations"],
+            "metrics": {**res.get("metrics", {}), "release": rel["metrics"]}}
 
 
 @activity.defn
@@ -216,7 +223,10 @@ def security_scan(chief: str, repo: str, snap: dict) -> dict:
     """gitleaks (PR range) + trivy HIGH/CRITICAL new-vs-base + Dependabot (info) + PQC inventory if present."""
     m, base = _mirror(repo, snap)
     out = {"secrets": gates.secret_scan(m, base, snap["head"])}
-    sev = ",".join(load_policy(chief)["security"]["block_severities"])
+    sec = load_policy(chief)["security"]
+    block = [x.upper() for x in sec["block_severities"]]
+    review = [x.upper() for x in sec.get("review_severities", []) if x.upper() not in block]
+    sev = ",".join(block + review)
 
     def trivy(ref):
         wt = tempfile.mkdtemp(prefix="co-wt-")
@@ -237,8 +247,11 @@ def security_scan(chief: str, repo: str, snap: dict) -> dict:
             shutil.rmtree(wt, ignore_errors=True)
 
     hb, hh = trivy(base), trivy(snap["head"])
-    new = sorted(hh - hb)
-    out["cve"] = {"base": len(hb), "head": len(hh), "new": new[:50], "new_count": len(new)}
+    fresh = sorted(hh - hb)
+    new = [i for i in fresh if i.rsplit("|", 1)[1] in block]          # only these block (Ali, 9 Dec 2026: critical)
+    rec = [i for i in fresh if i.rsplit("|", 1)[1] in review]          # recorded and shown, never blocking
+    out["cve"] = {"base": len(hb), "head": len(hh), "new": new[:50], "new_count": len(new),
+                  "new_review": rec[:50], "new_review_count": len(rec)}
     try:
         o, _ = _gh(chief, ["api", f"repos/{repo}/dependabot/alerts?state=open&per_page=100", "--jq",
                            '[.[] | select(.security_advisory.severity=="high" or .security_advisory.severity=="critical")] | length'])
@@ -250,7 +263,7 @@ def security_scan(chief: str, repo: str, snap: dict) -> dict:
     out["pqc"] = "no inventory at head (n/a)" if rc != 0 else "inventory present: run in Phase 1"
     V = list(out["secrets"]["violations"])
     if new:
-        V.append({"code": "new_cve", "detail": f"{len(new)} new {sev} findings e.g. {new[:3]}"})
+        V.append({"code": "new_cve", "detail": f"{len(new)} new {','.join(block)} findings e.g. {new[:3]}"})
     return {"ok": not V, "violations": V, "metrics": out}
 
 

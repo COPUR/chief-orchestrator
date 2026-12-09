@@ -7,7 +7,7 @@ paths:
   gui_lock: ~/grok-handover/locks/gui.lock
   pqc_probe: ~/grok-handover/security/pqc/pqc_probe.sh
   var_dir: var
-limiter: {slots_max: 2, slots_under_pressure: 1, swap_pressure_mb: 12000, stale_seconds: 900, lock_dir: var/locks/heavy}
+limiter: {slots_max: 2, slots_under_pressure: 1, swap_pressure_mb: 12000, stale_seconds: 900, lock_dir: var/locks/heavy, wait_s: 3600, poll_s: 15}
 release:
   store: pg                      # pg (canonical, proposed) | file
   pg_container: agent-squads-postgres-1
@@ -17,6 +17,8 @@ release:
   file_dir: var/events
   var_dir: var/release
   backfill: {den: release/den-backfill.yaml}
+  export_file: .release/events.jsonl   # deterministic export of the canonical log, committed with each chief PR
+  export_dir: var/export
 web: {host: 127.0.0.1, port: 8765, session_ttl_s: 28800}
 auth:
   mode: local                    # local (keychain PBKDF2) until the ELMS Keycloak realm runs locally, then oidc
@@ -42,7 +44,15 @@ repos:
     repo: COPUR/daily-ev-news-agent
     enabled: true
     keychain_service: chief.den.github-pat
-    test_runner: manifest
+    # Verification re-runs the cumulative BDD suite at the package source SHA (global slot limiter, waits on mac_guard).
+    # The manifest runner stays available as a labelled fast pre-check only. Needs the DEN stack ($DEN_BASE_URL) and npm deps.
+    test_runner: command
+    test_command: [npm, run, "test:bdd:cumulative", "--", "--format", "json:{results}"]
+    test_prepare: [npm, ci]
+    test_cwd: nodejs
+    test_timeout_s: 5400
+    results_format: cucumber-json
+    test_env_passthrough: [DEN_BASE_URL, DEN_TEST_BASE_URL]
     features:
       DEN-S2:
         paths: [nodejs/src/services/newsPublishing/guardrails.ts]

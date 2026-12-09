@@ -10,7 +10,7 @@ from temporalio.exceptions import ApplicationError
 
 with workflow.unsafe.imports_passed_through():
     from . import activities as A
-    from .sweep import select_prs, is_report_only, merge_report_only
+    from .sweep import select_prs, is_report_only, merge_report_only, findings_summary
 
 CHIEF = SearchAttributeKey.for_keyword("Chief")
 CARD = SearchAttributeKey.for_keyword("CardKey")
@@ -159,6 +159,8 @@ class CardWorkflow:
         ap = await act(A.evaluate_approvals, snap, chief, minutes=1)
         self._step("architect_approvals", ok=ap["ok"], roles=ap["approved_roles"])
         self._set("gating")
+        if workflow.patched("release-replay-v1") and inp.get("mode") == "replay":
+            snap = {**snap, "replay": True}   # a replayed historical PR predates the release rules: recorded, not enforced
         a = {"chief": chief, "repo": repo, "snap": snap, "intention": inp.get("intention", "den-mvp2")}
         wid = workflow.info().workflow_id
         tdd, sec, pol = await asyncio.gather(
@@ -272,7 +274,8 @@ class PrGateWorkflow:
                              "tests_base": m.get("tests_base"), "tests_head": m.get("tests_head"),
                              "foxguard_critical_new": zs.get("foxguard", {}).get("new_critical"),
                              "foxguard_high_new": zs.get("foxguard", {}).get("new_high"),
-                             "sbom_new_high_critical": zs.get("sbom", {}).get("new_high_critical")}}
+                             "sbom_new_high_critical": zs.get("sbom", {}).get("new_high_critical"),
+                             "findings": findings_summary(sec["metrics"])}}
 
 
 @workflow.defn

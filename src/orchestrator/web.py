@@ -7,6 +7,11 @@ import asyncio, http.cookies, json, pathlib, secrets, threading, time, urllib.pa
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import auth as A, config as C, decisions as D, events as E, gamify as G, packages as P, release as R
 
+def dt_iso(t):
+    import datetime as dt
+    return dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 UI = pathlib.Path(__file__).with_name("webui")
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"),
           "/app.css": ("app.css", "text/css; charset=utf-8")}
@@ -91,9 +96,45 @@ class App:
             out.append({k: p[k] for k in ("package_id", "semver", "mvp", "source_sha", "paused", "rolled_back", "excluded_tests", "created")}
                        | {"features": [{"id": f["id"], "version": f["version"], "pinned": f["pinned"]} for f in p["features"]],
                           "tests": len(p["test_manifest"]), "badge": b, "against": d.get("against"),
-                          "records": d.get("records", []), "regression": d.get("regression"),
+                          "records": d.get("records", []), "regression": self._regression(repo, p["package_id"], d),
+                          **self._evidence(repo, p["package_id"], d),
                           "report": f"/api/report?repo={repo}&package={p['package_id']}" if b != "built" else None})
         return {"repo": repo, "packages": out}
+
+    def _regression_file(self, repo, pid):
+        f = pathlib.Path(self.c["release"]["var_dir"]) / repo / f"{pid}.regression.json"
+        return json.loads(f.read_text()) if f.exists() else None
+
+    def _regression(self, repo, pid, d):
+        return d.get("regression") or (lambda r: r and {"runner": r["runner"], "evidence": r["evidence"], "label": r["label"]})(self._regression_file(repo, pid))
+
+    def _evidence(self, repo, pid, d):
+        reg = d.get("regression") or self._regression_file(repo, pid) or {}
+        ev = reg.get("evidence")      # re-executed | precheck | None (not run yet)
+        return {"evidence": ev, "evidence_label": reg.get("label") or ("Regression not run yet" if ev is None else "")}
+
+    def v_findings(self, q):
+        """Security findings from the latest sweep per PR. CRITICAL blocks; HIGH is recorded and shown (Ali, 9 Dec 2026)."""
+        f = pathlib.Path(self.c["paths"]["var_dir"]) / "sweep.dryrun.jsonl"
+        prs = {}
+        if f.exists():
+            for line in f.read_text().splitlines():
+                try:
+                    rep = json.loads(line)
+                except ValueError:
+                    continue
+                for p in rep.get("prs") or []:
+                    rec = p.get("recorded")
+                    if not rec:
+                        continue
+                    fi = rec.get("findings") or {"critical": rec.get("foxguard_critical_new") or 0, "high": rec.get("foxguard_high_new") or 0, "details": []}
+                    cr, hi = int(fi.get("critical") or 0), int(fi.get("high") or 0)
+                    prs[p["pr"]] = {"pr": p["pr"], "card": p.get("card"), "title": p.get("title", ""), "critical": cr, "high": hi,
+                                    "details": fi.get("details", []), "status": "blocking" if cr else "recorded" if hi else "clean",
+                                    "decision": p.get("decision")}
+        rows = list(prs.values())
+        return {"blocking_severity": "critical", "prs": rows, "totals": {"critical": sum(r["critical"] for r in rows), "high": sum(r["high"] for r in rows)},
+                "as_of": dt_iso(f.stat().st_mtime) if f.exists() else None}
 
     def v_report(self, q):
         repo = self.repo(q); pid = (q.get("package") or [""])[0]
@@ -157,7 +198,7 @@ class App:
 
 
 GETS = {"/api/repos": "v_repos", "/api/timeline": "v_timeline", "/api/packages": "v_packages", "/api/matrix": "v_matrix",
-        "/api/leaderboard": "v_leaderboard", "/api/events": "v_events", "/api/report": "v_report"}
+        "/api/leaderboard": "v_leaderboard", "/api/findings": "v_findings", "/api/events": "v_events", "/api/report": "v_report"}
 
 
 def handler(app):

@@ -171,7 +171,7 @@ def test_security_scan_flags_new_cve_and_dependabot_failure(monkeypatch):
     monkeypatch.setattr(A, "_mirror", lambda repo, snap: ("/m", "b0"))
     monkeypatch.setattr(A.gates, "secret_scan", lambda m, b, h: {"ok": True, "violations": [], "metrics": {}})
     trivy = {"b0": {"Results": []},
-             "H": {"Results": [{"Vulnerabilities": [{"VulnerabilityID": "CVE-9", "PkgName": "p", "Severity": "HIGH"}]}]}}
+             "H": {"Results": [{"Vulnerabilities": [{"VulnerabilityID": "CVE-9", "PkgName": "p", "Severity": "CRITICAL"}]}]}}
     state = {}
 
     def fake(cmd, **k):
@@ -196,3 +196,53 @@ def test_security_scan_trivy_failure_raises(monkeypatch):
     monkeypatch.setattr(A, "_run", lambda cmd, **k: (2, "", "db missing") if cmd[0] == "trivy" else (0, "", ""))
     with pytest.raises(RuntimeError):
         run(A.security_scan, "DEN", "o/r", {"head": "H"})
+
+
+def test_security_scan_records_high_cves_without_blocking(monkeypatch):
+    monkeypatch.setattr(A, "_mirror", lambda repo, snap: ("/m", "b0"))
+    monkeypatch.setattr(A.gates, "secret_scan", lambda m, b, h: {"ok": True, "violations": [], "metrics": {}})
+    seen = {}
+    trivy = {"b0": {"Results": []},
+             "H": {"Results": [{"Vulnerabilities": [{"VulnerabilityID": "CVE-8", "PkgName": "p", "Severity": "HIGH"}]}]}}
+    state = {}
+
+    def fake(cmd, **k):
+        if cmd[:4] == ["git", "-C", "/m", "worktree"] and cmd[4] == "add":
+            state["ref"] = cmd[-1]; return 0, "", ""
+        if cmd[0] == "trivy":
+            seen["sev"] = cmd[cmd.index("--severity") + 1]; return 0, json.dumps(trivy[state["ref"]]), ""
+        return 1, "", "x"
+    monkeypatch.setattr(A, "_run", fake)
+    monkeypatch.setattr(A, "_gh", lambda c, a: ("0\n", "id"))
+    r = run(A.security_scan, "DEN", "o/r", {"head": "H"})
+    assert r["ok"] is True and r["violations"] == []
+    assert seen["sev"] == "CRITICAL,HIGH"
+    assert r["metrics"]["cve"]["new_count"] == 0 and r["metrics"]["cve"]["new_review_count"] == 1
+    assert r["metrics"]["cve"]["new_review"] == ["CVE-8|p|HIGH"]
+
+
+def test_pr_snapshot_carries_labels_and_policy_gate_runs_the_release_gate(monkeypatch):
+    monkeypatch.setattr(A, "_mirror", lambda repo, snap: ("/m", "base0"))
+    monkeypatch.setattr(A.gates, "policy_check", lambda m, b, h, pol, ev: {"ok": True, "violations": [], "metrics": {}})
+    seen = {}
+    monkeypatch.setattr(A.releasegate, "check", lambda m, b, h, pol, labels: seen.update(labels=labels) or
+                        {"ok": False, "violations": [{"code": "feature_declaration_missing", "detail": "d"}], "metrics": {"applies": True}})
+    r = run(A.policy_gate, "DEN", "o/r", {"head": "H", "events": [], "labels": ["feature:F1:added"]})
+    assert r["ok"] is False and r["violations"][0]["code"] == "feature_declaration_missing"
+    assert seen["labels"] == ["feature:F1:added"] and r["metrics"]["release"]["applies"] is True
+    assert "labels" in A.CORE_FIELDS
+
+
+def test_pr_snapshot_labels(monkeypatch):
+    view = {"number": 7, "state": "OPEN", "headRefOid": "h", "baseRefOid": "b", "mergeStateStatus": "CLEAN", "mergedAt": None,
+            "statusCheckRollup": [], "reviews": [], "labels": [{"name": "feature:F1:added"}, {"name": "bug"}]}
+    monkeypatch.setattr(A, "_gh", lambda chief, args: (json.dumps(view), "id") if args[0] == "pr" else ("", "id"))
+    assert run(A.pr_snapshot, "DEN", "o/r", 7)["labels"] == ["feature:F1:added", "bug"]
+
+
+def test_policy_gate_records_but_does_not_enforce_release_rules_for_replayed_historical_prs(monkeypatch):
+    monkeypatch.setattr(A, "_mirror", lambda repo, snap: ("/m", "base0"))
+    monkeypatch.setattr(A.gates, "policy_check", lambda m, b, h, pol, ev: {"ok": True, "violations": [], "metrics": {}})
+    monkeypatch.setattr(A.releasegate, "check", lambda *a: (_ for _ in ()).throw(AssertionError("must not run for a replay")))
+    r = run(A.policy_gate, "DEN", "o/r", {"head": "H", "events": [], "replay": True})
+    assert r["ok"] is True and r["metrics"]["release"]["applies"] is False and "predates" in r["metrics"]["release"]["skipped"]

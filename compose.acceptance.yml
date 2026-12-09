@@ -1,0 +1,99 @@
+# The acceptance tests' OWN Temporal (Ali, 9 Dec 2026 11:16 Dubai): a separate compose project with its own Postgres volume
+# and its own network, published on loopback only. The acceptance test A2 restarts ONLY this server. The live
+# chief-orch-temporal (compose.yml, project chief-orch) is never touched by any test.
+# Every name and the port come from the single config loader: `python -m orchestrator.acctemporal env` prints them
+# (bin/acc-temporal.sh exports them). Nothing secret: the database is private to this project (no published port,
+# trust auth on the project's own network), so there is no password to store or leak.
+name: chief-orch-acc-temporal
+x-db-env: &dbenv
+  DB: postgres12
+  DB_PORT: "5432"
+  POSTGRES_SEEDS: acc-db
+  POSTGRES_USER: temporal
+  POSTGRES_PWD: unused-trust-auth
+  SQL_PASSWORD: unused-trust-auth
+services:
+  acc-db:
+    image: postgres:16-alpine
+    container_name: ${ACC_DB_CONTAINER:?from config via orchestrator.acctemporal}
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: temporal
+      POSTGRES_DB: temporal
+      POSTGRES_HOST_AUTH_METHOD: trust
+    command: ["postgres", "-c", "shared_buffers=32MB", "-c", "max_connections=60", "-c", "fsync=on"]
+    volumes:
+      - acc-pgdata:/var/lib/postgresql/data
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U temporal -d temporal"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  acc-schema:
+    image: temporalio/admin-tools:1.32.2
+    restart: "no"
+    environment: *dbenv
+    mem_limit: 256m
+    depends_on:
+      acc-db: { condition: service_healthy }
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        T="temporal-sql-tool --plugin postgres12 --ep acc-db -u temporal -p 5432"
+        $$T --db temporal_visibility create-database || true
+        $$T --db temporal setup-schema -v 0.0 || true
+        $$T --db temporal update-schema -d /etc/temporal/schema/postgresql/v12/temporal/versioned
+        $$T --db temporal_visibility setup-schema -v 0.0 || true
+        $$T --db temporal_visibility update-schema -d /etc/temporal/schema/postgresql/v12/visibility/versioned
+        echo schema-ok
+  acc-temporal:
+    image: temporalio/server:1.32.2
+    container_name: ${ACC_TEMPORAL_CONTAINER:?from config via orchestrator.acctemporal}
+    restart: unless-stopped
+    environment:
+      <<: *dbenv
+      BIND_ON_IP: 0.0.0.0
+      NUM_HISTORY_SHARDS: "4"
+      SQL_MAX_CONNS: "8"
+      SQL_MAX_IDLE_CONNS: "4"
+      SQL_VIS_MAX_CONNS: "4"
+      SQL_VIS_MAX_IDLE_CONNS: "2"
+      DYNAMIC_CONFIG_FILE_PATH: config/dynamicconfig/development-sql.yaml
+      GOMEMLIMIT: 350MiB
+    volumes:
+      - ${ACC_DYNAMICCONFIG_DIR:?from config via orchestrator.acctemporal}:/etc/temporal/config/dynamicconfig:ro
+    ports:
+      - "${ACC_TEMPORAL_HOST:?}:${ACC_TEMPORAL_PORT:?}:7233"
+    mem_limit: 448m
+    depends_on:
+      acc-schema: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "7233"]
+      interval: 5s
+      timeout: 3s
+      start_period: 20s
+      retries: 40
+  acc-setup-ns:
+    image: temporalio/admin-tools:1.32.2
+    restart: "no"
+    mem_limit: 128m
+    depends_on:
+      acc-temporal: { condition: service_healthy }
+    environment:
+      TEMPORAL_ADDRESS: acc-temporal:7233
+      NS: ${ACC_NAMESPACE:?from config via orchestrator.acctemporal}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -u
+        retry() { i=0; until "$$@"; do i=$$((i+1)); [ $$i -gt 30 ] && { echo "giving up: $$*"; exit 1; }; sleep 2; done; }
+        mk() { retry sh -c "temporal operator search-attribute create -n $$NS --name $$1 --type $$2 >/dev/null 2>&1 || temporal operator search-attribute list -n $$NS | grep -qw $$1" _ "$$1" "$$2"; }
+        retry sh -c "temporal operator namespace describe -n $$NS >/dev/null 2>&1 || temporal operator namespace create -n $$NS --retention 1d"
+        for sa in Chief CardKey Mvp CardState KpiStatus SecurityStatus Program; do mk $$sa Keyword; done
+        for sa in Coverage; do mk $$sa Double; done
+        for sa in Violations CveHighCritical StallNudges; do mk $$sa Int; done
+        temporal operator search-attribute list -n $$NS
+volumes:
+  acc-pgdata:

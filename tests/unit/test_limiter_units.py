@@ -27,3 +27,30 @@ def test_stale_slot_is_reclaimed(tmp_path):
     a = s.acquire(1, "dead")
     old = time.time() - 10; os.utime(tmp_path / f"slot-{a}", (old, old))
     assert s.acquire(1, "alive") == a
+
+
+# ---- 9 Dec 2026 (Ali's decision 3): the command runner waits for a slot when mac_guard defers
+import pytest
+
+
+def test_slot_waits_while_mac_guard_defers_then_runs(tmp_path):
+    guards = iter([{"ok": False}, {"ok": False}, {"ok": True, "swap_used_mb": 1}])
+    sleeps = []
+    with L.slot("den", lambda: next(guards), L.HeavySlots(tmp_path, 60), LIM, wait_s=100, poll_s=5, sleep=sleeps.append, clock=iter(range(0, 1000)).__next__) as i:
+        assert i == 0 and (tmp_path / "slot-0").exists()
+    assert sleeps == [5, 5] and not (tmp_path / "slot-0").exists()
+
+
+def test_slot_times_out_with_a_clear_error_and_releases_on_exception(tmp_path):
+    with pytest.raises(L.SlotTimeout, match="mac_guard defers"):
+        with L.slot("den", lambda: {"ok": False}, L.HeavySlots(tmp_path, 60), LIM, wait_s=3, poll_s=1, sleep=lambda s: None, clock=iter(range(0, 100)).__next__):
+            pass
+    s = L.HeavySlots(tmp_path, 60); s.acquire(1, "other")
+    with pytest.raises(L.SlotTimeout, match="no free heavy slot"):
+        with L.slot("den", lambda: {"ok": True, "swap_used_mb": 99999}, s, LIM, wait_s=2, poll_s=1, sleep=lambda s: None, clock=iter(range(0, 100)).__next__):
+            pass
+    s.release(0)
+    with pytest.raises(RuntimeError):
+        with L.slot("den", lambda: {"ok": True}, s, LIM, wait_s=2, poll_s=1, sleep=lambda s: None):
+            raise RuntimeError("boom")
+    assert s.holders() == {}

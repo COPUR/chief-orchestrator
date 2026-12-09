@@ -30,7 +30,9 @@ def fxrepo(tmp_path):
     cfgp = tmp_path / "o.yaml"
     cfgp.write_text(yaml.safe_dump({
         "release": {"store": "file", "file_dir": str(tmp_path / "events"), "var_dir": str(tmp_path / "rv")},
-        "repos": [{"slug": "fx", "repo": "o/fx", "enabled": True, "mirror": str(r),
+        "paths": {"var_dir": str(tmp_path / "var")},
+        "limiter": {"lock_dir": str(tmp_path / "locks"), "wait_s": 30, "poll_s": 1},
+        "repos": [{"slug": "fx", "repo": "o/fx", "enabled": True, "mirror": str(r), "test_runner": "manifest",
                    "features": {"F1": {"paths": ["src/f.ts"], "probe": {"module": "src/f.ts", "functions": ["up"]}, "golden": str(gold)},
                                 "F2": {"paths": ["src/g.ts"]}}}]}))
     bf = tmp_path / "bf.yaml"
