@@ -1,6 +1,6 @@
-import asyncio, concurrent.futures, os, logging
+import asyncio, concurrent.futures, logging
 from temporalio.worker import Worker
-from .client import connect
+from . import workerboot as WB
 from . import activities as A, release_wf as RW
 from .workflows import CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, PolicyProgram, SweepWorkflow, PrGateWorkflow
 
@@ -12,15 +12,22 @@ WORKFLOWS = [CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, Polic
 
 
 async def main():
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    from . import config
-    q = config.load()["worker"]["queue"]
-    c = await connect()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-        w = Worker(c, task_queue=q, workflows=WORKFLOWS,
-                   activities=ACTS, activity_executor=ex, max_concurrent_activities=3,
-                   max_task_queue_activities_per_second=2.0, max_concurrent_workflow_tasks=10)
-        await w.run()
+    rot = WB.boot()   # masked logging + size-capped launchd log; waits for Temporal instead of crashing when it is not up yet
+    try:
+        from . import config
+        c_ = config.load()
+        q = c_["worker"]["queue"]
+        c = await WB.connect_with_retry()
+        logging.getLogger("orchestrator.worker").info("worker polling task queue %s (namespace %s, code %s)", q,
+                                                      c_["temporal"]["namespace"], c_["root"])
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            w = Worker(c, task_queue=q, workflows=WORKFLOWS,
+                       activities=ACTS, activity_executor=ex, max_concurrent_activities=3,
+                       max_task_queue_activities_per_second=2.0, max_concurrent_workflow_tasks=10)
+            await w.run()
+    finally:
+        if rot:
+            rot.stop()
 
 
 if __name__ == "__main__":

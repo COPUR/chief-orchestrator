@@ -27,7 +27,18 @@ DEFAULTS = {
                       "role_map": {"release-manager": "release-manager", "viewer": "viewer"}}},
     "xp": {"verified_package": 40, "rejected_package": -20, "green_inherited_test": 5, "green_inherited_cap": 50,
            "clean_rollback": 30, "seed": {"as_of": None, "chiefs": {}}, "canvas_url": ""},
-    "worker": {"queue": None},
+    "worker": {"queue": None,
+               # Temporal may start after the worker (Docker comes up late after a Mac restart): wait with capped backoff.
+               "connect": {"initial_s": 2, "factor": 2.0, "max_s": 60, "max_wait_s": 0},   # max_wait_s 0 = wait forever
+               # launchd owns the log file; the worker keeps it under the cap (copy-truncate, `keep` generations).
+               "log": {"file": None, "max_bytes": 5 * 1024 * 1024, "keep": 3, "check_s": 60}},
+    "launchd": {"label_prefix": "com.copur.chief-orch", "agents_dir": "~/Library/LaunchAgents",
+                "runtime_root": "~/grok-handover/worktrees/chief-orch-runtime", "state_dir": "~/grok-handover/chief-orchestrator",
+                "log_dir": "~/grok-handover/chief-orchestrator/var/log", "throttle_s": 30,
+                "process_type": "Standard", "nice": 5,   # Background starved the worker for minutes at load ~55 (9 Dec 2026)
+                "path": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin", "launchctl": "launchctl",
+                "extra_workers": [{"slug": "security-cve", "module": "orchestrator.rescan_worker", "queue": "security-cve",
+                                   "queue_env": "CVE_RESCAN_QUEUE"}]},
     "canary": {"build_id": "unversioned", "fail": False},
     # Acceptance runs (Phase 0) get their own queue chief-acceptance-<pid>; the live queues are served by the launchd
     # workers (com.copur.chief-orch.*) and must never be used or disturbed by a test.
@@ -79,8 +90,40 @@ def _apply_env(c, env):
         c["worker"]["queue"] = env["CHIEF_QUEUE"]
     if env.get("CHIEF_ACCEPTANCE_QUEUE"):
         c["acceptance"]["queue"] = env["CHIEF_ACCEPTANCE_QUEUE"]
+    c["worker"]["log"]["file"] = env.get("CHIEF_LOG_FILE") or c["worker"]["log"]["file"]
+    c["launchd"]["agents_dir"] = env.get("CHIEF_LAUNCHD_DIR", c["launchd"]["agents_dir"])
+    c["launchd"]["launchctl"] = env.get("CHIEF_LAUNCHCTL", c["launchd"]["launchctl"])
     c["canary"] = {"build_id": env.get("CHIEF_BUILD_ID", c["canary"]["build_id"]),
                    "fail": env.get("CHIEF_CANARY_FAIL", "1" if c["canary"]["fail"] else "0") == "1"}
+
+
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-]*$")
+MODULE_RE = re.compile(r"^orchestrator(\.[a-z_][a-z0-9_]*)+$")
+ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+
+
+def _validate_boot(c):
+    cn, lg, ld = c["worker"]["connect"], c["worker"]["log"], c["launchd"]
+    if not (cn["initial_s"] > 0 and cn["factor"] >= 1 and cn["max_s"] >= cn["initial_s"] and cn["max_wait_s"] >= 0):
+        raise ConfigError("worker.connect: need initial_s > 0, factor >= 1, max_s >= initial_s, max_wait_s >= 0")
+    if cn["max_s"] < 5:
+        raise ConfigError("worker.connect.max_s must be >= 5 (no hot retry loop)")
+    if lg["max_bytes"] < 1024 or lg["keep"] < 0 or lg["check_s"] <= 0:
+        raise ConfigError("worker.log: need max_bytes >= 1024, keep >= 0, check_s > 0")
+    if ld["throttle_s"] < 30:
+        raise ConfigError("launchd.throttle_s must be >= 30 (no crash loop)")
+    if ld["process_type"] not in ("Background", "Standard", "Adaptive", "Interactive"):
+        raise ConfigError("launchd.process_type must be Background, Standard, Adaptive or Interactive")
+    if not isinstance(ld["nice"], int) or not 0 <= ld["nice"] <= 20:
+        raise ConfigError("launchd.nice must be 0..20")
+    if not LABEL_RE.match(ld["label_prefix"]):
+        raise ConfigError("launchd.label_prefix is not a safe label")
+    for w in ld["extra_workers"]:
+        w.setdefault("queue_env", "CHIEF_QUEUE")
+        if not SLUG_RE.match(str(w.get("slug", ""))) or not MODULE_RE.match(str(w.get("module", ""))) \
+                or not w.get("queue") or not ENV_RE.match(w["queue_env"]):
+            raise ConfigError(f"launchd.extra_workers entry invalid: {w.get('slug')}")
 
 
 def _validate(c):
@@ -103,6 +146,7 @@ def _validate(c):
         raise ConfigError("release.export_file must be a relative path inside the repo")
     if c["limiter"]["wait_s"] < 0 or c["limiter"]["poll_s"] < 1:
         raise ConfigError("limiter.wait_s must be >= 0 and limiter.poll_s >= 1")
+    _validate_boot(c)
     seen = set()
     for r in c["repos"]:
         if not r.get("slug") or not re.match(r"^[a-z0-9-]+$", r["slug"]):
@@ -143,6 +187,8 @@ def load(path=None, env=None) -> dict:
     for k in ("mac_guard", "gui_lock", "pqc_probe", "var_dir"):
         c["paths"][k] = _abs(c["paths"][k])
     c["limiter"]["lock_dir"] = _abs(c["limiter"]["lock_dir"])
+    for k in ("agents_dir", "runtime_root", "state_dir", "log_dir"):
+        c["launchd"][k] = str(pathlib.Path(os.path.expanduser(str(c["launchd"][k]))).absolute())
     r = c["release"]
     r["file_dir"], r["var_dir"], r["export_dir"] = _abs(r["file_dir"]), _abs(r["var_dir"]), _abs(r["export_dir"])
     r["packages_dir"], r["plans_dir"] = str(pathlib.Path(r["var_dir"]) / "packages"), str(pathlib.Path(r["var_dir"]) / "plans")
