@@ -37,3 +37,10 @@ merge:
   method: squash
   match_head_commit: true
   admin: false
+cvedetector:           # huseyinbabal/cvedetector: runtime CVEs of images running in Kubernetes (canary / blue-green stage only)
+  enabled: false       # no cluster on the Mac yet; needs kind + helm (~GBs), see plan Page. Absence is recorded, never faked.
+  base_url: http://127.0.0.1:8080
+  require: false       # true = an unreachable cvedetector blocks promotion
+  block_kev: true
+  block_severities: [critical]
+  review_severities: [high]

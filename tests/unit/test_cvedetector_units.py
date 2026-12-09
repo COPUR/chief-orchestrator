@@ -54,3 +54,9 @@ def test_canary_gate_unreachable_blocks_when_required():
 def test_gate_result_feeds_canary_rollback():
     stats = {"kpi_met": {"v1": 1.0, "v2": 1.0}}
     assert canary.evaluate(stats, security_blocked=not cd.evaluate(CFG, cd.parse_cves(PAGE))["ok"])["action"] == "rollback"
+
+
+def test_policy_ships_cvedetector_disabled_by_default():
+    from orchestrator import activities as A
+    c = A.load_policy("DEN")["cvedetector"]
+    assert c["enabled"] is False and c["block_kev"] is True and cd.canary_gate(c, "s", "c")["status"] == "not_configured"
