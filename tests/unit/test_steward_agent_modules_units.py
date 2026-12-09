@@ -140,14 +140,14 @@ def test_approved_clone_is_deleted_through_ops_and_audited(w, tmp_path):
 
 
 # ---- agent_browser_cache (approval)
-def test_browser_cache_lists_idle_targets_only_never_the_logged_in_profile(w):
+def test_browser_cache_lists_idle_cache_directories_only_never_models_recordings_or_the_logged_in_profile(w):
+    """Ali, 9 Dec 12:08: cache directories only (Cache, Code Cache, GPUCache and similar), untouched 30+ days. Never the Default
+    profile, cookies, login data, local storage, on-device models, component downloads or recordings."""
     bp = pathlib.Path(w.v["home"], ".gemini/antigravity-browser-profile")
     items = w.m["agent_browser_cache"].plan(K.Event("inventory_tick"))
     got = {str(pathlib.Path(i.ref).relative_to(pathlib.Path(w.v["home"], ".gemini"))) for i in items}
-    assert {"antigravity-browser-profile/OptGuideOnDeviceModel", "antigravity-browser-profile/component_crx_cache",
-            "antigravity-browser-profile/SODA", "antigravity-browser-profile/GraphiteDawnCache", "antigravity-ide/browser_recordings"} <= got
-    assert not any("Default" in g or "SODALanguagePacks" in g for g in got)       # recent -> not idle; Default = cookies/logins
-    assert (bp / "Default/Cookies").exists()
+    assert got == {"antigravity-browser-profile/GraphiteDawnCache"}
+    assert (bp / "Default/Cookies").exists() and (bp / "OptGuideOnDeviceModel").exists()
 
 
 # ---- tool_caches (auto)
@@ -221,3 +221,20 @@ def test_clone_guard_refuses_outside_roots_history_globs_symlinked_parents_and_l
     ok, msg = _chk(w, link / "scratch" / "clone-r"); assert not ok and "symlink escape" in msg
     jfx.git(w.fx["pushed"], "worktree", "add", "-q", str(tmp_path / "wt"), "-b", "wt-branch")
     ok, msg = _chk(w, w.fx["pushed"]); assert not ok and "worktree" in msg
+
+
+def test_vagrant_box_referenced_only_by_a_vagrantfile_is_kept(w):
+    """Ali, 9 Dec 12:08: only boxes that no Vagrantfile or VM references. ~/mock/Vagrantfile uses a box the machine index lost."""
+    home = pathlib.Path(w.v["home"])
+    vf = home / "mock" / "Vagrantfile"
+    jfx.put(vf, 'Vagrant.configure("2") do |config|\n  config.vm.box = "a/free"\nend\n')
+    mod = w.m["vagrant_boxes"]
+    mod.rules["vagrantfiles"] = [str(vf)]
+    assert names(mod.plan(K.Event("inventory_tick"))) == ["hashicorp-VAGRANTSLASH-precise64"]
+
+
+def test_recent_conversation_skips_its_scratch_clones_and_outputs(w):
+    bg = w.fx["scratch"].parent                                   # brain/conv-big
+    jfx.put(bg.parent.parent / "annotations" / (bg.name + ".pbtxt"), 'title:"x" last_user_view_time:{seconds:1}')   # viewed just now
+    assert w.m["agent_scratch_outputs"].plan(K.Event("inventory_tick")) == []
+    assert w.m["agent_scratch_clones"].plan(K.Event("inventory_tick")) == []

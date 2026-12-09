@@ -210,6 +210,7 @@ modules:
   agent_scratch_outputs:
     action: auto               # git-ignored node_modules/.venv/... inside a scratch clone: regenerable by npm/pip/gradle
     producer: "Antigravity agents: ~/.gemini/antigravity*/brain/<conversation>/scratch/<clone> (clone, install, test)"
+    min_conversation_idle_days: 3   # skip clones whose Antigravity conversation changed in the last 3 days (Ali, 9 Dec 12:07)
     roots: ["${home}/.gemini/antigravity/brain", "${home}/.gemini/antigravity-ide/brain", "${home}/.gemini/antigravity-cli/brain"]
     min_idle_days: 3           # output dir untouched this long (an agent may be running in it)
     max_depth: 4
@@ -218,6 +219,7 @@ modules:
   agent_scratch_clones:
     action: approval           # whole clone: only clean + pushed (core re-checks incl. stash, other branches, worktrees), never auto
     producer: "Antigravity agents (scratch clones, many per conversation)"
+    min_conversation_idle_days: 3   # skip clones whose Antigravity conversation changed in the last 3 days (Ali, 9 Dec 12:07)
     roots: ["${home}/.gemini/antigravity/brain", "${home}/.gemini/antigravity-ide/brain", "${home}/.gemini/antigravity-cli/brain"]
     max_idle_days: 14
     obsolete_on: {pr_closed: "that clone when clean and pushed", pr_merged: "same", inventory_tick: "clean+pushed clones idle > max_idle_days"}
@@ -226,11 +228,9 @@ modules:
     action: approval           # Chromium component/model caches + recordings of the browser agent (profile Default = logins is denylisted)
     producer: "Antigravity browser agent profile and IDE browser recordings"
     roots: ["${home}/.gemini/antigravity-browser-profile", "${home}/.gemini/antigravity-ide"]
-    targets: ["${home}/.gemini/antigravity-browser-profile/OptGuideOnDeviceModel", "${home}/.gemini/antigravity-browser-profile/component_crx_cache",
-              "${home}/.gemini/antigravity-browser-profile/extensions_crx_cache", "${home}/.gemini/antigravity-browser-profile/optimization_guide_model_store",
-              "${home}/.gemini/antigravity-browser-profile/SODA", "${home}/.gemini/antigravity-browser-profile/SODALanguagePacks",
-              "${home}/.gemini/antigravity-browser-profile/WasmTtsEngine", "${home}/.gemini/antigravity-browser-profile/GraphiteDawnCache",
-              "${home}/.gemini/antigravity-ide/browser_recordings"]
+    # Ali, 9 Dec 12:08: cache directories only. On-device models, component downloads, speech packs and recordings are NOT caches.
+    targets: ["${home}/.gemini/antigravity-browser-profile/GraphiteDawnCache", "${home}/.gemini/antigravity-browser-profile/ShaderCache",
+              "${home}/.gemini/antigravity-browser-profile/GrShaderCache", "${home}/.gemini/antigravity-browser-profile/GPUPersistentCache"]
     min_idle_days: 30
     obsolete_on: {inventory_tick: "targets idle > min_idle_days"}
     measured: {opt_guide_model_gib: 3.98, other_chromium_caches_gib: 0.6, ide_browser_recordings_gib: 0.23}
@@ -246,6 +246,7 @@ modules:
     producer: "vagrant box add (VMware provider, March 2024)"
     roots: ["${home}/.vagrant.d/boxes"]
     machine_index: "${home}/.vagrant.d/data/machine-index/index"
+    vagrantfiles: ["${home}/Vagrantfile", "${home}/mock/Vagrantfile"]   # boxes named here are in use even if the machine index lost them
     obsolete_on: {inventory_tick: "boxes no live Vagrantfile references (a stale machine-index entry does not count)"}
     measured: {boxes_gib: 5.64, fedora39_arm64_gib: 2.68, bionic64_gib: 1.77, precise64_gib: 1.2}
   agent_history:

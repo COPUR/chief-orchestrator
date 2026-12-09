@@ -269,11 +269,99 @@ class Guard:
             return False, "clone has a stash"
         if self.ctx.git.linked_worktrees(lex):
             return False, "clone has linked worktrees"
+        loose = self.methodology_not_on_remote(lex)
+        if loose:
+            return False, f"clone holds methodology not on any remote: {loose[0]} ({len(loose)} files); back it up or skip the clone"
+        return True, "ok"
+
+    def methodology_not_on_remote(self, clone):
+        """Methodology files in the clone that no remote has: untracked, ignored, or modified vs HEAD, or committed on a branch
+        no remote contains. Dependency dirs are skipped (regenerable)."""
+        clone = pathlib.Path(clone)
+        out = []
+        status = self.ctx.git._g(clone, "status", "--porcelain", "--ignored", "--untracked-files=all") or ""
+        dirty = set()
+        for line in status.splitlines():
+            path = line[3:].strip().strip('"')
+            if " -> " in path:
+                path = path.split(" -> ", 1)[1]
+            dirty.add(path.rstrip("/"))
+        remote_trees = {}
+
+        def on_remote(rel):
+            """The file's blob at HEAD is in some remote-tracking branch's tree (one ls-tree per remote ref, cached)."""
+            blob = self.ctx.git._g(clone, "rev-parse", f"HEAD:{rel}")
+            if blob is None:
+                return False
+            if not remote_trees:
+                refs = (self.ctx.git._g(clone, "for-each-ref", "--format=%(refname)", "refs/remotes") or "").split()
+                for r in refs:
+                    listing = self.ctx.git._g(clone, "ls-tree", "-r", r) or ""
+                    remote_trees[r] = {ln.split()[2] for ln in listing.splitlines() if len(ln.split()) >= 3}
+                remote_trees.setdefault("_none", set())
+            return any(blob in blobs for blobs in remote_trees.values())
+
+        for h in self.methodology_hits(clone, include_root=False):
+            files = [h] if h.is_file() else [pathlib.Path(dp) / f for dp, dn, fn in os.walk(h)
+                                             for f in fn if not (set(pathlib.Path(dp).relative_to(clone).parts) & (self.DEP_DIRS | {".git"}))]
+            for f in files:
+                rel = str(f.relative_to(clone))
+                if set(pathlib.PurePosixPath(rel).parts) & (self.DEP_DIRS | {".git"}):
+                    continue
+                if rel in dirty or any(rel.startswith(d + "/") for d in dirty):
+                    out.append(rel); continue
+                if self.ctx.git._g(clone, "ls-files", "--error-unmatch", "--", rel) is None or not on_remote(rel):
+                    out.append(rel)
+        return out
+
+    # ---- hard methodology protect-list (Ali, 9 Dec 12:08)
+    DEP_DIRS = {"node_modules", "site-packages", ".venv", "venv"}
+
+    def _is_protected_name(self, name, is_dir):
+        sf = self.lc.get("safety", {})
+        if is_dir and name.lower() in set(sf.get("protect_methodology_names") or []):
+            return True
+        return any(fnmatch.fnmatch(name, pat) for pat in (sf.get("protect_methodology_files") or []))
+
+    def methodology_hits(self, root, include_root=True):
+        """Protected methodology entries at/under root. A dependency dir (node_modules, site-packages, .venv) is inspected only
+        one level deep: deeper matches are third-party package content, not ours."""
+        root = pathlib.Path(root)
+        hits = []
+        if include_root and self._is_protected_name(root.name, root.is_dir()):
+            hits.append(root)
+        if not root.is_dir() or root.is_symlink():
+            return hits
+        for dp, dn, fn in os.walk(root):
+            here = pathlib.Path(dp)
+            dn[:] = [n for n in dn if n != ".git"]          # git metadata is never methodology
+            rel = here.relative_to(root).parts
+            dep_at = 0 if root.name in self.DEP_DIRS else next((i + 1 for i, p in enumerate(rel) if p in self.DEP_DIRS), None)
+            if dep_at is not None and len(rel) - dep_at >= 1 and not (dep_at == 0 and len(rel) == 0):
+                dn[:] = []                                   # inside a dependency dir below its own top level
+                continue
+            for n, is_dir in [(n, True) for n in dn] + [(n, False) for n in fn]:
+                if self._is_protected_name(n, is_dir):
+                    hits.append(here / n)
+        return hits
+
+    def _methodology(self, item):
+        lex = pathlib.Path(os.path.abspath(item.ref))
+        for anc in [lex] + list(lex.parents):
+            if anc.name and self._is_protected_name(anc.name, True) and anc.is_dir() and anc.name.lower() in set(self.lc["safety"].get("protect_methodology_names") or []):
+                return False, f"methodology protect-list: inside {anc}"
+        hits = self.methodology_hits(lex)
+        if hits:
+            return False, f"methodology protect-list: contains {hits[0].name} ({len(hits)} protected entries)"
         return True, "ok"
 
     def check(self, item, event=None):
         if item.kind not in KINDS:
             return False, f"unknown kind {item.kind}"
+        if item.kind in ("path", "worktree"):
+            ok, why = self._methodology(item)
+            if not ok:
+                return ok, why
         if item.kind == "volume":
             return False, "Docker volumes are never deleted (denylist)"
         pkg = (item.owner or {}).get("package") or (item.meta or {}).get("package")

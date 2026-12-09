@@ -148,6 +148,10 @@ MANDATORY_DENY += tuple("${home}/" + p for p in (
     ".hermes/.env", ".hermes/auth.json", ".hermes/state.db", ".hermes/sessions", ".hermes/memories", ".hermes/config.yaml",
     ".hermes/skills", ".vagrant.d/data", ".vagrant.d/insecure_private_key", ".vagrant.d/insecure_private_keys"))
 MANDATORY_GLOBS = ("**/.git", "**/.system_generated", "**/.user_uploaded")   # conversation history inside Antigravity brain dirs
+# Hard methodology protect-list (Ali, 9 Dec 12:08: "our working methodology and recipes stay; never delete them").
+MANDATORY_PROTECT_NAMES = ("skills", "workflows", "rules", "knowledge", "evals", "briefs", "orders", "prompts",
+                           "prompt-templates", "prompt_templates", "docs", "adr", "adrs", "journeys")
+MANDATORY_PROTECT_FILES = ("GEMINI.md", "AGENTS.md", "taste.md", "voice.md", "me.md", "decisions.md", "handoff.md", "*.feature")
 HEAVY_REFUSE_FLOOR_GIB = 20
 _VAR_RE = re.compile(r"\$\{(\w+)\}")
 
@@ -212,6 +216,8 @@ def load_lifecycle(path=None, platform=None, env=None, extra_vars=None) -> dict:
         raise ConfigError("lifecycle: safety.require_clean_worktree must stay true (clean + pushed worktrees only)")
     sf["denylist_paths"] = sorted({_home_abs(p) for p in sf["denylist_paths"]} | {_subst(m, table) for m in MANDATORY_DENY})
     sf["denylist_path_globs"] = sorted(set(sf.get("denylist_path_globs") or []) | set(MANDATORY_GLOBS))
+    sf["protect_methodology_names"] = sorted({n.lower() for n in (sf.get("protect_methodology_names") or [])} | set(MANDATORY_PROTECT_NAMES))
+    sf["protect_methodology_files"] = sorted(set(sf.get("protect_methodology_files") or []) | set(MANDATORY_PROTECT_FILES))
     guard_floor = sf.get("mac_guard", {}).get("refuse_heavy_below_free_gib", HEAVY_REFUSE_FLOOR_GIB)
     sf.setdefault("mac_guard", {})["refuse_heavy_below_free_gib"] = guard_floor
     if lc["triggers"].get("threshold_free_gib", 0) <= guard_floor:

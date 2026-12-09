@@ -1,7 +1,7 @@
 """Agent tool caches: Hermes package-manager caches (auto, age based), Antigravity browser-profile caches and recordings (approval:
 the profile also holds logins, which the core denylist protects), Vagrant boxes (approval: user-chosen VM images)."""
 from __future__ import annotations
-import json, pathlib
+import json, pathlib, re
 from .. import core as K
 from ._paths import DAY, PathCollector
 
@@ -52,6 +52,19 @@ class VagrantBoxes(K.ArtifactCollector):
     Vagrantfile that still exists; stale index entries do not keep a box. Approval-only (user-chosen VM images)."""
     name = "vagrant_boxes"
 
+    BOX_RE = re.compile(r"""vm\.box\s*=\s*["']([^"']+)["']""")
+
+    def _vagrantfile_boxes(self):
+        """Boxes named by Vagrantfiles on disk (config.vm.box = "..."), even if the machine index lost the machine."""
+        found = set()
+        for vf in self.rules.get("vagrantfiles", []):
+            p = pathlib.Path(vf)
+            try:
+                found |= set(self.BOX_RE.findall(p.read_text(errors="replace")))
+            except OSError:
+                pass
+        return found
+
     def _in_use(self):
         idx = pathlib.Path(self.rules.get("machine_index", ""))
         try:
@@ -86,6 +99,7 @@ class VagrantBoxes(K.ArtifactCollector):
         if event.type not in self.obsolete_on():
             return []
         live, stale = self._in_use()
+        live |= self._vagrantfile_boxes()
         out = []
         for it in self.discover():
             box = it.meta["box"]

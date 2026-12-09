@@ -227,6 +227,12 @@ def populate_agents(root, c):
     put(bg / ".system_generated/steps/1/out.txt", "history"); put(bg / ".user_uploaded/file.png"); put(bg / "report.md", "# artifact")
     age_tree(bg / ".system_generated")
     put(g / "antigravity/conversations/c1.db", b"h" * 4096)
+    bg_all = g / "antigravity/brain"
+    for e in bg.iterdir():                                   # the fixture conversation is old (not touched in the last 3 days)
+        if e.name != "scratch":
+            age_tree(e)
+    os.utime(bg, (OLD, OLD))
+    age_tree(g / "antigravity/conversations")
     put(g / "oauth_creds.json", "secret-do-not-read"); put(g / "google_accounts.json", "{}"); put(g / "history/p/x", "h")
     bp = g / "antigravity-browser-profile"
     for n in ("OptGuideOnDeviceModel", "component_crx_cache", "SODA", "GraphiteDawnCache"):

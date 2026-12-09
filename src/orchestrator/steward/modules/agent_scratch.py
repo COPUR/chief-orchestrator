@@ -12,12 +12,44 @@ from ._paths import DAY, PathCollector
 OUTPUTS = ("node_modules", ".venv", "__pycache__", ".next", "coverage")
 
 
-def clones_under(roots):
-    """<root>/<conversation>/scratch/<clone> directories that are standalone git clones (real dirs, never symlinks)."""
+def _newest(paths):
+    newest = 0.0
+    for p in paths:
+        p = pathlib.Path(p)
+        if p.is_symlink() or not p.exists():
+            continue
+        newest = max(newest, p.lstat().st_mtime)
+        if p.is_dir():
+            for dp, dn, fn in os.walk(p):
+                for n in dn + fn:
+                    try:
+                        newest = max(newest, os.lstat(os.path.join(dp, n)).st_mtime)
+                    except OSError:
+                        pass
+    return newest
+
+
+def conversation_age_days(conv, now):
+    """Days since the Antigravity conversation last changed: its brain/<conv> content except scratch/, plus
+    conversations/<conv>.db* and annotations/<conv>.pbtxt (the annotation records the last user view)."""
+    cand = [e for e in conv.iterdir() if e.name != "scratch"] if conv.is_dir() else []
+    product = conv.parent.parent                                   # <product>/brain/<conv>  ->  <product>
+    cand += list((product / "conversations").glob(conv.name + ".db*"))
+    cand += list((product / "annotations").glob(conv.name + ".*"))
+    newest = _newest(cand)
+    return (now - newest) / DAY if newest else float("inf")
+
+
+def clones_under(roots, min_conversation_idle_days=0, now=None):
+    """<root>/<conversation>/scratch/<clone> directories that are standalone git clones (real dirs, never symlinks).
+    Conversations changed within min_conversation_idle_days are skipped entirely (an agent may still be working there)."""
+    now = time.time() if now is None else now
     for root in roots:
         if not root.is_dir() or root.is_symlink():
             continue
         for conv in sorted(root.iterdir()):
+            if min_conversation_idle_days and conv.is_dir() and conversation_age_days(conv, now) < min_conversation_idle_days:
+                continue
             sc = conv / "scratch"
             if conv.is_symlink() or not sc.is_dir() or sc.is_symlink():
                 continue
@@ -42,7 +74,8 @@ class AgentScratchOutputs(PathCollector):
     reason = "regenerable dependency/build output in an agent scratch clone"
 
     def roots(self):
-        return list(clones_under(pathlib.Path(r) for r in self.rules.get("roots", [])))
+        return list(clones_under((pathlib.Path(r) for r in self.rules.get("roots", [])),
+                                 self.rules.get("min_conversation_idle_days", 0), self.ctx.clock()))
 
     def classify_owner(self, item):
         clone = pathlib.Path(item.meta["root"])
@@ -76,7 +109,8 @@ class AgentScratchClones(K.ArtifactCollector):
 
     def discover(self):
         out = []
-        for c in clones_under(pathlib.Path(r) for r in self.rules.get("roots", [])):
+        for c in clones_under((pathlib.Path(r) for r in self.rules.get("roots", [])),
+                              self.rules.get("min_conversation_idle_days", 0), self.ctx.clock()):
             it = K.Item(self.name, "clone", str(c), 0, "agent scratch clone")
             it.owner = self.classify_owner(it)
             out.append(it)
