@@ -25,8 +25,7 @@ def build_realm(cat, c, placeholders=False):
                            "jwks.url": f"{ic['jwks_base_url_placeholder']}/{cid}.jwks.json",
                            "access.token.lifespan": life, "use.refresh.tokens": "false",
                            "client_credentials.use_refresh_token": "false",
-                           "standard.token.exchange.enabled": "true" if cid in chiefs else "false",
-                           "client.secret.creation.time": "0"},
+                           "standard.token.exchange.enabled": "true" if cid in chiefs else "false"},
             "protocolMappers": [
                 {"name": "audience-chief-orchestrator", "protocol": "openid-connect", "protocolMapper": "oidc-audience-mapper",
                  "config": {"included.custom.audience": "chief-orchestrator", "access.token.claim": "true", "id.token.claim": "false"}},

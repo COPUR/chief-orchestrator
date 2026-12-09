@@ -195,6 +195,7 @@ def test_generated_realm_is_least_privilege_and_secretless():
         assert a["access.token.lifespan"] == "300" and a["client_credentials.use_refresh_token"] == "false"
         assert a["use.refresh.tokens"] == "false" and a["jwks.url"] == "${CBDC_AGENTS_JWKS_BASE_URL}/" + cid + ".jwks.json"
         assert a["token.endpoint.auth.signing.alg"] == "PS256" and "secret" not in c
+        assert not any("secret" in k for k in a), a
         assert a.get("standard.token.exchange.enabled", "false") == ("true" if cid in {f"agent-{x}" for x in
                ("den", "con", "opf", "msf", "lend", "cbdc", "plt")} else "false")
     users = {u["serviceAccountClientId"]: u for u in realm["users"]}
