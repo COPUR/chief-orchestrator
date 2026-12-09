@@ -55,10 +55,12 @@ async def run_probes(client, n, tag):
     return {"by_build": by, "kpi_met": {b: sum(v) / len(v) for b, v in met.items()}}
 
 
-def evaluate(stats, baseline="v1", canary="v2", tolerance=0.0):
+def evaluate(stats, baseline="v1", canary="v2", tolerance=0.0, security_blocked=False):
     k = stats["kpi_met"]
     if canary not in k:
         return {"action": "hold", "why": "no canary traffic yet"}
+    if security_blocked:
+        return {"action": "rollback", "why": f"security gate blocked {canary} (new HIGH/CRITICAL advisory or secret)"}
     if k[canary] + tolerance < k.get(baseline, 1.0):
         return {"action": "rollback", "why": f"KPI {canary}={k[canary]:.2f} < {baseline}={k.get(baseline, 1.0):.2f}"}
     return {"action": "promote", "why": "KPI not regressed"}

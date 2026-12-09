@@ -57,8 +57,13 @@ class SecurityProgram:
     @workflow.run
     async def run(self, a: dict) -> dict:
         res = await _program("security", A.security_scan, [a["chief"], a["repo"], a["snap"]], heartbeat=300)
-        workflow.upsert_search_attributes([SEC.value_set("clean" if res["ok"] else "blocked"),
-                                           CVE.value_set(int(res["metrics"]["cve"]["new_count"]))])
+        zs = await act(A.zerosec_scan, a["chief"], a["repo"], a["snap"], minutes=20, heartbeat=300)
+        res["violations"] = res["violations"] + zs["violations"]
+        res["metrics"]["zerosec"] = zs["metrics"]
+        res["ok"] = res["ok"] and zs["ok"]
+        cve = int(res["metrics"]["cve"]["new_count"]) + int(zs["metrics"].get("sbom", {}).get("new_high_critical", 0))
+        workflow.upsert_search_attributes([SEC.value_set("clean" if res["ok"] else "blocked"), CVE.value_set(cve),
+                                           VIOL.value_set(len(res["violations"]))])
         return res
 
 

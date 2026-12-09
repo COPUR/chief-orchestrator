@@ -27,6 +27,14 @@ def _g(r, *a):
     return subprocess.run(["git", *a], cwd=r, check=True, text=True, capture_output=True).stdout.strip()
 
 
+class LocalRepo:
+    def __init__(self, path, base, branch):
+        self.path, self.base, self.branch = path, base, branch
+
+    def __str__(self):
+        return str(self.path)
+
+
 @pytest.fixture()
 def local_repo(tmp_path):
     r = tmp_path / "fx"; r.mkdir()
@@ -43,5 +51,4 @@ def local_repo(tmp_path):
             (r / p).write_text(c)
         _g(r, "add", "-A"); _g(r, "commit", "-qm", name)
         return _g(r, "rev-parse", "HEAD")
-    r.branch, r.base = branch, base
-    return r
+    return LocalRepo(r, base, branch)

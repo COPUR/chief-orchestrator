@@ -7,7 +7,7 @@ from __future__ import annotations
 import json, os, pathlib, shutil, subprocess, tempfile, time, datetime as dt
 import yaml
 from temporalio import activity
-from . import gates
+from . import gates, zerosec
 from .mask import mask
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -160,6 +160,8 @@ def evaluate_approvals(snap: dict, chief: str) -> dict:
 
 def _mirror(repo, snap):
     m = MIRRORS[repo]
+    if snap.get("local"):  # local fixture / dry-run replays: no remote fetch
+        return str(m), snap["base"]
     rc, _, err = _run(["git", "-C", str(m), "fetch", "-q", "origin", f"+refs/pull/{snap['pr']}/head:refs/pr/{snap['pr']}"], timeout=300)
     if rc != 0:
         raise RuntimeError(f"mirror fetch failed: {err[-200:]}")
@@ -224,6 +226,26 @@ def security_scan(chief: str, repo: str, snap: dict) -> dict:
     if new:
         V.append({"code": "new_cve", "detail": f"{len(new)} new {sev} findings e.g. {new[:3]}"})
     return {"ok": not V, "violations": V, "metrics": out}
+
+
+@activity.defn
+def zerosec_scan(chief: str, repo: str, snap: dict) -> dict:
+    """0security toolset (foxguard diff, sbom check new-vs-base, agent-config new-vs-base) + optional decide-CVE."""
+    zs = load_policy(chief)["security"]["zerosec"]
+    m, base = _mirror(repo, snap)
+    activity.heartbeat("zerosec scan")
+    res = zerosec.scan(m, base, snap["head"], zs)
+    adv = res.pop("new_advisories", [])
+    hc = [a for a in adv if a["severity"] in ("high", "critical") and not a["malicious"]]
+    if hc:
+        wd = tempfile.mkdtemp(prefix="co-decide-")
+        try:
+            dec = zerosec.decide_cve(hc, (zs.get("decide_cve") or {}).get("decider"), wd)
+            res["metrics"]["decide_cve"] = {"status": dec["status"], "error": dec["error"],
+                                            "waivable": [a["id"] for a in zerosec.apply_decisions(hc, dec["verdicts"])["waivable"]]}
+        finally:
+            shutil.rmtree(wd, ignore_errors=True)
+    return res
 
 
 @activity.defn

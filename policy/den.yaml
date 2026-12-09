@@ -20,6 +20,19 @@ approvals:
   min_bdat: 2
 security:
   block_severities: [HIGH, CRITICAL]
+  # 0security toolset (0sec-labs/0security v0.49.0 release binaries, no model, free) + decide-CVE adapter.
+  zerosec:
+    enabled: true
+    foxguard:            # SAST leads (0security docs call pattern hits leads, not verified)
+      block_severities: [critical]   # Ali may flip to [critical, high]; PR #25 has 2 high innerHTML leads
+      review_severities: [high]      # recorded for the dashboard, not blocking
+    sbom:                # OSV advisories per lockfile component, NEW vs base only
+      block_severities: [high, critical]
+      block_malicious: true
+    agent_config:        # AI-tool rule / MCP / settings files, NEW vs base only
+      block_severities: [high, critical]
+    decide_cve:
+      decider: null      # path to an Xpsd-compatible binary; null = off. Verdicts can only mark 'waivable', never unblock.
 merge:
   method: squash
   match_head_commit: true
