@@ -78,7 +78,7 @@ def test_darwin_denylist_protects_the_keychains_dir(monkeypatch):
 @pytest.mark.parametrize("plat", ("linux", "container"))
 def test_linux_and_container_tables_contain_no_macos_paths(plat, monkeypatch):
     monkeypatch.setenv("HOME", "/home/tester")      # a linux-looking home, whatever machine runs the test
-    lc = C.load_lifecycle(platform=plat)
+    lc = C.load_lifecycle(platform=plat, extra_vars={"orch_var": "/srv/chief/var"})   # (the repo checkout itself may live anywhere)
     blob = yaml.safe_dump({k: v for k, v in lc.items() if k != "platforms"})
     assert "/Library/" not in blob and "/Users/" not in blob and "diskutil" not in blob
 

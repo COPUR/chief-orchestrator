@@ -4,6 +4,7 @@
 # Sizes in `measured` come from the read-only inventory of 2026-12-09 10:20 Dubai (docs/artifact-lifecycle.md); they are documentation,
 # not inputs. `action`: auto = deleted by its event | approval = plan only until Ali approves | report_only = never deleted by us.
 version: 1
+schema_version: 0.1.0           # SemVer of the RULES: major = breaking rule change, minor = new module, patch = tuning
 # Platform path tables (Ali, 9 Dec 10:23: platform-independent). The core and every module use ONLY these logical names; config.py picks
 # the table (CHIEF_PLATFORM, else detected: container / darwin / linux) and resolves ${var}. No OS paths exist anywhere else.
 platforms:
@@ -40,7 +41,22 @@ platforms:
     docker_vm_dir: /var/lib/docker
     vm_dir: /var/lib/chief/vm
     docker_socket: /var/run/docker.sock
-inventory: {measured_at: "2026-12-09T10:20+04:00"}
+inventory:
+  measured_at: "2026-12-09T10:20+04:00"
+  # Children of these dirs are sized every inventory tick; any child >= min_mib that no module, report-only area, denylist entry
+  # or `known` entry covers is flagged "unknown" (GUI + report + alert when new). It is never deleted.
+  watch: ["${user_cache}", "${cache_home}", "${data_home}", "${work_root}", "${home}/.gradle", "${home}/.npm", "${home}/.m2"]
+  watch_hidden_home: true          # also size ${home}/.* (where tool caches live)
+  min_mib: 100
+  unlabelled_image_min_mb: 500
+  known:                           # reviewed, deliberately without a deletion rule (reason shown in the GUI)
+    "${work_root}/chief-orchestrator": "orchestrator source + its runtime venv"
+    "${work_root}/var": "handover state (osv-db copy is covered by scanner_db)"
+    "${work_root}/ci-runners": "runner image build context"
+    "${home}/.docker": "Docker CLI config, contexts and buildx state"
+    "${home}/.local": "user tools (CodeQL bundle covered by codeql_db)"
+    "${home}/.cache": "XDG cache root: children are inventoried individually"
+    "${home}/.Trash": "macOS trash (user-owned)"
 safety:
   # Hard denylist enforced by the core around EVERY delete (modules cannot bypass it). ~ expands to the home dir.
   denylist_paths: ["${home}/kaneo-pm-work", "${home}/brain", "${keychain_dir}", "${home}/Documents", "${home}/Desktop", "${home}/Downloads", "${home}/.ssh", "${home}/.gnupg", "${home}/.mongodb", "${home}/.den-mongo"]
@@ -55,13 +71,13 @@ triggers:
   nightly_safety_net: {cron: "30 3 * * *", tz: Asia/Dubai}
   inventory_tick_s: 21600                  # unknown-artifact diff every 6 h
 events:
-  pr_closed: {source: github-poll, interval_s: 300}
+  pr_closed: {source: github-poll, interval_s: 300, extra_repos: [COPUR/book-skills, COPUR/EV_PnC_Consent_infra, COPUR/EV_PnC_Consent_registry, COPUR/EV_PnC_Consent_testkit, COPUR/EV_PNC_infra-modules, COPUR/EV_PNC_invoicing, COPUR/EV_PNC_ocpi-emsp, COPUR/EV_PNC_payments, COPUR/fintechbankx-governance-architecture-enablement-adr-runbooks, COPUR/fintechbankx-lendingpayments-payment-orchestration-recurring-mandates, COPUR/fintechbankx-platform-delivery-iac-cicd-templates]}
   pr_merged: {source: github-poll, interval_s: 300}
   head_pushed: {source: github-poll, interval_s: 300}
-  ci_job_done: {source: runner-hook, interval_s: 0}
+  ci_job_done: {source: spool, interval_s: 0}     # bin/runner-post-job.sh drops a JSON event into the spool dir
   package_verified: {source: release-log}
   package_rolled_back: {source: release-log}
-  scanner_db_updated: {source: file-mtime, interval_s: 3600}
+  scanner_db_updated: {source: file-mtime, interval_s: 3600, watch: ["${cache_home}/trivy/db/metadata.json", "${cache_home}/trivy/java-db/metadata.json", "${user_cache}/shift-left/osv-db", "${data_home}/codeql"]}
   lockfile_changed: {source: git-diff}
   inventory_tick: {source: timer}
 labels:                                    # stamped on every artifact at creation (Step 2)
@@ -81,7 +97,7 @@ modules:
     producer: "Gradle builds in worktrees and runner containers"
     roots: ["${work_root}/worktrees", "${home}/squad-worktrees", "${home}/kaneo-agents/workspaces"]
     patterns: ["**/build", "**/.gradle"]
-    global_caches: {path: "${home}/.gradle/caches", max_age_days: 14, daemons: "${home}/.gradle/daemon", daemon_max_age_days: 3, wrapper_keep_last: 3}
+    global_caches: {path: "${home}/.gradle/caches", max_age_days: 14, daemons: "${home}/.gradle/daemon", daemon_max_age_days: 3, wrapper: "${home}/.gradle/wrapper", wrapper_keep_last: 3}
     obsolete_on: {pr_closed: "that worktree's build/ and .gradle/", pr_merged: "same", head_pushed: "that branch's build/ older than new head", inventory_tick: "global caches past max_age_days"}
     measured: {worktree_outputs_mib: 330, gradle_home_gib: 8.0, caches_gib: 3.35, wrapper_gib: 3.58, jdks_gib: 0.84, daemon_gib: 0.15}
   node:
@@ -90,7 +106,7 @@ modules:
     roots: ["${work_root}/worktrees", "${home}/squad-worktrees", "${home}/kaneo-agents/workspaces"]
     patterns: ["**/node_modules", "**/.next", "**/dist", "**/coverage", "**/node_modules/.cache"]
     global_caches: {npm: "${home}/.npm", max_age_days: 30}
-    obsolete_on: {pr_closed: "worktree node_modules/.next/dist/coverage", pr_merged: "same", lockfile_changed: "old node_modules of that branch", inventory_tick: "npm cache past max_age_days"}
+    obsolete_on: {pr_closed: "worktree node_modules/.next/dist/coverage", pr_merged: "same", head_pushed: "outputs stamped (manifest) with an older head SHA", lockfile_changed: "old node_modules of that branch", inventory_tick: "npm cache past max_age_days"}
     measured: {next_mib: 58, npm_cache_gib: 1.04, home_node_modules_gib: 0.38}
   python:
     action: auto
@@ -102,63 +118,73 @@ modules:
     obsolete_on: {pr_closed: "venvs/caches inside that worktree", lockfile_changed: "old venv of that branch", inventory_tick: "uv cache past max_age_days; orphan *-venv under ${user_cache}"}
     measured: {uv_cache_gib: 6.18, den_x_test_venv_gib: 1.93, cache_venvs_gib: 2.5, orchestrator_venv_mib: 227}
   docker_images:
-    action: auto                            # only labelled, head-SHA-specific images; unlabelled/shared/base images are approval-only
+    action: auto                            # only org.copur.*-labelled images not used by any container; unlabelled = inventory flag
     producer: "docker build in repo compose projects (<repo>-dev, deliverable-*), runners, den31-probe"
     owner: {labels: [org.copur.repo, org.copur.branch, org.copur.sha, org.copur.pr, org.copur.package]}
-    obsolete_on: {pr_closed: "images labelled with that PR", pr_merged: "same", head_pushed: "images of the previous head SHA of that branch", package_verified: "older package images beyond keep_last_verified_packages and not rollback-pinned", package_rolled_back: "images of the rolled-back package unless pinned"}
-    unlabelled: approval                    # dangling <none> and untagged: plan + sizes, Ali approves
+    obsolete_on: {pr_closed: "images labelled with that PR / branch", pr_merged: "same", head_pushed: "images of older head SHAs of that branch", package_verified: "older package images; rollback pins + last N verified kept by the core", package_rolled_back: "images of the rolled-back package unless pinned"}
     measured: {images: 76, size_gb: 28.27, reclaimable_gb: 11.61, dangling_gb: 6.2, kind_node_images_gb: 2.6, stale_kubernetes_images_gb: 3.6}
+  docker_containers:
+    action: auto
+    producer: "compose dev/demo stacks (<repo>-dev, deliverable-*, con-mvp, cbdc-mvp ...)"
+    essential_projects: [agent-squads, chief-orchestrator, chief-orch, ci-runners, temporal, kaneo]
+    max_age_days: 3
+    obsolete_on: {inventory_tick: "stopped > max_age_days, non-essential project; volumes untouched (v=0)"}
+    measured: {exited: 43, created: 1, writable_layers_gb: 0.16}
   buildx_cache:
     action: auto
     producer: "docker buildx / compose builds"
     cap_gb: 2
-    obsolete_on: {ci_job_done: "cache over cap_gb, oldest first", head_pushed: "cache of the previous head", inventory_tick: "over cap"}
+    obsolete_on: {ci_job_done: "cache over cap_gb", head_pushed: "cache over cap_gb", inventory_tick: "cache over cap_gb"}
     measured: {total_gb: 1.359, reclaimable_gb: 1.359, entries: 39}
   dind_volumes:
-    action: approval                        # Ali decides; volume rm is denylisted, so this is `docker system prune` INSIDE the DinD daemon
-    producer: "ci-runners_dind-den (DEN runner's isolated Docker daemon: images and layers of every DEN CI run)"
-    volumes: [ci-runners_dind-den]
-    obsolete_on: {ci_job_done: "plan only: dangling images and build cache inside the DinD daemon after the DEN job ends"}
+    action: auto                            # Ali approved per-job pruning INSIDE the runner daemon (9 Dec 10:17); volume rm stays denylisted
+    producer: "ci-runners_dind-den (DEN runner's isolated Docker daemon)"
+    runners: [{container: copur-runner-den, repo: COPUR/daily-ev-news-agent, volume: ci-runners_dind-den}]
+    obsolete_on: {ci_job_done: "prune unused containers, images (until=24h) and build cache inside that runner's DinD daemon"}
     measured: {dind_den_gib: 23.76}
   runner_work:
     action: auto
     producer: "self-hosted runners (compose project ci-runners): _work, toolcache"
-    volumes: [ci-runners_work-elms, ci-runners_work-den, ci-runners_work-plt, ci-runners_work-msf, ci-runners_work-ratchet, ci-runners_work-book-skills]
-    toolcache_volumes: [ci-runners_toolcache-elms, ci-runners_toolcache-den, ci-runners_toolcache-plt]
-    obsolete_on: {ci_job_done: "that job's _work/<repo> checkout and temp, via the runner post-job hook (cleaned inside the container)", inventory_tick: "toolcache versions unused for max_age_days"}
-    toolcache_max_age_days: 30
+    runners:
+      - {container: copur-runner-elms, repo: COPUR/enterprise-loan-management-system}
+      - {container: copur-runner-den, repo: COPUR/daily-ev-news-agent}
+      - {container: copur-runner-msf, repo: COPUR/MasruFi_Framework}
+      - {container: copur-runner-plt, repo: COPUR/n8n-mcp}
+    obsolete_on: {ci_job_done: "the job's _work/_temp (post-job hook inside the container; this is the fallback)"}
     measured: {work_gib: 1.97, toolcache_gib: 3.78}
   codeql_db:
     action: auto
-    producer: "CodeQL analyze in CI and shift-left scans (databases under the runner _work / ${user_cache}/shift-left)"
+    producer: "CodeQL analyze in CI and shift-left scans"
+    roots: ["${work_root}/worktrees", "${home}/squad-worktrees", "${work_root}/shift-left-rollout"]
     bundle: {path: "${data_home}/codeql", keep_latest: 1}
-    obsolete_on: {head_pushed: "the previous head's database", pr_closed: "the PR's databases", scanner_db_updated: "older CodeQL bundles"}
+    obsolete_on: {head_pushed: "databases built from an older head (manifest SHA)", pr_closed: "the PR's databases", pr_merged: "same", scanner_db_updated: "older CodeQL bundles (keep 1)", inventory_tick: "older CodeQL bundles (keep 1)"}
     measured: {bundle_gib: 3.32, per_pr_databases_gib: 0.0}
   scanner_db:
     action: auto
-    producer: "trivy (db, java-db, fanal), osv-scanner, gitleaks, SBOM files"
-    paths: ["${cache_home}/trivy", "${cache_home}/java-db", "${user_cache}/shift-left/osv-db", "${work_root}/var/osv-db"]
-    obsolete_on: {scanner_db_updated: "previous generation of that DB (keep only the current one)", pr_closed: "that PR's SBOMs and scan reports", inventory_tick: "fanal cache past max_age_days"}
+    producer: "trivy (db, java-db, fanal), osv-scanner, SBOM/SARIF files"
+    roots: ["${work_root}/worktrees", "${work_root}/shift-left-rollout", "${work_root}/scan"]
+    paths: ["${cache_home}/trivy", "${user_cache}/shift-left", "${work_root}/var/osv-db"]
+    generations: [["${user_cache}/shift-left/osv-db", "${work_root}/var/osv-db"]]
+    aged: [{path: "${cache_home}/trivy/fanal", max_age_days: 14}]
+    obsolete_on: {scanner_db_updated: "older duplicate generation of the same DB", pr_closed: "that PR's SBOMs and reports", pr_merged: "same", inventory_tick: "fanal cache past max_age_days"}
     measured: {trivy_db_gib: 1.83, trivy_java_db_gib: 1.49, osv_db_mib: 475, fanal_mib: 5}
   kind:
     action: auto
-    producer: "ephemeral kind clusters of the shift-left PR gate (kindest/node images, clusters)"
-    obsolete_on: {ci_job_done: "the job's kind cluster, immediately", pr_closed: "any cluster still labelled with that PR"}
-    unused_node_images: approval
+    producer: "ephemeral kind clusters of the shift-left PR gate"
+    obsolete_on: {ci_job_done: "the job's kind cluster (label org.copur.run or name suffix -<run_id>)", pr_closed: "clusters labelled with that PR"}
     measured: {clusters_now: 0, kindest_node_images_gib: 2.6}
   release_package:
     action: auto
-    producer: "orchestrator release workflows: var/release packages, mirrors, exports"
-    roots: ["${work_root}/chief-orchestrator/var/release", "${work_root}/chief-orchestrator/var/packages", "${work_root}/chief-orchestrator/var/mirrors", "${work_root}/chief-orchestrator/var/export"]
-    obsolete_on: {package_verified: "older packages beyond keep_last_verified_packages, never rollback-pinned or the baseline", package_rolled_back: "the rolled-back package's build output unless pinned"}
+    producer: "orchestrator release workflows (build outputs only; package records and evidence .json are never touched)"
+    roots: ["${orch_var}/release"]
+    obsolete_on: {package_verified: "older package build outputs; rollback pins, baseline and last N verified kept by the core", package_rolled_back: "the rolled-back package's build output unless pinned"}
     measured: {mirrors_mib: 270, packages_mib: 0.1}
   logs:
     action: auto
-    producer: "workers, runners, dev stacks, macOS app logs"
-    paths: ["${work_root}/chief-orchestrator/var/log", "${work_root}/logs", "${work_root}/var/log"]
+    producer: "workers, runners, dev stacks"
+    paths: ["${orch_var}/log", "${work_root}/logs"]
     max_age_days: 14
-    obsolete_on: {inventory_tick: "own logs older than max_age_days (rotate, never touch ${logs_home} of other apps)"}
-    report_only_paths: ["${logs_home}"]
+    obsolete_on: {inventory_tick: "own logs older than max_age_days"}
     measured: {orchestrator_logs_mib: 1.6, library_logs_mib: 1447}
   # ---- report-only: sized and shown, never deleted by the janitor
   local_models:

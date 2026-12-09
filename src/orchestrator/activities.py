@@ -63,13 +63,19 @@ def _gh(chief, args):
     return out, ident
 
 
+def _free_gib():
+    return round(shutil.disk_usage(_C["lifecycle"]["vars"]["work_root"] if os.path.exists(_C["lifecycle"]["vars"]["work_root"]) else str(ROOT)).free / 1024 ** 3, 2)
+
+
 @activity.defn
 def mac_guard() -> dict:
+    from .limiter import disk_floor
     rc, out, _ = _run([str(GUARD)], timeout=60)
     try:
-        return json.loads(out.strip().splitlines()[-1])
+        g = json.loads(out.strip().splitlines()[-1])
     except Exception:
-        return {"ok": rc == 0, "reason": "unparsed"}
+        g = {"ok": rc == 0, "reason": "unparsed"}
+    return disk_floor(g, _free_gib(), _C["limiter"].get("refuse_heavy_below_free_gib"))
 
 
 @activity.defn

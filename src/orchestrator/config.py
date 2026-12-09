@@ -29,6 +29,11 @@ DEFAULTS = {
     "xp": {"verified_package": 40, "rejected_package": -20, "green_inherited_test": 5, "green_inherited_cap": 50,
            "clean_rollback": 30, "seed": {"as_of": None, "chiefs": {}}, "canvas_url": ""},
     "worker": {"queue": None},
+    # Artifact Steward (event-driven disk lifecycle service). Rules: config/artifact-lifecycle.yaml (paths.lifecycle).
+    "steward": {"version": "0.1.0", "queue": None, "mode": "enforce", "audit_store": "pg", "schema": "artifact_steward",
+                "var_dir": "var/steward", "watch_interval_s": 300, "watch_iterations": 48, "inventory_min_mib": 100,
+                "nightly_schedule_id": "artifact-steward-nightly", "watch_workflow_id": "artifact-steward-watch",
+                "github_poll_limit": 50},
     "canary": {"build_id": "unversioned", "fail": False},
     "repos": [],
 }
@@ -73,6 +78,9 @@ def _apply_env(c, env):
     r["schema"] = env.get("CHIEF_RELEASE_SCHEMA", r["schema"]); r["var_dir"] = env.get("CHIEF_RELEASE_VAR_DIR", r["var_dir"])
     if env.get("CHIEF_QUEUE"):
         c["worker"]["queue"] = env["CHIEF_QUEUE"]
+    st = c["steward"]
+    st["mode"] = env.get("CHIEF_STEWARD_MODE", st["mode"]); st["audit_store"] = env.get("CHIEF_STEWARD_AUDIT", st["audit_store"])
+    st["queue"] = env.get("CHIEF_STEWARD_QUEUE", st["queue"])
     c["canary"] = {"build_id": env.get("CHIEF_BUILD_ID", c["canary"]["build_id"]),
                    "fail": env.get("CHIEF_CANARY_FAIL", "1" if c["canary"]["fail"] else "0") == "1"}
 
@@ -97,6 +105,15 @@ def _validate(c):
         raise ConfigError("release.export_file must be a relative path inside the repo")
     if c["limiter"]["wait_s"] < 0 or c["limiter"]["poll_s"] < 1:
         raise ConfigError("limiter.wait_s must be >= 0 and limiter.poll_s >= 1")
+    st = c["steward"]
+    if st["mode"] not in ("enforce", "dry_run"):
+        raise ConfigError("steward.mode must be enforce or dry_run")
+    if st["audit_store"] not in ("pg", "file"):
+        raise ConfigError("steward.audit_store must be pg or file")
+    if not SCHEMA_RE.match(st["schema"]):
+        raise ConfigError("steward.schema is not a safe identifier")
+    if st["watch_interval_s"] < 30:
+        raise ConfigError("steward.watch_interval_s must be >= 30")
     seen = set()
     for r in c["repos"]:
         if not r.get("slug") or not re.match(r"^[a-z0-9-]+$", r["slug"]):
@@ -154,7 +171,7 @@ def _subst(node, table):
     return node
 
 
-def load_lifecycle(path=None, platform=None, env=None) -> dict:
+def load_lifecycle(path=None, platform=None, env=None, extra_vars=None) -> dict:
     lc = yaml.safe_load(pathlib.Path(path or ROOT / "config/artifact-lifecycle.yaml").read_text()) or {}
     for k in ("platforms", "safety", "triggers", "events", "modules"):
         if not isinstance(lc.get(k), dict) or not lc[k]:
@@ -164,6 +181,11 @@ def load_lifecycle(path=None, platform=None, env=None) -> dict:
         raise ConfigError(f"lifecycle: no path table for platform {plat}")
     table = {k: _home_abs(v) for k, v in lc["platforms"][plat].items()}
     table["platform"] = plat
+    table.setdefault("orch_var", str(ROOT / "var"))
+    table.update(extra_vars or {})
+    sv = str(lc.get("schema_version", ""))
+    if not re.match(r"^\d+\.\d+\.\d+$", sv):
+        raise ConfigError("lifecycle: schema_version must be SemVer (major = breaking rule change, minor = new module)")
     lc = {k: (v if k == "platforms" else _subst(v, table)) for k, v in lc.items()}
     lc["platform"], lc["vars"] = plat, table
     sf = lc["safety"]
@@ -207,7 +229,9 @@ def load(path=None, env=None) -> dict:
     _validate(c)
     for k in ("mac_guard", "gui_lock", "pqc_probe", "var_dir", "lifecycle"):
         c["paths"][k] = _abs(c["paths"][k])
-    c["lifecycle"] = load_lifecycle(c["paths"]["lifecycle"], env=env)
+    c["lifecycle"] = load_lifecycle(c["paths"]["lifecycle"], env=env, extra_vars={"orch_var": c["paths"]["var_dir"]})
+    c["steward"]["var_dir"] = _abs(c["steward"]["var_dir"])
+    c["limiter"]["refuse_heavy_below_free_gib"] = c["lifecycle"]["safety"]["mac_guard"]["refuse_heavy_below_free_gib"]
     c["limiter"]["lock_dir"] = _abs(c["limiter"]["lock_dir"])
     r = c["release"]
     r["file_dir"], r["var_dir"], r["export_dir"] = _abs(r["file_dir"]), _abs(r["var_dir"]), _abs(r["export_dir"])
@@ -223,6 +247,9 @@ def load(path=None, env=None) -> dict:
     if not c["worker"]["queue"]:
         en = [r for r in c["repos"] if r["enabled"]]
         c["worker"]["queue"] = en[0]["queue"] if en else "chief-den"
+    # The steward lives on the first enabled repo's REAL queue (not CHIEF_QUEUE), so test/measurement workers never start it.
+    en = [r for r in c["repos"] if r["enabled"]]
+    c["steward"]["queue"] = c["steward"]["queue"] or (en[0]["queue"] if en else "chief-den")
     c["root"] = str(ROOT)
     return c
 

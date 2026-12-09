@@ -4,8 +4,21 @@ from __future__ import annotations
 import contextlib, os, pathlib, time
 
 
+def disk_floor(guard, free_gib, floor):
+    """Refuse NEW heavy work when free disk is below the floor (Ali: configurable, default 20 GiB). Cleanup never uses this."""
+    if free_gib is None or floor is None or free_gib >= floor:
+        return guard                       # unchanged shape when there is room (existing consumers compare it as-is)
+    g = dict(guard, free_gib=free_gib)
+    g["ok"] = False
+    g["reason"] = f"{g.get('reason', '')}; free disk {free_gib} GiB < {floor} GiB floor".lstrip("; ")
+    return g
+
+
 def capacity(guard, lim):
     if not guard.get("ok"):
+        return 0
+    floor, free = lim.get("refuse_heavy_below_free_gib"), guard.get("free_gib")
+    if floor is not None and free is not None and free < floor:
         return 0
     if (guard.get("swap_used_mb") or 0) >= lim["swap_pressure_mb"]:
         return lim["slots_under_pressure"]
