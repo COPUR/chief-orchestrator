@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Vendor the shift-left CI gate + init script into a repo worktree. Usage: bin/install-shift-left <repo> --public|--private --branch B [--images I] [--k8s K] [--runs-on X]
+set -euo pipefail
+cd "$(dirname "$0")/.."
+exec env PYTHONPATH=src .venv/bin/python -m orchestrator.rollout vendor "$@"

@@ -29,3 +29,4 @@ node_modules/
 # runtime worktree: var is a symlink to the shared state dir (see docs/launchd-workers.md)
 var
 .runtime-sha
+.venv
