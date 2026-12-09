@@ -95,7 +95,8 @@ def test_vendor_writes_identical_tool_init_script_and_workflow(tmp_path):
     r = tmp_path / "repo"; r.mkdir(); g(r, "init", "-q")
     files = R.vendor(r, private=False, default_branch="main", images="api=.:Dockerfile", k8s_paths="")
     assert sorted(files) == [".github/workflows/shift-left-cve.yml", "scripts/security/install-tools.sh",
-                             "scripts/security/shift-left-init.sh", "scripts/security/shiftleft.py"]
+                             "scripts/security/shift-left-init.sh", "scripts/security/shiftleft.py",
+                             "scripts/security/tests/test_shiftleft_vendored.py"]
     assert (r / "scripts/security/shiftleft.py").read_bytes() == (ROOT / "src/orchestrator/shiftleft.py").read_bytes()
     init = (r / "scripts/security/shift-left-init.sh").read_text()
     assert 'SHIFT_LEFT_IMAGES:=api=.:Dockerfile' in init and "shiftleft.py\" config" in init
@@ -135,3 +136,13 @@ def test_hook_is_self_contained_when_repo_has_no_vendored_tool(tmp_path):
     hooks = pathlib.Path(res["installed"]).parent
     assert (hooks / "shift-left/shiftleft.py").read_bytes() == (ROOT / "src/orchestrator/shiftleft.py").read_bytes()
     assert str(ROOT) not in (hooks / "pre-push").read_text()
+
+
+def test_vendored_contract_tests_pass_inside_a_vendored_repo(tmp_path):
+    import subprocess
+    r = tmp_path / "repo"; r.mkdir(); g(r, "init", "-q")
+    R.vendor(r, private=True, default_branch="main", images="", k8s_paths="")
+    (r / ".security").mkdir(); (r / ".security/cve-baseline.json").write_text('{"entries": []}')
+    out = subprocess.run(["python3", "-m", "unittest", "discover", "-s", "scripts/security/tests"], cwd=r, capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr[-600:]
+    assert "Ran 7 tests" in out.stderr

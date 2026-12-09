@@ -407,3 +407,88 @@ def test_kind_gate_applies_namespaces_first_records_errors_and_ignores_platform_
 
 def test_verdict_code_maps_error_and_incomplete_to_2_never_to_pass():
     assert [S._verdict_code(v) for v in ("pass", "skipped", "deferred", "block", "error", "incomplete")] == [0, 0, 0, 1, 2, 2]
+
+
+# ---------- pre-push: only advisories the push INTRODUCES block (real git, fake osv) ----------
+def _git(repo, *a):
+    import subprocess
+    return subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True,
+                          env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@x", "GIT_COMMITTER_NAME": "t",
+                               "GIT_COMMITTER_EMAIL": "t@x"}).stdout.strip()
+
+
+def _osv_by_content(cmd, env=None, cwd=None, timeout=None, input=None):
+    """Fake osv-scanner: pyyaml 5.3 => the OSV fixture's advisories; anything else => clean."""
+    body = "".join(pathlib.Path(cwd, cmd[i + 1]).read_text() for i, t in enumerate(cmd) if t == "-L")
+    return (1, OSV, "") if "pyyaml==5.3" in body else (0, json.dumps({"results": []}), "")
+
+
+def _gitleaks_clean(cmd, **k):
+    if cmd[0] == "gitleaks":
+        pathlib.Path(cmd[cmd.index("--report-path") + 1]).write_text("[]")
+        return (0, "", "")
+    return _osv_by_content(cmd, **k)
+
+
+def test_prepush_blocks_only_what_the_push_introduces(tmp_path):
+    _git(tmp_path, "init", "-q", "-b", "main")
+    (tmp_path / "requirements.txt").write_text("pyyaml==6.0\n")
+    _git(tmp_path, "add", "."); _git(tmp_path, "commit", "-qm", "base")
+    base = _git(tmp_path, "rev-parse", "HEAD")
+    (tmp_path / "requirements.txt").write_text("pyyaml==5.3\n")
+    (tmp_path / "README").write_text("x")
+    _git(tmp_path, "add", "."); _git(tmp_path, "commit", "-qm", "downgrade")
+    head = _git(tmp_path, "rev-parse", "HEAD")
+    c = cfg()
+    r = S.prepush(tmp_path, f"refs/heads/main {head} refs/heads/main {base}\n", c, _gitleaks_clean)
+    assert r["dep_mode"] == "introduced-by-push" and r["verdict"] == "block" and len(r["deps"]["blocking"]) == 2
+    # a push that does not touch lockfiles never blocks on existing debt
+    (tmp_path / "README").write_text("y"); _git(tmp_path, "commit", "-qam", "docs")
+    head2 = _git(tmp_path, "rev-parse", "HEAD")
+    r = S.prepush(tmp_path, f"refs/heads/main {head2} refs/heads/main {head}\n", c, _gitleaks_clean)
+    assert r["dep_mode"] == "introduced-by-push" and r["verdict"] == "pass"
+    # new branch (remote sha zero) with no origin refs: cannot diff -> worktree vs baseline
+    r = S.prepush(tmp_path, f"refs/heads/n {head2} refs/heads/n {'0'*40}\n", c, _gitleaks_clean)
+    assert r["dep_mode"] == "worktree-vs-baseline" and r["verdict"] == "block"
+
+
+def test_push_base_uses_merge_base_with_origin_and_lockfile_absent_at_base(tmp_path):
+    _git(tmp_path, "init", "-q", "-b", "main")
+    (tmp_path / "README").write_text("x"); _git(tmp_path, "add", "."); _git(tmp_path, "commit", "-qm", "a")
+    a = _git(tmp_path, "rev-parse", "HEAD")
+    _git(tmp_path, "update-ref", "refs/remotes/origin/main", a)
+    (tmp_path / "requirements.txt").write_text("pyyaml==5.3\n"); _git(tmp_path, "add", "."); _git(tmp_path, "commit", "-qm", "b")
+    b = _git(tmp_path, "rev-parse", "HEAD")
+    assert S._push_base(tmp_path, None, b) == a
+    assert S._push_base(tmp_path, "f" * 40, b) == a          # unknown remote sha -> merge-base
+    found = S._introduced(tmp_path, [(None, b)], cfg(), _osv_by_content)
+    assert len(found) == 3                                     # lockfile did not exist at base: all its advisories are new
+
+
+def test_default_guard_unparsed_output(tmp_path, monkeypatch):
+    g = tmp_path / "guard"; g.write_text("#!/bin/sh\necho not-json\nexit 1\n"); g.chmod(0o755)
+    assert S._default_guard(cfg(SHIFT_LEFT_MAC_GUARD=str(g))) == {"ok": False, "reason": "unparsed"}
+
+
+def test_kind_gate_trivy_error_helm_failure_and_compose(tmp_path, monkeypatch):
+    (tmp_path / "chart").mkdir()
+    (tmp_path / "chart/Chart.yaml").write_text("apiVersion: v2\nname: c\nversion: 0.1.0\n")
+    (tmp_path / "docker-compose.yml").write_text("services: {a: {image: x}}\n")
+    (tmp_path / "k").mkdir(); (tmp_path / "k/a.yaml").write_text("apiVersion: v1\nkind: ConfigMap\nmetadata: {name: a}\n")
+    monkeypatch.setattr(S.shutil, "which", lambda b: "/usr/bin/" + b)
+
+    def helm_fails(cmd):
+        if cmd[0] == "helm":
+            return (1, "", "Error: chart broken")
+        if cmd[0] == "trivy":
+            pathlib.Path(cmd[cmd.index("--output") + 1]).write_text('{"Resources": []}')
+        return (0, "", "")
+    run = Fake(*([helm_fails] * 12))
+    r = S.kind_gate(tmp_path, cfg(), run, lambda: {"ok": True}, baseline=set())
+    assert r["compose"] == "converted" and any(f["file"] == "chart" for f in r["apply_failed"]) and r["state"] == "incomplete"
+    assert any(c["cmd"][0] == "kompose" for c in run.calls)
+
+    run = Fake(*([lambda cmd: (3, "", "trivy boom") if cmd[0] == "trivy" else (0, "", "")] * 12))
+    r = S.kind_gate(tmp_path, cfg(), run, lambda: {"ok": True}, baseline=set())
+    assert r["state"] == "error" and "trivy k8s (platform) rc=3" in r["error"]
+    assert run.calls[-1]["cmd"][:3] == ["kind", "delete", "cluster"]
