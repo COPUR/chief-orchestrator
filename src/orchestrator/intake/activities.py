@@ -12,13 +12,52 @@ SYSTEM = {"user": "system:intake", "roles": [], "via": "workflow"}
 _S = {}
 
 
-def configure(ctx=None, adapters=None):
-    """Tests and the worker entrypoint inject a context/adapters; otherwise built lazily from the config loader."""
+def configure(ctx=None, adapters=None, card_starter=None):
+    """Tests and the worker entrypoint inject a context/adapters/card starter; otherwise built lazily from the config loader."""
     _S.clear()
     if ctx is not None:
         _S["ctx"] = ctx
     if adapters is not None:
         _S["adapters"] = adapters
+    if card_starter is not None:
+        _S["card_starter"] = card_starter
+
+
+def kaneo_client(c):
+    from ..kaneo_assign import KaneoClient
+    return KaneoClient(c)
+
+
+def _kaneo_writes_live(c) -> bool:
+    return c["intake"]["dry_run"] is False and c["kaneo"].get("writes_enabled") is True
+
+
+class CardStarter:
+    """Starts ONE CardWorkflow per card key (workflow id card-<KEY>) on the family's chief queue; when that card's workflow
+    is already running (a changed card), it is signalled `card_changed` instead of starting a second one."""
+    def __init__(self, connect):
+        self.connect = connect
+
+    def __call__(self, wid, queue, inp):
+        import asyncio
+        from temporalio.exceptions import WorkflowAlreadyStartedError
+
+        async def go():
+            cl = await self.connect()
+            try:
+                await cl.start_workflow("CardWorkflow", inp, id=wid, task_queue=queue)
+                return "started"
+            except WorkflowAlreadyStartedError:
+                await cl.get_workflow_handle(wid).signal("card_changed", {"card_key": inp.get("card_key"), "source": "intake"})
+                return "signalled_existing"
+        return asyncio.run(go())
+
+
+def card_starter():
+    if "card_starter" not in _S:
+        from ..client import connect
+        _S["card_starter"] = CardStarter(connect)
+    return _S["card_starter"]
 
 
 def ctx():
@@ -90,6 +129,10 @@ def intake_link_card(item: dict) -> dict:
     else:
         card = st.find_card(item["source"], item["source_id"])
         action = "existing_link" if card else "would_create_card"
+        if action == "would_create_card" and _kaneo_writes_live(ctx().config) and item.get("kaneo_project"):
+            r = kaneo_client(ctx().config).create_task(item["kaneo_project"], item["title"], item.get("description", ""))
+            if r["result"] == "created":
+                card, action = r["card"], "created"
     rec = {"card_key": card, "action": action, "kaneo_project": item.get("kaneo_project"), "dry_run": action == "would_create_card"}
     if action == "would_create_card":
         st.audit("would_create_card", id=item["id"], project=item.get("kaneo_project"), title=item["title"][:120])
@@ -104,6 +147,29 @@ def intake_handoff(item: dict, card: dict, mode: str) -> dict:
     rec = {"id": item["id"], "card_key": card.get("card_key"), "chief": item.get("chief"), "repo": fam.get("repo"),
            "target_queue": f"chief-{fam.get('slug')}" if fam.get("slug") else None, "mode": mode,
            "action": "would_start_card_workflow" if mode == "record" else "child_card_workflow", "dry_run": True}
+    ctx().store.audit("handoff", **rec)
+    ctx().store.update(item["id"], status="handed_off", handoff=rec)
+    return rec
+
+
+@activity.defn
+def intake_start_card(item: dict, card: dict) -> dict:
+    """Hand-off mode `start` (Ali, 9 Dec 2026 15:31 Dubai): a ready card of a LIVE family starts (or signals) its one
+    CardWorkflow on the family's chief queue; a dry family is recorded exactly like mode `record`."""
+    c = ctx().config
+    fam = ctx().intake["families"].get(item.get("family") or "", {})
+    key = card.get("card_key")
+    queue = fam.get("queue")                                      # the family's worker queue, from the config loader
+    wid = f"card-{key}"
+    rec = {"id": item["id"], "card_key": key, "chief": item.get("chief") or fam.get("chief"), "repo": fam.get("repo"), "target_queue": queue,
+           "workflow_id": wid, "mode": "start"}
+    if not (key and queue and C.is_live(c, fam.get("chief"))):
+        rec.update(action="would_start_card_workflow", dry_run=True)
+    else:
+        ch = c["chiefs"]
+        inp = {"card_key": key, "chief": fam.get("chief"), "repo": fam.get("repo"), "live": True, "mvp": item.get("metadata", {}).get("mvp", "veri-yok"),
+               "intention": ctx().intake["handoff"]["intention"], "health_check_s": ch["health_check_s"], "requeue_wait_s": ch["requeue_wait_s"]}
+        rec.update(action=card_starter()(wid, queue, inp), dry_run=False)
     ctx().store.audit("handoff", **rec)
     ctx().store.update(item["id"], status="handed_off", handoff=rec)
     return rec
@@ -168,4 +234,4 @@ def report_deliver(report: dict, sinks: list, identity: dict) -> list:
 
 
 ACTIVITIES = [intake_normalize, intake_dedupe, intake_lint_gherkin, intake_check_kpis, intake_validate, intake_record_status,
-              intake_link_card, intake_handoff, intake_mirror_status, intake_poll, intake_commit_cursor, report_build, report_deliver]
+              intake_link_card, intake_handoff, intake_start_card, intake_mirror_status, intake_poll, intake_commit_cursor, report_build, report_deliver]

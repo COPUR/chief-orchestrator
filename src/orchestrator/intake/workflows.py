@@ -71,6 +71,9 @@ class IntakeWorkflow:
                 self._step("handoff", mode="child", card_state=res["state"])
             except ChildWorkflowError as e:
                 self._step("handoff", mode="child", error=str(e)[:200])
+        elif mode == "start" and card["card_key"]:
+            ho = await act(IA.intake_start_card, item, card)
+            self._step("handoff", mode="start", action=ho["action"], target_queue=ho["target_queue"], workflow_id=ho["workflow_id"])
         else:
             ho = await act(IA.intake_handoff, item, card, "record")
             self._step("handoff", mode="record", action=ho["action"], target_queue=ho["target_queue"])

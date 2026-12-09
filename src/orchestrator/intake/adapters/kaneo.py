@@ -1,6 +1,7 @@
-"""Kaneo adapters. Source: the existing READ-ONLY SQL path (default_transaction_read_only=on), cards of configured projects
-in configured statuses. Sink: Kaneo writes are assign-only (feature/kaneo-assign-only, Ali 9 Dec 2026 10:31); posting a
-comment or a report card is NOT on that allowlist, so live delivery is refused and the write is recorded in dry run only."""
+"""Kaneo adapters. Source: cards of configured projects in configured statuses, read either through the READ-ONLY SQL path
+(via=sql, default_transaction_read_only=on) or through the Kaneo API with the orchestrator's allowlisted client (via=api,
+GET of the project's cards only). Sink: status write-back as a Kaneo comment through the widened client (Ali, 9 Dec 2026
+15:31 Dubai) while kaneo.writes_enabled is true; otherwise refused, and in dry run only recorded."""
 from __future__ import annotations
 import re
 from .. import model as M
@@ -11,6 +12,11 @@ from ... import config as C
 SEP, RS = "\x1f", "\x1e"
 
 
+def kaneo_client(c):
+    from ...kaneo_assign import KaneoClient
+    return KaneoClient(c)
+
+
 def _q(v):
     return "'" + re.sub(r"[^A-Za-z0-9_-]", "", str(v)) + "'"
 
@@ -19,7 +25,7 @@ def _q(v):
 class KaneoSource(SourcePort):
     name = "kaneo"
     supports_poll = True
-    options_defaults = {"projects": [], "statuses": ["to-do"], "pg_container": "agent-squads-postgres-1", "poll_interval_s": 300}
+    options_defaults = {"projects": [], "statuses": ["to-do"], "pg_container": "agent-squads-postgres-1", "poll_interval_s": 300, "via": "sql"}
 
     def validate_options(self, o):
         if not o["projects"]:
@@ -33,6 +39,13 @@ class KaneoSource(SourcePort):
                 f"order by t.number limit {int(self.ctx.intake['poll']['max_items'])}")
 
     def rows(self):
+        if self.options.get("via") == "api":
+            kc = kaneo_client(self.ctx.config)
+            out = []
+            for slug in self.options["projects"]:
+                for t in kc.list_tasks(slug, self.options["statuses"]):
+                    out.append([t["id"], str(t["number"]), t["title"], t["status"], t["description"], t["slug"]])
+            return out[:int(self.ctx.intake["poll"]["max_items"])]
         cmd = ["docker", "exec", "-i", self.options["pg_container"], "sh", "-c",
                'PGOPTIONS="-c default_transaction_read_only=on" psql -U "$POSTGRES_USER" -d kaneo -At -F "\x1f" -R "\x1e" -c "$0"', self._sql()]
         r = self.ctx.run(cmd, capture_output=True, text=True, timeout=60)
@@ -69,5 +82,12 @@ class KaneoSink(SinkPort):
         return {"target": target, "body": body, "operation": "comment"}
 
     def deliver(self, payload, rendered):
+        c = self.ctx.config
+        task_id = ((payload.get("item") or {}).get("metadata") or {}).get("task_id")
+        if c["kaneo"].get("writes_enabled") is True and task_id:
+            r = kaneo_client(c).comment(task_id, rendered["body"], dry_run=False)
+            return {"action": r["result"], "card": r.get("card")}
+        if c["kaneo"].get("writes_enabled") is True:
+            raise SinkRefused("Kaneo write-back needs the card's task id")
         raise SinkRefused("Kaneo is assign-only for the orchestrator: commenting or creating a report card is not an allowlisted "
                           "operation (needs Ali's approval to extend feature/kaneo-assign-only)")

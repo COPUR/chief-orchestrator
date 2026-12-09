@@ -10,6 +10,7 @@ from temporalio.exceptions import ApplicationError
 
 with workflow.unsafe.imports_passed_through():
     from . import activities as A
+    from . import mergegates as MG
     from .sweep import select_prs, is_report_only, merge_report_only, findings_summary
 
 CHIEF = SearchAttributeKey.for_keyword("Chief")
@@ -105,6 +106,14 @@ class CardWorkflow:
     def abort(self, why: str) -> None:
         self.aborted = True
 
+    @workflow.signal
+    def progress(self, rep: dict) -> None:
+        self._step("chief_progress", report=rep)
+
+    @workflow.signal
+    def card_changed(self, info: dict) -> None:
+        self._step("card_changed", info=info)
+
     def _set(self, state):
         self.state = state
         workflow.upsert_search_attributes([STATE.value_set(state)])
@@ -129,9 +138,50 @@ class CardWorkflow:
         self._step("chief_report", report=self.report)
         return not self.aborted
 
+    async def _live_dispatch(self, inp, card, spec) -> bool:
+        """Live (Ali, 9 Dec 2026 15:31/15:34/15:35 Dubai): only a registered, healthy chief gets the card; it pulls it with
+        next_work. While waiting for its report the chief's heartbeat is checked every health_check_s; a lapsed chief's
+        card returns to the queue (escalation recorded) and is dispatched again to the next healthy chief."""
+        chief, key = inp["chief"], inp["card_key"]
+        check, wait = timedelta(seconds=int(inp.get("health_check_s", 120))), timedelta(seconds=int(inp.get("requeue_wait_s", 300)))
+        wid, escalated = workflow.info().workflow_id, False
+        while not self.aborted:
+            sel = await act(A.chief_select, chief, minutes=1)
+            if not sel.get("chief_id"):
+                if not escalated:
+                    await act(A.escalate, chief, key, "no registered healthy chief for this family; card queued", minutes=1)
+                    escalated = True
+                self._set("queued")
+                try:
+                    await workflow.wait_condition(lambda: self.aborted, timeout=wait)
+                except asyncio.TimeoutError:
+                    pass
+                continue
+            self._set("dispatched")
+            d = await act(A.dispatch_live, chief, card, spec, sel, wid, minutes=5)
+            self._step("dispatch", action=d["action"], chief_id=sel["chief_id"], kaneo=d.get("kaneo", {}))
+            if d["action"] != "dispatched":
+                continue
+            self._set("waiting_chief")
+            while self.report is None and not self.aborted:
+                try:
+                    await workflow.wait_condition(lambda: self.report is not None or self.aborted, timeout=check)
+                except asyncio.TimeoutError:
+                    h = await act(A.chief_health, sel["chief_id"], minutes=1)
+                    if not h["healthy"]:
+                        await act(A.requeue, chief, key, sel["chief_id"], "heartbeat lapsed", minutes=1)
+                        self._step("requeued", chief_id=sel["chief_id"], reason="heartbeat lapsed")
+                        self._set("queued")
+                        break
+            if self.report is not None:
+                self._step("chief_report", report=self.report)
+                return True
+        return False
+
     @workflow.run
     async def run(self, inp: dict) -> dict:
-        chief, repo, dry = inp["chief"], inp["repo"], True  # Phase 0: always dry run
+        chief, repo, dry = inp["chief"], inp["repo"], True  # Phase 0: always dry run, unless the family is live (below)
+        live = bool(workflow.patched("live-dispatch-v1") and inp.get("live") is True and not inp.get("dry_run"))
         workflow.upsert_search_attributes([CHIEF.value_set(chief), CARD.value_set(inp["card_key"]),
                                            MVP.value_set(inp.get("mvp", "veri-yok"))])
         self._set("spec")
@@ -139,11 +189,20 @@ class CardWorkflow:
         self._step("kaneo_card", status=card["status"], title=card["title"][:120])
         spec = await act(A.render_spec, card, inp.get("intention", "den-mvp2"), minutes=2)
         self._step("spec", dir=spec["dir"], kpis=len(spec["kpis"]))
-        self._set("dispatched")
-        d = await act(A.dispatch, chief, card, spec, dry, minutes=5, heartbeat=60)
-        self._step("dispatch", action=d["action"], gui_lock=d["gui_lock"])
-        pr = inp.get("pr")
-        if inp.get("mode") == "durability" or pr is None:
+        if live:
+            if not await self._live_dispatch(inp, card, spec):
+                return self._result()
+            pr = self.report.get("pr")
+            if pr is None:
+                await act(A.escalate, chief, inp["card_key"], "chief completed without a pull request; review needed", minutes=1)
+                self._set("reported_no_pr")
+                return self._result()
+        else:
+            self._set("dispatched")
+            d = await act(A.dispatch, chief, card, spec, dry, minutes=5, heartbeat=60)
+            self._step("dispatch", action=d["action"], gui_lock=d["gui_lock"])
+            pr = inp.get("pr")
+        if not live and (inp.get("mode") == "durability" or pr is None):
             self._set("waiting_chief")
             ok = await self._wait_for_report(inp)
             if inp.get("mode") == "durability" or not ok:
@@ -183,6 +242,18 @@ class CardWorkflow:
                     "coverage>=85": cov is not None and cov >= 85.0}
         if workflow.patched("human-approval-optional-v1") and inp.get("require_human"):
             await workflow.wait_condition(lambda: self.approved_by_human is not None, timeout=timedelta(days=2))
+        if live:
+            gates = MG.merge_gates(ci, ap, tdd, sec, pol)
+            mx = await act(A.merge_execute, chief, repo, snap, gates, minutes=6)
+            self._step("merge_execute", action=mx["action"], head=snap["head"], blocking=mx["blocking"])
+            if mx["action"] != "merged":
+                await act(A.escalate, chief, inp["card_key"], f"merge blocked: {mx['blocking'] or mx['action']}", minutes=1)
+                self._set("blocked")
+                return self._result()
+            kd = await act(A.kaneo_done_live, card, chief, minutes=2)
+            self._step("kaneo_done", action=kd["action"], card=kd["card"])
+            self._set("done")
+            return self._result()
         md = await act(A.merge_decision, chief, repo, snap, verdicts, dry, minutes=1)
         self._step("merge_decision", action=md["action"], head=snap["head"], blocking=md["blocking"])
         if md["action"] != "would_merge":
