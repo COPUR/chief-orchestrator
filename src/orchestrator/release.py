@@ -173,7 +173,7 @@ def _mvp_sha(evs, mvp):
     return shas[-1]
 
 
-async def demo(client, repo, task_queue=None):
+async def demo(client, repo, task_queue=None, force=False):
     """Two packages from real history, cross-package regression + differential verification, then a rollback of the
     changed feature that must be byte-for-byte equal to the first package. All builds run as Temporal BuildPackage."""
     from . import ingest as I, release_wf as RW
@@ -184,7 +184,10 @@ async def demo(client, repo, task_queue=None):
     if bf:
         I.backfill(s, pathlib.Path(c["root"]) / bf)
     rc = C.repo(c, repo); q = task_queue or rc["queue"]
-    evs = _evs(s, repo); mvps = sorted({e["mvp"] for e in evs if e.get("mvp")}, key=E.mvp_num)[:2]
+    evs = _evs(s, repo)
+    if not force and any(e["type"] == "PackageBuilt" for e in evs):
+        raise ReleaseError(f"{repo}: packages already exist in this append-only log; the demo runs once (force=True to add more)")
+    evs = evs; mvps = sorted({e["mvp"] for e in evs if e.get("mvp")}, key=E.mvp_num)[:2]
     runs, tag = {}, uuid.uuid4().hex[:6]
 
     async def run(inp, mvp):

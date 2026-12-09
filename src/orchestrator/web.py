@@ -5,7 +5,7 @@ and an AuditAction event for every planner action. No secrets are ever sent to t
 from __future__ import annotations
 import asyncio, http.cookies, json, pathlib, secrets, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from . import auth as A, config as C, events as E, gamify as G, packages as P, release as R
+from . import auth as A, config as C, decisions as D, events as E, gamify as G, packages as P, release as R
 
 UI = pathlib.Path(__file__).with_name("webui")
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"),
@@ -13,12 +13,26 @@ STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js",
 CSP = "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 
 
+_LOOP = {"loop": None, "lock": threading.Lock()}
+
+
+def _loop():
+    """One long-lived asyncio loop thread for Temporal calls (the SDK client must not be driven from many
+    short-lived asyncio.run loops in server threads)."""
+    with _LOOP["lock"]:
+        if _LOOP["loop"] is None:
+            lp = asyncio.new_event_loop()
+            threading.Thread(target=lp.run_forever, daemon=True, name="temporal-loop").start()
+            _LOOP["loop"] = lp
+        return _LOOP["loop"]
+
+
 def temporal_lanes(c):
     """Recent release workflows per enabled repo (ids are namespaced <repo>/...)."""
-    from .client import connect
+    from . import client as CL
 
     async def go():
-        cl = await connect(); out = {}
+        cl = await CL.connect(); out = {}
         for r in c["repos"]:
             if not r["enabled"]:
                 continue
@@ -28,7 +42,7 @@ def temporal_lanes(c):
                               async for w in cl.list_workflows(q, limit=20)]
         return out
     try:
-        return asyncio.run(go())
+        return asyncio.run_coroutine_threadsafe(go(), _loop()).result(timeout=15)
     except Exception as e:  # Temporal down must not take the GUI down
         return {"error": f"temporal: {type(e).__name__}"}
 
@@ -120,13 +134,10 @@ class App:
         if not mvp:
             return 422, {"error": f"{repo}: no MVP in the event log"}
         try:
-            p = R.plan(self.c, self.s, repo, mvp, replay=list(body.get("replay") or []), pause=list(body.get("pause") or []),
-                       rollback=rb, actor=sess["user"])
+            p = D.planner_action(self.c, self.s, {"user": sess["user"], "role": sess["role"], "via": "gui"}, repo, mvp,
+                                 replay=list(body.get("replay") or []), pause=list(body.get("pause") or []), rollback=rb)
         except (P.PlanError, R.ReleaseError, E.EventError) as e:
             return 422, {"error": str(e)}
-        self.s.append(E.make_event("AuditAction", repo, actor=sess["user"], mvp=mvp,
-                                   data={"action": "plan", "role": sess["role"], "plan_id": p["plan_id"],
-                                         "request": {k: body.get(k) for k in ("pause", "replay", "rollback")}}))
         return 200, {"plan": {k: v for k, v in p.items() if k != "events_view"}}
 
     def login(self, body):
@@ -194,6 +205,9 @@ def handler(app):
             sess, _ = self._sess()
             if not sess:
                 return self._send(401, {"error": "login required"})
+            ident = {"user": sess["user"], "role": sess["role"], "via": "gui"}
+            if not D.decide(ident, "read", u.path):
+                return self._send(403, {"error": "forbidden"})
             if u.path == "/api/me":
                 return self._send(200, {"user": sess["user"], "role": sess["role"], "can_plan": A.can(sess["role"], "plan")})
             if u.path == "/api/lanes":
@@ -222,7 +236,7 @@ def handler(app):
                 app.sessions.drop(sid)
                 return self._send(200, {"ok": True}, cookie="sid=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
             if u.path == "/api/plan":
-                if not A.can(sess["role"], "plan"):
+                if not D.decide({"user": sess["user"], "role": sess["role"], "via": "gui"}, "plan", (body or {}).get("repo")):
                     return self._send(403, {"error": "release-manager role required"})
                 code, obj = app.plan(sess, body or {})
                 return self._send(code, obj)

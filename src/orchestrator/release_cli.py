@@ -1,7 +1,8 @@
 """bin/release: release management CLI (JSON on stdout). Config comes from the single loader (CHIEF_CONFIG)."""
 from __future__ import annotations
 import argparse, asyncio, json, sys
-from . import config as C, events as E, ingest as I, packages as P, release as R
+import getpass
+from . import config as C, decisions as DEC, events as E, ingest as I, packages as P, release as R
 
 
 def _latest_mvp(s, repo):
@@ -9,6 +10,11 @@ def _latest_mvp(s, repo):
     if not m:
         raise R.ReleaseError(f"{repo}: no MVP in the event log (run backfill)")
     return m[-1]
+
+
+def _cli_identity():
+    # Local shell operator on Ali's Mac; feature/agent-aaa can replace this with its identity context.
+    return {"user": f"cli:{getpass.getuser()}", "role": "release-manager", "via": "cli"}
 
 
 def _public(p):
@@ -39,9 +45,9 @@ def main(argv=None):
         elif a.cmd == "verify":
             out = R.verify(c, s, a.repo, a.package, against=a.against)
         elif a.cmd == "plan":
-            out = _public(R.plan(c, s, a.repo, a.mvp or _latest_mvp(s, a.repo), replay=a.replay, pause=a.pause, actor="cli"))
+            out = _public(DEC.planner_action(c, s, _cli_identity(), a.repo, a.mvp or _latest_mvp(s, a.repo), replay=a.replay, pause=a.pause))
         elif a.cmd == "rollback":
-            out = _public(R.plan(c, s, a.repo, a.mvp or _latest_mvp(s, a.repo), rollback={a.feature: a.to}, actor="cli"))
+            out = _public(DEC.planner_action(c, s, _cli_identity(), a.repo, a.mvp or _latest_mvp(s, a.repo), rollback={a.feature: a.to}))
         elif a.cmd == "events":
             rows = s.read(a.repo)
             out = {"count": len(rows), "events": [r["event"] for r in rows]}
