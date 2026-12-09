@@ -33,6 +33,9 @@ security:
       block_severities: [high, critical]
     decide_cve:
       decider: null      # path to an Xpsd-compatible binary; null = off. Verdicts can only mark 'waivable', never unblock.
+sweep:
+  # PRs another worker is actively changing (Ali 9 Dec 07:57): the sweep only READS and records them; no merge decision, no write, no dispatch.
+  report_only_prs: [30, 31, 32, 33]   # 33 = #32 recreated on feature/den-native-macos-mongodb (9 Dec 07:54)
 merge:
   method: squash
   match_head_commit: true

@@ -24,7 +24,7 @@ def test_replay_den87_in_process_real_tools(run_in_worker):
 def test_cli_list_and_result(run_in_worker, capsys):
     async def scenario(c, q):
         wid = f"it-sweep-{uuid.uuid4().hex[:6]}"
-        await c.execute_workflow("SweepWorkflow", {"chief": "DEN"}, id=wid, task_queue=q)
+        await c.execute_workflow("SweepWorkflow", {"chief": "DEN", "only": []}, id=wid, task_queue=q)  # only=[]: hermetic, no live GitHub gating
         await cli.main(["list", f'WorkflowId="{wid}"'])
         await cli.main(["result", wid])
         await cli.main(["list"])
@@ -35,14 +35,35 @@ def test_cli_list_and_result(run_in_worker, capsys):
 
 
 def test_bootstrap_is_idempotent_and_never_unpauses(capsys):
-    asyncio.run(bootstrap.main())
-    out = capsys.readouterr().out
-    assert "den-sweep" in out and "chief-DEN" in out
-
+    """Bootstrap never changes the paused state of an existing schedule (Phase 1: den-sweep is legitimately unpaused while
+    the PAT is in the keychain, so 'paused' is compared before/after instead of being hard-coded; a fresh schedule is
+    created paused, see test_bootstrap_creates_paused_and_never_unpauses_a_fresh_schedule)."""
     async def paused():
         d = await (await connect()).get_schedule_handle("den-sweep").describe()
         return d.schedule.state.paused
-    assert asyncio.run(paused()) is True
+    before = asyncio.run(paused())
+    asyncio.run(bootstrap.main())
+    out = capsys.readouterr().out
+    assert "den-sweep" in out and "chief-DEN" in out
+    assert asyncio.run(paused()) is before
+
+
+def test_bootstrap_creates_paused_and_never_unpauses_a_fresh_schedule(capsys):
+    sid = f"it-bootstrap-{uuid.uuid4().hex[:6]}"
+
+    async def go():
+        c = await connect()
+        try:
+            await bootstrap.main(schedule_id=sid, start_chief=False)
+            h = c.get_schedule_handle(sid)
+            first = (await h.describe()).schedule.state.paused
+            await bootstrap.main(schedule_id=sid, start_chief=False)
+            second = (await h.describe()).schedule.state.paused
+            return first, second
+        finally:
+            await c.get_schedule_handle(sid).delete()
+    assert asyncio.run(go()) == (True, True)
+    assert "created (paused)" in capsys.readouterr().out
 
 
 def test_worker_main_polls_until_cancelled(monkeypatch):

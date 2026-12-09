@@ -116,11 +116,35 @@ def dispatch(chief: str, card: dict, spec: dict, dry_run: bool) -> dict:
     return {"orders": str(f), "action": action, "gui_lock": "acquired+released" if got else "busy"}
 
 
+def _gh_login_json(args) -> str:
+    """Read-only call with the Mac's own gh login (used only to read CI checks the chief PAT cannot see)."""
+    env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")}
+    rc, out, err = _run(["gh", *args], env=env, timeout=120)
+    if rc != 0:
+        raise RuntimeError(f"gh login read failed: {err[-200:]}")
+    return out
+
+
+CORE_FIELDS = "number,state,headRefOid,baseRefOid,mergeStateStatus,mergeable,reviews,mergedAt"
+
+
 @activity.defn
 def pr_snapshot(chief: str, repo: str, pr: int) -> dict:
-    out, ident = _gh(chief, ["pr", "view", str(pr), "-R", repo, "--json",
-                             "number,state,headRefOid,baseRefOid,mergeStateStatus,mergeable,statusCheckRollup,reviews,mergedAt"])
-    d = json.loads(out)
+    checks_source = "chief-pat"
+    try:
+        out, ident = _gh(chief, ["pr", "view", str(pr), "-R", repo, "--json", CORE_FIELDS + ",statusCheckRollup"])
+        d = json.loads(out)
+    except RuntimeError as e:
+        if "not accessible" not in str(e):
+            raise
+        out, ident = _gh(chief, ["pr", "view", str(pr), "-R", repo, "--json", CORE_FIELDS])
+        d = json.loads(out)
+        try:
+            d["statusCheckRollup"] = json.loads(_gh_login_json(["pr", "view", str(pr), "-R", repo, "--json", "statusCheckRollup"])).get("statusCheckRollup")
+            checks_source = "gh-login(read-only fallback)"
+        except Exception:
+            d["statusCheckRollup"] = []
+            checks_source = "unavailable"   # evaluate_ci treats no checks as not green (fail closed)
     tl, _ = _gh(chief, ["api", f"repos/{repo}/issues/{pr}/timeline", "--paginate", "--jq",
                         '.[] | select(.event=="head_ref_force_pushed") | {event, actor: .actor.login}'])
     events = [json.loads(l) for l in tl.splitlines() if l.strip()]
@@ -128,7 +152,7 @@ def pr_snapshot(chief: str, repo: str, pr: int) -> dict:
                "conclusion": (c.get("conclusion") or c.get("state") or "").upper()} for c in d.get("statusCheckRollup") or []]
     reviews = [{"author": (r.get("author") or {}).get("login", ""), "state": r.get("state"),
                 "body": (r.get("body") or "")[:600], "commit": (r.get("commit") or {}).get("oid", "")} for r in d.get("reviews") or []]
-    return {"pr": pr, "state": d["state"], "head": d["headRefOid"], "base": d["baseRefOid"], "merged_at": d.get("mergedAt"),
+    return {"pr": pr, "state": d["state"], "head": d["headRefOid"], "base": d["baseRefOid"], "merged_at": d.get("mergedAt"), "checks_source": checks_source,
             "merge_state": d.get("mergeStateStatus"), "checks": checks, "reviews": reviews, "events": events, "gh_identity": ident}
 
 
@@ -246,6 +270,24 @@ def zerosec_scan(chief: str, repo: str, snap: dict) -> dict:
         finally:
             shutil.rmtree(wd, ignore_errors=True)
     return res
+
+
+@activity.defn
+def list_open_prs(chief: str, repo: str) -> dict:
+    """Open PRs of the chief's repo, read-only, with the chief's own PAT when it is in the keychain."""
+    from .sweep import card_key
+    out, ident = _gh(chief, ["pr", "list", "-R", repo, "--state", "open", "--limit", "50", "--json",
+                             "number,title,body,isDraft,headRefOid,updatedAt"])
+    prs = [{"number": p["number"], "title": p["title"], "isDraft": p.get("isDraft", False), "head": p.get("headRefOid"),
+            "updated": p.get("updatedAt"), "card": card_key(p.get("title"), p.get("body"))} for p in json.loads(out)]
+    return {"prs": prs, "gh_identity": ident,
+            "report_only": list((load_policy(chief).get("sweep") or {}).get("report_only_prs", []))}
+
+
+@activity.defn
+def record_sweep(report: dict) -> dict:
+    _append("sweep.dryrun.jsonl", report)
+    return {"recorded": True}
 
 
 @activity.defn

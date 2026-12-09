@@ -34,10 +34,10 @@ def test_record_sweep_appends_masked(tmp_path, monkeypatch):
 
 
 def test_policy_lists_report_only_prs_and_activity_returns_them(monkeypatch):
-    assert A.load_policy("DEN")["sweep"]["report_only_prs"] == [30, 31, 32]
+    assert A.load_policy("DEN")["sweep"]["report_only_prs"] == [30, 31, 32, 33]
     monkeypatch.setattr(A, "_gh", lambda chief, args: ("[]", "keychain:chief.den.github-pat"))
     r = ActivityEnvironment().run(A.list_open_prs, "DEN", "COPUR/daily-ev-news-agent")
-    assert r["report_only"] == [30, 31, 32]
+    assert r["report_only"] == [30, 31, 32, 33]
 
 
 def test_split_modes():
