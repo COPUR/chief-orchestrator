@@ -29,6 +29,11 @@ DEFAULTS = {
            "clean_rollback": 30, "seed": {"as_of": None, "chiefs": {}}, "canvas_url": ""},
     "worker": {"queue": None},
     "canary": {"build_id": "unversioned", "fail": False},
+    # Acceptance runs (Phase 0) get their own queue chief-acceptance-<pid>; the live queues are served by the launchd
+    # workers (com.copur.chief-orch.*) and must never be used or disturbed by a test.
+    "acceptance": {"queue_prefix": "chief-acceptance",
+                   "live_queues": ["chief-den", "security-cve", "release", "chief-den-canary"],
+                   "worker_start_wait_s": 5},
     "repos": [],
 }
 REPO_DEFAULTS = {"enabled": False, "keychain_service": None, "features": {}, "chief": None,
@@ -72,6 +77,8 @@ def _apply_env(c, env):
     r["schema"] = env.get("CHIEF_RELEASE_SCHEMA", r["schema"]); r["var_dir"] = env.get("CHIEF_RELEASE_VAR_DIR", r["var_dir"])
     if env.get("CHIEF_QUEUE"):
         c["worker"]["queue"] = env["CHIEF_QUEUE"]
+    if env.get("CHIEF_ACCEPTANCE_QUEUE"):
+        c["acceptance"]["queue"] = env["CHIEF_ACCEPTANCE_QUEUE"]
     c["canary"] = {"build_id": env.get("CHIEF_BUILD_ID", c["canary"]["build_id"]),
                    "fail": env.get("CHIEF_CANARY_FAIL", "1" if c["canary"]["fail"] else "0") == "1"}
 
@@ -109,6 +116,20 @@ def _validate(c):
             raise ConfigError(f"repo {r['slug']}: results_format must be one of {RESULT_FORMATS}")
         if r["enabled"] and r["test_runner"] == "command" and not r["test_command"]:
             raise ConfigError(f"repo {r['slug']}: test_runner command needs test_command (or set test_runner: manifest for the pre-check only)")
+
+
+def live_queues(c) -> set:
+    """Queues owned by long-running workers: every configured repo queue plus the known launchd/canary queues."""
+    return {r["queue"] for r in c["repos"] if r.get("queue")} | set(c["acceptance"]["live_queues"])
+
+
+def acceptance_queue(c=None, pid=None) -> str:
+    c = c or cfg()
+    a = c["acceptance"]
+    q = a.get("queue") or f"{a['queue_prefix']}-{os.getpid() if pid is None else pid}"
+    if q in live_queues(c):
+        raise ConfigError(f"acceptance queue {q!r} is a live queue served by the launchd workers; refusing to use it")
+    return q
 
 
 def load(path=None, env=None) -> dict:

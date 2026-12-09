@@ -8,6 +8,10 @@ def root():
 
 @pytest.fixture(scope="session")
 def worker():
-    """Ensure the DEN worker runs (bin/worker.sh is idempotent)."""
-    subprocess.run([str(ROOT / "bin/worker.sh"), "start"], check=True)
+    """Start the acceptance run's OWN worker on its dedicated queue (config: chief-acceptance-<pytest pid>), tracked by pid.
+    Never bin/worker.sh: its pidfile is filled by pgrep and could be a launchd worker on a live queue. Stopped at the end.
+    (Changed with Ali's approval, 9 Dec 2026 09:58 Dubai; assertions unchanged.)"""
+    from orchestrator import accworker
+    accworker.start()
     yield
+    accworker.stop()

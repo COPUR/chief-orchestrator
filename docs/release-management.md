@@ -198,3 +198,18 @@ streaks, badges zero-regression / clean-rollback / CVE-clean).
    `chief-den`, `security-cve` or `release`. While launchd workers (`com.copur.chief-orch.*`) are loaded, `bin/measure-scope.sh`
    says `safe`: Phase 0 and canary acceptance (they target `chief-den` and kill a worker) are skipped and results go to
    `var/kpi.safe.json`; `MEASURE_FULL=1` forces the full run for a maintenance window.
+
+## 11. Phase 0 acceptance on its own queue (Ali approved 9 Dec 2026, 09:58 Dubai)
+
+- `tests/acceptance/test_phase0.py` reads its task queue from the one config loader: `config.acceptance_queue()`, default
+  `chief-acceptance-<pytest pid>` (`acceptance.queue_prefix`). `CHIEF_ACCEPTANCE_QUEUE` overrides it; config refuses a live queue
+  (every repo queue, `chief-den`, `security-cve`, `release`, `chief-den-canary`).
+- The acceptance `worker` fixture starts its own worker (`orchestrator.accworker`) on that queue and tracks its pid in
+  `var/acceptance-worker-<pytest pid>.pid`. A2 kills only that tracked pid, and only after reading `CHIEF_QUEUE` from the process
+  environment; a worker on a live queue is refused (`RefusedToKill`). `bin/worker.sh` is no longer used by the tests (its pidfile was
+  filled by `pgrep`, which could pick a launchd worker). A4 measures the RSS of the tracked acceptance worker.
+- `test_canary.py` needed no change: it uses the canary deployment queue `chief-den-canary` and its own pidfiles.
+- All 24 assertions in `test_phase0.py` are byte-identical to the locked version.
+- `bin/measure.sh` always runs the full suite (Phase 0 and canary included). It waits for mac_guard and for swap below
+  `MEASURE_SWAP_MAX_MB` (12000) for up to `MEASURE_WAIT_S` seconds, then exits 3. It never skips tests. The `safe` scope and
+  `bin/measure-scope.sh` are removed.

@@ -99,3 +99,24 @@ def test_runner_validation(tmp_path):
 def test_export_file_must_be_relative(tmp_path, f):
     with pytest.raises(C.ConfigError, match="export_file"):
         C.load(path=write(tmp_path, {"release": {"export_file": f}}), env={})
+
+
+def test_acceptance_queue_defaults_to_dedicated_queue_per_process(tmp_path):
+    c = C.load(env={})
+    assert C.acceptance_queue(c, pid=4242) == "chief-acceptance-4242"
+    assert C.acceptance_queue(c, pid=4242) not in C.live_queues(c)
+
+
+def test_acceptance_queue_env_override_and_refusal_of_live_queues():
+    c = C.load(env={"CHIEF_ACCEPTANCE_QUEUE": "chief-acceptance-custom"})
+    assert C.acceptance_queue(c) == "chief-acceptance-custom"
+    for live in ("chief-den", "security-cve", "release", "chief-den-canary"):
+        c = C.load(env={"CHIEF_ACCEPTANCE_QUEUE": live})
+        with pytest.raises(C.ConfigError, match="live queue"):
+            C.acceptance_queue(c)
+
+
+def test_live_queues_cover_repo_queues_and_known_launchd_queues():
+    c = C.load(env={})
+    live = C.live_queues(c)
+    assert {"chief-den", "security-cve", "release"} <= live and {r["queue"] for r in c["repos"]} <= live
