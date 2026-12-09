@@ -53,8 +53,9 @@ def temporal_lanes(c):
 
 
 class App:
-    def __init__(self, c, users, store, lanes):
+    def __init__(self, c, users, store, lanes, intake=None):
         self.c, self.users, self.s, self.lanes = c, users, store, lanes
+        self._intake, self._ilock = intake, threading.Lock()
         self.sessions = A.Sessions(c["web"]["session_ttl_s"])
         self.fails, self.lock = {}, threading.Lock()
         self.enabled = [r["slug"] for r in c["repos"] if r["enabled"]]
@@ -181,6 +182,37 @@ class App:
             return 422, {"error": str(e)}
         return 200, {"plan": {k: v for k, v in p.items() if k != "events_view"}}
 
+    # ---- chat intake (intake.submit to chat/confirm, intake.read to list)
+    def intake(self):
+        """(service, chat sessions); built on first use from the config loader unless injected (tests)."""
+        with self._ilock:
+            if self._intake is None:
+                from .intake import chat as CH, core as IC
+                from .client import connect
+                ctx = IC.context(self.c)
+                svc = IC.IntakeService(self.c, ctx.store, starter=IC.TemporalStarter(self.c, connect))
+                self._intake = (svc, CH.ChatSessions(svc, refiner=_refiner(self.c, ctx)))
+            return self._intake
+
+    def intake_chat(self, sess, body):
+        _, chats = self.intake()
+        return 200, chats.turn(body.get("session"), sess["user"], body.get("message"))
+
+    def intake_confirm(self, sess, body):
+        from .intake.model import ValidationError
+        svc, chats = self.intake()
+        ident = {"user": sess["user"], "role": sess["role"], "roles": sorted(A.ROLES.get(sess["role"], ())), "via": "gui"}
+        try:
+            return 200, chats.confirm(body.get("session"), sess["user"], body.get("confirm"), ident)
+        except PermissionError as e:
+            return 400, {"error": str(e)}
+        except ValidationError as e:
+            return 422, {"error": str(e)}
+
+    def v_intake_items(self, q):
+        svc, _ = self.intake()
+        return {"items": svc.list(limit=int((q.get("limit") or ["20"])[0]))}
+
     def login(self, body):
         u, pw = str(body.get("user", "")), str(body.get("password", ""))
         with self.lock:
@@ -198,7 +230,19 @@ class App:
 
 
 GETS = {"/api/repos": "v_repos", "/api/timeline": "v_timeline", "/api/packages": "v_packages", "/api/matrix": "v_matrix",
-        "/api/leaderboard": "v_leaderboard", "/api/findings": "v_findings", "/api/events": "v_events", "/api/report": "v_report"}
+        "/api/leaderboard": "v_leaderboard", "/api/findings": "v_findings", "/api/events": "v_events", "/api/report": "v_report",
+        "/api/intake/items": "v_intake_items"}
+GET_ACTION = {"/api/intake/items": "intake.read"}
+
+
+def _refiner(c, ctx):
+    from .intake import chat as CH
+    ch = c["intake"]["chat"]
+    if ch["refiner"] == "ollama" and ch["ollama"]["enabled"]:
+        cl = ctx.http(ch["ollama"]["url"], {})
+        cl.o = {**cl.o, "timeout_s": ch["ollama"]["timeout_s"], "max_retries": 0}
+        return CH.OllamaRefiner(cl, ch["ollama"]["model"])
+    return CH.TemplateRefiner()
 
 
 def handler(app):
@@ -247,7 +291,7 @@ def handler(app):
             if not sess:
                 return self._send(401, {"error": "login required"})
             ident = {"user": sess["user"], "role": sess["role"], "via": "gui"}
-            if not D.decide(ident, "read", u.path):
+            if not D.decide(ident, GET_ACTION.get(u.path, "read"), u.path):
                 return self._send(403, {"error": "forbidden"})
             if u.path == "/api/me":
                 return self._send(200, {"user": sess["user"], "role": sess["role"], "can_plan": A.can(sess["role"], "plan")})
@@ -281,14 +325,19 @@ def handler(app):
                     return self._send(403, {"error": "release-manager role required"})
                 code, obj = app.plan(sess, body or {})
                 return self._send(code, obj)
+            if u.path in ("/api/intake/chat", "/api/intake/confirm"):
+                if not D.decide({"user": sess["user"], "role": sess["role"], "via": "gui"}, "intake.submit", u.path):
+                    return self._send(403, {"error": "intake.submit role required"})
+                code, obj = (app.intake_chat if u.path.endswith("chat") else app.intake_confirm)(sess, body or {})
+                return self._send(code, obj)
             return self._send(404, {"error": "not found"})
     return H
 
 
-def make_server(c, users=None, store=None, lanes=None, port=None):
+def make_server(c, users=None, store=None, lanes=None, port=None, intake=None):
     if users is None:
         users = A.Users(A.load_users(c["auth"]["keychain_service"]))
-    app = App(c, users, store if store is not None else E.store(c), lanes or temporal_lanes)
+    app = App(c, users, store if store is not None else E.store(c), lanes or temporal_lanes, intake=intake)
     srv = ThreadingHTTPServer((c["web"]["host"], c["web"]["port"] if port is None else port), handler(app))
     srv.daemon_threads = True
     return srv
