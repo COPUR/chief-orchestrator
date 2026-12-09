@@ -154,3 +154,26 @@ streaks, badges zero-regression / clean-rollback / CVE-clean).
 2. Whether `.release/feature.yaml` becomes mandatory in every chief PR (TDD gate rule).
 3. Whether DEN's `command` test runner (full BDD stack) runs in cross-package regression, at the cost of
    heavy slots.
+
+## 9. Implementation status (9 Dec 2026, 09:35 Dubai)
+
+- Modules: `config.py` (single loader), `events.py`, `ingest.py`, `packages.py`, `diffverify.py`, `limiter.py`,
+  `release.py`, `release_wf.py`, `release_cli.py` (`bin/release`), `auth.py`, `decisions.py`, `gamify.py`, `web.py` + `webui/`.
+- Canonical log: Postgres DB `temporal`, schema `chief_release` (hash chain verified, UPDATE/DELETE blocked by trigger).
+- **DEN demo (Temporal BuildPackage, real history):**
+  - `den-1.0.0` (MVP-1 @ fc646d6: J1, S1, S2 v1) → verified (baseline, no earlier package).
+  - `den-2.0.0` (MVP-2 @ edc2206: J1, S1, S2 v2, J7-APPROVE) → regression 8/8 inherited green (J1, S1, S2), differential
+    verification on golden DEN-S2 v1: 4 diffs, all declared in `expected-diff/v1-to-v2.yaml` → verified.
+  - rollback plan `den-MVP-2-9e93dbb5`: DEN-S2 v2→v1 (path-pin to fc646d6, reverse patch in `var/release/plans/den/`).
+  - `den-2.1.0` (S2 pinned v1) → regression 12 inherited green (S2 vs den-2.0.0 = n/a rolled back), outputs vs
+    `den-1.0.0` byte-for-byte equal (sha256 2ce99ff60c… both) → verified.
+  - An accidental second demo run added `den-1.1.0` (rejected: fc646d6 has no `regression/*.manifest`, so the manifest
+    runner cannot evidence its tests) and `den-2.2.0` (verified). They stay in the append-only log with an AuditAction
+    note (seq 18). `release.demo` now refuses to run twice on the same log.
+- **Decision/audit seam:** `decisions.decide(identity, action, resource)` (every GUI RBAC decision) and
+  `decisions.planner_action(...)` (every replay/pause/rollback, GUI and CLI). feature/agent-aaa plugs in with
+  `decisions.register_audit(audit.record)`; no separate audit table exists here.
+- **GUI:** `bin/web.sh start` → http://127.0.0.1:8765/ ; users via `bin/web-users.py` (PBKDF2 JSON in keychain
+  `chief.orch.web-users`, logins readable in Keychain Access under `chief.orch.web-login`). OIDC: authorize URL + PKCE
+  ready; the callback (code exchange + JWKS verification) is enabled once the ELMS Keycloak realm runs.
+- Workers: `bin/workers.sh start` runs one worker per enabled repo on `chief-<slug>`.
