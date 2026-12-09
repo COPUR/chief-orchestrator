@@ -1,0 +1,8 @@
+{"timestamp": 1765272000000, "webhookEvent": "jira:issue_updated",
+ "issue": {"id": "10001", "key": "PAY-12", "fields": {"summary": "Show paid invoices as paid (edited)", "updated": "2026-12-09T11:00:00.000+0000",
+   "project": {"key": "PAY"}, "labels": [], "status": {"name": "To Do"}, "priority": {"name": "High"},
+   "reporter": {"accountId": "557058:abc", "displayName": "PO One"},
+   "description": {"type": "doc", "version": 1, "content": [
+     {"type": "paragraph", "content": [{"type": "text", "text": "KPI: coverage >= 85"}]},
+     {"type": "codeBlock", "attrs": {"language": "gherkin"}, "content": [{"type": "text", "text": "Feature: Paid invoices\n  Scenario: paid shows paid\n    Given an invoice\n    When it is paid\n    Then it shows paid"}]}]},
+   "customfield_10050": null}}}

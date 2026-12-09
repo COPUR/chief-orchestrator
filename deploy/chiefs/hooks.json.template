@@ -1,0 +1,16 @@
+{
+  "_comment": "Chief after-turn hook (EL-45 plan; Ali 9 Dec 2026 15:35 Dubai). Copy to <repo>/.agents/hooks.json and replace __FAMILY__ (e.g. DEN) and __RUNTIME__ (the chief-orchestrator runtime worktree). The token is never here: CHIEF_GATEWAY_TOKEN_SECRET names the chief's vault entry.",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd __RUNTIME__ && CHIEF_CONFIG=__RUNTIME__/config/orchestrator.yaml PYTHONPATH=__RUNTIME__/src CHIEF_GATEWAY_TOKEN_SECRET=chief.__family__.orch-token __RUNTIME__/.venv/bin/python -m orchestrator.chiefs.hook --family __FAMILY__",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

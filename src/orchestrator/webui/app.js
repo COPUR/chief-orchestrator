@@ -82,3 +82,21 @@ $('#logout-btn').addEventListener('click', logout);
 $('#repo').addEventListener('change', refresh);
 $('#plan-submit').addEventListener('click', submitPlan);
 api('/api/me').then(boot).catch(() => {});  // resume an existing session (read-only until re-login)
+// ---- intake chat (draft only; submit needs an explicit confirm and the intake.submit role on the server)
+let INTAKE_SESSION = null;
+function renderIntake(j) {
+  INTAKE_SESSION = j.session; const log = $('#intake-log');
+  log.append(el('p', { class: 'bot' }, j.reply));
+  $('#intake-draft').textContent = JSON.stringify(j.draft || {}, null, 1) + (j.missing && j.missing.length ? `\nmissing: ${j.missing.join(', ')}` : '\ncomplete');
+  $('#intake-confirm').disabled = !j.complete || !!j.submitted; }
+async function intakeSend() {
+  $('#intake-err').textContent = ''; const m = $('#intake-msg').value; if (!m.trim()) return;
+  $('#intake-log').append(el('p', { class: 'me' }, m));
+  try { renderIntake(await api('/api/intake/chat', { method: 'POST', body: JSON.stringify({ session: INTAKE_SESSION, message: m }) })); $('#intake-msg').value = ''; }
+  catch (e) { $('#intake-err').textContent = e.message; } }
+async function intakeConfirm() {
+  if (!confirm('Submit this work item?')) return;
+  try { renderIntake(await api('/api/intake/confirm', { method: 'POST', body: JSON.stringify({ session: INTAKE_SESSION, confirm: true }) })); }
+  catch (e) { $('#intake-err').textContent = e.message; } }
+$('#intake-send').addEventListener('click', intakeSend);
+$('#intake-confirm').addEventListener('click', intakeConfirm);

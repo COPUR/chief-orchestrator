@@ -1,4 +1,4 @@
-# secrets / env
+# secrets / env / keys (never push credentials: tokens live in the keychain, /run/secrets or the vault)
 .env
 .env.*
 *.env
@@ -7,19 +7,35 @@ tokens.env
 *.key
 *.p12
 *.pfx
+*.p8
+*.jks
+*.keystore
+*.kdbx
 id_*
 *secret*
 *credential*
-# runtime + build
+.npmrc
+.netrc
+*keychain*dump*
+# one-off credential bootstrap scripts stay local
+bin/setup-*-pat.sh
+# runtime state + build output + caches
 var/
+.venv
 .venv/
 __pycache__/
 *.pyc
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
 dist/
 build/
+out/
+target/
 coverage/
 .coverage
+.coverage.*
 htmlcov/
 *.log
 *.pid

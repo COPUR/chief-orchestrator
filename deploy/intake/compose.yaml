@@ -1,0 +1,59 @@
+# Intake services (Ali 9 Dec 2026 13:38/13:45): sources Kaneo, Jira, Figma, chat, MCP -> intake workflow on its own
+# Temporal queue `intake`; reports out through sinks. Platform independent: containers + Temporal only, no launchd.
+# Opt-in profile `intake`; nothing here starts by default. Follows the platform-services pattern (x-service hardening,
+# uid 10001, cap_drop ALL, no-new-privileges, external network agent-squads_default, secrets from the host's secret source
+# passed as CHIEF_SECRET_* environment). The HTTP/MCP listener is published on 127.0.0.1 of the host only.
+# Every adapter stays disabled until its config + secrets exist; intake.dry_run stays true (Phase 0) until Ali says so.
+name: chief-orch-intake
+x-service: &service
+  image: ${CHIEF_INTAKE_IMAGE:-chief-orch-intake:local}
+  build: {context: ../.., dockerfile: deploy/intake/Dockerfile}
+  init: true
+  restart: unless-stopped
+  user: "10001:10001"
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp:mode=1777", "/home/chief:uid=10001,gid=10001,mode=0700"]
+  networks: [kaneo]
+  mem_limit: 512m
+  cpus: 1
+  profiles: [intake]
+x-env: &env
+  CHIEF_ORCH_TARGET: ${CHIEF_ORCH_TARGET:-chief-orch-temporal:7233}
+  CHIEF_INTAKE_QUEUE: ${CHIEF_INTAKE_QUEUE:-intake}
+  CHIEF_INTAKE_STORE_DIR: /app/var/intake
+  CHIEF_REPORTS_DIR: /app/var/reports
+services:
+  intake-worker:
+    <<: *service
+    command: ["python", "-m", "orchestrator.intake.service", "worker"]
+    environment: *env
+    volumes: ["${CHIEF_INTAKE_STATE_DIR:?set the host state dir}:/app/var"]
+    secrets: [chief.orch.jira-email, chief.orch.jira-api-token, chief.orch.figma-token]
+  intake-http:
+    <<: *service
+    command: ["python", "-m", "orchestrator.intake.service", "http"]
+    environment:
+      <<: *env
+      CHIEF_INTAKE_IN_CONTAINER: "1"
+      CHIEF_INTAKE_HTTP_PORT: "8770"
+    volumes: ["${CHIEF_INTAKE_STATE_DIR:?set the host state dir}:/app/var"]
+    ports: ["127.0.0.1:8770:8770"]
+    secrets: [chief.orch.intake-mcp-tokens, chief.orch.jira-webhook-secret, chief.orch.figma-webhook-passcode]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8770/healthz',timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      start_period: 20s
+      retries: 3
+secrets:
+  chief.orch.jira-email: {environment: CHIEF_SECRET_CHIEF_ORCH_JIRA_EMAIL}
+  chief.orch.jira-api-token: {environment: CHIEF_SECRET_CHIEF_ORCH_JIRA_API_TOKEN}
+  chief.orch.jira-webhook-secret: {environment: CHIEF_SECRET_CHIEF_ORCH_JIRA_WEBHOOK_SECRET}
+  chief.orch.figma-token: {environment: CHIEF_SECRET_CHIEF_ORCH_FIGMA_TOKEN}
+  chief.orch.figma-webhook-passcode: {environment: CHIEF_SECRET_CHIEF_ORCH_FIGMA_WEBHOOK_PASSCODE}
+  chief.orch.intake-mcp-tokens: {environment: CHIEF_SECRET_CHIEF_ORCH_INTAKE_MCP_TOKENS}
+networks:
+  kaneo:
+    external: true
+    name: agent-squads_default

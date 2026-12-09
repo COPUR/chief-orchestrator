@@ -1,0 +1,488 @@
+_note: 'Source of truth for what the architecture diagrams may name. tests/unit/test_docs_architecture.py fails if a diagram names a module, queue, workflow, activity or external component that is not listed
+  here, or if a listed one is not backed by code/config (main, or the branch recorded in branch-files.lock). Regenerate the lock with: python tools/docs_snapshot.py write'
+modules:
+  config:
+    file: src/orchestrator/config.py
+    status: main
+  workflows:
+    file: src/orchestrator/workflows.py
+    status: main
+  activities:
+    file: src/orchestrator/activities.py
+    status: main
+  worker:
+    file: src/orchestrator/worker.py
+    status: main
+  bootstrap:
+    file: src/orchestrator/bootstrap.py
+    status: main
+  client:
+    file: src/orchestrator/client.py
+    status: main
+  events:
+    file: src/orchestrator/events.py
+    status: main
+  ingest:
+    file: src/orchestrator/ingest.py
+    status: main
+  export:
+    file: src/orchestrator/export.py
+    status: main
+  release:
+    file: src/orchestrator/release.py
+    status: main
+  release_wf:
+    file: src/orchestrator/release_wf.py
+    status: main
+  release_cli:
+    file: src/orchestrator/release_cli.py
+    status: main
+  packages:
+    file: src/orchestrator/packages.py
+    status: main
+  diffverify:
+    file: src/orchestrator/diffverify.py
+    status: main
+  releasegate:
+    file: src/orchestrator/releasegate.py
+    status: main
+  gates:
+    file: src/orchestrator/gates.py
+    status: main
+  zerosec:
+    file: src/orchestrator/zerosec.py
+    status: main
+  cvedetector:
+    file: src/orchestrator/cvedetector.py
+    status: main
+  limiter:
+    file: src/orchestrator/limiter.py
+    status: main
+  mask:
+    file: src/orchestrator/mask.py
+    status: main
+  auth:
+    file: src/orchestrator/auth.py
+    status: main
+  web:
+    file: src/orchestrator/web.py
+    status: main
+  kpi:
+    file: src/orchestrator/kpi.py
+    status: main
+  acctemporal:
+    file: src/orchestrator/acctemporal.py
+    status: main
+  accworker:
+    file: src/orchestrator/accworker.py
+    status: main
+  canary:
+    file: src/orchestrator/canary.py
+    status: main
+  canary_worker:
+    file: src/orchestrator/canary_worker.py
+    status: main
+  gamify:
+    file: src/orchestrator/gamify.py
+    status: main
+  schedule_ctl:
+    file: src/orchestrator/schedule_ctl.py
+    status: main
+  sweep:
+    file: src/orchestrator/sweep.py
+    status: main
+  reviews:
+    file: src/orchestrator/reviews.py
+    status: main
+  decisions:
+    file: src/orchestrator/decisions.py
+    status: main
+  cli:
+    file: src/orchestrator/cli.py
+    status: main
+  kaneo_assign:
+    file: src/orchestrator/kaneo_assign.py
+    status: branch
+    branch: feature/kaneo-assign-only
+  platforms/base:
+    file: src/orchestrator/platforms/base.py
+    status: branch
+    branch: feature/platform-services
+  platforms/darwin:
+    file: src/orchestrator/platforms/darwin.py
+    status: branch
+    branch: feature/platform-services
+  platforms/linux:
+    file: src/orchestrator/platforms/linux.py
+    status: branch
+    branch: feature/platform-services
+  platforms/container:
+    file: src/orchestrator/platforms/container.py
+    status: branch
+    branch: feature/platform-services
+  service:
+    file: src/orchestrator/service.py
+    status: branch
+    branch: feature/platform-services
+  health:
+    file: src/orchestrator/health.py
+    status: branch
+    branch: feature/platform-services
+  launchd:
+    file: src/orchestrator/launchd.py
+    status: branch
+    branch: feature/launchd-workers
+  workerboot:
+    file: src/orchestrator/workerboot.py
+    status: branch
+    branch: feature/launchd-workers
+  cverescan:
+    file: src/orchestrator/cverescan.py
+    status: branch
+    branch: feature/shift-left-cve
+  cve_schedule:
+    file: src/orchestrator/cve_schedule.py
+    status: branch
+    branch: feature/shift-left-cve
+  rescan_worker:
+    file: src/orchestrator/rescan_worker.py
+    status: branch
+    branch: feature/shift-left-cve
+  rescan_workflows:
+    file: src/orchestrator/rescan_workflows.py
+    status: branch
+    branch: feature/shift-left-cve
+  shiftleft:
+    file: src/orchestrator/shiftleft.py
+    status: branch
+    branch: feature/shift-left-cve
+  steward/workflows:
+    file: src/orchestrator/steward/workflows.py
+    status: branch
+    branch: feature/disk-janitor
+  steward/core:
+    file: src/orchestrator/steward/core.py
+    status: branch
+    branch: feature/disk-janitor
+  steward/sources:
+    file: src/orchestrator/steward/sources.py
+    status: branch
+    branch: feature/disk-janitor
+  steward/audit:
+    file: src/orchestrator/steward/audit.py
+    status: branch
+    branch: feature/disk-janitor
+  aaa/identity:
+    file: src/orchestrator/aaa/identity.py
+    status: branch
+    branch: feature/agent-aaa
+  aaa/authz:
+    file: src/orchestrator/aaa/authz.py
+    status: branch
+    branch: feature/agent-aaa
+  aaa/audit:
+    file: src/orchestrator/aaa/audit.py
+    status: branch
+    branch: feature/agent-aaa
+  intake/model:
+    file: src/orchestrator/intake/model.py
+    status: main
+  intake/gherkin_lint:
+    file: src/orchestrator/intake/gherkin_lint.py
+    status: main
+  intake/vault:
+    file: src/orchestrator/intake/vault.py
+    status: main
+  intake/httpclient:
+    file: src/orchestrator/intake/httpclient.py
+    status: main
+  intake/store:
+    file: src/orchestrator/intake/store.py
+    status: main
+  intake/ports:
+    file: src/orchestrator/intake/ports.py
+    status: main
+  intake/contract_kit:
+    file: src/orchestrator/intake/contract_kit.py
+    status: main
+  intake/core:
+    file: src/orchestrator/intake/core.py
+    status: main
+  intake/chat:
+    file: src/orchestrator/intake/chat.py
+    status: main
+  intake/mcp:
+    file: src/orchestrator/intake/mcp.py
+    status: main
+  intake/tokens:
+    file: src/orchestrator/intake/tokens.py
+    status: main
+  intake/activities:
+    file: src/orchestrator/intake/activities.py
+    status: main
+  intake/workflows:
+    file: src/orchestrator/intake/workflows.py
+    status: main
+  intake/worker:
+    file: src/orchestrator/intake/worker.py
+    status: main
+  intake/server:
+    file: src/orchestrator/intake/server.py
+    status: main
+  intake/service:
+    file: src/orchestrator/intake/service.py
+    status: main
+  intake/adapters/kaneo:
+    file: src/orchestrator/intake/adapters/kaneo.py
+    status: main
+  intake/adapters/jira:
+    file: src/orchestrator/intake/adapters/jira.py
+    status: main
+  intake/adapters/figma:
+    file: src/orchestrator/intake/adapters/figma.py
+    status: main
+  intake/adapters/local:
+    file: src/orchestrator/intake/adapters/local.py
+    status: main
+  reports/model:
+    file: src/orchestrator/reports/model.py
+    status: main
+  reports/render:
+    file: src/orchestrator/reports/render.py
+    status: main
+workflows:
+  CardWorkflow:
+    module: workflows
+  ChiefWorkflow:
+    module: workflows
+  PrGateWorkflow:
+    module: workflows
+  SweepWorkflow:
+    module: workflows
+  TddGateProgram:
+    module: workflows
+  SecurityProgram:
+    module: workflows
+  PolicyProgram:
+    module: workflows
+  RepoLane:
+    module: release_wf
+  BuildPackage:
+    module: release_wf
+  CanaryProbeWorkflow:
+    module: canary
+  CveRescanWorkflow:
+    module: rescan_workflows
+  StewardWatch:
+    module: steward/workflows
+  StewardRun:
+    module: steward/workflows
+  IntakeWorkflow:
+    module: intake/workflows
+  IntakePollWorkflow:
+    module: intake/workflows
+  ReportWorkflow:
+    module: intake/workflows
+activities:
+  mac_guard:
+    module: activities
+  kaneo_card:
+    module: activities
+  render_spec:
+    module: activities
+  dispatch:
+    module: activities
+  pr_snapshot:
+    module: activities
+  evaluate_ci:
+    module: activities
+  evaluate_approvals:
+    module: activities
+  tdd_gate:
+    module: activities
+  policy_gate:
+    module: activities
+  security_scan:
+    module: activities
+  zerosec_scan:
+    module: activities
+  merge_decision:
+    module: activities
+  kaneo_done:
+    module: activities
+  nudge:
+    module: activities
+  escalate:
+    module: activities
+  list_open_prs:
+    module: activities
+  record_sweep:
+    module: activities
+  rel_build:
+    module: release_wf
+  rel_regress:
+    module: release_wf
+  rel_verify:
+    module: release_wf
+  rescan_targets:
+    module: cverescan
+  rescan_repo:
+    module: cverescan
+  rescan_images:
+    module: cverescan
+  rescan_diff:
+    module: cverescan
+  write_fix_spec:
+    module: cverescan
+  record_rescan:
+    module: cverescan
+  steward_poll:
+    module: steward/workflows
+  steward_handle:
+    module: steward/workflows
+  steward_threshold:
+    module: steward/workflows
+  steward_sweep:
+    module: steward/workflows
+  steward_inventory:
+    module: steward/workflows
+  steward_approve:
+    module: steward/workflows
+  intake_normalize:
+    module: intake/activities
+  intake_dedupe:
+    module: intake/activities
+  intake_lint_gherkin:
+    module: intake/activities
+  intake_check_kpis:
+    module: intake/activities
+  intake_validate:
+    module: intake/activities
+  intake_record_status:
+    module: intake/activities
+  intake_link_card:
+    module: intake/activities
+  intake_handoff:
+    module: intake/activities
+  intake_mirror_status:
+    module: intake/activities
+  intake_poll:
+    module: intake/activities
+  intake_commit_cursor:
+    module: intake/activities
+  report_build:
+    module: intake/activities
+  report_deliver:
+    module: intake/activities
+queues:
+  chief-<slug>:
+    status: main
+    file: src/orchestrator/release_wf.py
+    needle: chief-<slug>
+  chief-den:
+    status: main
+    file: policy/chiefs.yaml
+    needle: 'task_queue: chief-den'
+  chief-den-canary:
+    status: main
+    file: src/orchestrator/canary.py
+    needle: chief-den-canary
+  chief-acceptance-<pid>:
+    status: main
+    file: src/orchestrator/config.py
+    needle: chief-acceptance
+  chief-measure-<pid>:
+    status: main
+    file: bin/measure.sh
+    needle: chief-measure-$$
+  release:
+    status: main
+    file: src/orchestrator/config.py
+    needle: '"release"'
+  security-cve:
+    status: branch
+    branch: feature/shift-left-cve
+    file: policy/cve-rescan.yaml
+    needle: 'task_queue: security-cve'
+  janitor:
+    status: branch
+    branch: feature/disk-janitor
+    file: src/orchestrator/config.py
+    needle: '"queue": "janitor"'
+  intake:
+    status: main
+    file: src/orchestrator/config.py
+    needle: '"queue": "intake"'
+external:
+  kaneo:
+    where: agent-squads-kaneo-1 (Docker, port 5173)
+    status: external
+  kaneo-postgres:
+    where: agent-squads-postgres-1 (Docker)
+    status: external
+  kaneo-agent-mcp:
+    where: agent-squads-mcp-<agent>-1 containers, 127.0.0.1:7100-7124 (24 live)
+    status: external
+  kaneo-task-listener:
+    where: ~/kaneo-pm-work/agent-runner/listener.py (launchd com.copur.kaneo-task-listener)
+    status: external
+  kaneo-gh-sync:
+    where: '~/grok-handover/kaneo-gh/kaneo_gh_sync.py (tick: tools/kaneo_gh_tick.sh)'
+    status: external
+  agy-headless-runner:
+    where: ~/kaneo-pm-work/agent-runner (Antigravity CLI agy -p)
+    status: external
+  antigravity-chiefs:
+    where: Antigravity IDE chats driven by ~/grok-handover/tools/chief*.sh
+    status: external
+  github:
+    where: github.com (PRs, checks, Actions)
+    status: external
+  github-runners:
+    where: ~/grok-handover/ci-runners (copur-runner-* containers, label copur-free)
+    status: external
+  keychain:
+    where: 'macOS keychain (container: /run/secrets)'
+    status: external
+  jira-cloud:
+    where: '<site>.atlassian.net (Jira Cloud REST v3; off until Ali provides site and token)'
+    status: external
+  figma-api:
+    where: api.figma.com (REST v1 and Webhooks V2; off until Ali provides a token)
+    status: external
+  ollama:
+    where: 127.0.0.1:11434 (optional local model for the chat refiner; off by default)
+    status: external
+  mcp-clients:
+    where: agent processes speaking MCP over stdio or 127.0.0.1:8770/mcp
+    status: external
+terms:
+  kai_task_events: 'external: Kaneo database trigger table read by kaneo-task-listener'
+  chief_release: main
+  iam_audit: 'branch: feature/agent-aaa'
+  artifact_steward: 'branch: feature/disk-janitor'
+  assignee_changed: 'branch: feature/kaneo-assign-only (Kaneo activity row type)'
+  gui_lock: main
+  mac_guard: main
+  chief_report: main
+  done_dry_run: main
+  merged_on_github: main
+  would_merge: main
+  would_move: main
+  needs_refinement: main
+  handed_off: main
+  card_linked: main
+  would_create_card: main
+  would_start_card_workflow: main
+  child_card_workflow: main
+  would_write: main
+  submit_work_item: main
+  refine_work_item: main
+  get_work_item_status: main
+  list_work_items: main
+  attach_design_ref: main
+  engineering_daily: main
+  po_weekly: main
+  stakeholder_weekly: main
+  ready_for_dev: main
+  dry_run: main
