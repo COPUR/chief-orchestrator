@@ -11,3 +11,16 @@ Phase 0 is DRY RUN ONLY: no merges, no GUI sends, no Kaneo writes, no pushes.
 - Tests: `PYTHONPATH=src .venv/bin/python -m pytest tests/unit tests/acceptance` (acceptance files are locked: chmod 444 + acceptance.sha256)
 
 Secrets: Temporal DB password in keychain `chief.orch.temporal-db`; DEN PAT in keychain `chief.den.github-pat`. Never in git.
+
+## Known issue: locked acceptance test A2 hijacks the shared `chief-den` queue (documented 9 Dec 2026, 09:55 Dubai)
+
+- `tests/acceptance/test_phase0.py::test_a2_resume_after_worker_kill_and_temporal_restart` (locked by `acceptance.sha256`, not edited) uses the
+  session fixture `worker` in `tests/acceptance/conftest.py`, which runs `bin/worker.sh start`, then `bin/worker.sh kill` and
+  `docker restart chief-orch-temporal`.
+- `orchestrator.worker` defaults to `CHIEF_QUEUE=chief-den`. So running the acceptance suite from ANY checkout (for example a worktree that has no
+  `var/mirrors/den`) starts a worker that polls the shared `chief-den` queue and picks up DEN sweep tasks, which then fail.
+- It also restarts the shared Temporal container, which interrupts every other worker connected to it.
+- Until the locked test is changed by its owner: run the acceptance suite only from the main checkout, or export `CHIEF_QUEUE` to a private queue
+  (for example `chief-den-shiftleft-test`) before running it. Other suites (unit, functional, integration) do not start workers.
+- `bin/worker.sh` itself no longer uses `pgrep`: its pidfile holds the pid of the worker it started (`$!`), and stop/kill only act on a pid that is
+  still `-m orchestrator.worker` (tests: `tests/functional/test_worker_pidfile.py`).

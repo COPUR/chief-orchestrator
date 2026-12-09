@@ -8,7 +8,11 @@ top="$(git rev-parse --show-toplevel)"
 here="$(cd "$(dirname "$0")" && pwd)"
 stdin="$(cat)"
 if [ -x "$here/pre-push.local" ]; then printf '%s\n' "$stdin" | "$here/pre-push.local" "$@"; fi
-tool="$top/scripts/security/shiftleft.py"
-[ -f "$tool" ] || tool="$here/shift-left/shiftleft.py"
+# Node port first when the repo ships it (DEN bans Python); otherwise the Python gate.
+if [ -f "$top/scripts/security/shiftleft.mjs" ]; then runner=node; tool="$top/scripts/security/shiftleft.mjs"
+else
+  runner=python3; tool="$top/scripts/security/shiftleft.py"
+  [ -f "$tool" ] || tool="$here/shift-left/shiftleft.py"
+fi
 if [ -f "$top/scripts/security/shift-left-init.sh" ]; then . "$top/scripts/security/shift-left-init.sh"; fi
-printf '%s\n' "$stdin" | python3 "$tool" prepush "$top" > "$(git rev-parse --absolute-git-dir)/shift-left-last.json"
+printf '%s\n' "$stdin" | "$runner" "$tool" prepush "$top" > "$(git rev-parse --absolute-git-dir)/shift-left-last.json"

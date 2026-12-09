@@ -190,3 +190,23 @@ def test_vendor_ships_contract_tests_and_workflow_runs_them(tmp_path):
     assert (tmp_path / "scripts/security/tests/test_shiftleft_vendored.py").exists()
     wf = (tmp_path / ".github/workflows/shift-left-cve.yml").read_text()
     assert "python3 -m unittest discover -s scripts/security/tests" in wf
+
+
+def test_vendor_node_port_ships_mjs_and_no_python(tmp_path):
+    import subprocess
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    files = R.vendor(tmp_path, private=True, default_branch="main", images="", k8s_paths="", lang="node")
+    assert "scripts/security/shiftleft.mjs" in files and "scripts/security/tests/shiftleft.test.mjs" in files
+    assert not [f for f in files if f.endswith(".py")]
+    wf = (tmp_path / ".github/workflows/shift-left-cve.yml").read_text()
+    assert "node scripts/security/shiftleft.mjs" in wf and "node --test scripts/security/tests/" in wf and "python" not in wf
+    assert "node " in (tmp_path / "scripts/security/shift-left-init.sh").read_text()
+    hook = (R.TPL / "pre-push").read_text()   # installed by install_hook / bin/install-hooks; prefers the Node port when present
+    assert 'runner=node; tool="$top/scripts/security/shiftleft.mjs"' in hook
+
+
+def test_vendor_default_is_still_python(tmp_path):
+    import subprocess
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    files = R.vendor(tmp_path, private=True, default_branch="main", images="", k8s_paths="")
+    assert "scripts/security/shiftleft.py" in files and "scripts/security/shiftleft.mjs" not in files

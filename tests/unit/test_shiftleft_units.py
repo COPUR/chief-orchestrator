@@ -1,6 +1,6 @@
 """Unit tests for orchestrator.shiftleft (shift-left CVE gate, Ali 9 Dec 2026 08:08). Written BEFORE the code.
 shiftleft is stdlib-only so it can be vendored into every repo as scripts/security/shiftleft.py."""
-import json, os, pathlib, sys
+import json, os, pathlib, subprocess, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "src"))
 import pytest
 from orchestrator import shiftleft as S
@@ -346,7 +346,9 @@ def test_cli(tmp_path, capsys, monkeypatch):
 
 
 def test_default_runner_and_guard(tmp_path):
-    rc, out, err = S._default_run(["sh", "-c", "cat; echo e >&2; exit 3"], input="hi")
+    # same contract (stdin echoed, stderr captured, exit code returned) without a shell interpreter, which the runner now rejects
+    rc, out, err = S._default_run([sys.executable, "-c", "import sys; sys.stdout.write(sys.stdin.read()); sys.stderr.write('e\\n'); sys.exit(3)"],
+                                  input="hi")
     assert (rc, out, err.strip()) == (3, "hi", "e")
     g = tmp_path / "g.sh"; g.write_text('#!/bin/sh\necho \'{"ok":false,"reason":"t"}\'\n'); g.chmod(0o755)
     assert S._default_guard(cfg(SHIFT_LEFT_MAC_GUARD=str(g))) == {"ok": False, "reason": "t"}
@@ -492,3 +494,65 @@ def test_kind_gate_trivy_error_helm_failure_and_compose(tmp_path, monkeypatch):
     r = S.kind_gate(tmp_path, cfg(), run, lambda: {"ok": True}, baseline=set())
     assert r["state"] == "error" and "trivy k8s (platform) rc=3" in r["error"]
     assert run.calls[-1]["cmd"][:3] == ["kind", "delete", "cluster"]
+
+
+# ---------- command-injection hardening (Ali, 9 Dec 2026 09:37: no reviewed exception; fix in code) ----------
+SHELLS = ["sh", "bash", "/bin/bash", "/usr/bin/zsh", "dash", "ksh", "fish", "env", "/usr/bin/env", "xargs", "eval", "cmd.exe",
+          "powershell", "pwsh", "python3 -c"]
+
+
+@pytest.mark.parametrize("bad", [
+    "echo hi",                                   # a shell string, not an argv list
+    [],                                          # empty
+    ["git", 5],                                  # non-str argument
+    ["bash", "-c", "touch pwned"],                # shell interpreter
+    ["/bin/sh", "-c", "id"],
+    ["env", "X=1", "bash", "-c", "id"],
+    ["git", "status\x00; rm -rf /"],              # NUL injection
+    ["git\nstatus"],                             # newline in the program
+    ["", "x"],                                   # empty program
+])
+def test_runner_rejects_malicious_or_shell_commands(bad, tmp_path, monkeypatch):
+    marker = tmp_path / "pwned"
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises((TypeError, ValueError)):
+        S._default_run(bad)
+    assert not marker.exists()
+
+
+def test_runner_passes_shell_metacharacters_as_literal_arguments(tmp_path):
+    payload = f"; touch {tmp_path}/pwned; $(touch {tmp_path}/pwned2) `touch {tmp_path}/pwned3` | touch {tmp_path}/pwned4"
+    rc, out, _ = S._default_run(["/bin/echo", payload])
+    assert rc == 0 and out.strip() == payload
+    assert not any((tmp_path / n).exists() for n in ("pwned", "pwned2", "pwned3", "pwned4"))
+
+
+def test_runner_keeps_subprocess_run_semantics(tmp_path):
+    rc, out, err = S._default_run(["/bin/cat"], input="hello")
+    assert (rc, out) == (0, "hello")
+    rc, _, _ = S._default_run(["/usr/bin/false"])
+    assert rc == 1
+    with pytest.raises(subprocess.TimeoutExpired):
+        S._default_run(["/bin/sleep", "5"], timeout=0.3)
+
+
+@pytest.mark.parametrize("pre", ["bash -c 'touch pwned'", "sh -c id", "/bin/zsh -c id", "env FOO=1 ./gradlew", "xargs rm"])
+def test_config_rejects_shell_prebuild(pre):
+    with pytest.raises(S.ConfigError):
+        cfg(SHIFT_LEFT_PREBUILD=pre)
+
+
+def test_config_accepts_gradle_prebuild_argv():
+    c = cfg(SHIFT_LEFT_PREBUILD="./gradlew --no-daemon -q :a:bootJar -x test")
+    assert c["prebuild_argv"] == ["./gradlew", "--no-daemon", "-q", ":a:bootJar", "-x", "test"]
+
+
+def test_foxguard_reports_no_command_injection_in_the_gate():
+    fox = pathlib.Path.home() / "grok-handover/var/ext/bin/foxguard-darwin-arm64"
+    assert fox.exists(), "foxguard is required for this regression test"
+    import subprocess as sp
+    src = pathlib.Path(__file__).resolve().parents[2] / "src/orchestrator/shiftleft.py"
+    out = sp.run([str(fox), str(src), "-f", "json"], capture_output=True, text=True).stdout
+    d = json.loads(out or "{}")
+    fs = d if isinstance(d, list) else d.get("findings", [])
+    assert [f for f in fs if f.get("rule_id") == "py/no-command-injection"] == []
