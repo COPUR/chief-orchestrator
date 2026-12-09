@@ -8,9 +8,10 @@ CHIEF_EVENTS = ["CLIENT_LOGIN", "CLIENT_LOGIN_ERROR", "TOKEN_EXCHANGE", "TOKEN_E
                 "PERMISSION_TOKEN", "PERMISSION_TOKEN_ERROR"]
 
 
-def build_realm(cat, c):
+def build_realm(cat, c, placeholders=False):
+    """placeholders=True emits ${CBDC_AGENTS_*} loader placeholders (ELMS realm-as-code, resolved at import)."""
     ic = c["identity"]
-    life = str(ic["access_token_lifespan_seconds"])
+    life = "${CBDC_AGENTS_ACCESS_TOKEN_LIFESPAN}" if placeholders else str(ic["access_token_lifespan_seconds"])
     chiefs = {cid for cid, i in cat.items() if i.actor_type == "agent" and cid.count("-") == 1 and not cid.startswith("agent-bdat")}
     clients, users = [], []
     for cid in sorted(cat):
@@ -35,9 +36,10 @@ def build_realm(cat, c):
         users.append({"username": f"service-account-{cid}", "enabled": True, "serviceAccountClientId": cid,
                       "realmRoles": sorted(i.roles)})
     roles = sorted({r for i in cat.values() for r in i.roles})
-    return {"realm": ic["realm"], "enabled": True, "sslRequired": "external",
-            "accessTokenLifespan": int(life), "revokeRefreshToken": True, "refreshTokenMaxReuse": 0,
-            "eventsEnabled": True, "eventsExpiration": c["audit"]["retention_days"] * 86400,
+    return {"realm": "${CBDC_AGENTS_REALM}" if placeholders else ic["realm"], "enabled": True, "sslRequired": "external",
+            "accessTokenLifespan": life if placeholders else int(life), "revokeRefreshToken": True, "refreshTokenMaxReuse": 0,
+            "eventsEnabled": True,
+            "eventsExpiration": "${CBDC_AGENTS_EVENTS_EXPIRATION}" if placeholders else c["audit"]["retention_days"] * 86400,
             "enabledEventTypes": CHIEF_EVENTS, "adminEventsEnabled": True, "adminEventsDetailsEnabled": False,
             "bruteForceProtected": True, "attributes": {"generated-by": "chief-orchestrator: python -m orchestrator.aaa realm"},
             "roles": {"realm": [{"name": r, "description": "agent least-privilege role"} for r in roles]},
@@ -66,7 +68,8 @@ def pat_spec(orch_cfg):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="python -m orchestrator.aaa")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("verify"); sub.add_parser("catalog"); sub.add_parser("realm"); sub.add_parser("pat-spec")
+    sub.add_parser("verify"); sub.add_parser("catalog"); sub.add_parser("pat-spec")
+    rp = sub.add_parser("realm"); rp.add_argument("--placeholders", action="store_true")
     sub.add_parser("provision")
     p = sub.add_parser("purge"); p.add_argument("--days", type=int)
     s = sub.add_parser("secret"); s.add_argument("--as", dest="who", required=True); s.add_argument("--service", required=True)
@@ -80,7 +83,7 @@ def main(argv=None):
         print(json.dumps({k: {"actor_type": i.actor_type, "roles": sorted(i.roles)} for k, i in I.catalog(oc, c).items()},
                          indent=1, sort_keys=True)); return 0
     if a.cmd == "realm":
-        print(json.dumps(build_realm(I.catalog(oc, c), c), indent=2, sort_keys=True)); return 0
+        print(json.dumps(build_realm(I.catalog(oc, c), c, a.placeholders), indent=2, sort_keys=True)); return 0
     if a.cmd == "pat-spec":
         print(pat_spec(oc)); return 0
     from orchestrator.aaa import provision as P

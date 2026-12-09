@@ -257,3 +257,12 @@ def test_worker_interceptors_check_worker_identity(st, monkeypatch):
             W.worker_interceptors("chief-unknown", store=st)
     finally:
         monkeypatch.delenv("AAA_TEMPORAL_ENFORCE"); S.cfg(reload=True)
+
+
+def test_realm_placeholder_mode_for_elms_realm_as_code(capsys):
+    r = CLI.build_realm(I.catalog(OC.load(env={}), S.load(env={})), S.load(env={}), placeholders=True)
+    assert r["realm"] == "${CBDC_AGENTS_REALM}" and r["accessTokenLifespan"] == "${CBDC_AGENTS_ACCESS_TOKEN_LIFESPAN}"
+    assert r["eventsExpiration"] == "${CBDC_AGENTS_EVENTS_EXPIRATION}"
+    assert all(c["attributes"]["access.token.lifespan"] == "${CBDC_AGENTS_ACCESS_TOKEN_LIFESPAN}" for c in r["clients"])
+    assert CLI.main(["realm", "--placeholders"]) == 0
+    assert json.loads(capsys.readouterr().out) == r
