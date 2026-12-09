@@ -115,6 +115,7 @@ def test_start_card_starts_one_workflow_per_card_key_on_the_family_queue(tmp_pat
     st = Starter()
     IA.configure(F.make_ctx(tmp_path, c), card_starter=st)
     it = item_for(c)
+    IA.ctx().store.upsert(it, owner="source:kaneo")
     r = IA.intake_start_card(it, {"card_key": "DEN-5", "action": "linked"})
     assert r["action"] == "started" and r["workflow_id"] == "card-DEN-5" and r["target_queue"] == "chief-den" and r["dry_run"] is False
     wid, q, inp = st.calls[0]
@@ -122,6 +123,7 @@ def test_start_card_starts_one_workflow_per_card_key_on_the_family_queue(tmp_pat
     assert inp["live"] is True and inp["card_key"] == "DEN-5" and inp["chief"] == "DEN" and inp["repo"] == "COPUR/daily-ev-news-agent"
     assert inp["health_check_s"] == c["chiefs"]["health_check_s"] and inp["requeue_wait_s"] == c["chiefs"]["requeue_wait_s"]
     IA.configure(F.make_ctx(tmp_path, c), card_starter=Starter(exists=True))
+    IA.ctx().store.upsert(it, owner="source:kaneo")
     assert IA.intake_start_card(it, {"card_key": "DEN-5"})["action"] == "signalled_existing"
 
 
@@ -130,7 +132,9 @@ def test_start_card_for_a_dry_family_is_only_recorded(tmp_path, fake):
     c["repos"] = [{**r, "live": False} for r in c["repos"]]
     st = Starter()
     IA.configure(F.make_ctx(tmp_path, c), card_starter=st)
-    r = IA.intake_start_card(item_for(c), {"card_key": "DEN-5"})
+    it = item_for(c)
+    IA.ctx().store.upsert(it, owner="source:kaneo")
+    r = IA.intake_start_card(it, {"card_key": "DEN-5"})
     assert r["action"] == "would_start_card_workflow" and r["dry_run"] is True and st.calls == []
 
 

@@ -3,7 +3,7 @@
 The .feature file is parsed with the official Gherkin parser and every step must match a definition below (an unmatched
 step FAILS). Each scenario runs the PRODUCTION CardWorkflow and the production live activities (chief_select,
 chief_health, dispatch_live, requeue) in an in-process worker on a throwaway queue of the ISOLATED ACCEPTANCE Temporal
-(127.0.0.1:7243; the live 7233 is never connected to). The registry lives in tmp, Kaneo is a recording fake transport
+(127.0.0.1:7243; the live server is never connected to). The registry lives in tmp, Kaneo is a recording fake transport
 behind the real allowlisted client, the clock of the registry is controlled by the test."""
 import asyncio, concurrent.futures, json, pathlib, re, sys, threading, uuid
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))

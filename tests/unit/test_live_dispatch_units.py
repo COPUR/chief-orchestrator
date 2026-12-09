@@ -24,7 +24,7 @@ def load_with(tmp_path, doc):
 
 # ---------------------------------------------------------------- config
 def test_defaults_keep_every_family_dry_and_kaneo_writes_off(tmp_path):
-    c = load_with(tmp_path, {"repos": [{"slug": "den", "chief": "DEN", "repo": "COPUR/x", "enabled": True}]})
+    c = load_with(tmp_path, {"repos": [{"slug": "den", "chief": "DEN", "repo": "COPUR/x", "enabled": True, "test_runner": "manifest"}]})
     assert c["repos"][0]["live"] is False and not C.is_live(c, "DEN")
     assert c["kaneo"]["writes_enabled"] is False
     ch = c["chiefs"]
@@ -33,14 +33,14 @@ def test_defaults_keep_every_family_dry_and_kaneo_writes_off(tmp_path):
 
 
 def test_live_flag_is_per_family_and_requires_enabled(tmp_path):
-    c = load_with(tmp_path, {"repos": [{"slug": "den", "chief": "DEN", "repo": "COPUR/x", "enabled": True, "live": True},
-                                       {"slug": "con", "chief": "CON", "repo": "COPUR/y", "enabled": True}]})
+    c = load_with(tmp_path, {"repos": [{"slug": "den", "chief": "DEN", "repo": "COPUR/x", "enabled": True, "live": True, "test_runner": "manifest"},
+                                       {"slug": "con", "chief": "CON", "repo": "COPUR/y", "enabled": True, "test_runner": "manifest"}]})
     assert C.is_live(c, "DEN") and C.is_live(c, "den") and not C.is_live(c, "CON") and not C.is_live(c, "MSF")
     assert C.live_families(c) == {"DEN"}
     with pytest.raises(C.ConfigError):
         load_with(tmp_path, {"repos": [{"slug": "con", "chief": "CON", "repo": "COPUR/y", "enabled": False, "live": True}]})
     with pytest.raises(C.ConfigError):
-        load_with(tmp_path, {"repos": [{"slug": "con", "chief": "CON", "repo": "COPUR/y", "enabled": True, "live": "yes"}]})
+        load_with(tmp_path, {"repos": [{"slug": "con", "chief": "CON", "repo": "COPUR/y", "enabled": True, "live": "yes", "test_runner": "manifest"}]})
 
 
 @pytest.mark.parametrize("over", [{"heartbeat_ttl_s": 10}, {"health_check_s": 0}, {"health_check_s": 900, "heartbeat_ttl_s": 900},
@@ -58,8 +58,18 @@ def test_handoff_mode_start_and_kaneo_source_via_are_validated(tmp_path):
         load_with(tmp_path, {"kaneo": {"writes_enabled": "true"}})
 
 
+def test_base_config_stays_phase0_and_only_the_den_worker_gets_the_live_profile():
+    base = C.load(path=ROOT / "config/orchestrator.yaml", env={})
+    assert base["profile"] is None and base["intake"]["dry_run"] is True and base["kaneo"]["writes_enabled"] is False
+    assert C.load(path=ROOT / "config/orchestrator.yaml", env={"CHIEF_QUEUE": "chief-measure-1"})["profile"] is None
+    assert C.load(path=ROOT / "config/orchestrator.yaml", env={"CHIEF_QUEUE": "chief-den"})["profile"] == "live"
+    assert C.load(path=ROOT / "config/orchestrator.yaml", env={"CHIEF_QUEUE": "chief-den", "CHIEF_PROFILE": "none"})["profile"] is None
+    with pytest.raises(C.ConfigError):
+        C.load(path=ROOT / "config/orchestrator.yaml", env={"CHIEF_PROFILE": "prod"})
+
+
 def test_deployment_config_has_den_live_and_everything_else_dry():
-    c = C.load(path=ROOT / "config/orchestrator.yaml", env={})
+    c = C.load(path=ROOT / "config/orchestrator.yaml", env={"CHIEF_PROFILE": "live"})
     assert C.live_families(c) == {"DEN"}
     assert c["kaneo"]["writes_enabled"] is True and c["intake"]["dry_run"] is False
     k = c["intake"]["sources"]["kaneo"]
@@ -136,7 +146,7 @@ class FakeT:
 
 
 def kcfg(tmp_path, writes=True):
-    c = C.load(env={}, path=ROOT / "config/orchestrator.yaml")
+    c = C.load(env={"CHIEF_PROFILE": "live"}, path=ROOT / "config/orchestrator.yaml")
     c = json.loads(json.dumps(c))
     c["kaneo"]["writes_enabled"] = writes
     c["kaneo"]["audit_file"] = str(tmp_path / "kaneo-audit.jsonl")

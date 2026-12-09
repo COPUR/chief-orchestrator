@@ -182,6 +182,90 @@ class AssignOnlyKaneoClient:
         return {"result": "assigned", "card": card, "old_assignee": old, "new_assignee": assignee_user_id}
 
 
+class ProjectRefused(PermissionError):
+    """The Kaneo project is not one of the orchestrator's configured projects (kaneo.expected_owners)."""
+
+
+class KaneoClient(AssignOnlyKaneoClient):
+    """The orchestrator's Kaneo client, widened by Ali on 9 Dec 2026 15:31 Dubai (step C): besides the assign-only
+    operations it may list a configured project's cards, create a card, post a comment and move a card's status.
+    The extra operations are allowlisted only while kaneo.writes_enabled is true; every write targets a project in
+    kaneo.expected_owners (checked by reading the card first), honours dry_run and is appended to the hash-chained audit."""
+
+    def __init__(self, cfg: dict, transport=None):
+        super().__init__(cfg, transport)
+        if self.k.get("writes_enabled") is True:
+            self.allow += [(o["method"].upper(), _compile(o["path"])) for o in self.k.get("write_operations", [])]
+
+    def project_id(self, slug: str) -> str:
+        for pid, o in self.k["expected_owners"].items():
+            if str(o["project"]).upper() == str(slug).upper():
+                return pid
+        raise ProjectRefused(f"refused: Kaneo project {slug!r} is not configured for the orchestrator")
+
+    def _card_project(self, task_id: str) -> tuple:
+        if not re.fullmatch(_ID, task_id or ""):
+            raise OperationRefused("invalid task id")
+        st, task = self.request("GET", f"/api/task/{task_id}")
+        owner = self.k["expected_owners"].get(task.get("projectId")) if st == 200 and isinstance(task, dict) else None
+        if owner is None:
+            self._audit(card="?", task_id=task_id, result="refused-project-not-configured", detail=f"GET task HTTP {st}")
+            raise ProjectRefused(f"refused: card {task_id} is not in a configured Kaneo project")
+        return f"{owner['project']}-{task.get('number')}", task
+
+    def list_tasks(self, slug: str, statuses) -> list:
+        pid = self.project_id(slug)
+        st, doc = self.request("GET", f"/api/task/tasks/{pid}")
+        if st != 200:
+            raise RuntimeError(f"kaneo list failed: HTTP {st}")
+        d = doc.get("data", doc) if isinstance(doc, dict) else {}
+        out = []
+        for col in d.get("columns") or []:
+            if col.get("slug") not in statuses:
+                continue
+            for t in col.get("tasks") or []:
+                out.append({"id": t["id"], "number": t.get("number"), "title": t.get("title") or "", "description": t.get("description") or "",
+                            "status": col["slug"], "slug": str(slug).upper(), "assignee": t.get("assigneeId") or t.get("userId")})
+        return out
+
+    def _write(self, base: dict, ok_result: str, dry_run: bool, method: str, path: str, body: dict, extra=None):
+        if dry_run:
+            self._audit(**base, result="planned")
+            return {"result": "planned", **base}
+        st, resp = self.request(method, path, body)
+        if st not in (200, 201):
+            msg = resp.get("message") if isinstance(resp, dict) else str(resp)
+            self._audit(**base, result="failed", detail=f"HTTP {st}: {msg}"[:300])
+            return {"result": "failed", **base, "detail": f"HTTP {st}"}
+        more = extra(resp) if extra else {}
+        self._audit(**base, **more, result=ok_result)
+        return {"result": ok_result, **base, **more}
+
+    def comment(self, task_id: str, body: str, dry_run: bool = False, card=None) -> dict:
+        key, _ = self._card_project(task_id)
+        text = str(body)[:10000]
+        return self._write({"card": key, "task_id": task_id, "op": "comment", "chars": len(text)}, "commented", dry_run,
+                           "POST", f"/api/comment/{task_id}", {"content": text})
+
+    def set_status(self, task_id: str, status: str, dry_run: bool = False, card=None) -> dict:
+        if not re.fullmatch(r"[a-z0-9-]{1,40}", status or ""):
+            raise OperationRefused("invalid status slug")
+        key, task = self._card_project(task_id)
+        return self._write({"card": key, "task_id": task_id, "op": "status", "from": task.get("status"), "to": status}, "moved", dry_run,
+                           "PUT", f"/api/task/status/{task_id}", {"status": status})
+
+    def create_task(self, slug: str, title: str, description: str, status: str = "to-do", user_id=None, dry_run: bool = False) -> dict:
+        pid = self.project_id(slug)
+        body = {"title": str(title)[:200], "description": str(description)[:20000], "status": status, "priority": "no-priority"}
+        if user_id:
+            body["userId"] = user_id
+        r = self._write({"project": str(slug).upper(), "op": "create", "title": body["title"][:120]}, "created", dry_run, "POST",
+                        f"/api/task/{pid}", body, extra=lambda resp: {"card": f"{str(slug).upper()}-{resp.get('number')}", "task_id": resp.get("id")})
+        if r["result"] == "created":
+            return {"result": "created", "card": r["card"], "task_id": r["task_id"]}
+        return {"result": r["result"], "card": None, "task_id": None}
+
+
 def main(argv=None):
     import argparse
     ap = argparse.ArgumentParser(description="Assign-only Kaneo client (orchestrator)")

@@ -43,6 +43,8 @@ repos:
     chief: DEN
     repo: COPUR/daily-ev-news-agent
     enabled: true
+    # Live dispatch (Ali, 9 Dec 2026 15:31 Dubai): DEN only. Every other family stays dry run (live defaults to false).
+    live: true
     keychain_service: chief.den.github-pat
     # Verification re-runs the cumulative BDD suite at the package source SHA (global slot limiter, waits on mac_guard).
     # The manifest runner stays available as a labelled fast pre-check only. Needs the DEN stack ($DEN_BASE_URL) and npm deps.
@@ -80,3 +82,29 @@ kaneo:
     jz60n9vjznpcmi3u0g63qngm: {project: PLT,  user_id: Tq3D24XnERkORX6qhAVbgyasIDVzN4jq, agent: platform-agent}
     z0hc9rp9wi8l08j5nlhab18k: {project: OPF,  user_id: H0rkmIlSdepK4GKcW4nTAqAxOcSVFhOh, agent: opf-agent}
     fdgk0wqrvruqk4e4dwetv1qp: {project: MSF,  user_id: 82rJFuduuzJL29jg0tJ1R4uR2PrXBQfK, agent: msf-agent}
+    rnfye6azt9632o7r1ehm8157: {project: DEN,  user_id: FP3XXQXgsueYPRTktCuoxuanTJsbiNjw, agent: den-agent}
+
+# Chief registry + gateway (Ali, 9 Dec 2026 15:34 Dubai). Shared by the gateway processes and the workers.
+chiefs:
+  store_dir: ~/grok-handover/state/chief-orch/chiefs
+  heartbeat_ttl_s: 900
+  health_check_s: 120
+  requeue_wait_s: 300
+
+# The base above stays the safe Phase 0 configuration. The live profile is merged on top only for the process that runs
+# it: the approved launchd worker com.copur.chief-orch.den (CHIEF_QUEUE=chief-den), or CHIEF_PROFILE=live for an operator
+# command. Test and measure runs use their own queues and never get it.
+profile_by_queue: {chief-den: live}
+profiles:
+  live:
+    # Step C (Ali, 9 Dec 2026 15:31 Dubai): Kaneo writes (list cards, create cards, comment, move status) for configured
+    # projects only. Step B: DEN cards in Backlog start one CardWorkflow per card key; Jira and Figma stay disabled.
+    # The intake worker runs inside this worker process (no new launchd job); the poll is a Temporal Schedule.
+    kaneo: {writes_enabled: true}
+    intake:
+      dry_run: false
+      colocate_on: chief-den
+      store_dir: ~/grok-handover/state/chief-orch/intake
+      handoff: {mode: start}
+      sources:
+        kaneo: {enabled: true, projects: [DEN], statuses: [to-do], via: api, poll_interval_s: 120}

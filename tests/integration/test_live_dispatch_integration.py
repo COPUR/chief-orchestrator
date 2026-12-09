@@ -309,7 +309,7 @@ def test_kaneo_poll_schedule_is_created_once_and_updated(acc):
 
     async def sc(cl, q):
         sid = f"intake-poll-kaneo-{uuid.uuid4().hex[:6]}"
-        c = C.load(env={})
+        c = C.load(env={"CHIEF_PROFILE": "live"})
         a = await SV.ensure_schedule(cl, c, "kaneo", schedule_id=sid)
         b = await SV.ensure_schedule(cl, c, "kaneo", schedule_id=sid)
         h = cl.get_schedule_handle(sid)
@@ -319,12 +319,12 @@ def test_kaneo_poll_schedule_is_created_once_and_updated(acc):
     a, b, d = run(sc)
     assert (a, b) == ("created", "updated")
     assert d.schedule.action.workflow == "IntakePollWorkflow" and d.schedule.action.task_queue == "intake"
-    assert d.schedule.spec.intervals[0].every.total_seconds() == C.load(env={})["intake"]["sources"]["kaneo"]["poll_interval_s"]
+    assert d.schedule.spec.intervals[0].every.total_seconds() == C.load(env={"CHIEF_PROFILE": "live"})["intake"]["sources"]["kaneo"]["poll_interval_s"]
 
 
 def test_colocated_intake_worker_runs_beside_the_den_worker(acc):
     async def sc(cl, q):
-        c = C.load(env={})
+        c = C.load(env={"CHIEF_PROFILE": "live"})
         c["worker"]["queue"] = c["intake"]["colocate_on"]
         ws = W.build_workers(cl, c)
         c2 = C.load(env={}); c2["worker"]["queue"] = "chief-measure-x"

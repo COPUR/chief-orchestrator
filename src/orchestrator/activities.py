@@ -336,3 +336,137 @@ def escalate(chief: str, card_key: str, reason: str) -> dict:
     rec = {"ts": now(), "chief": chief, "card": card_key, "reason": reason, "to": "Engineering Lead"}
     _append("escalations.jsonl", rec)
     return rec
+
+
+# ====================================================================================================================
+# Live dispatch (Ali, 9 Dec 2026 15:31 / 15:34 / 15:35 Dubai): DEN only, decided per family by the config loader.
+# A card goes only to a registered, healthy chief (chief registry); the chief pulls it with next_work. Kaneo writes go
+# through the widened, allowlisted client and are dry while intake.dry_run is true or kaneo.writes_enabled is false.
+# ====================================================================================================================
+from temporalio.exceptions import ApplicationError  # noqa: E402
+from . import mergegates as _MG  # noqa: E402
+_LIVE = {}
+
+
+def configure_live(registry=None, kaneo=None, cfg=None, run=None):
+    """Tests inject a registry, a Kaneo client, a config and a command runner; otherwise built from the config loader."""
+    _LIVE.clear()
+    _LIVE.update({k: v for k, v in (("registry", registry), ("kaneo", kaneo), ("cfg", cfg), ("run", run)) if v is not None})
+
+
+def _lc():
+    return _LIVE.get("cfg") or _C
+
+
+def _registry():
+    if "registry" not in _LIVE:
+        from .chiefs.registry import from_config
+        return from_config(_lc())
+    return _LIVE["registry"]
+
+
+def _kaneo():
+    if "kaneo" not in _LIVE:
+        from .kaneo_assign import KaneoClient
+        return KaneoClient(_lc())
+    return _LIVE["kaneo"]
+
+
+def _kaneo_writes_dry() -> bool:
+    c = _lc()
+    return bool(c["intake"]["dry_run"]) or not c["kaneo"].get("writes_enabled")
+
+
+def _require_live(chief):
+    if not _config.is_live(_lc(), chief):
+        raise ApplicationError(f"family {chief} is not live (repos[].live in the config loader); refusing a live side effect",
+                               type="NotLive", non_retryable=True)
+
+
+@activity.defn
+def chief_select(chief: str) -> dict:
+    r = _registry().select(str(chief).upper())
+    return {"chief_id": r["chief_id"], "kaneo_user": r["kaneo_user"], "task_queue": r["task_queue"]} if r else {"chief_id": None}
+
+
+@activity.defn
+def chief_health(chief_id: str) -> dict:
+    r = _registry().get(chief_id)
+    return {"chief_id": chief_id, "healthy": bool(r and r["healthy"]), "heartbeat_age_s": r["heartbeat_age_s"] if r else None}
+
+
+def _orders_text(chief, card, spec, sel, workflow_id):
+    return (f"# Orders {card['key']}: {card.get('title', '')}\n\nChief: {sel['chief_id']} ({chief})\nWorkflow: {workflow_id}\nSpec: {spec['dir']}\n\n"
+            "Rules: TDD first (red tests in their own commit), no test deletion/skip/weakening, cumulative regression manifest "
+            "append-only, real coverage > 85 % with no exclusions, no force-push, no --admin, no secrets in git (gitleaks before "
+            "every commit), authN + RBAC, config only through the single loader.\n\n"
+            "Pull loop (chief gateway MCP): heartbeat every turn; next_work to pick this card; report_progress while working; "
+            "complete_work with the pull request number when the PR is open. The orchestrator merges only when CI is green, "
+            "coverage > 85 % with no exclusions, the manifest passes and an architect approved the current head.\n")
+
+
+@activity.defn
+def dispatch_live(chief: str, card: dict, spec: dict, sel: dict, workflow_id: str) -> dict:
+    _require_live(chief)
+    reg = _registry()
+    if not reg.healthy(sel["chief_id"]):
+        return {"action": "chief_unhealthy", "chief_id": sel["chief_id"], "kaneo": {}}
+    od = VAR / "orders" / chief.lower(); od.mkdir(parents=True, exist_ok=True)
+    f = od / f"{card['key']}.md"
+    text = _orders_text(chief, card, spec, sel, workflow_id)
+    f.write_text(text)
+    reg.enqueue_work(sel["chief_id"], {"card_key": card["key"], "workflow_id": workflow_id, "title": card.get("title", "")[:200],
+                                       "orders": str(f), "spec_dir": spec["dir"], "task_id": card.get("id")})
+    from .kaneo_assign import AssigneeRefused, OperationRefused, ProjectRefused
+    kc, dry, kres = _kaneo(), _kaneo_writes_dry(), {}
+    for name, fn in (("assign", lambda: kc.assign(card["id"], sel["kaneo_user"], f"dispatch to {sel['chief_id']}", dry_run=dry)),
+                     ("comment", lambda: kc.comment(card["id"], text, dry_run=dry))):
+        try:
+            kres[name] = {k: v for k, v in fn().items() if k in ("result", "card", "detail")}
+        except (AssigneeRefused, OperationRefused, ProjectRefused) as e:
+            kres[name] = {"result": "refused", "detail": mask(str(e))[:200]}
+    _append("dispatches.live.jsonl", {"ts": now(), "chief": chief, "chief_id": sel["chief_id"], "card": card["key"],
+                                      "workflow_id": workflow_id, "kaneo": kres, "kaneo_dry_run": dry})
+    return {"action": "dispatched", "chief_id": sel["chief_id"], "orders": str(f), "kaneo": kres}
+
+
+@activity.defn
+def requeue(chief: str, card_key: str, chief_id: str, reason: str) -> dict:
+    from .chiefs.registry import RegistryError
+    try:
+        _registry().finish_work(chief_id, card_key, "requeued")
+        action = "requeued"
+    except RegistryError:
+        action = "already_requeued"
+    escalate(chief, card_key, f"requeued from {chief_id}: {reason}")
+    return {"action": action, "card": card_key, "chief_id": chief_id}
+
+
+@activity.defn
+def merge_execute(chief: str, repo: str, snap: dict, gates: dict) -> dict:
+    _require_live(chief)
+    if set(gates) != set(_MG.ORDER):
+        raise ApplicationError("merge_execute needs the full gate set", type="BadGates", non_retryable=True)
+    blocking = _MG.blocking(gates)
+    rec = {"ts": now(), "chief": chief, "repo": repo, "pr": snap["pr"], "head": snap["head"], "gates": gates, "blocking": blocking}
+    if blocking:
+        rec["action"] = "blocked"
+    else:
+        cmd = ["gh", "pr", "merge", str(snap["pr"]), "-R", repo, "--merge", "--match-head-commit", snap["head"]]
+        env, ident = _gh_env(chief)
+        rc, out, err = (_LIVE.get("run") or _run)(cmd, env=env, timeout=300)
+        rec.update(action="merged" if rc == 0 else "merge_failed", identity=ident, detail=mask((out + err)[-300:]))
+    _append("merge-decisions.live.jsonl", rec)
+    return {k: v for k, v in rec.items() if k != "gates"}
+
+
+@activity.defn
+def kaneo_done_live(card: dict, chief: str) -> dict:
+    _require_live(chief)
+    r = _kaneo().set_status(card["id"], _lc()["kaneo"].get("done_status", "done"), dry_run=_kaneo_writes_dry())
+    rec = {"ts": now(), "card": card["key"], "task_id": card["id"], "from": card.get("status"), "to": "done", "action": r["result"]}
+    _append("kaneo-transitions.live.jsonl", rec)
+    return {"action": r["result"], "card": card["key"]}
+
+
+LIVE_ACTIVITIES = [chief_select, chief_health, dispatch_live, requeue, merge_execute, kaneo_done_live]

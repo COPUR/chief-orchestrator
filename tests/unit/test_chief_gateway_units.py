@@ -200,3 +200,9 @@ def test_load_tokens_reads_the_vault_secret_by_configured_name():
         def get(self, name):
             return "{broken"
     assert G.load_tokens(Bad(), "x").chiefs == {}
+
+
+def test_chief_gateway_tokens_are_masked_everywhere():
+    from orchestrator.mask import mask
+    tok, _ = T.mint("den-chief", "DEN", ["chief.self"])
+    assert tok.startswith("cgw_") and tok not in mask(f"token {tok} leaked") and "***MASKED***" in mask(tok)

@@ -48,6 +48,9 @@ DEFAULTS = {
     # (status write-back and report sinks). Every external adapter is OFF until Ali provides its credentials.
     "intake": {
         "queue": "intake", "dry_run": True, "store_dir": "var/intake",
+        # Run the intake worker inside the worker process serving this queue (an approved launchd worker), instead of a
+        # separate service. None = only the dedicated intake service runs it.
+        "colocate_on": None,
         "handoff": {"mode": "record", "stall_seconds": 1800, "max_nudges": 3, "intention": "den-mvp2"},
         "http": {"host": "127.0.0.1", "port": 8770, "max_body": 262144, "in_container": False},
         "secrets": {"dir": "/run/secrets", "keychain": True, "env_prefix": "CHIEF_SECRET_"},
@@ -56,7 +59,7 @@ DEFAULTS = {
         "plugins": {"entry_points": True, "modules": []},
         "poll": {"max_items": 50},
         "sources": {
-            "kaneo": {"enabled": False, "adapter": "kaneo", "projects": [], "statuses": ["to-do"],
+            "kaneo": {"enabled": False, "adapter": "kaneo", "projects": [], "statuses": ["to-do"], "via": "sql",
                       "pg_container": "agent-squads-postgres-1", "poll_interval_s": 300},
             "jira": {"enabled": False, "adapter": "jira", "site": "", "auth": "api_token", "cloud_id": "",
                      "email_secret": "chief.orch.jira-email", "token_secret": "chief.orch.jira-api-token",
@@ -111,6 +114,16 @@ DEFAULTS = {
             {"method": "GET", "path": "/api/task/{taskId}"},
             {"method": "PUT", "path": "/api/task/assignee/{taskId}"},
         ],
+        # Widened by Ali, 9 Dec 2026 15:31 Dubai (step C): list a configured project's cards, create cards, post comments and
+        # move a card's status. Active only with writes_enabled (off by default); configured projects only; every call audited.
+        "writes_enabled": False,
+        "write_operations": [
+            {"method": "GET", "path": "/api/task/tasks/{projectId}"},
+            {"method": "POST", "path": "/api/task/{projectId}"},
+            {"method": "POST", "path": "/api/comment/{taskId}"},
+            {"method": "PUT", "path": "/api/task/status/{taskId}"},
+        ],
+        "done_status": "done",
         # Kaneo project id -> owner the headless runner expects (runner rejects a card whose assignee is not the agent).
         "expected_owners": {
             "sp4t2flqyxehy7sgv5xtxfq5": {"project": "CON", "user_id": "ZewDennGiK5beMB1YPtleNR3smBzdKSM", "agent": "consent-agent"},
@@ -118,7 +131,16 @@ DEFAULTS = {
             "jz60n9vjznpcmi3u0g63qngm": {"project": "PLT", "user_id": "Tq3D24XnERkORX6qhAVbgyasIDVzN4jq", "agent": "platform-agent"},
             "z0hc9rp9wi8l08j5nlhab18k": {"project": "OPF", "user_id": "H0rkmIlSdepK4GKcW4nTAqAxOcSVFhOh", "agent": "opf-agent"},
             "fdgk0wqrvruqk4e4dwetv1qp": {"project": "MSF", "user_id": "82rJFuduuzJL29jg0tJ1R4uR2PrXBQfK", "agent": "msf-agent"},
+            "rnfye6azt9632o7r1ehm8157": {"project": "DEN", "user_id": "FP3XXQXgsueYPRTktCuoxuanTJsbiNjw", "agent": "den-agent"},
         },
+    },
+    # Chief registry + gateway (Ali, 9 Dec 2026 15:34 Dubai): chiefs onboard themselves; dispatch only to registered, healthy
+    # chiefs. A chief missing heartbeats for heartbeat_ttl_s is unhealthy: its card returns to the queue with an escalation.
+    # Tokens: per-chief, SHA-256 hash only, in the vault secret named token_registry_secret.
+    "chiefs": {
+        "store_dir": "var/chiefs", "heartbeat_ttl_s": 900, "health_check_s": 120, "requeue_wait_s": 300,
+        "token_registry_secret": "chief.orch.chief-tokens", "token_env": "CHIEF_GATEWAY_TOKEN",
+        "token_secret_env": "CHIEF_GATEWAY_TOKEN_SECRET", "protocol_version": "2025-06-18",
     },
 }
 # Queues the intake worker may never use (Ali, 9 Dec 2026): the chiefs', the CVE rescan's, the release lanes', the steward's.
@@ -127,7 +149,7 @@ INTAKE_FORBIDDEN_PREFIXES = ("chief-",)
 AUDIENCES = ("engineering_daily", "po_weekly", "stakeholder_weekly")
 ADAPTER_RE = re.compile(r"^[a-z][a-z0-9_-]{0,40}$")
 JIRA_SITE_RE = re.compile(r"^https://[a-z0-9][a-z0-9-]{0,62}\.atlassian\.net$")
-REPO_DEFAULTS = {"enabled": False, "keychain_service": None, "features": {}, "chief": None,
+REPO_DEFAULTS = {"enabled": False, "live": False, "keychain_service": None, "features": {}, "chief": None,
                  # Verification re-runs the inherited suite ("command", the default). "manifest" is only a fast pre-check
                  # of CI-recorded status and is labelled as such everywhere.
                  "test_runner": "command", "test_command": None, "test_prepare": None, "test_cwd": ".",
@@ -208,6 +230,7 @@ def _validate(c):
         raise ConfigError("limiter.wait_s must be >= 0 and limiter.poll_s >= 1")
     _validate_acceptance_temporal(c)
     _validate_intake(c)
+    _validate_live(c)
     seen = set()
     for r in c["repos"]:
         if not r.get("slug") or not re.match(r"^[a-z0-9-]+$", r["slug"]):
@@ -251,6 +274,30 @@ def _validate_acceptance_temporal(c):
         raise ConfigError(f"acceptance.temporal.project {t['project']!r} is invalid or a live compose project")
 
 
+def _validate_live(c):
+    """Per-family live flag (Ali, 9 Dec 2026 15:31 Dubai): only an enabled repo may be live; chiefs + Kaneo writes sane."""
+    for r in c["repos"]:
+        _req(isinstance(r.get("live", False), bool), f"repos.{r.get('slug')}.live must be true or false")
+        _req(not r.get("live") or r.get("enabled") is True, f"repos.{r.get('slug')}: live needs enabled")
+    k = c["kaneo"]
+    _req(isinstance(k.get("writes_enabled"), bool), "kaneo.writes_enabled must be true or false")
+    ch = c["chiefs"]
+    _req(isinstance(ch["heartbeat_ttl_s"], int) and ch["heartbeat_ttl_s"] >= 30, "chiefs.heartbeat_ttl_s must be >= 30")
+    _req(isinstance(ch["health_check_s"], int) and 1 <= ch["health_check_s"] < ch["heartbeat_ttl_s"],
+         "chiefs.health_check_s must be >= 1 and below heartbeat_ttl_s")
+    _req(isinstance(ch["requeue_wait_s"], int) and ch["requeue_wait_s"] >= 1, "chiefs.requeue_wait_s must be >= 1")
+    _req(NAME_RE.match(str(ch["token_registry_secret"])) is not None, "chiefs.token_registry_secret is not a safe name")
+
+
+def is_live(c, chief) -> bool:
+    """True only for a family whose repo is enabled AND live (every other family stays dry run)."""
+    return str(chief or "").upper() in live_families(c)
+
+
+def live_families(c) -> set:
+    return {str(r.get("chief") or r["slug"]).upper() for r in c["repos"] if r.get("enabled") and r.get("live")}
+
+
 def _req(cond, msg):
     if not cond:
         raise ConfigError(msg)
@@ -279,7 +326,9 @@ def _validate_intake(c):
     i = c["intake"]
     check_intake_queue(i["queue"], c)
     _req(isinstance(i["dry_run"], bool), "intake.dry_run must be true or false")
-    _req(i["handoff"]["mode"] in ("record", "child"), "intake.handoff.mode must be record or child")
+    _req(i["handoff"]["mode"] in ("record", "child", "start"), "intake.handoff.mode must be record, child or start")
+    _req(i.get("colocate_on") is None or (isinstance(i["colocate_on"], str) and i["colocate_on"].startswith("chief-")),
+         "intake.colocate_on must be empty or a chief-* worker queue")
     h = i["http"]
     # Inside the intake container the listener binds all interfaces of the container's own network namespace; compose
     # publishes it on 127.0.0.1 of the host only (deploy/intake/compose.yaml). Everywhere else: loopback only.
@@ -328,6 +377,7 @@ def _validate_intake(c):
     if k and k["enabled"]:
         _req(bool(k["projects"]) and all(re.match(r"^[A-Za-z0-9-]{1,40}$", p) for p in k["projects"]), "intake.sources.kaneo.projects: bad or empty")
         _req(NAME_RE.match(str(k["pg_container"])) is not None, "intake.sources.kaneo.pg_container is not a safe name")
+        _req(k.get("via", "sql") in ("sql", "api"), "intake.sources.kaneo.via must be sql or api")
     ch = i["chat"]
     _req(ch["refiner"] in ("template", "ollama"), "intake.chat.refiner must be template or ollama")
     if ch["refiner"] == "ollama":
@@ -346,7 +396,7 @@ def intake(c=None) -> dict:
     c = c or cfg()
     i = copy.deepcopy(c["intake"])
     i["store_dir"] = _abs(i["store_dir"])
-    fams = {r["chief"]: {"chief": r["chief"], "kaneo_project": r["chief"], "repo": r["repo"], "slug": r["slug"]}
+    fams = {r["chief"]: {"chief": r["chief"], "kaneo_project": r["chief"], "repo": r["repo"], "slug": r["slug"], "queue": r.get("queue")}
             for r in c["repos"] if r.get("chief")}
     for k, v in i["families"].items():
         fams[k] = {**fams.get(k, {"chief": k, "kaneo_project": k, "repo": None, "slug": k.lower()}), **v}
@@ -393,17 +443,35 @@ def acceptance_queue(c=None, pid=None) -> str:
     return q
 
 
+def _profile(doc, env):
+    """Live profile (Ali, 9 Dec 2026 15:31 Dubai): the yaml's base stays the safe Phase 0 configuration; a named profile is
+    merged on top only for the process that runs it: $CHIEF_PROFILE, or the worker queue's entry in profile_by_queue
+    (the approved launchd worker com.copur.chief-orch.den runs CHIEF_QUEUE=chief-den). Test and measure queues get none."""
+    profiles = doc.get("profiles") or {}
+    by_q = doc.get("profile_by_queue") or {}
+    name = env.get("CHIEF_PROFILE") or by_q.get(env.get("CHIEF_QUEUE") or "")
+    if not name or name == "none":
+        return None
+    if name not in profiles or not isinstance(profiles[name], dict):
+        raise ConfigError(f"unknown config profile {name!r}")
+    return name
+
+
 def load(path=None, env=None) -> dict:
     env = dict(os.environ) if env is None else env
     path = path or env.get("CHIEF_CONFIG") or DEFAULT_FILE
     doc = yaml.safe_load(pathlib.Path(path).read_text()) or {}
-    c = _merge(DEFAULTS, doc)
+    c = _merge(DEFAULTS, {k: v for k, v in doc.items() if k not in ("profiles", "profile_by_queue")})
+    c["profile"] = _profile(doc, env)
+    if c["profile"]:
+        c = _merge(c, doc["profiles"][c["profile"]])
     _apply_env(c, env)
     c["repos"] = [_merge(REPO_DEFAULTS, r) for r in c["repos"]]
     _validate(c)
     for k in ("mac_guard", "gui_lock", "pqc_probe", "var_dir"):
         c["paths"][k] = _abs(c["paths"][k])
     c["limiter"]["lock_dir"] = _abs(c["limiter"]["lock_dir"])
+    c["chiefs"]["store_dir"] = _abs(c["chiefs"]["store_dir"])
     r = c["release"]
     r["file_dir"], r["var_dir"], r["export_dir"] = _abs(r["file_dir"]), _abs(r["var_dir"]), _abs(r["export_dir"])
     r["packages_dir"], r["plans_dir"] = str(pathlib.Path(r["var_dir"]) / "packages"), str(pathlib.Path(r["var_dir"]) / "plans")
