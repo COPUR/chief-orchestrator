@@ -25,6 +25,8 @@ def test_dockerfile_pins_the_base_digest_runs_non_root_and_bakes_no_secret():
     low = df.lower()
     assert "github_pat" not in low and "gh_token=" not in low and "password" not in low and not HOSTY.search(df)
     assert re.search(r"sha256sum -c|sha256sum --check", df)       # every downloaded tool is checksum-verified
+    chowns = re.findall(r"chown\s+\S+\s+(.+?)(?:\n|&&|$)", df)
+    assert chowns and all(set(c.split()) <= {"/app/var", "/cache", "/locks"} for c in chowns)   # code/config stay root-owned
 
 
 def test_compose_services_profiles_health_restart_and_secret_refs():
@@ -41,7 +43,10 @@ def test_compose_services_profiles_health_restart_and_secret_refs():
         assert all(not re.search(r"(?i)token|password|pat\b", k) for k in env)
         prof = reg[name]["profile"]
         assert (("profiles" not in s) if prof == "essential" else s["profiles"] == [prof])
-        assert s["read_only"] is True and s["user"] not in ("root", "0") and s["security_opt"] == ["no-new-privileges:true"]
+        # read_only would block Compose `environment:` secrets (they would have to become host files); the root fs stays
+        # unwritable because the service is non-root with every capability dropped and only state dirs are chowned.
+        assert s["user"].split(":")[0] not in ("root", "0") and s["security_opt"] == ["no-new-privileges:true"]
+        assert s["cap_drop"] == ["ALL"]
     assert not HOSTY.search((D / "compose.yaml").read_text())
     assert mask.mask((D / "compose.yaml").read_text()) == (D / "compose.yaml").read_text()
     for name, sec in cp["secrets"].items():

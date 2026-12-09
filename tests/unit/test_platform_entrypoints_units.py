@@ -93,3 +93,19 @@ def test_auto_platform_detection_failure_is_unknown_and_keeps_loopback_rule(monk
     c["web"]["host"] = "0.0.0.0"
     with pytest.raises(C.ConfigError):
         C._validate(c)
+
+
+def test_activity_guard_uses_the_platform_adapter_when_no_guard_script(monkeypatch):
+    from orchestrator import activities as A
+
+    class Fake:
+        def with_runner(self, run):
+            self.run = run; return self
+
+        def guard(self):
+            return {"ok": False, "reason": "defer: memory", "platform": "container"}
+    monkeypatch.setattr(A, "GUARD", None)
+    monkeypatch.setattr(P, "current", lambda: Fake())
+    assert A.mac_guard() == {"ok": False, "reason": "defer: memory", "platform": "container"}
+    monkeypatch.setattr(A, "GUARD", pathlib.Path("/nonexistent/guard.sh"))
+    assert A.mac_guard()["platform"] == "container"

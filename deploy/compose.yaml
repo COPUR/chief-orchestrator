@@ -7,10 +7,13 @@ x-service: &service
   image: ${CHIEF_IMAGE:-chief-orch:local}
   init: true
   restart: unless-stopped
-  read_only: true
+  # Not read_only: Compose can only inject `environment:` secrets (never written to the host) into a writable root fs.
+  # The image root is owned by root and the service runs as uid 10001 with no capabilities, so code and config stay
+  # unwritable; only /app/var, /cache, /locks, /tmp and HOME are.
   user: "10001:10001"
+  cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
-  tmpfs: [/tmp, /home/chief]
+  tmpfs: ["/tmp:mode=1777", "/home/chief:uid=10001,gid=10001,mode=0700"]
   networks: [kaneo]
   mem_limit: 2g
   cpus: 2

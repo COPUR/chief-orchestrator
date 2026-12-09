@@ -34,7 +34,8 @@ def health(cid):
 
 
 def cid_of(svc):
-    return sh("docker", "compose", "-p", PROJECT, "-f", "deploy/compose.yaml", "ps", "-q", svc).stdout.strip()
+    return sh("docker", "ps", "-aq", "--filter", f"label=com.docker.compose.project={PROJECT}",
+              "--filter", f"label=com.docker.compose.service={svc}").stdout.strip()
 
 
 def test_essential_services_run_a_den_sweep_and_survive_a_kill():

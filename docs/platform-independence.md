@@ -22,12 +22,14 @@ Temporal (workflows, signals, schedules) and the append-only event store: choreo
 
 ## Image (`deploy/Dockerfile`)
 `python:3.13-slim` pinned by digest; gh, gitleaks, trivy, osv-scanner, 0security, foxguard pinned by version and verified with
-`sha256sum -c deploy/tools.sha256`; requirements.txt pinned; user `chief` (uid 10001); no secrets, no host paths; read-only root
-at runtime with tmpfs /tmp and HOME, state on a volume (/app/var), caches on a named volume (/cache).
+`sha256sum -c deploy/tools.sha256`; requirements.txt pinned; user `chief` (uid 10001); no secrets, no host paths. Code and config
+are root-owned and unwritable for the service user (all capabilities dropped, no-new-privileges); only /app/var (state volume),
+/cache (named volume), /locks, tmpfs /tmp and tmpfs HOME are writable. (`read_only: true` is not used: Compose then refuses
+`environment:` secrets, which would force secrets into host files.)
 
 ## Compose (`deploy/compose.yaml`) and Kubernetes (`deploy/k8s/base`)
 * Same network as chief-orch-temporal (`agent-squads_default`, external), Temporal at `chief-orch-temporal:7233`.
-* `restart: unless-stopped`, `init: true`, `no-new-privileges`, mem 2g / 2 CPUs per service.
+* `restart: unless-stopped`, `init: true`, `no-new-privileges`, `cap_drop: [ALL]`, mem 2g / 2 CPUs per service.
 * Profiles: services without a profile are essential and start by default (restart-runbook rule); `gui`, `release`, `janitor`
   are opt-in (`bin/services.sh up --profile gui`).
 * GUI published on `127.0.0.1:8765` only.
@@ -70,6 +72,7 @@ bin/services.sh ps | health | down
 2. Kaneo card workflows still use `docker exec` against the Kaneo DB container; as a service they should use the Kaneo API/DB over
    the network (next step).
 3. In a container the guard sees the Docker VM / cgroup, not the Mac's swap. The host guard still runs before build and up.
+4. A configured guard script (`paths.mac_guard`) still wins on a host; containers set it to null and use the adapter.
 
 ## Tests
 * Unit: `test_platform_contract_units`, `test_services_units`, `test_deploy_units`, `test_platform_entrypoints_units`.

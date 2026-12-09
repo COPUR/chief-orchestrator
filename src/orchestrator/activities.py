@@ -43,6 +43,10 @@ def load_intention(name):
     return yaml.safe_load(open(p)) if p.exists() else {}
 
 
+# Optional host guard script (paths.mac_guard; null in containers). Any executable printing the mac_guard JSON contract.
+GUARD = pathlib.Path(_C["paths"]["mac_guard"]) if _C["paths"].get("mac_guard") else None
+
+
 def _platform():
     """The host adapter (darwin / linux / container) chosen by config; commands go through this module's _run."""
     from . import platforms
@@ -71,7 +75,14 @@ def _gh(chief, args):
 
 @activity.defn
 def mac_guard() -> dict:
-    """Heavy-work guard of the platform this worker runs on (name kept: the mac_guard JSON contract is shared by all)."""
+    """Heavy-work guard (the mac_guard JSON contract): the configured guard script when there is one, otherwise the platform
+    adapter's own probe (container: cgroup + /proc, linux: /proc, darwin: sysctl). Fails closed."""
+    if GUARD is not None and GUARD.exists():
+        rc, out, _ = _run([str(GUARD)], timeout=60)
+        try:
+            return json.loads(out.strip().splitlines()[-1])
+        except Exception:
+            return {"ok": rc == 0, "reason": "unparsed"}
     return _platform().guard()
 
 
