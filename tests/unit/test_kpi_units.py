@@ -63,3 +63,63 @@ def test_acceptance_hashes_check(tmp_path):
 def test_kpi_paths_default_and_safe_tag(tmp_path):
     d = kpi.paths(tmp_path, ["kpi"]); assert d[3] == tmp_path / "var/kpi.json" and d[0] == tmp_path / "var/junit.xml"
     s = kpi.paths(tmp_path, ["kpi", "safe"]); assert s[3] == tmp_path / "var/kpi.safe.json" and s[1] == tmp_path / "var/coverage.safe.json"
+
+
+# --- Ali's decision (9 Dec 2026 10:50 Dubai): canonicalize '/' -> '.' ONLY inside parametrize brackets, in the KPI comparison.
+def test_canon_id_maps_slash_to_dot_only_inside_brackets():
+    assert kpi.canon_id("tests.unit.test_x::test_y[/api/me]") == "tests.unit.test_x::test_y[.api.me]"
+    assert kpi.canon_id("tests.unit.test_x::test_y[.api.me]") == "tests.unit.test_x::test_y[.api.me]"
+    assert kpi.canon_id("tests/unit/test_x::test_y") == "tests/unit/test_x::test_y"      # outside brackets untouched
+    assert kpi.canon_id("tests.unit.t::t[a[b/c]d]") == "tests.unit.t::t[a[b.c]d]"          # nested brackets are inside
+    assert kpi.canon_id("tests.unit.t::plain") == "tests.unit.t::plain"
+
+
+def test_manifest_with_dots_matches_junit_with_slashes():
+    res = {"tests.functional.w::test_api[/api/me]": "passed", "tests.unit.c::test_rel[../x.jsonl]": "passed",
+           "tests.functional.f::f": "passed", "tests.integration.i::i": "passed", "tests.acceptance.a::a": "passed"}
+    manifest = ["tests.functional.w::test_api[.api.me]", "tests.unit.c::test_rel[...x.jsonl]"]
+    k = kpi.evaluate(res, manifest, coverage=97.0, shas_ok=True)
+    assert k["status"] == "met" and k["inherited_missing"] == 0 and k["id_collisions"] == []
+
+
+def test_genuinely_missing_inherited_id_is_still_unmet():
+    res = {"tests.functional.w::test_api[/api/me]": "passed", "tests.functional.f::f": "passed",
+           "tests.integration.i::i": "passed", "tests.acceptance.a::a": "passed"}
+    k = kpi.evaluate(res, ["tests.functional.w::test_api[.api.me]", "tests.unit.gone::test_deleted[/a/b]"], coverage=97.0, shas_ok=True)
+    assert k["status"] == "unmet" and "inherited_missing" in k["failed_kpis"]
+    assert k["inherited_missing"] == 1 and k["inherited_missing_ids"] == ["tests.unit.gone::test_deleted[/a/b]"]
+
+
+def test_inherited_id_that_ran_but_failed_is_missing_not_passed():
+    res = {"tests.unit.x::t[/a]": "failed"}
+    k = kpi.evaluate(res, ["tests.unit.x::t[.a]"], coverage=97.0, shas_ok=True)
+    assert k["status"] == "unmet" and "inherited_missing" in k["failed_kpis"]
+
+
+def test_collision_of_two_distinct_junit_ids_fails_loudly():
+    res = {"tests.unit.x::t[a/b]": "passed", "tests.unit.x::t[a.b]": "passed", "tests.functional.f::f": "passed",
+           "tests.integration.i::i": "passed", "tests.acceptance.a::a": "passed"}
+    k = kpi.evaluate(res, [], coverage=97.0, shas_ok=True)
+    assert k["status"] == "unmet" and "id_collision" in k["failed_kpis"]
+    assert k["id_collisions"] == [{"canonical": "tests.unit.x::t[a.b]", "ids": ["tests.unit.x::t[a.b]", "tests.unit.x::t[a/b]"], "source": "results"}]
+
+
+def test_collision_inside_the_manifest_fails_loudly():
+    res = {"tests.unit.x::t[a/b]": "passed", "tests.functional.f::f": "passed",
+           "tests.integration.i::i": "passed", "tests.acceptance.a::a": "passed"}
+    k = kpi.evaluate(res, ["tests.unit.x::t[a/b]", "tests.unit.x::t[a.b]"], coverage=97.0, shas_ok=True)
+    assert k["status"] == "unmet" and "id_collision" in k["failed_kpis"] and k["id_collisions"][0]["source"] == "manifest"
+
+
+def test_current_collected_set_has_no_canonical_collision():
+    import subprocess
+    root = pathlib.Path(__file__).resolve().parents[2]
+    out = subprocess.run([sys.executable, "-m", "pytest", "tests", "--collect-only", "-q", "-p", "no:cacheprovider"],
+                         cwd=root, capture_output=True, text=True, env={**__import__("os").environ, "PYTHONPATH": "src"}).stdout
+    raw = [l for l in out.splitlines() if "::" in l]
+    node = []
+    for l in raw:
+        path, rest = l.split("::", 1)
+        node.append(path.replace("/", ".").removesuffix(".py") + "::" + rest)
+    assert len(node) > 300
+    assert kpi.collisions(node) == []
