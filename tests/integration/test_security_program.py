@@ -1,0 +1,47 @@
+"""Integration: SecurityProgram child workflow on the real Temporal server with real tools on a planted local repo."""
+import json, pathlib, sys
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "src"))
+from orchestrator import activities as A
+from orchestrator.workflows import SecurityProgram
+
+LOCK = {"name": "fx", "version": "1.0.0", "lockfileVersion": 3, "requires": True,
+        "packages": {"": {"name": "fx", "version": "1.0.0", "dependencies": {"lodash": "4.17.20"}},
+                     "node_modules/lodash": {"version": "4.17.20", "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.20.tgz"}}}
+
+
+def _run(run_in_worker, monkeypatch, local_repo, head):
+    monkeypatch.setitem(A.MIRRORS, "test/fixture", local_repo)
+    snap = {"pr": 0, "head": head, "base": local_repo.base, "local": True, "checks": [], "events": [], "reviews": []}
+
+    async def scenario(c, q):
+        h = await c.start_workflow(SecurityProgram.run, {"chief": "DEN", "repo": "test/fixture", "snap": snap},
+                                   id=f"it-sec-{head[:8]}", task_queue=q)
+        return await h.result(), await h.describe()
+    return run_in_worker(scenario)
+
+
+def test_clean_change_is_clean_and_sets_search_attributes(run_in_worker, monkeypatch, local_repo):
+    head = local_repo.branch("clean", {"b.js": "exports.s=(a,b)=>a-b;\n"})
+    res, desc = _run(run_in_worker, monkeypatch, local_repo, head)
+    assert res["ok"], res["violations"]
+    sa = {p.key.name: p.value for p in desc.typed_search_attributes}
+    assert sa["SecurityStatus"] == "clean" and sa["CveHighCritical"] == 0
+    assert "zerosec" in res["metrics"] and res["metrics"]["zerosec"]["sbom"]["new_total"] == 0
+
+
+def test_planted_cve_blocks_and_is_recorded_on_dashboard_attributes(run_in_worker, monkeypatch, local_repo):
+    head = local_repo.branch("vuln", {"package.json": json.dumps({"name": "fx", "dependencies": {"lodash": "4.17.20"}}),
+                                      "package-lock.json": json.dumps(LOCK)})
+    res, desc = _run(run_in_worker, monkeypatch, local_repo, head)
+    assert not res["ok"]
+    assert any(v["code"] == "new_advisory" for v in res["violations"])
+    sa = {p.key.name: p.value for p in desc.typed_search_attributes}
+    assert sa["SecurityStatus"] == "blocked" and sa["CveHighCritical"] >= 1
+
+
+def test_den_sweep_schedule_stays_paused(run_in_worker):
+    """Ali 9 Dec 05:53: den-sweep stays paused until the DEN PAT is in the keychain."""
+    async def scenario(c, q):
+        d = await c.get_schedule_handle("den-sweep").describe()
+        return d.schedule.state.paused
+    assert run_in_worker(scenario) is True
