@@ -127,7 +127,7 @@ def _gh_login_json(args) -> str:
     return out
 
 
-CORE_FIELDS = "number,state,headRefOid,baseRefOid,mergeStateStatus,mergeable,reviews,mergedAt,labels"
+CORE_FIELDS = "number,state,headRefOid,baseRefOid,mergeStateStatus,mergeable,reviews,mergedAt,labels,comments,files"
 
 
 @activity.defn
@@ -152,10 +152,14 @@ def pr_snapshot(chief: str, repo: str, pr: int) -> dict:
     events = [json.loads(l) for l in tl.splitlines() if l.strip()]
     checks = [{"name": c.get("name") or c.get("context", ""), "workflow": c.get("workflowName", ""),
                "conclusion": (c.get("conclusion") or c.get("state") or "").upper()} for c in d.get("statusCheckRollup") or []]
-    reviews = [{"author": (r.get("author") or {}).get("login", ""), "state": r.get("state"),
+    reviews = [{"author": (r.get("author") or {}).get("login", ""), "state": r.get("state"), "at": r.get("submittedAt") or "",
                 "body": (r.get("body") or "")[:600], "commit": (r.get("commit") or {}).get("oid", "")} for r in d.get("reviews") or []]
-    return {"pr": pr, "state": d["state"], "head": d["headRefOid"], "base": d["baseRefOid"], "merged_at": d.get("mergedAt"), "checks_source": checks_source,
-            "merge_state": d.get("mergeStateStatus"), "labels": [l.get("name", "") for l in d.get("labels") or []], "checks": checks, "reviews": reviews, "events": events, "gh_identity": ident}
+    comments = [{"author": (c.get("author") or {}).get("login", ""), "at": c.get("createdAt") or "", "body": (c.get("body") or "")[:600]}
+                for c in d.get("comments") or []]
+    files = [f.get("path", "") for f in d.get("files") or []]
+    return {"pr": pr, "repo": repo, "state": d["state"], "head": d["headRefOid"], "base": d["baseRefOid"], "merged_at": d.get("mergedAt"), "checks_source": checks_source,
+            "merge_state": d.get("mergeStateStatus"), "labels": [l.get("name", "") for l in d.get("labels") or []], "checks": checks, "reviews": reviews,
+            "comments": comments, "files": files, "events": events, "gh_identity": ident}
 
 
 @activity.defn
@@ -167,21 +171,16 @@ def evaluate_ci(snap: dict, chief: str) -> dict:
 
 @activity.defn
 def evaluate_approvals(snap: dict, chief: str) -> dict:
-    """Latest verdict per architect role on the exact head SHA (Lead rule)."""
-    from .reviews import verdict
-    ap = load_policy(chief)["approvals"]
-    latest = {}
-    for r in snap["reviews"]:
-        if r["commit"] != snap["head"]:
-            continue
-        role, v = verdict(r["body"])
-        if role:
-            latest[role] = v
-    roles = sorted(k for k, v in latest.items() if v == "APPROVE")
-    req_ok = all(x in roles for x in ap["required_roles"])
-    bdat = [x for x in ap["bdat_roles"] if x in roles]
-    return {"ok": req_ok and len(bdat) >= ap["min_bdat"], "approved_roles": roles, "bdat": bdat,
-            "not_approving": sorted(k for k, v in latest.items() if v != "APPROVE")}
+    """Latest verdict per architect role on the exact head SHA, under the family's policy from the single config loader
+    (config.merge_policy). A family that is not enrolled in the merge gate never passes."""
+    from .reviews import verdict, strict_verdict
+    from .mergegates import evaluate_verdicts
+    try:
+        pol = _config.merge_policy(_lc(), chief)
+    except _config.ConfigError as e:
+        return {"ok": False, "approved_roles": [], "bdat": [], "not_approving": [], "family": str(chief).upper(),
+                "failing": ["family_enrolled"], "error": str(e)}
+    return evaluate_verdicts(snap, pol, strict_verdict, verdict)
 
 
 def _mirror(repo, snap):
@@ -452,10 +451,16 @@ def merge_execute(chief: str, repo: str, snap: dict, gates: dict) -> dict:
     if blocking:
         rec["action"] = "blocked"
     else:
-        cmd = ["gh", "pr", "merge", str(snap["pr"]), "-R", repo, "--merge", "--match-head-commit", snap["head"]]
         env, ident = _gh_env(chief)
-        rc, out, err = (_LIVE.get("run") or _run)(cmd, env=env, timeout=300)
-        rec.update(action="merged" if rc == 0 else "merge_failed", identity=ident, detail=mask((out + err)[-300:]))
+        run = _LIVE.get("run") or _run
+        # The audit marker goes on the PR BEFORE the merge, so the family repo's merged-via-gate audit finds it. A failed
+        # marker does not stop a merge whose gates are all green; the audit will then flag it (recorded here too).
+        marker = _lc()["merge_gate"]["marker"].format(head=snap["head"])
+        mrc, _, _ = run(["gh", "pr", "comment", str(snap["pr"]), "-R", repo, "--body", marker], env=env, timeout=120)
+        cmd = ["gh", "pr", "merge", str(snap["pr"]), "-R", repo, "--merge", "--match-head-commit", snap["head"]]
+        rc, out, err = run(cmd, env=env, timeout=300)
+        rec.update(action="merged" if rc == 0 else "merge_failed", identity=ident, detail=mask((out + err)[-300:]),
+                   marker="posted" if mrc == 0 else "failed")
     _append("merge-decisions.live.jsonl", rec)
     return {k: v for k, v in rec.items() if k != "gates"}
 

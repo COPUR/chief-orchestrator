@@ -44,6 +44,23 @@ DEFAULTS = {
                                 "compose_file": "compose.acceptance.yml", "startup_wait_s": 240,
                                 "lock_file": "~/grok-handover/locks/acceptance-temporal.lock", "lock_wait_s": 3600}},
     "repos": [],
+    # Family merge gate (Ali approved 9 Dec 2026 18:41 Dubai): every family repository merges ONLY through the orchestrator
+    # gate. Per-family policy = default overlaid with the family's overrides; the families map lists each family's repos.
+    # The same rule is the required CI check `architect-approval-on-head` (iac-cicd-templates tools/architect-approval).
+    "merge_gate": {
+        "trusted_authors": ["COPUR"],
+        "status_context": "architect-approval-on-head",
+        "marker": "[chief-orchestrator] MERGE-GATE: PASS head={head}",
+        "default": {"required_roles": ["cicd-devsecops"], "bdat_roles": ["business", "data", "application", "technology"],
+                    "min_bdat": 2, "sensitive_roles": ["security", "technology"],
+                    "sensitive_patterns": [r"(^|/)\.github/", r"(^|/)CODEOWNERS$", "auth", "token", "rbac", "secret", "credential",
+                                           "passw", "keycloak", "oauth", "oidc", "jwt", r"(^|[/_.-])iam([/_.-]|$)", "security",
+                                           "permission", "vault", "mtls", r"(^|/)\.env", "gate", r"(^|/)policy/"],
+                    # The CI check always blocks on a REQUEST_CHANGES/REJECT; the orchestrator honours it through
+                    # require_status once a family's caller workflow is on its default branch.
+                    "block_on_change_request": False, "require_status": False},
+        "families": {},
+    },
     # Multi-source intake (Ali, 9 Dec 2026 13:38 and 13:45 Dubai): ports and adapters for inputs (sources) and outputs
     # (status write-back and report sinks). Every external adapter is OFF until Ali provides its credentials.
     "intake": {
@@ -233,6 +250,7 @@ def _validate(c):
     _validate_acceptance_temporal(c)
     _validate_intake(c)
     _validate_live(c)
+    _validate_merge_gate(c)
     seen = set()
     for r in c["repos"]:
         if not r.get("slug") or not re.match(r"^[a-z0-9-]+$", r["slug"]):
@@ -274,6 +292,78 @@ def _validate_acceptance_temporal(c):
         raise ConfigError("acceptance.temporal.container and db_container must differ")
     if not NAME_RE.match(str(t["project"])) or t["project"] in set(a["live_projects"]):
         raise ConfigError(f"acceptance.temporal.project {t['project']!r} is invalid or a live compose project")
+
+
+MERGE_ROLES = ("business", "data", "application", "technology", "security", "cicd-devsecops")
+MERGE_POLICY_KEYS = frozenset({"required_roles", "bdat_roles", "min_bdat", "sensitive_roles", "sensitive_patterns",
+                               "block_on_change_request", "require_status"})
+REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+def _validate_merge_policy(name, p):
+    for k in ("required_roles", "bdat_roles", "sensitive_roles"):
+        _req(isinstance(p[k], list) and all(r in MERGE_ROLES for r in p[k]), f"merge_gate.{name}.{k} must list roles from {MERGE_ROLES}")
+    _req(p["required_roles"] != [] and p["bdat_roles"] != [], f"merge_gate.{name}: required_roles and bdat_roles must not be empty")
+    _req(isinstance(p["min_bdat"], int) and 1 <= p["min_bdat"] <= len(p["bdat_roles"]), f"merge_gate.{name}.min_bdat must be 1..len(bdat_roles)")
+    _req(isinstance(p["block_on_change_request"], bool) and isinstance(p["require_status"], bool),
+         f"merge_gate.{name}: block_on_change_request and require_status must be true or false")
+    for pat in p["sensitive_patterns"]:
+        try:
+            re.compile(pat)
+        except re.error as e:
+            raise ConfigError(f"merge_gate.{name}: bad sensitive pattern {pat!r}: {e}") from e
+
+
+def _validate_merge_gate(c):
+    """Each family repo is enrolled at most once and every family policy is valid. Coverage lint: gate_coverage()."""
+    mg = c["merge_gate"]
+    _req(bool(mg["trusted_authors"]) and all(isinstance(a, str) and a for a in mg["trusted_authors"]), "merge_gate.trusted_authors must name logins")
+    _req("{head}" in str(mg["marker"]) and str(mg["marker"]).startswith("[chief-orchestrator] "), "merge_gate.marker must contain {head}")
+    _req(bool(re.match(r"^[a-z0-9-]+$", str(mg["status_context"]))), "merge_gate.status_context is not a safe name")
+    _validate_merge_policy("default", mg["default"])
+    owner = {}
+    for fam, f in mg["families"].items():
+        _req(bool(re.match(r"^[A-Z][A-Z0-9]*$", fam)), f"merge_gate family {fam!r} must be upper case")
+        _req(isinstance(f, dict) and isinstance(f.get("repos"), list) and f["repos"] != [], f"merge_gate.families.{fam}.repos must not be empty")
+        unknown = set(f) - MERGE_POLICY_KEYS - {"repos"}
+        _req(not unknown, f"merge_gate.families.{fam}: unknown keys {sorted(unknown)}")
+        _validate_merge_policy(fam, {**mg["default"], **{k: v for k, v in f.items() if k != "repos"}})
+        for r in f["repos"]:
+            _req(bool(REPO_SLUG_RE.match(str(r))), f"merge_gate.families.{fam}: bad repo {r!r}")
+            _req(r not in owner, f"merge_gate: {r} is enrolled in both {owner.get(r)} and {fam}")
+            owner[r] = fam
+
+
+def gate_coverage(c) -> list:
+    """Lint for 'family repos merge only via the gate': configured chief repos not enrolled in their family's gate.
+    Empty for the shipped config (unit-tested); a non-enrolled repo also fails the architect gate at merge time."""
+    out = []
+    for r in c["repos"]:
+        fam = str(r.get("chief") or "").upper()
+        if fam and r.get("repo") and family_of_repo(c, r["repo"]) != fam:
+            out.append({"family": fam, "repo": r["repo"]})
+    return out
+
+
+def merge_policy(c, chief) -> dict:
+    """The effective merge policy of one family: default overlaid with the family's overrides, plus its repos."""
+    fam = str(chief).upper()
+    f = c["merge_gate"]["families"].get(fam)
+    if f is None:
+        raise ConfigError(f"family {fam} is not enrolled in the merge gate")
+    pol = copy.deepcopy(c["merge_gate"]["default"])
+    pol.update({k: copy.deepcopy(v) for k, v in f.items() if k != "repos"})
+    pol.update(family=fam, repos=list(f["repos"]), trusted_authors=list(c["merge_gate"]["trusted_authors"]),
+               status_context=c["merge_gate"]["status_context"])
+    return pol
+
+
+def family_of_repo(c, slug):
+    """The family whose gate owns this repository, or None (not enrolled: no merge may happen through the orchestrator)."""
+    for fam, f in c["merge_gate"]["families"].items():
+        if slug in f["repos"]:
+            return fam
+    return None
 
 
 def _validate_live(c):

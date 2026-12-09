@@ -54,6 +54,17 @@ Merge gate inputs (all must be true): CI green, required architect approvals on 
 (including the release declaration), and line coverage at or above 85 %. In Phase 0 the decision is a record under
 `var/merge-decisions.dryrun.jsonl` that carries the exact `--match-head-commit` command it would run.
 
+**Family merge gate (Ali approved 9 Dec 2026 18:41 Dubai).** The architect input is the same rule for every family,
+with the family's policy from the single config loader (`merge_gate` in `config/orchestrator.yaml`,
+`config.merge_policy`, pure evaluation in `mergegates.evaluate_verdicts`): the repository must be enrolled in that
+family; only trusted authors count; a strict verdict line `[<role>] VERDICT: <APPROVE|REQUEST_CHANGES|REJECT> head=<sha>`
+counts in a review or comment only for the exact head (a review must also sit on that commit; the older bracket format
+still counts in a review on the head); `cicd-devsecops` + 2 BDAT; auth/token/RBAC/secret/CI/gate changes also need
+`security` or `technology`; optionally (`require_status`) the CI status `architect-approval-on-head` must be green.
+Before a live merge, `merge_execute` posts `[chief-orchestrator] MERGE-GATE: PASS head=<sha>` on the PR, which each
+family repository's `architect-approval` workflow audits on push (`merged-via-gate`); a merge without it is flagged.
+`config.gate_coverage()` lists configured chief repositories that are not enrolled (empty for the shipped config).
+
 ## 3.2 CVE rescan (feature/shift-left-cve)
 
 ```mermaid
