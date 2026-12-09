@@ -32,6 +32,8 @@ def a_list(chief, repo):
 
 @activity.defn(name="pr_snapshot")
 def a_snap(chief, repo, pr):
+    if pr in S.get("snap_fail", []):
+        raise RuntimeError("gh pr view failed: Could not resolve to a PullRequest")
     return {"pr": pr, "state": S.get("snap_state", {}).get(pr, "OPEN"), "head": f"{pr:040x}", "base": "b" * 40, "checks": [], "events": [], "reviews": [],
             "merged_at": None, "merge_state": "CLEAN", "gh_identity": S["identity"]}
 
@@ -151,3 +153,12 @@ def test_report_only_pr_that_vanished_or_merged_is_recorded_not_failed(monkeypat
     r = run({"chief": "DEN"})
     p30 = {p["pr"]: p for p in r["prs"]}[30]
     assert p30["pr_state"] == "MERGED" and p30["decision"] == "report_only"
+
+
+def test_one_pr_failing_to_read_does_not_fail_the_sweep_and_is_recorded():
+    reset_ro()
+    S["snap_fail"] = [32]     # e.g. PR #32 closed and recreated under another number mid-sweep
+    r = run({"chief": "DEN"})
+    got = {p["pr"]: p for p in r["prs"]}
+    assert got[32]["decision"] == "error" and "PullRequest" in got[32]["error"] and got[32]["actions"] == []
+    assert got[31]["decision"] == "report_only" and got[18]["decision"] == "would_merge"
