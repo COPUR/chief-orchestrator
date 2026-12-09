@@ -12,7 +12,12 @@ LIVE_PORT = "72" + "33"
 VERBS = r"(restart|stop|kill|rm|pause|down)"
 # docker restart <live>, docker compose ... down on the live project, and a list-form ["docker", "restart", "<live>"]
 CMD_RE = re.compile(rf"docker[\"',\s]+{VERBS}\b[^\n]*?(?<![\w-]){LIVE}(?![\w])", re.I)
-ENDPOINT_RE = re.compile(rf"(127\.0\.0\.1|localhost|0\.0\.0\.0|{LIVE}):{LIVE_PORT}\b")
+# A host-side live endpoint (loopback:7233) is always an offence. The docker-network DNS name of the live server
+# (chief-orch-temporal:7233) is how the containerised services are configured to reach it, so it is an offence only
+# when the same line connects/starts a client or workflow (connect(, Client(, start_workflow, execute_, signal().
+ENDPOINT_RE = re.compile(rf"(127\.0\.0\.1|localhost|0\.0\.0\.0):{LIVE_PORT}\b")
+DNS_RE = re.compile(rf"(?<![\w-]){LIVE}:{LIVE_PORT}\b")
+CONNECT_RE = re.compile(r"connect\s*\(|Client\s*\(|start_workflow|execute_|\.signal\(|get_workflow_handle")
 LIVE_PORT_RE = re.compile(rf"\b{LIVE_PORT}\b")
 
 
@@ -20,6 +25,9 @@ def offences(path: pathlib.Path):
     text = path.read_text()
     out = [f"{path}: {m.group(0)!r}" for m in CMD_RE.finditer(text)]
     out += [f"{path}: live endpoint {m.group(0)!r}" for m in ENDPOINT_RE.finditer(text)]
+    for line in text.splitlines():
+        if DNS_RE.search(line) and CONNECT_RE.search(line):
+            out.append(f"{path}: live endpoint {DNS_RE.search(line).group(0)!r} used to connect")
     if "acceptance" in path.parts:
         out += [f"{path}: live port literal" for _ in LIVE_PORT_RE.finditer(text)]
     return out
@@ -32,6 +40,19 @@ def test_guard_patterns_catch_the_old_a2_line_and_other_ways_to_disturb_live():
     ok = ['run(["docker", "restart", "chief-orch-acc-temporal"])', "docker stats chief-orch-temporal --no-stream",
           'docker inspect chief-orch-temporal-ui']
     assert not [o for o in ok if CMD_RE.search(o) or ENDPOINT_RE.search(o)]
+
+
+def test_guard_allows_config_only_mention_of_the_docker_dns_name_but_flags_connecting_to_it(tmp_path):
+    cfg_only = tmp_path / "test_cfg.py"
+    cfg_only.write_text('ov.write_text(yaml.safe_dump({"temporal": {"target": "chief-orch-temporal:7233"}}))\n'
+                        'assert c["temporal"]["target"] == "chief-orch-temporal:7233"\n')
+    assert offences(cfg_only) == []
+    connecting = tmp_path / "test_conn.py"
+    connecting.write_text('c = await Client.connect("chief-orch-temporal:7233")\n')
+    assert len(offences(connecting)) == 1
+    loop = tmp_path / "test_loop.py"
+    loop.write_text('target = "127.0.0.1:7233"\n')
+    assert len(offences(loop)) == 1
 
 
 def test_no_file_under_tests_restarts_stops_or_targets_the_live_temporal():
