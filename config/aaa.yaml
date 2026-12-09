@@ -1,0 +1,40 @@
+# Agent AAA settings. Read ONLY by src/orchestrator/aaa/settings.py (the single AAA loader:
+# defaults -> this file -> AAA_* env -> validation). No secrets here: private keys live in the macOS keychain.
+identity:
+  realm: agents
+  issuer: http://127.0.0.1:8080/realms/agents
+  access_token_lifespan_seconds: 300      # hard max 300, validated
+  refresh_tokens: false                   # service accounts never get refresh tokens
+  token_endpoint_auth: private_key_jwt
+  signing_alg: PS256
+  jwks_base_url_placeholder: ${CBDC_AGENTS_JWKS_BASE_URL}
+  keychain_key_prefix: agent.             # private key item = agent.<client_id>.private-key
+  delegating_human: ali                   # RFC 8693 subject for on-behalf-of exchanges
+  chief_subagents: [dev, reviewer]
+  bdat_architects: [business, data, application, technology]
+audit:
+  store: pg                               # pg | file
+  container: agent-squads-postgres-1
+  database: iam_audit
+  schema: iam_audit
+  owner_role: iam_audit_owner             # NOLOGIN, owns objects
+  writer_role: iam_audit_writer           # app path: INSERT + SELECT only
+  reader_role: iam_audit_reader           # verify / reporting: SELECT only
+  admin_user: kaneo                       # provisioning + retention purge ONLY, never the app path
+  file_path: var/aaa/audit.jsonl
+  retention_days: 400
+  metadata_max_bytes: 2048
+  fail_closed: true                       # if audit cannot be written, the action is denied
+security_bin: /usr/bin/security
+activity_policy:                          # activity name -> [action, resource kind]
+  dispatch: [write, repo]
+  pr_snapshot: [read, repo]
+  evaluate_ci: [read, repo]
+  evaluate_approvals: [read, repo]
+  kaneo_card: [read, repo]
+  render_spec: [read, repo]
+  mac_guard: [read, repo]
+enforce: true
+# Temporal activity interceptor: false = audit mode (deny decisions are logged as "not enforced" and the call
+# proceeds) until callers present Keycloak-verified agent tokens; flip to true per ADR "Agent identity & AAA".
+temporal_enforce: false

@@ -1,6 +1,7 @@
 import asyncio, concurrent.futures, os, logging
 from temporalio.worker import Worker
 from .client import connect
+from .aaa import wiring as aaa_wiring
 from . import activities as A, release_wf as RW
 from .workflows import CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, PolicyProgram, SweepWorkflow, PrGateWorkflow
 
@@ -19,7 +20,8 @@ async def main():
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
         w = Worker(c, task_queue=q, workflows=WORKFLOWS,
                    activities=ACTS, activity_executor=ex, max_concurrent_activities=3,
-                   max_task_queue_activities_per_second=2.0, max_concurrent_workflow_tasks=10)
+                   max_task_queue_activities_per_second=2.0, max_concurrent_workflow_tasks=10,
+                   interceptors=aaa_wiring.worker_interceptors(q))
         await w.run()
 
 
