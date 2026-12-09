@@ -185,3 +185,21 @@ def test_card_starter_uses_temporal_and_signals_an_existing_run():
     assert IA.CardStarter(conn_new)("card-DEN-5", "chief-den", {"card_key": "DEN-5"}) == "started"
     assert IA.CardStarter(conn_old)("card-DEN-5", "chief-den", {"card_key": "DEN-5"}) == "signalled_existing"
     assert calls[-1][0:2] == ("signal", "card_changed")
+
+
+def test_live_poll_cap_covers_the_whole_backlog():
+    """Live bug 9 Dec 2026: poll.max_items 50 (ordered by card number) hid DEN-107 behind 64 older Backlog cards."""
+    from orchestrator import config as C
+    live = C.load(env={"CHIEF_PROFILE": "live"})
+    assert live["intake"]["poll"]["max_items"] >= 500
+    assert C.load(env={})["intake"]["poll"]["max_items"] == 50          # Phase 0 base unchanged
+
+
+def test_poll_cap_is_validated_by_the_loader():
+    from orchestrator import config as C
+    base = C.load(env={})
+    for bad in (0, 1001, "50"):
+        c = json.loads(json.dumps(base))
+        c["intake"]["poll"]["max_items"] = bad
+        with pytest.raises(C.ConfigError):
+            C._validate_intake(c)
