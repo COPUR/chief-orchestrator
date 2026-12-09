@@ -135,3 +135,16 @@ def test_rollout_cli(tmp_path, capsys):
     assert R.main(["vendor", str(r), "--private", "--branch", "master", "--images", "", "--k8s", "", "--runs-on", "[self-hosted]"]) == 0
     with pytest.raises(SystemExit):
         R.main(["bogus"])
+
+
+def test_cron_of_structured_calendar():
+    from temporalio.client import ScheduleSpec, ScheduleCalendarSpec, ScheduleRange
+    from orchestrator import cve_schedule as CS
+    full = lambda a, b: (ScheduleRange(a, b),)
+    cal = ScheduleCalendarSpec(second=(ScheduleRange(0),), minute=(ScheduleRange(30),), hour=(ScheduleRange(2),),
+                               day_of_month=full(1, 31), month=full(1, 12), day_of_week=full(0, 6))
+    assert CS.cron_of(ScheduleSpec(calendars=[cal])) == ["30 2 * * *"]
+    cal2 = ScheduleCalendarSpec(second=(ScheduleRange(0),), minute=(ScheduleRange(0),), hour=(ScheduleRange(7, 23),),
+                                day_of_month=full(1, 31), month=full(1, 12), day_of_week=(ScheduleRange(1, 5),))
+    assert CS.cron_of(ScheduleSpec(calendars=[cal2])) == ["0 7-23 * * 1-5"]
+    assert CS.cron_of(ScheduleSpec(cron_expressions=["1 2 * * *"])) == ["1 2 * * *"]

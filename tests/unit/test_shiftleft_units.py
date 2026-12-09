@@ -273,7 +273,7 @@ def test_zerosec_diff():
 
 # ---------- k8s inputs + ephemeral kind gate ----------
 def _k8s_repo(tmp_path):
-    (tmp_path / "k8s").mkdir()
+    (tmp_path / "k8s").mkdir(parents=True)
     (tmp_path / "k8s/api.yaml").write_text("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n")
     (tmp_path / "k8s/values.yaml").write_text("replicas: 1\n")
     (tmp_path / "chart/templates").mkdir(parents=True)

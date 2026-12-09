@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Install the shift-left-cve pre-push hook into one or more local repos (git hooks only, no launchd). Usage: bin/install-hooks <repo>...
+set -euo pipefail
+cd "$(dirname "$0")/.."
+for r in "$@"; do PYTHONPATH=src .venv/bin/python -m orchestrator.rollout hooks "$r"; done

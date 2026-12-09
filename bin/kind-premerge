@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Step 4: pre-merge ephemeral kind cluster + trivy k8s for a repo checkout. mac_guard is checked first (deferred = exit 0 with state).
+# Skips cleanly when the repo has no k8s manifests. The cluster is ALWAYS deleted. Usage: bin/kind-premerge <repo-checkout>
+set -euo pipefail
+cd "$(dirname "$0")/.."
+repo="$1"; shift
+if [ -f "$repo/scripts/security/shift-left-init.sh" ]; then . "$repo/scripts/security/shift-left-init.sh"; fi
+exec env PYTHONPATH=src .venv/bin/python -m orchestrator.shiftleft kind-gate "$repo"

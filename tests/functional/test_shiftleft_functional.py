@@ -13,7 +13,7 @@ def g(r, *a, env=None):
 
 
 def fake_aws_key():   # built at runtime so no literal secret ever sits in this repo
-    return "AKIA" + "Z7QW" + "PL3X" + "M9RT" + "K2VB"
+    return "".join(["AK", "IA", "Z7QW", "PL3X", "M6RT", "K2VB"])   # base32 like real AWS ids; join() is not constant-folded into .pyc
 
 
 def test_tools_installed():

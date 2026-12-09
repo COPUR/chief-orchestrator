@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# shift-left-cve pre-push hook (installed by chief-orchestrator bin/install-hooks; Ali 9 Dec 2026).
+# Blocks a push that carries a secret (gitleaks on the outgoing commits) or adds a NEW HIGH/CRITICAL dependency
+# advisory (osv-scanner, offline cached DB). Never bypass it with --no-verify; accepted debt goes in .security/cve-baseline.json via review.
+set -euo pipefail
+export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+top="$(git rev-parse --show-toplevel)"
+here="$(cd "$(dirname "$0")" && pwd)"
+stdin="$(cat)"
+if [ -x "$here/pre-push.local" ]; then printf '%s\n' "$stdin" | "$here/pre-push.local" "$@"; fi
+tool="$top/scripts/security/shiftleft.py"
+[ -f "$tool" ] || tool="__FALLBACK__"
+if [ -f "$top/scripts/security/shift-left-init.sh" ]; then . "$top/scripts/security/shift-left-init.sh"; fi
+printf '%s\n' "$stdin" | python3 "$tool" prepush "$top" > "$(git rev-parse --absolute-git-dir)/shift-left-last.json"

@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Step 1 of the shift-left CVE plan: check a package version BEFORE adding it. Exit 1 = known HIGH/CRITICAL advisory, do not add.
+# Usage: bin/dep-precheck <ecosystem: npm|PyPI|Go|Maven|cargo> <name> <version>
+set -euo pipefail
+cd "$(dirname "$0")/.."
+: "${SHIFT_LEFT_OSV_DB:=$HOME/grok-handover/var/osv-db}"; export SHIFT_LEFT_OSV_DB
+exec env PYTHONPATH=src .venv/bin/python -m orchestrator.shiftleft precheck "$@"
