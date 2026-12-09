@@ -106,5 +106,6 @@ profiles:
       colocate_on: chief-den
       store_dir: ~/grok-handover/state/chief-orch/intake
       handoff: {mode: start}
+      poll: {max_items: 500}     # the cap is per poll in card-number order; 50 hid new cards behind the Backlog
       sources:
         kaneo: {enabled: true, projects: [DEN], statuses: [to-do], via: api, poll_interval_s: 120}
