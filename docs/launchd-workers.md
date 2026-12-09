@@ -55,7 +55,8 @@ A changed plist is backed up to `var/launchd-backups/<label>.plist.<timestamp>` 
    `Temporal not reachable (attempt N, retry in Ns)` and retries with backoff 2, 4, 8, ... capped at 60 s
    (`worker.connect`), so there is no crash loop. If a worker does crash, launchd restarts it after the 30 s throttle.
 3. Once Temporal is healthy, the workers connect and start polling; the schedules (`den-sweep`, `cve-rescan`) live in Temporal and fire as usual.
-4. Logs: launchd owns `var/log/launchd-<slug>.log`; the worker itself keeps it under 5 MiB with copy-truncate and 3 old generations (`worker.log`).
+4. Logs: launchd owns `var/log/launchd-<slug>.log`; the worker itself keeps it under 5 MiB with copy-truncate and 3 old generations (`worker.log`), and re-points its stdout/stderr at an `O_APPEND` descriptor so truncation never leaves a hole.
+5. If Temporal/Docker goes down while a worker runs, the SDK keeps retrying its polls and the worker resumes by itself when Temporal returns (observed live on 9 Dec 2026 10:11 Dubai, when Docker Desktop stopped under the running workers).
 
 ## Fit with the dependency-ordered restart runbook (drain, stop, restart, health-checked startup in small batches)
 
@@ -70,3 +71,11 @@ Order: **Docker -> Temporal -> workers**.
 
 The launchd workers own `chief-den` and `security-cve`. A test worker on the same queue steals real tasks and runs them with test
 code. Tests must set their own `CHIEF_QUEUE` (the suites use `it-*` queues) and never start a worker on a real queue.
+
+## Verified live (9 Dec 2026)
+
+- `launchctl print gui/<uid>/com.copur.chief-orch.den` shows `state = running`; a `kill -9` of the worker pid was followed by a
+  launchd restart within 1 s (the job had run longer than the 30 s throttle; a crash inside the first 30 s waits for the throttle).
+- With Docker/Temporal stopped, a restarted worker logs `Temporal not reachable (attempt 1, retry in 2s)`, then 4 s, 8 s, ... and stays alive.
+- A LaunchAgent update (`install` after a plist change) backs up the old plist, boots the job out, **waits until launchd has forgotten it**,
+  then bootstraps (retrying `Input/output error 5`): bootstrapping straight after bootout failed once under load.
