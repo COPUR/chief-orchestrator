@@ -5,7 +5,7 @@
   "description": "Parses every Mermaid block in docs/ (dev-only tool used by tests/unit/test_docs_architecture.py)",
   "type": "module",
   "dependencies": {
-    "jsdom": "26.1.0",
-    "mermaid": "11.4.1"
+    "jsdom": "31.0.1",
+    "mermaid": "12.4.1"
   }
 }
