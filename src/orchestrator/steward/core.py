@@ -7,7 +7,7 @@ from . import audit as AU, platform as PF
 
 EVENTS = ("pr_closed", "pr_merged", "head_pushed", "ci_job_done", "package_verified", "package_rolled_back",
           "scanner_db_updated", "lockfile_changed", "inventory_tick", "safety_sweep")
-KINDS = ("path", "worktree", "image", "container", "build_cache", "dind_prune", "runner_clean", "kind_cluster", "volume")
+KINDS = ("path", "worktree", "clone", "image", "container", "build_cache", "dind_prune", "runner_clean", "kind_cluster", "volume")
 # The ONLY command ever run inside a runner's Docker-in-Docker daemon (Ali approved per-job pruning, 9 Dec 10:17).
 DIND_PRUNE = ["sh", "-c", "docker container prune -f; docker image prune -af --filter until=24h; docker builder prune -af --filter until=24h"]
 # The ONLY command ever run inside a runner for _work cleanup (same as bin/runner-post-job.sh, fallback when the hook did not run).
@@ -92,6 +92,23 @@ class Git:
         return {"repo": repo_slug(self._g(d, "remote", "get-url", "origin")), "branch": self._g(d, "rev-parse", "--abbrev-ref", "HEAD"),
                 "sha": self._g(d, "rev-parse", "HEAD"), "upstream": up, "ahead": int(ahead) if ahead and ahead.isdigit() else None,
                 "dirty": status is None or bool(status), "common_dir": self._g(d, "rev-parse", "--path-format=absolute", "--git-common-dir")}
+
+    def stash_count(self, d):
+        out = self._g(d, "stash", "list")
+        return len(out.splitlines()) if out else 0
+
+    def unpushed_anywhere(self, d):
+        """Commits on ANY local branch that no remote has (the current branch's upstream is not enough)."""
+        out = self._g(d, "log", "--branches", "--not", "--remotes", "--oneline", "-n", "1")
+        return out is None or bool(out)
+
+    def linked_worktrees(self, d):
+        out = self._g(d, "worktree", "list", "--porcelain")
+        return max(0, sum(1 for l in (out or "").splitlines() if l.startswith("worktree ")) - 1)
+
+    def is_ignored(self, repo, rel):
+        r = subprocess.run(["git", "-C", str(repo), "check-ignore", "-q", "--", str(rel)], capture_output=True, text=True, timeout=60)
+        return r.returncode == 0
 
     def worktree_remove(self, path):
         common = self._g(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
@@ -226,6 +243,34 @@ class Guard:
             return False, "worktree has unpushed commits or no upstream"
         return True, "ok"
 
+    def _clone(self, item):
+        """A standalone agent clone (Antigravity brain/<id>/scratch/<clone>): deleted only if EVERYTHING in it is on a remote."""
+        lex = pathlib.Path(os.path.abspath(item.ref))
+        for d in self.deny:
+            if _within(lex, d) or _within(d, lex):
+                return False, f"denylist: {d}"
+        if self.deny_names & set(lex.parts):
+            return False, "denylist glob (history / database data dir)"
+        roots = self.roots(item.module)
+        if not any(_within(lex, r) and lex != r for r in roots):
+            return False, f"outside the configured roots of module {item.module}"
+        if os.path.islink(lex) or not lex.is_dir():
+            return False, "clone must be a real directory (never a symlink)"
+        if not (lex / ".git").is_dir():
+            return False, "not a standalone git clone"
+        if not any(_within(pathlib.Path(os.path.realpath(lex)), pathlib.Path(os.path.realpath(r))) for r in roots):
+            return False, "symlink escape: resolves outside the configured roots"
+        g = self.ctx.git.info(lex)
+        if g["dirty"]:
+            return False, "clone has uncommitted or untracked changes"
+        if not g["upstream"] or g["ahead"] != 0 or self.ctx.git.unpushed_anywhere(lex):
+            return False, "clone has unpushed commits or no upstream"
+        if self.ctx.git.stash_count(lex):
+            return False, "clone has a stash"
+        if self.ctx.git.linked_worktrees(lex):
+            return False, "clone has linked worktrees"
+        return True, "ok"
+
     def check(self, item, event=None):
         if item.kind not in KINDS:
             return False, f"unknown kind {item.kind}"
@@ -238,6 +283,8 @@ class Guard:
             return self._path(item)
         if item.kind == "worktree":
             return self._worktree(item, event)
+        if item.kind == "clone":
+            return self._clone(item)
         return True, "ok"
 
 
@@ -261,7 +308,7 @@ class Ops:
                                    event=self.event.type, rule=item.rule, outcome=outcome, detail=detail))
 
     def delete(self, item):
-        if item.kind in ("path", "worktree") and not os.path.lexists(item.ref):
+        if item.kind in ("path", "worktree", "clone") and not os.path.lexists(item.ref):
             return {"item": item.to_dict(), "outcome": "gone"}
         ok, why = self.g.check(item, self.event)
         if not ok:
@@ -285,8 +332,8 @@ class Ops:
         return {"item": item.to_dict(), "outcome": "deleted"}
 
     def _exec(self, item):
-        d = self.ctx.docker if item.kind not in ("path", "worktree") else None
-        if item.kind == "path":
+        d = self.ctx.docker if item.kind not in ("path", "worktree", "clone") else None
+        if item.kind in ("path", "clone"):
             _rm_path(item.ref)
         elif item.kind == "worktree":
             self.ctx.git.worktree_remove(item.ref)

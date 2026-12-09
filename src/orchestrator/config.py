@@ -141,6 +141,13 @@ def _validate(c):
 LIFECYCLE_ACTIONS = ("auto", "approval", "report_only")
 PLATFORMS = ("darwin", "linux", "container")
 MANDATORY_DENY = ("${home}/kaneo-pm-work", "${home}/brain", "${keychain_dir}", "${home}/Documents", "${home}/Desktop", "${home}/Downloads")
+# Agent tool homes (Ali, 9 Dec 11:25): history, credentials and live state are never deletable, whatever the YAML says.
+MANDATORY_DENY += tuple("${home}/" + p for p in (
+    ".gemini/oauth_creds.json", ".gemini/google_accounts.json", ".gemini/history", ".gemini/antigravity/conversations",
+    ".gemini/antigravity-ide/conversations", ".gemini/antigravity-cli/conversations", ".gemini/antigravity-browser-profile/Default",
+    ".hermes/.env", ".hermes/auth.json", ".hermes/state.db", ".hermes/sessions", ".hermes/memories", ".hermes/config.yaml",
+    ".hermes/skills", ".vagrant.d/data", ".vagrant.d/insecure_private_key", ".vagrant.d/insecure_private_keys"))
+MANDATORY_GLOBS = ("**/.git", "**/.system_generated", "**/.user_uploaded")   # conversation history inside Antigravity brain dirs
 HEAVY_REFUSE_FLOOR_GIB = 20
 _VAR_RE = re.compile(r"\$\{(\w+)\}")
 
@@ -204,6 +211,7 @@ def load_lifecycle(path=None, platform=None, env=None, extra_vars=None) -> dict:
     if sf.get("require_clean_worktree") is not True:
         raise ConfigError("lifecycle: safety.require_clean_worktree must stay true (clean + pushed worktrees only)")
     sf["denylist_paths"] = sorted({_home_abs(p) for p in sf["denylist_paths"]} | {_subst(m, table) for m in MANDATORY_DENY})
+    sf["denylist_path_globs"] = sorted(set(sf.get("denylist_path_globs") or []) | set(MANDATORY_GLOBS))
     guard_floor = sf.get("mac_guard", {}).get("refuse_heavy_below_free_gib", HEAVY_REFUSE_FLOOR_GIB)
     sf.setdefault("mac_guard", {})["refuse_heavy_below_free_gib"] = guard_floor
     if lc["triggers"].get("threshold_free_gib", 0) <= guard_floor:

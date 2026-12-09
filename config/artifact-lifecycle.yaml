@@ -57,6 +57,9 @@ inventory:
     "${home}/.local": "user tools (CodeQL bundle covered by codeql_db)"
     "${home}/.cache": "XDG cache root: children are inventoried individually"
     "${home}/.Trash": "macOS trash (user-owned)"
+    "${home}/.gemini": "Antigravity / Gemini CLI home: scratch outputs/clones, browser caches via agent_* modules; conversations, history and credentials are denylisted (docs/artifact-lifecycle.md)"
+    "${home}/.hermes": "Hermes agent home: package caches via tool_caches; app, tools, sessions, memories and credentials are denylisted or report-only"
+    "${home}/.vagrant.d": "Vagrant home: boxes via vagrant_boxes (approval); machine index, keys and plugins are denylisted"
 safety:
   # Hard denylist enforced by the core around EVERY delete (modules cannot bypass it). ~ expands to the home dir.
   denylist_paths: ["${home}/kaneo-pm-work", "${home}/brain", "${keychain_dir}", "${home}/Documents", "${home}/Desktop", "${home}/Downloads", "${home}/.ssh", "${home}/.gnupg", "${home}/.mongodb", "${home}/.den-mongo"]
@@ -203,3 +206,51 @@ modules:
     producer: "manual backups (grok-handover/backups, docker-vz export)"
     paths: ["${work_root}/backups"]
     measured: {docker_vz_20261207_gib: 5.29}
+  # ---- agent tool homes (Ali, 9 Dec 11:25: research read-only, rules only; 2026-12-09 measurements in docs/artifact-lifecycle.md)
+  agent_scratch_outputs:
+    action: auto               # git-ignored node_modules/.venv/... inside a scratch clone: regenerable by npm/pip/gradle
+    producer: "Antigravity agents: ~/.gemini/antigravity*/brain/<conversation>/scratch/<clone> (clone, install, test)"
+    roots: ["${home}/.gemini/antigravity/brain", "${home}/.gemini/antigravity-ide/brain", "${home}/.gemini/antigravity-cli/brain"]
+    min_idle_days: 3           # output dir untouched this long (an agent may be running in it)
+    max_depth: 4
+    obsolete_on: {pr_closed: "that clone's ignored outputs (repo + branch match)", pr_merged: "same", inventory_tick: "ignored outputs idle > min_idle_days"}
+    measured: {scratch_total_gib: 22.2, regenerable_dirs_gib: 14.3, clones: 224, git_clones: 166}
+  agent_scratch_clones:
+    action: approval           # whole clone: only clean + pushed (core re-checks incl. stash, other branches, worktrees), never auto
+    producer: "Antigravity agents (scratch clones, many per conversation)"
+    roots: ["${home}/.gemini/antigravity/brain", "${home}/.gemini/antigravity-ide/brain", "${home}/.gemini/antigravity-cli/brain"]
+    max_idle_days: 14
+    obsolete_on: {pr_closed: "that clone when clean and pushed", pr_merged: "same", inventory_tick: "clean+pushed clones idle > max_idle_days"}
+    measured: {clean_pushed_gib: 6.02, clean_pushed_count: 103, dirty: 2, unpushed_or_no_upstream: 61}
+  agent_browser_cache:
+    action: approval           # Chromium component/model caches + recordings of the browser agent (profile Default = logins is denylisted)
+    producer: "Antigravity browser agent profile and IDE browser recordings"
+    roots: ["${home}/.gemini/antigravity-browser-profile", "${home}/.gemini/antigravity-ide"]
+    targets: ["${home}/.gemini/antigravity-browser-profile/OptGuideOnDeviceModel", "${home}/.gemini/antigravity-browser-profile/component_crx_cache",
+              "${home}/.gemini/antigravity-browser-profile/extensions_crx_cache", "${home}/.gemini/antigravity-browser-profile/optimization_guide_model_store",
+              "${home}/.gemini/antigravity-browser-profile/SODA", "${home}/.gemini/antigravity-browser-profile/SODALanguagePacks",
+              "${home}/.gemini/antigravity-browser-profile/WasmTtsEngine", "${home}/.gemini/antigravity-browser-profile/GraphiteDawnCache",
+              "${home}/.gemini/antigravity-ide/browser_recordings"]
+    min_idle_days: 30
+    obsolete_on: {inventory_tick: "targets idle > min_idle_days"}
+    measured: {opt_guide_model_gib: 3.98, other_chromium_caches_gib: 0.6, ide_browser_recordings_gib: 0.23}
+  tool_caches:
+    action: auto               # package-manager caches of agent tools: re-downloaded on demand
+    producer: "Hermes agent: pnpm and uv caches"
+    roots: ["${home}/.hermes/cache"]
+    caches: [{path: "${home}/.hermes/cache/pnpm", max_age_days: 30}, {path: "${home}/.hermes/cache/uv", max_age_days: 30}]
+    obsolete_on: {inventory_tick: "cache entries untouched > max_age_days"}
+    measured: {pnpm_gib: 1.6, uv_gib: 0.26}
+  vagrant_boxes:
+    action: approval           # user-chosen VM images; re-downloadable but VMware boxes of 2024 may be gone upstream
+    producer: "vagrant box add (VMware provider, March 2024)"
+    roots: ["${home}/.vagrant.d/boxes"]
+    machine_index: "${home}/.vagrant.d/data/machine-index/index"
+    obsolete_on: {inventory_tick: "boxes no live Vagrantfile references (a stale machine-index entry does not count)"}
+    measured: {boxes_gib: 5.64, fedora39_arm64_gib: 2.68, bionic64_gib: 1.77, precise64_gib: 1.2}
+  agent_history:
+    action: report_only        # conversation history Ali may need, never deleted by the steward
+    producer: "Antigravity conversations/brain artifacts, Gemini CLI history, Hermes sessions/memories"
+    paths: ["${home}/.gemini/antigravity/conversations", "${home}/.gemini/antigravity-ide/conversations", "${home}/.gemini/antigravity-cli/conversations",
+            "${home}/.gemini/history", "${home}/.hermes/sessions", "${home}/.hermes/memories"]
+    measured: {antigravity_conversations_gib: 2.83, brain_other_conversations_gib: 3.1}

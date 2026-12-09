@@ -15,6 +15,7 @@ def world(tmp_path_factory, request):
     root = tmp_path_factory.mktemp(request.param)
     c = jfx.make_cfg(root, request.param)
     d = jfx.FakeDocker(); fx = jfx.populate(root, c, d)
+    fx["agents"] = jfx.populate_agents(root, c)
     ctx = K.Context(c, platform=PF.from_config(c), docker=d, guard=lambda: {"ok": True})
     reg = K.Registry(c["lifecycle"], ctx)
     return type("W", (), {"c": c, "ctx": ctx, "reg": reg, "fx": fx, "root": root, "docker": d})

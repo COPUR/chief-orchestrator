@@ -177,3 +177,78 @@ def populate(root, c, docker):
     docker.add_container("kind-cp", "sha256:k", state="running", labels={"io.x-k8s.kind.cluster": "gate-123"})
     docker.build_cache = 3 * 1000 ** 3
     return {"main": main, "wts": wts, "sha": sha, "rel": rel}
+
+
+def scratch_clone(root, dest, branch="feature/a", push=True, dirty=False, ignore=True, remote="git@github.com:COPUR/daily-ev-news-agent.git",
+                  outputs=("node_modules", ".venv"), fresh_outputs=False, idle=True):
+    """A standalone agent clone (not a linked worktree) like Antigravity's brain/<conversation>/scratch/<clone>."""
+    dest = pathlib.Path(dest)
+    bare = root / f"origin-{dest.name}.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+    dest.mkdir(parents=True)
+    git(dest, "init", "-q", "-b", branch); git(dest, "config", "user.email", "t@t"); git(dest, "config", "user.name", "t")
+    git(dest, "config", "core.excludesFile", "/dev/null")                  # hermetic: never the machine's global gitignore
+    put(dest / "README.md", "r")
+    if ignore:
+        put(dest / ".gitignore", "node_modules/\n.venv/\n__pycache__/\n.next/\ncoverage/\n")
+    git(dest, "add", "-A"); git(dest, "commit", "-qm", "init")
+    git(dest, "remote", "add", "origin", remote); git(dest, "config", "remote.origin.pushurl", str(bare))
+    if push:
+        git(dest, "push", "-q", "-u", "origin", branch)
+    for o in outputs:
+        put(dest / o / "pkg/x.bin", b"x" * 2048)
+    if idle:
+        age_tree(dest)
+        if fresh_outputs:
+            for o in outputs:
+                os.utime(dest / o, None)
+    if dirty:
+        put(dest / "dirty.txt", "uncommitted")
+        os.utime(dest, (OLD, OLD)) if idle else None
+    return dest
+
+
+def populate_agents(root, c):
+    """Antigravity / Gemini CLI, Hermes and Vagrant homes, laid out with the platform's own path table."""
+    v = c["lifecycle"]["vars"]; H = lambda *a: pathlib.Path(v["home"], *a)
+    g = H(".gemini")
+    scratch = g / "antigravity/brain/conv-big/scratch"
+    out = {"scratch": scratch}
+    out["pushed"] = scratch_clone(root, scratch / "clone-pushed", branch="feature/a")
+    out["fresh"] = scratch_clone(root, scratch / "clone-fresh", branch="feature/fresh", fresh_outputs=True)
+    out["dirty"] = scratch_clone(root, scratch / "clone-dirty", branch="feature/dirty", dirty=True)
+    out["unpushed"] = scratch_clone(root, scratch / "clone-unpushed", branch="feature/unpushed", push=False)
+    out["noignore"] = scratch_clone(root, scratch / "clone-noignore", branch="feature/noignore", ignore=False)
+    out["active"] = scratch_clone(root, scratch / "clone-active", branch="feature/active")
+    put(out["active"] / "recent.txt", "edited just now")
+    os.utime(out["active"], None)
+    put(scratch / "not-a-repo/data.bin", b"z" * 4096); age_tree(scratch / "not-a-repo")
+    bg = g / "antigravity/brain/conv-big"
+    put(bg / ".system_generated/steps/1/out.txt", "history"); put(bg / ".user_uploaded/file.png"); put(bg / "report.md", "# artifact")
+    age_tree(bg / ".system_generated")
+    put(g / "antigravity/conversations/c1.db", b"h" * 4096)
+    put(g / "oauth_creds.json", "secret-do-not-read"); put(g / "google_accounts.json", "{}"); put(g / "history/p/x", "h")
+    bp = g / "antigravity-browser-profile"
+    for n in ("OptGuideOnDeviceModel", "component_crx_cache", "SODA", "GraphiteDawnCache"):
+        put(bp / n / "blob", b"m" * 4096); age_tree(bp / n)
+    put(bp / "SODALanguagePacks/blob", b"m" * 4096)                      # recent -> not idle
+    put(bp / "Default/Cookies", b"c" * 2048); age_tree(bp / "Default")
+    put(g / "antigravity-ide/browser_recordings/r1/f.webp", b"w" * 4096); age_tree(g / "antigravity-ide/browser_recordings")
+    hm = H(".hermes")
+    put(hm / ".env", "KEY=secret"); put(hm / "auth.json", "{}"); put(hm / "state.db", b"d"); put(hm / "sessions/s1.json", "{}")
+    put(hm / "config.yaml", "a: 1"); put(hm / "memories/m.md", "m"); put(hm / "skills/s/SKILL.md", "s")
+    put(hm / "cache/pnpm/store-old/f", b"p" * 4096); age_tree(hm / "cache/pnpm/store-old", time.time() - 60 * 86400)
+    put(hm / "cache/pnpm/store-new/f", b"p" * 4096)
+    put(hm / "cache/uv/wheels-new/f", b"u" * 4096)
+    put(hm / "hermes-agent/hermes_cli/main.py", "x"); put(hm / "tools/node-26/bin/node", b"n" * 1024)
+    vg = H(".vagrant.d")
+    for box in ("a-VAGRANTSLASH-free/1.0/vmware/disk.vmdk", "hashicorp-VAGRANTSLASH-precise64/1.1.0/vmware_fusion/disk.vmdk",
+                "b-VAGRANTSLASH-inuse/2.0/vmware/disk.vmdk"):
+        put(vg / "boxes" / box, b"v" * 8192); age_tree(vg / "boxes")
+    proj = H("proj-with-vagrant"); put(proj / "Vagrantfile", "Vagrant.configure('2') {}")
+    stale = H("home-without-vagrantfile"); stale.mkdir(parents=True, exist_ok=True)
+    put(vg / "data/machine-index/index", json.dumps({"version": 1, "machines": {
+        "m1": {"vagrantfile_path": str(stale), "state": "not running", "extra_data": {"box": {"name": "hashicorp/precise64", "version": "1.1.0"}}},
+        "m2": {"vagrantfile_path": str(proj), "state": "not running", "extra_data": {"box": {"name": "b/inuse", "version": "2.0"}}}}}))
+    put(vg / "insecure_private_key", "k"); put(vg / "insecure_private_keys/vagrant.key.rsa", "k"); put(vg / "plugins.json", "{}")
+    return out
