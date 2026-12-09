@@ -100,6 +100,26 @@ DEFAULTS = {
                                    "stakeholder_weekly": "report.stakeholder"},
                 # Roles of the local operator running `python -m orchestrator.intake.service report` on the host shell.
                 "local_operator_roles": ["report.engineering", "report.po", "report.stakeholder"]},
+    # Assign-only Kaneo client (Ali approved 9 Dec 2026 10:31 Dubai): the orchestrator account may only set a card's
+    # assignee to the owner the runner expects for the card's project. Operations allowlist + owner check are enforced
+    # in src/orchestrator/kaneo_assign.py. No API key here: it is read at call time from the orchestrator MCP container.
+    "kaneo": {
+        "base_url": "http://127.0.0.1:5173",
+        "container": "agent-squads-mcp-orchestrator-agent-1",
+        "audit_file": "var/kaneo-assign/audit.jsonl",
+        "allowed_operations": [
+            {"method": "GET", "path": "/api/task/{taskId}"},
+            {"method": "PUT", "path": "/api/task/assignee/{taskId}"},
+        ],
+        # Kaneo project id -> owner the headless runner expects (runner rejects a card whose assignee is not the agent).
+        "expected_owners": {
+            "sp4t2flqyxehy7sgv5xtxfq5": {"project": "CON", "user_id": "ZewDennGiK5beMB1YPtleNR3smBzdKSM", "agent": "consent-agent"},
+            "vqlo5kfxx3hplrq3qg0jwous": {"project": "ELMS", "user_id": "BK0oh0bKnVOEVMMm7h4LB2mBLi5FXzrF", "agent": "elms-agent"},
+            "jz60n9vjznpcmi3u0g63qngm": {"project": "PLT", "user_id": "Tq3D24XnERkORX6qhAVbgyasIDVzN4jq", "agent": "platform-agent"},
+            "z0hc9rp9wi8l08j5nlhab18k": {"project": "OPF", "user_id": "H0rkmIlSdepK4GKcW4nTAqAxOcSVFhOh", "agent": "opf-agent"},
+            "fdgk0wqrvruqk4e4dwetv1qp": {"project": "MSF", "user_id": "82rJFuduuzJL29jg0tJ1R4uR2PrXBQfK", "agent": "msf-agent"},
+        },
+    },
 }
 # Queues the intake worker may never use (Ali, 9 Dec 2026): the chiefs', the CVE rescan's, the release lanes', the steward's.
 INTAKE_FORBIDDEN_QUEUES = ("security-cve", "release", "janitor")
