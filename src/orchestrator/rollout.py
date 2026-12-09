@@ -1,7 +1,7 @@
 """Rollout of the shift-left CVE gate into a repo: the pre-push hook (step 2) and the vendored CI gate (step 3).
 `python -m orchestrator.rollout hooks <repo>` | `vendor <repo> --public|--private --branch B --images I --k8s K [--runs-on X]`"""
 from __future__ import annotations
-import argparse, os, pathlib, shutil, subprocess, sys
+import argparse, os, pathlib, re, shutil, subprocess, sys
 from . import shiftleft as S
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -35,9 +35,19 @@ def install_hook(repo) -> dict:
     return {"installed": str(hook), "chained": chained}
 
 
-def render_workflow(private: bool, default_branch: str, runs_on: str | None = None) -> str:
+JVM_PREBUILD = re.compile(r"(^|[\s/])(gradlew|gradle|mvnw|mvn)(\s|$)")
+
+
+def render_workflow(private: bool, default_branch: str, runs_on: str | None = None, prebuild: str = "",
+                    java_version: str = "21") -> str:
+    """JVM prebuilds (gradle/maven) get a temurin JDK on the runner before the image build; nothing else does."""
     ro = runs_on or (PRIVATE_RUNS_ON if private else "ubuntu-latest")
-    return (TPL / "shift-left-cve.yml").read_text().replace("__RUNS_ON__", ro).replace("__BRANCH__", default_branch)
+    setup = ""
+    if JVM_PREBUILD.search(prebuild or ""):
+        setup = ("      - uses: actions/setup-java@v4\n        with:\n          distribution: temurin\n"
+                 f"          java-version: \"{java_version}\"\n")
+    return ((TPL / "shift-left-cve.yml").read_text().replace("__RUNS_ON__", ro).replace("__BRANCH__", default_branch)
+            .replace("__SETUP__", setup))
 
 
 def render_init(values: dict) -> str:
@@ -55,14 +65,16 @@ def render_init(values: dict) -> str:
     return "\n".join(lines)
 
 
-def vendor(repo, private: bool, default_branch: str, images: str, k8s_paths: str, runs_on: str | None = None, prebuild: str = "") -> list:
+def vendor(repo, private: bool, default_branch: str, images: str, k8s_paths: str, runs_on: str | None = None, prebuild: str = "",
+           java_version: str = "21") -> list:
     repo = pathlib.Path(repo)
     vals = {"SHIFT_LEFT_IMAGES": images, "SHIFT_LEFT_K8S_PATHS": k8s_paths, "SHIFT_LEFT_PREBUILD": prebuild}
     S.load_config(vals)   # validate before writing anything
     files = {"scripts/security/shiftleft.py": TOOL.read_text(),
              "scripts/security/install-tools.sh": (TPL / "install-tools.sh").read_text(),
+             "scripts/security/tests/test_shiftleft_vendored.py": (TPL / "test_shiftleft_vendored.py").read_text(),
              "scripts/security/shift-left-init.sh": render_init(vals),
-             ".github/workflows/shift-left-cve.yml": render_workflow(private, default_branch, runs_on)}
+             ".github/workflows/shift-left-cve.yml": render_workflow(private, default_branch, runs_on, prebuild, java_version)}
     for rel, body in files.items():
         p = repo / rel; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(body)
         if rel.endswith((".sh", ".py")):
@@ -77,12 +89,12 @@ def main(argv=None) -> int:
     v = sp.add_parser("vendor"); v.add_argument("repo")
     g = v.add_mutually_exclusive_group(required=True); g.add_argument("--public", action="store_true"); g.add_argument("--private", action="store_true")
     v.add_argument("--branch", required=True); v.add_argument("--images", default=""); v.add_argument("--k8s", default="")
-    v.add_argument("--runs-on", default=None); v.add_argument("--prebuild", default="")
+    v.add_argument("--runs-on", default=None); v.add_argument("--prebuild", default=""); v.add_argument("--java-version", default="21")
     a = ap.parse_args(argv)
     if a.cmd == "hooks":
         print(install_hook(a.repo))
     else:
-        print(vendor(a.repo, a.private, a.branch, a.images, a.k8s, a.runs_on, a.prebuild))
+        print(vendor(a.repo, a.private, a.branch, a.images, a.k8s, a.runs_on, a.prebuild, a.java_version))
     return 0
 
 

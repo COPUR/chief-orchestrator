@@ -154,3 +154,39 @@ def test_rollout_vendor_writes_prebuild_into_the_init_script(tmp_path):
     r = tmp_path / "r"; r.mkdir()
     assert R.main(["vendor", str(r), "--public", "--branch", "main", "--images", "a=.:Dockerfile", "--prebuild", "./gradlew bootJar"]) == 0
     assert ': "${SHIFT_LEFT_PREBUILD:=./gradlew bootJar}"' in (r / "scripts/security/shift-left-init.sh").read_text()
+
+
+def test_render_workflow_concurrency_group_includes_workflow_and_ref():
+    import yaml
+    wf = yaml.safe_load(R.render_workflow(private=True, default_branch="main"))
+    g = wf["concurrency"]["group"]
+    assert "github.workflow" in g and "github.ref" in g and wf["concurrency"]["cancel-in-progress"] is True
+
+
+def test_render_workflow_sets_up_java_only_for_jvm_prebuilds():
+    import yaml
+    plain = R.render_workflow(private=True, default_branch="main")
+    assert "setup-java" not in plain and "__SETUP__" not in plain
+    jvm = yaml.safe_load(R.render_workflow(private=True, default_branch="main", prebuild="./gradlew bootJar", java_version="26"))
+    steps = jvm["jobs"]["images-sbom"]["steps"]
+    sj = [s for s in steps if str(s.get("uses", "")).startswith("actions/setup-java")]
+    assert sj and sj[0]["with"] == {"distribution": "temurin", "java-version": "26"}
+    assert steps.index(sj[0]) < [i for i, s in enumerate(steps) if "image-scan" in str(s.get("run", ""))][0]
+    assert "setup-java" in R.render_workflow(private=False, default_branch="main", prebuild="mvn -q package")
+
+
+def test_vendor_passes_prebuild_into_workflow(tmp_path):
+    R.vendor(tmp_path, private=True, default_branch="main", images="", k8s_paths="", prebuild="./gradlew bootJar", java_version="21")
+    assert "java-version: \"21\"" in (tmp_path / ".github/workflows/shift-left-cve.yml").read_text()
+
+
+def test_rollout_cli_java_version_flag(tmp_path):
+    assert R.main(["vendor", str(tmp_path), "--private", "--branch", "main", "--prebuild", "./gradlew bootJar", "--java-version", "26"]) == 0
+    assert 'java-version: "26"' in (tmp_path / ".github/workflows/shift-left-cve.yml").read_text()
+
+
+def test_vendor_ships_contract_tests_and_workflow_runs_them(tmp_path):
+    R.vendor(tmp_path, private=True, default_branch="main", images="", k8s_paths="")
+    assert (tmp_path / "scripts/security/tests/test_shiftleft_vendored.py").exists()
+    wf = (tmp_path / ".github/workflows/shift-left-cve.yml").read_text()
+    assert "python3 -m unittest discover -s scripts/security/tests" in wf
