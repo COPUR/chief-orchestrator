@@ -24,6 +24,7 @@ DEFAULTS = {
     "activity_policy": {},
     "enforce": True,
     "temporal_enforce": False,
+    "private_repos": [],
 }
 
 _B = lambda v: str(v).strip().lower() in ("1", "true", "yes", "on")
@@ -74,6 +75,8 @@ def _validate(c):
         raise AaaConfigError("audit.retention_days must be 1..3650")
     if not isinstance(a["metadata_max_bytes"], int) or not 64 <= a["metadata_max_bytes"] <= 65536:
         raise AaaConfigError("audit.metadata_max_bytes must be 64..65536")
+    if not all(isinstance(r, str) and "/" in r for r in c["private_repos"]):
+        raise AaaConfigError("private_repos must list owner/name entries")
     for name, v in c["activity_policy"].items():
         if not (isinstance(v, (list, tuple)) and len(v) == 2):
             raise AaaConfigError(f"activity_policy.{name} must be [action, kind]")

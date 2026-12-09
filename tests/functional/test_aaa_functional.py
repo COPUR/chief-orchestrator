@@ -267,3 +267,18 @@ def test_realm_placeholder_mode_for_elms_realm_as_code(capsys):
     assert all(c["attributes"]["access.token.lifespan"] == "${CBDC_AGENTS_ACCESS_TOKEN_LIFESPAN}" for c in r["clients"])
     assert CLI.main(["realm", "--placeholders"]) == 0
     assert json.loads(capsys.readouterr().out) == r
+
+
+def test_public_safe_realm_never_names_private_repositories(capsys):
+    c = S.load(env={})
+    assert "COPUR/daily-ev-news-agent" in c["private_repos"]
+    full = CLI.build_realm(I.catalog(OC.load(env={}), c), c, placeholders=True)
+    safe = CLI.build_realm(I.catalog(OC.load(env={}), c), c, placeholders=True, public_safe=True)
+    s = json.dumps(safe)
+    for full_name in c["private_repos"]:
+        name = full_name.split("/", 1)[1].lower()
+        assert name in json.dumps(full) and name not in s
+    ids = {x["clientId"] for x in safe["clients"]}
+    assert "agent-con" in ids and "agent-den" not in ids and "worker-lend" not in ids and "agent-bdat-data" in ids
+    assert CLI.main(["realm", "--placeholders", "--public-safe"]) == 0
+    assert json.loads(capsys.readouterr().out) == safe

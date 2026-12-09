@@ -38,3 +38,5 @@ enforce: true
 # Temporal activity interceptor: false = audit mode (deny decisions are logged as "not enforced" and the call
 # proceeds) until callers present Keycloak-verified agent tokens; flip to true per ADR "Agent identity & AAA".
 temporal_enforce: false
+# Private repositories: never named in anything committed to a public repo (realm --public-safe drops them).
+private_repos: [COPUR/daily-ev-news-agent, COPUR/enhanced-loan-management]

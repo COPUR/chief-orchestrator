@@ -8,8 +8,12 @@ CHIEF_EVENTS = ["CLIENT_LOGIN", "CLIENT_LOGIN_ERROR", "TOKEN_EXCHANGE", "TOKEN_E
                 "PERMISSION_TOKEN", "PERMISSION_TOKEN_ERROR"]
 
 
-def build_realm(cat, c, placeholders=False):
-    """placeholders=True emits ${CBDC_AGENTS_*} loader placeholders (ELMS realm-as-code, resolved at import)."""
+def build_realm(cat, c, placeholders=False, public_safe=False):
+    """placeholders=True emits ${CBDC_AGENTS_*} loader placeholders (ELMS realm-as-code, resolved at import).
+    public_safe=True drops every identity tied to a private repository (for committing into a PUBLIC repo)."""
+    if public_safe:
+        private = {r.split("/", 1)[1].lower() for r in c["private_repos"]}
+        cat = {k: i for k, i in cat.items() if not any(f":{p}:" in r for r in i.roles for p in private)}
     ic = c["identity"]
     life = "${CBDC_AGENTS_ACCESS_TOKEN_LIFESPAN}" if placeholders else str(ic["access_token_lifespan_seconds"])
     chiefs = {cid for cid, i in cat.items() if i.actor_type == "agent" and cid.count("-") == 1 and not cid.startswith("agent-bdat")}
@@ -69,6 +73,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("verify"); sub.add_parser("catalog"); sub.add_parser("pat-spec")
     rp = sub.add_parser("realm"); rp.add_argument("--placeholders", action="store_true")
+    rp.add_argument("--public-safe", action="store_true")
     sub.add_parser("provision")
     p = sub.add_parser("purge"); p.add_argument("--days", type=int)
     s = sub.add_parser("secret"); s.add_argument("--as", dest="who", required=True); s.add_argument("--service", required=True)
@@ -82,7 +87,7 @@ def main(argv=None):
         print(json.dumps({k: {"actor_type": i.actor_type, "roles": sorted(i.roles)} for k, i in I.catalog(oc, c).items()},
                          indent=1, sort_keys=True)); return 0
     if a.cmd == "realm":
-        print(json.dumps(build_realm(I.catalog(oc, c), c, a.placeholders), indent=2, sort_keys=True)); return 0
+        print(json.dumps(build_realm(I.catalog(oc, c), c, a.placeholders, a.public_safe), indent=2, sort_keys=True)); return 0
     if a.cmd == "pat-spec":
         print(pat_spec(oc)); return 0
     from orchestrator.aaa import provision as P

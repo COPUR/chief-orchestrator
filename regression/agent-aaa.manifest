@@ -56,3 +56,4 @@ tests.unit.test_aaa_units::test_require_not_enforced_logs_deny_but_does_not_rais
 tests.unit.test_aaa_units::test_require_records_and_raises
 tests.unit.test_aaa_units::test_store_factory
 tests.functional.test_aaa_functional::test_realm_placeholder_mode_for_elms_realm_as_code
+tests.functional.test_aaa_functional::test_public_safe_realm_never_names_private_repositories
