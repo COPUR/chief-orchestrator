@@ -49,7 +49,7 @@ def render_init(values: dict) -> str:
     for k, d in S.DEFAULTS.items():
         lines.append(f': "${{{k}:={values.get(k, d)}}}"; export {k}')
     lines += ['export PATH="$SHIFT_LEFT_TOOLS_DIR:$PATH"',
-              '_sl_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"',
+              '_sl_dir="$(git rev-parse --show-toplevel 2>/dev/null || pwd)/scripts/security"   # shell-agnostic (bash in CI/hooks, zsh on the Mac)',
               'python3 "$_sl_dir/shiftleft.py" config >/dev/null || { echo "shift-left: invalid configuration" >&2; return 2 2>/dev/null || exit 2; }',
               ""]
     return "\n".join(lines)
