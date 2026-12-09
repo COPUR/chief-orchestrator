@@ -25,6 +25,7 @@ DEFAULTS = {
     "SHIFT_LEFT_OSV_DB": "~/.cache/shift-left/osv-db",
     "SHIFT_LEFT_TIMEOUT": "60",
     "SHIFT_LEFT_IMAGES": "",                      # "name=context:dockerfile;name2=ctx:file"
+    "SHIFT_LEFT_PREBUILD": "",                    # command run before image builds (e.g. a bootJar), empty = none
     "SHIFT_LEFT_K8S_PATHS": "",                   # comma-separated dirs; empty = whole repo
     "SHIFT_LEFT_K8S_SCANNERS": "misconfig",       # misconfig[,vuln] (vuln pulls every image: heavy)
     "SHIFT_LEFT_MAC_GUARD": "~/grok-handover/tools/mac_guard.sh",
@@ -92,7 +93,7 @@ def load_config(env=None) -> dict:
             "code_block": _sevs("SHIFT_LEFT_CODE_BLOCK", v["SHIFT_LEFT_CODE_BLOCK"]),
             "agent_config_block": _sevs("SHIFT_LEFT_AGENT_CONFIG_BLOCK", v["SHIFT_LEFT_AGENT_CONFIG_BLOCK"]),
             "baseline": v["SHIFT_LEFT_BASELINE"], "osv_db": os.path.expanduser(v["SHIFT_LEFT_OSV_DB"]), "timeout": timeout,
-            "images": images, "k8s_paths": [p.strip() for p in v["SHIFT_LEFT_K8S_PATHS"].split(",") if p.strip()],
+            "images": images, "prebuild": v["SHIFT_LEFT_PREBUILD"].strip(), "k8s_paths": [p.strip() for p in v["SHIFT_LEFT_K8S_PATHS"].split(",") if p.strip()],
             "k8s_scanners": scanners, "tools_dir": os.path.expanduser(v["SHIFT_LEFT_TOOLS_DIR"]), "mac_guard": os.path.expanduser(v["SHIFT_LEFT_MAC_GUARD"]), "bins": bins}
 
 
@@ -280,21 +281,84 @@ def parse_prepush(stdin_text: str) -> list:
     return out
 
 
+def parse_pushes(stdin_text: str) -> list:
+    """(remote_sha or None for a new branch, local_sha) per pushed ref; deletions are skipped."""
+    zero = "0" * 40
+    out = []
+    for line in stdin_text.splitlines():
+        parts = line.split()
+        if len(parts) == 4 and parts[1] != zero:
+            out.append((None if parts[3] == zero else parts[3], parts[1]))
+    return out
+
+
+def _git_out(repo, *args):
+    r = subprocess.run(["git", "-C", str(repo), *args], text=True, capture_output=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def _push_base(repo, remote_sha, local_sha):
+    if remote_sha and _git_out(repo, "cat-file", "-e", remote_sha + "^{commit}") is not None:
+        return remote_sha
+    for ref in ("refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master"):
+        mb = _git_out(repo, "merge-base", local_sha, ref)
+        if mb:
+            return mb
+    return None
+
+
+def _lock_findings_at(repo, rev, paths, c, run):
+    with tempfile.TemporaryDirectory(prefix="sl-rev-") as d:
+        present = []
+        for p in paths:
+            body = _git_out(repo, "show", f"{rev}:{p}")
+            if body is None:
+                continue
+            dest = pathlib.Path(d, p); dest.parent.mkdir(parents=True, exist_ok=True); dest.write_text(body + "\n")
+            present.append(p)
+        return osv_scan(d, present, c, run)
+
+
+def _introduced(repo, pushes, c, run):
+    """Findings the pushed commits INTRODUCE in lockfiles they change; None = cannot diff (scan the tree instead)."""
+    found = {}
+    for remote_sha, local_sha in pushes:
+        base = _push_base(repo, remote_sha, local_sha)
+        names = _git_out(repo, "diff", "--name-only", base, local_sha) if base else None
+        if names is None:
+            return None
+        changed = [n for n in names.splitlines() if os.path.basename(n) in LOCKFILES
+                   and not set(pathlib.PurePosixPath(n).parts) & SKIP_DIRS]
+        if not changed:
+            continue
+        before = {f["key"] for f in _lock_findings_at(repo, base, changed, c, run)}
+        for f in _lock_findings_at(repo, local_sha, changed, c, run):
+            if f["key"] not in before:
+                found[f["key"]] = f
+    return list(found.values())
+
+
 def prepush(repo, stdin_text: str, c: dict, run=None) -> dict:
-    """Step 2: git pre-push hook. Blocks on any secret in outgoing commits or a NEW HIGH/CRITICAL lockfile advisory."""
+    """Step 2: git pre-push hook. Blocks on any secret in outgoing commits or a NEW HIGH/CRITICAL advisory that the
+    pushed commits introduce in a lockfile (advisories already on the remote are not this push's; the baseline lists them)."""
     t0 = time.time()
     repo = pathlib.Path(repo)
     secrets = []
     for rng in parse_prepush(stdin_text):
         secrets += gitleaks_range(repo, rng, c, run)["rules"]
-    deps = evaluate(osv_scan(repo, find_lockfiles(repo), c, run), c["dep_block"], load_baseline(repo / c["baseline"]))
+    pushes = parse_pushes(stdin_text)
+    intro = _introduced(repo, pushes, c, run) if pushes else None
+    mode = "introduced-by-push" if intro is not None else "worktree-vs-baseline"
+    if intro is None:
+        intro = osv_scan(repo, find_lockfiles(repo), c, run)
+    deps = evaluate(intro, c["dep_block"], load_baseline(repo / c["baseline"]))
     reasons = []
     if secrets:
         reasons.append(f"secrets in outgoing commits: {len(secrets)} ({', '.join(secrets[:5])})")
     if deps["blocking"]:
         reasons.append(f"new HIGH/CRITICAL dependency advisories: {len(deps['blocking'])}")
-    return {"verdict": "block" if reasons else "pass", "secrets": len(secrets), "deps": deps, "reasons": reasons,
-            "elapsed_s": round(time.time() - t0, 2)}
+    return {"verdict": "block" if reasons else "pass", "secrets": len(secrets), "deps": deps, "dep_mode": mode,
+            "reasons": reasons, "elapsed_s": round(time.time() - t0, 2)}
 
 
 # ---------------------------------------------------------------- base images
@@ -374,6 +438,12 @@ def image_scan(root, c: dict, baseline: set, out_dir, run=None) -> dict:
         return {"verdict": "skipped", "reason": "SHIFT_LEFT_IMAGES is empty", "images": [], "sboms": []}
     out_dir = pathlib.Path(out_dir); out_dir.mkdir(parents=True, exist_ok=True)
     res, sboms, blocking = [], [], []
+    pre = "none"
+    if c["prebuild"]:
+        rc, _, err = run(["bash", "-c", c["prebuild"]], cwd=str(root), timeout=c["timeout"] * 30)
+        if rc != 0:
+            raise ScanError(f"prebuild rc={rc}: {mask(err[-300:])}")
+        pre = "ok"
     for im in c["images"]:
         tag = f"shift-left-scan/{im['name']}:local"
         rc, _, err = run([c["bins"]["docker"], "build", "-q", "-t", tag, "-f", str(pathlib.Path(root, im["dockerfile"])),
@@ -391,7 +461,7 @@ def image_scan(root, c: dict, baseline: set, out_dir, run=None) -> dict:
         sboms.append(str(sb))
         res.append({"name": im["name"], "critical": _sev_count(fs, "CRITICAL"), "high": _sev_count(fs, "HIGH"),
                     "new_blocking": [f["key"] for f in ev["blocking"]], "findings": fs})
-    return {"verdict": "block" if blocking else "pass", "images": res, "sboms": sboms}
+    return {"verdict": "block" if blocking else "pass", "prebuild": pre, "images": res, "sboms": sboms}
 
 
 # ---------------------------------------------------------------- 0security free modes in CI

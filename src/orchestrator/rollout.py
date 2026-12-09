@@ -9,7 +9,7 @@ TPL = ROOT / "templates/shift-left"
 TOOL = pathlib.Path(S.__file__).resolve()
 HOOK_MARK = "shift-left-cve pre-push hook"
 PRIVATE_RUNS_ON = "[self-hosted, linux, copur-free]"
-REPO_VALUES = ("SHIFT_LEFT_IMAGES", "SHIFT_LEFT_K8S_PATHS")
+REPO_VALUES = ("SHIFT_LEFT_IMAGES", "SHIFT_LEFT_K8S_PATHS", "SHIFT_LEFT_PREBUILD")
 
 
 def _git(repo, *a):
@@ -28,7 +28,9 @@ def install_hook(repo) -> dict:
         shutil.move(str(hook), str(local)); chained = local.name
     elif local.exists():
         chained = local.name
-    hook.write_text((TPL / "pre-push").read_text().replace("__FALLBACK__", str(TOOL)))
+    (hooks / "shift-left").mkdir(exist_ok=True)
+    shutil.copyfile(TOOL, hooks / "shift-left/shiftleft.py")      # self-contained: never points at a worktree that may vanish
+    hook.write_text((TPL / "pre-push").read_text())
     hook.chmod(0o755)
     return {"installed": str(hook), "chained": chained}
 
@@ -53,12 +55,13 @@ def render_init(values: dict) -> str:
     return "\n".join(lines)
 
 
-def vendor(repo, private: bool, default_branch: str, images: str, k8s_paths: str, runs_on: str | None = None) -> list:
+def vendor(repo, private: bool, default_branch: str, images: str, k8s_paths: str, runs_on: str | None = None, prebuild: str = "") -> list:
     repo = pathlib.Path(repo)
-    S.load_config({"SHIFT_LEFT_IMAGES": images, "SHIFT_LEFT_K8S_PATHS": k8s_paths})   # validate before writing anything
+    vals = {"SHIFT_LEFT_IMAGES": images, "SHIFT_LEFT_K8S_PATHS": k8s_paths, "SHIFT_LEFT_PREBUILD": prebuild}
+    S.load_config(vals)   # validate before writing anything
     files = {"scripts/security/shiftleft.py": TOOL.read_text(),
              "scripts/security/install-tools.sh": (TPL / "install-tools.sh").read_text(),
-             "scripts/security/shift-left-init.sh": render_init({"SHIFT_LEFT_IMAGES": images, "SHIFT_LEFT_K8S_PATHS": k8s_paths}),
+             "scripts/security/shift-left-init.sh": render_init(vals),
              ".github/workflows/shift-left-cve.yml": render_workflow(private, default_branch, runs_on)}
     for rel, body in files.items():
         p = repo / rel; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(body)
@@ -74,12 +77,12 @@ def main(argv=None) -> int:
     v = sp.add_parser("vendor"); v.add_argument("repo")
     g = v.add_mutually_exclusive_group(required=True); g.add_argument("--public", action="store_true"); g.add_argument("--private", action="store_true")
     v.add_argument("--branch", required=True); v.add_argument("--images", default=""); v.add_argument("--k8s", default="")
-    v.add_argument("--runs-on", default=None)
+    v.add_argument("--runs-on", default=None); v.add_argument("--prebuild", default="")
     a = ap.parse_args(argv)
     if a.cmd == "hooks":
         print(install_hook(a.repo))
     else:
-        print(vendor(a.repo, a.private, a.branch, a.images, a.k8s, a.runs_on))
+        print(vendor(a.repo, a.private, a.branch, a.images, a.k8s, a.runs_on, a.prebuild))
     return 0
 
 

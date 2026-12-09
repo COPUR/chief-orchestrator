@@ -9,6 +9,6 @@ here="$(cd "$(dirname "$0")" && pwd)"
 stdin="$(cat)"
 if [ -x "$here/pre-push.local" ]; then printf '%s\n' "$stdin" | "$here/pre-push.local" "$@"; fi
 tool="$top/scripts/security/shiftleft.py"
-[ -f "$tool" ] || tool="__FALLBACK__"
+[ -f "$tool" ] || tool="$here/shift-left/shiftleft.py"
 if [ -f "$top/scripts/security/shift-left-init.sh" ]; then . "$top/scripts/security/shift-left-init.sh"; fi
 printf '%s\n' "$stdin" | python3 "$tool" prepush "$top" > "$(git rev-parse --absolute-git-dir)/shift-left-last.json"

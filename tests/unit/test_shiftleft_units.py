@@ -348,3 +348,14 @@ def test_default_runner_and_guard(tmp_path):
     g = tmp_path / "g.sh"; g.write_text('#!/bin/sh\necho \'{"ok":false,"reason":"t"}\'\n'); g.chmod(0o755)
     assert S._default_guard(cfg(SHIFT_LEFT_MAC_GUARD=str(g))) == {"ok": False, "reason": "t"}
     assert S._default_guard(cfg(SHIFT_LEFT_MAC_GUARD=str(tmp_path / "missing")))["ok"] is True   # CI runners have no mac_guard
+
+
+def test_image_scan_runs_prebuild_first_and_fails_closed(tmp_path):
+    c = cfg(SHIFT_LEFT_IMAGES="api=.:Dockerfile", SHIFT_LEFT_PREBUILD="./gradlew --no-daemon :svc:bootJar")
+    assert c["prebuild"] == "./gradlew --no-daemon :svc:bootJar" and cfg()["prebuild"] == ""
+    run = Fake((0, "", ""), (0, "", ""), (0, '{"Results": []}', ""), (0, "{}", ""))
+    r = S.image_scan(tmp_path, c, set(), tmp_path / "sb", run)
+    assert run.calls[0]["cmd"] == ["bash", "-c", "./gradlew --no-daemon :svc:bootJar"] and run.calls[0]["cwd"] == str(tmp_path)
+    assert r["verdict"] == "pass" and r["prebuild"] == "ok"
+    with pytest.raises(S.ScanError):
+        S.image_scan(tmp_path, c, set(), tmp_path / "sb", Fake((1, "", "gradle failed")))

@@ -148,3 +148,9 @@ def test_cron_of_structured_calendar():
                                 day_of_month=full(1, 31), month=full(1, 12), day_of_week=(ScheduleRange(1, 5),))
     assert CS.cron_of(ScheduleSpec(calendars=[cal2])) == ["0 7-23 * * 1-5"]
     assert CS.cron_of(ScheduleSpec(cron_expressions=["1 2 * * *"])) == ["1 2 * * *"]
+
+
+def test_rollout_vendor_writes_prebuild_into_the_init_script(tmp_path):
+    r = tmp_path / "r"; r.mkdir()
+    assert R.main(["vendor", str(r), "--public", "--branch", "main", "--images", "a=.:Dockerfile", "--prebuild", "./gradlew bootJar"]) == 0
+    assert ': "${SHIFT_LEFT_PREBUILD:=./gradlew bootJar}"' in (r / "scripts/security/shift-left-init.sh").read_text()

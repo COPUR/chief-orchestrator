@@ -105,3 +105,33 @@ def test_vendor_writes_identical_tool_init_script_and_workflow(tmp_path):
     assert bad.returncode != 0
     wf = (r / ".github/workflows/shift-left-cve.yml").read_text()
     assert "runs-on: ubuntu-latest" in wf and "__" not in wf
+
+
+def test_hook_only_blocks_advisories_the_push_introduces(tmp_path):
+    """Other workers' branches have no baseline file yet: a push that does not touch a lockfile must not be blocked by
+    advisories that are already on the remote; a push that bumps a lockfile into a vulnerable version must be."""
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
+    r = tmp_path / "w"; r.mkdir()
+    g(r, "init", "-q", "-b", "main"); g(r, "config", "user.email", "t@x.invalid"); g(r, "config", "user.name", "t")
+    g(r, "remote", "add", "origin", str(remote))
+    (r / "requirements.txt").write_text("pyyaml==5.3\n")             # known debt already on the remote, no baseline
+    g(r, "add", "-A"); g(r, "commit", "-qm", "base"); g(r, "push", "-q", "origin", "main")
+    R.install_hook(r)
+    (r / "app.py").write_text("print(1)\n"); g(r, "add", "-A"); g(r, "commit", "-qm", "unrelated")
+    assert push(r).returncode == 0
+    g(r, "checkout", "-q", "-b", "feat/x")
+    (r / "app.py").write_text("print(2)\n"); g(r, "add", "-A"); g(r, "commit", "-qm", "new branch, unrelated")
+    env = {**os.environ, **ENV}
+    assert subprocess.run(["git", "push", "origin", "feat/x"], cwd=r, capture_output=True, env=env).returncode == 0
+    (r / "requirements.txt").write_text("pyyaml==5.3\nurllib3==1.26.4\n"); g(r, "add", "-A"); g(r, "commit", "-qm", "adds a vulnerable dep")
+    p = subprocess.run(["git", "push", "origin", "feat/x"], cwd=r, text=True, capture_output=True, env=env)
+    assert p.returncode != 0 and "urllib3" in p.stderr and "pyyaml" not in p.stderr
+
+
+def test_hook_is_self_contained_when_repo_has_no_vendored_tool(tmp_path):
+    r = tmp_path / "r"; r.mkdir(); g(r, "init", "-q")
+    res = R.install_hook(r)
+    hooks = pathlib.Path(res["installed"]).parent
+    assert (hooks / "shift-left/shiftleft.py").read_bytes() == (ROOT / "src/orchestrator/shiftleft.py").read_bytes()
+    assert str(ROOT) not in (hooks / "pre-push").read_text()
