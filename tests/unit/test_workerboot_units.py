@@ -146,3 +146,34 @@ def test_config_rejects_unsafe_boot_settings(tmp_path, path, val):
     p = tmp_path / "o.yaml"; p.write_text(yaml.safe_dump(doc))
     with pytest.raises(C.ConfigError):
         C.load(path=p, env={})
+
+
+def test_rotator_survives_an_os_error_and_logs_it(tmp_path, caplog):
+    d = tmp_path / "isadir"; d.mkdir()          # stat() works, reading it as a file raises IsADirectoryError
+    with caplog.at_level(logging.WARNING):
+        r = WB.start_log_rotation({"file": str(d), "max_bytes": 1, "keep": 1, "check_s": 0.05})
+        deadline = time.time() + 5
+        while time.time() < deadline and "log rotation failed" not in caplog.text:
+            time.sleep(0.05)
+        alive = r.is_alive(); r.stop()
+    assert alive and "log rotation failed" in caplog.text
+
+
+def test_worker_main_stops_its_rotator_and_masks_when_temporal_never_answers(tmp_path, monkeypatch):
+    from orchestrator import worker
+    monkeypatch.setenv("CHIEF_LOG_FILE", str(tmp_path / "w.log")); monkeypatch.setenv("CHIEF_QUEUE", "it-never")
+    stopped = []
+    real = WB.start_log_rotation
+
+    def spy(cfg=None):
+        r = real(cfg); orig = r.stop
+        r.stop = lambda: (stopped.append(1), orig())
+        return r
+    monkeypatch.setattr(WB, "start_log_rotation", spy)
+
+    async def never(*a, **k):
+        raise asyncio.CancelledError()
+    monkeypatch.setattr(WB, "connect_with_retry", never)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(worker.main())
+    assert stopped == [1]
