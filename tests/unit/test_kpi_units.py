@@ -58,3 +58,8 @@ def test_acceptance_hashes_check(tmp_path):
     bad = tmp_path / "bad.sha256"; bad.write_text("0" * 64 + "  t.py\n")
     assert kpi.hashes_ok(good, tmp_path) is True and kpi.hashes_ok(bad, tmp_path) is False
     assert kpi.hashes_ok(tmp_path / "nope.sha256", tmp_path) is False
+
+
+def test_kpi_paths_default_and_safe_tag(tmp_path):
+    d = kpi.paths(tmp_path, ["kpi"]); assert d[3] == tmp_path / "var/kpi.json" and d[0] == tmp_path / "var/junit.xml"
+    s = kpi.paths(tmp_path, ["kpi", "safe"]); assert s[3] == tmp_path / "var/kpi.safe.json" and s[1] == tmp_path / "var/coverage.safe.json"

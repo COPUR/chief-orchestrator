@@ -177,3 +177,24 @@ streaks, badges zero-regression / clean-rollback / CVE-clean).
   `chief.orch.web-users`, logins readable in Keychain Access under `chief.orch.web-login`). OIDC: authorize URL + PKCE
   ready; the callback (code exchange + JWKS verification) is enabled once the ELMS Keycloak realm runs.
 - Workers: `bin/workers.sh start` runs one worker per enabled repo on `chief-<slug>`.
+
+## 10. Decisions applied (9 Dec 2026, Ali via the lead)
+
+1. **Canonical log and export.** Postgres `chief_release` stays canonical. `bin/release export <repo> [--to DIR] [--check]` writes a
+   deterministic `.release/events.jsonl` (one `{seq, prev_hash, hash, body}` line per event, sorted keys, identical bytes on every
+   machine) into the PR worktree. It refuses a broken chain or secret-like content. `--check` exits 0 only when the file is `current`
+   (else `behind|diverged|broken|missing`, exit 1).
+2. **Feature declarations are mandatory.** `policy/den.yaml` `release:` section. A PR that changes implementation files or carries a
+   `feature:<ID>:<change>` label must include `.release/feature.yaml` and a current `.release/events.jsonl`; otherwise the policy gate
+   fails with `feature_declaration_missing|invalid|mismatch` or `release_export_missing|broken|secret` and a message saying what to add.
+   Replays of historical PRs (card mode `replay`) record `release.skipped` and are not enforced, because they predate the rule.
+3. **Runners.** `command` (default for every repo and for verification) re-runs the inherited suite in a throwaway worktree at the
+   package SHA, through the global slot limiter, and waits while mac_guard defers (`limiter.wait_s`, `poll_s`). Evidence is
+   `re-executed`. `manifest` is a fast pre-check only; evidence `precheck`, labelled so in the event payload, API and GUI chip.
+   Results formats: `lines`, `junit`, `cucumber-json` (ids mapped through the manifest `loc`). Own-test failures fail a re-executed run.
+4. **Security severities.** Only CRITICAL blocks (`security.block_severities`). HIGH is recorded (`cve.new_review`, sweep
+   `findings`) and shown in the GUI "Security findings" panel (`/api/findings`).
+5. **Measurement vs live workers.** `bin/measure.sh` uses its own `CHIEF_QUEUE=chief-measure-$$` and never starts workers on
+   `chief-den`, `security-cve` or `release`. While launchd workers (`com.copur.chief-orch.*`) are loaded, `bin/measure-scope.sh`
+   says `safe`: Phase 0 and canary acceptance (they target `chief-den` and kill a worker) are skipped and results go to
+   `var/kpi.safe.json`; `MEASURE_FULL=1` forces the full run for a maintenance window.

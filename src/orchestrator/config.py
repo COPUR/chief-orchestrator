@@ -17,9 +17,10 @@ DEFAULTS = {
     "paths": {"mac_guard": "~/grok-handover/tools/mac_guard.sh", "gui_lock": "~/grok-handover/locks/gui.lock",
               "pqc_probe": "~/grok-handover/security/pqc/pqc_probe.sh", "var_dir": "var"},
     "limiter": {"slots_max": 2, "slots_under_pressure": 1, "swap_pressure_mb": 12000, "stale_seconds": 900,
-                "lock_dir": "var/locks/heavy"},
+                "lock_dir": "var/locks/heavy", "wait_s": 3600, "poll_s": 15},
     "release": {"store": "pg", "pg_container": "agent-squads-postgres-1", "pg_db": "temporal", "pg_user": "temporal_orch",
-                "schema": "chief_release", "file_dir": "var/events", "var_dir": "var/release", "backfill": {}},
+                "schema": "chief_release", "file_dir": "var/events", "var_dir": "var/release", "backfill": {},
+                "export_file": ".release/events.jsonl", "export_dir": "var/export"},
     "web": {"host": "127.0.0.1", "port": 8765, "session_ttl_s": 28800},
     "auth": {"mode": "local", "keychain_service": "chief.orch.web-users",
              "oidc": {"issuer": "", "client_id": "", "redirect_uri": "", "role_claim": "realm_access.roles",
@@ -30,7 +31,13 @@ DEFAULTS = {
     "canary": {"build_id": "unversioned", "fail": False},
     "repos": [],
 }
-REPO_DEFAULTS = {"enabled": False, "keychain_service": None, "test_runner": "manifest", "features": {}, "chief": None}
+REPO_DEFAULTS = {"enabled": False, "keychain_service": None, "features": {}, "chief": None,
+                 # Verification re-runs the inherited suite ("command", the default). "manifest" is only a fast pre-check
+                 # of CI-recorded status and is labelled as such everywhere.
+                 "test_runner": "command", "test_command": None, "test_prepare": None, "test_cwd": ".",
+                 "test_timeout_s": 3600, "results_format": "lines", "test_env_passthrough": []}
+RUNNERS = ("command", "manifest")
+RESULT_FORMATS = ("lines", "junit", "cucumber-json")
 LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 SCHEMA_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 
@@ -84,6 +91,11 @@ def _validate(c):
         raise ConfigError("release.store must be pg or file")
     if not SCHEMA_RE.match(c["release"]["schema"]):
         raise ConfigError("release.schema is not a safe identifier")
+    ef = str(c["release"]["export_file"])
+    if ef.startswith("/") or ".." in pathlib.PurePosixPath(ef).parts or not ef:
+        raise ConfigError("release.export_file must be a relative path inside the repo")
+    if c["limiter"]["wait_s"] < 0 or c["limiter"]["poll_s"] < 1:
+        raise ConfigError("limiter.wait_s must be >= 0 and limiter.poll_s >= 1")
     seen = set()
     for r in c["repos"]:
         if not r.get("slug") or not re.match(r"^[a-z0-9-]+$", r["slug"]):
@@ -91,6 +103,12 @@ def _validate(c):
         if r["slug"] in seen:
             raise ConfigError(f"duplicate repo slug {r['slug']}")
         seen.add(r["slug"])
+        if r["test_runner"] not in RUNNERS:
+            raise ConfigError(f"repo {r['slug']}: test_runner must be one of {RUNNERS}")
+        if r["results_format"] not in RESULT_FORMATS:
+            raise ConfigError(f"repo {r['slug']}: results_format must be one of {RESULT_FORMATS}")
+        if r["enabled"] and r["test_runner"] == "command" and not r["test_command"]:
+            raise ConfigError(f"repo {r['slug']}: test_runner command needs test_command (or set test_runner: manifest for the pre-check only)")
 
 
 def load(path=None, env=None) -> dict:
@@ -105,7 +123,7 @@ def load(path=None, env=None) -> dict:
         c["paths"][k] = _abs(c["paths"][k])
     c["limiter"]["lock_dir"] = _abs(c["limiter"]["lock_dir"])
     r = c["release"]
-    r["file_dir"], r["var_dir"] = _abs(r["file_dir"]), _abs(r["var_dir"])
+    r["file_dir"], r["var_dir"], r["export_dir"] = _abs(r["file_dir"]), _abs(r["var_dir"]), _abs(r["export_dir"])
     r["packages_dir"], r["plans_dir"] = str(pathlib.Path(r["var_dir"]) / "packages"), str(pathlib.Path(r["var_dir"]) / "plans")
     r["backfill"] = {k: _abs(v) for k, v in r["backfill"].items()}
     for repo in c["repos"]:

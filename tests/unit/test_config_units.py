@@ -63,9 +63,39 @@ def test_cached_cfg_and_reload(monkeypatch):
 
 
 def test_minimal_file_gets_defaults(tmp_path):
-    c = C.load(path=write(tmp_path, {"repos": [{"slug": "zz", "repo": "o/zz", "enabled": True}]}), env={})
+    c = C.load(path=write(tmp_path, {"repos": [{"slug": "zz", "repo": "o/zz", "enabled": True, "test_runner": "manifest"}]}), env={})
     r = C.repo(c, "zz")
     assert r["queue"] == "chief-zz" and r["features"] == {} and r["test_runner"] == "manifest"
     assert c["limiter"]["slots_max"] == 2 and c["auth"]["mode"] == "local"
     with pytest.raises(C.ConfigError, match="unknown repo"):
         C.repo(c, "nope")
+
+
+# ---- 9 Dec 2026: export, command runner and limiter-wait settings live in the one loader
+def test_new_settings_have_defaults_and_resolve(tmp_path):
+    c = C.load(env={})
+    assert c["release"]["export_file"] == ".release/events.jsonl" and c["release"]["export_dir"].endswith("var/export")
+    assert c["limiter"]["wait_s"] >= 60 and c["limiter"]["poll_s"] >= 1
+    den = C.repo(c, "den")
+    assert den["test_runner"] == "command" and den["test_command"][0] == "npm" and den["results_format"] == "cucumber-json"
+    assert den["test_cwd"] == "nodejs" and den["test_timeout_s"] >= 600
+
+
+def test_runner_validation(tmp_path):
+    base = {"repos": [{"slug": "a", "repo": "o/a", "enabled": True}]}
+    with pytest.raises(C.ConfigError, match="test_command"):
+        C.load(path=write(tmp_path, base), env={})                              # default runner is command, needs a command
+    ok = {"repos": [{"slug": "a", "repo": "o/a", "enabled": True, "test_runner": "manifest"}]}
+    assert C.load(path=write(tmp_path, ok), env={})["repos"][0]["test_runner"] == "manifest"
+    with pytest.raises(C.ConfigError, match="test_runner"):
+        C.load(path=write(tmp_path, {"repos": [{"slug": "a", "repo": "o/a", "test_runner": "magic"}]}), env={})
+    with pytest.raises(C.ConfigError, match="results_format"):
+        C.load(path=write(tmp_path, {"repos": [{"slug": "a", "repo": "o/a", "test_command": ["x"], "results_format": "xml2"}]}), env={})
+    disabled = {"repos": [{"slug": "a", "repo": "o/a"}]}                         # disabled repos need no command yet
+    assert C.load(path=write(tmp_path, disabled), env={})["repos"][0]["enabled"] is False
+
+
+@pytest.mark.parametrize("f", ["../x.jsonl", "/abs/x.jsonl"])
+def test_export_file_must_be_relative(tmp_path, f):
+    with pytest.raises(C.ConfigError, match="export_file"):
+        C.load(path=write(tmp_path, {"release": {"export_file": f}}), env={})

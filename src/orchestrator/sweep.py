@@ -24,3 +24,16 @@ def is_report_only(pr: int, report_only) -> bool:
 
 def merge_report_only(*lists) -> list:
     return sorted({n for l in lists for n in (l or [])})
+
+
+def findings_summary(sec_metrics) -> dict:
+    """Security findings for the dashboard (Ali, 9 Dec 2026): CRITICAL blocks; HIGH is recorded and shown, never blocks."""
+    zs = (sec_metrics or {}).get("zerosec", {})
+    fox, sbom, ac = zs.get("foxguard", {}), zs.get("sbom", {}), zs.get("agent_config", {})
+    cve = (sec_metrics or {}).get("cve", {})
+    details = [{"source": "foxguard", "id": f.get("rule"), "where": f"{f.get('file')}:{f.get('line')}"} for f in fox.get("review", [])
+               if f.get("kind", "foxguard") == "foxguard"]
+    details += [{"source": "trivy", "id": i, "where": ""} for i in cve.get("new_review", [])]
+    return {"critical": (fox.get("new_critical") or 0) + (sbom.get("new_critical") or 0) + (cve.get("new_count") or 0),
+            "high": (fox.get("new_high") or 0) + (sbom.get("new_high") or 0) + (ac.get("new_high") or 0) + (cve.get("new_review_count") or 0),
+            "blocking_severity": "critical", "details": details[:20]}
