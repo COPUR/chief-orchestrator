@@ -406,5 +406,8 @@ class Steward:
         with open(self.var / "runs.jsonl", "a") as f:
             f.write(json.dumps({k: rep[k] for k in ("ts", "event", "dry_run", "free_gib_before", "free_gib_after", "deleted_bytes",
                                                      "planned_bytes", "failures")}, default=str) + "\n")
-        if rep["awaiting_approval"]:
-            (self.var / "approvals.json").write_text(json.dumps(rep["awaiting_approval"], default=str))
+        if rep["awaiting_approval"]:          # upsert by ref: one event's approvals never wipe another's
+            f = self.var / "approvals.json"
+            cur = {d["ref"]: d for d in (json.loads(f.read_text()) if f.exists() else [])}
+            cur.update({d["ref"]: d for d in rep["awaiting_approval"]})
+            f.write_text(json.dumps(list(cur.values()), default=str))

@@ -30,7 +30,7 @@ DEFAULTS = {
            "clean_rollback": 30, "seed": {"as_of": None, "chiefs": {}}, "canvas_url": ""},
     "worker": {"queue": None},
     # Artifact Steward (event-driven disk lifecycle service). Rules: config/artifact-lifecycle.yaml (paths.lifecycle).
-    "steward": {"version": "0.1.0", "queue": None, "mode": "enforce", "audit_store": "pg", "schema": "artifact_steward",
+    "steward": {"version": "0.1.0", "queue": "janitor", "host_in_chief_worker": False, "mode": "enforce", "audit_store": "pg", "schema": "artifact_steward",
                 "var_dir": "var/steward", "watch_interval_s": 300, "watch_iterations": 48, "inventory_min_mib": 100,
                 "nightly_schedule_id": "artifact-steward-nightly", "watch_workflow_id": "artifact-steward-watch",
                 "github_poll_limit": 50, "metrics_token_env": "CHIEF_METRICS_TOKEN"},
@@ -45,6 +45,7 @@ REPO_DEFAULTS = {"enabled": False, "keychain_service": None, "features": {}, "ch
 RUNNERS = ("command", "manifest")
 RESULT_FORMATS = ("lines", "junit", "cucumber-json")
 LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+LIVE_QUEUE_RE = re.compile(r"^(chief-.*|security-cve|release)$")   # queues of live workers: the steward never uses them
 SCHEMA_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 
 
@@ -81,6 +82,8 @@ def _apply_env(c, env):
     st = c["steward"]
     st["mode"] = env.get("CHIEF_STEWARD_MODE", st["mode"]); st["audit_store"] = env.get("CHIEF_STEWARD_AUDIT", st["audit_store"])
     st["queue"] = env.get("CHIEF_STEWARD_QUEUE", st["queue"])
+    if "CHIEF_STEWARD_HOST" in env:
+        st["host_in_chief_worker"] = env["CHIEF_STEWARD_HOST"] == "1"
     c["canary"] = {"build_id": env.get("CHIEF_BUILD_ID", c["canary"]["build_id"]),
                    "fail": env.get("CHIEF_CANARY_FAIL", "1" if c["canary"]["fail"] else "0") == "1"}
 
@@ -114,6 +117,9 @@ def _validate(c):
         raise ConfigError("steward.schema is not a safe identifier")
     if st["watch_interval_s"] < 30:
         raise ConfigError("steward.watch_interval_s must be >= 30")
+    if not st["queue"] or LIVE_QUEUE_RE.match(str(st["queue"])) or st["queue"] in {r.get("queue") for r in c["repos"]}:
+        raise ConfigError(f"steward.queue {st['queue']!r} must be the steward's own queue (e.g. janitor), never a live chief-*, "
+                          "security-cve or release queue")
     seen = set()
     for r in c["repos"]:
         if not r.get("slug") or not re.match(r"^[a-z0-9-]+$", r["slug"]):
@@ -247,9 +253,6 @@ def load(path=None, env=None) -> dict:
     if not c["worker"]["queue"]:
         en = [r for r in c["repos"] if r["enabled"]]
         c["worker"]["queue"] = en[0]["queue"] if en else "chief-den"
-    # The steward lives on the first enabled repo's REAL queue (not CHIEF_QUEUE), so test/measurement workers never start it.
-    en = [r for r in c["repos"] if r["enabled"]]
-    c["steward"]["queue"] = c["steward"]["queue"] or (en[0]["queue"] if en else "chief-den")
     c["root"] = str(ROOT)
     return c
 

@@ -68,14 +68,16 @@ def test_schedule_registers_through_the_client(env, monkeypatch):
     from orchestrator.steward import workflows as SW
     got = []
 
-    async def fake_ensure(cl, c, queue=None):
-        got.append((cl, c["steward"]["nightly_schedule_id"]))
+    async def fake_ensure(cl, c, queue=None, paused=False):
+        got.append((cl, c["steward"]["nightly_schedule_id"], paused))
         return {"schedule": c["steward"]["nightly_schedule_id"], "created": True}
 
     async def factory():
         return "client"
     monkeypatch.setattr(SW, "ensure_schedule", fake_ensure)
-    assert CLI.main(["schedule"], c=env.c, client_factory=factory)["schedule"] == "artifact-steward-nightly" and got == [("client", "artifact-steward-nightly")]
+    assert CLI.main(["schedule"], c=env.c, client_factory=factory)["schedule"] == "artifact-steward-nightly" and got == [("client", "artifact-steward-nightly", False)]
+    CLI.main(["schedule", "--paused"], c=env.c, client_factory=factory)
+    assert got[-1][2] is True
 
 
 def test_module_entry_point_help(monkeypatch, capsys):

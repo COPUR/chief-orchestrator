@@ -7,12 +7,12 @@ from orchestrator.steward import worker as SWK, workflows as SW
 
 
 def cfg():
-    return {"steward": {"queue": "chief-den", "version": "0.1.0"}}
+    return {"steward": {"queue": "janitor", "version": "0.1.0"}}
 
 
 @pytest.mark.parametrize("env,expect", [
-    ({}, "chief-den"),
-    ({"CHIEF_QUEUE": "ops-janitor"}, "chief-den"),                                   # CHIEF_QUEUE of another service is ignored
+    ({}, "janitor"),
+    ({"CHIEF_QUEUE": "ops-janitor"}, "janitor"),                                   # CHIEF_QUEUE of another service is ignored
     ({"CHIEF_QUEUE": "ops-janitor", "CHIEF_SERVICE": "janitor"}, "ops-janitor"),     # platform-services slot
     ({"CHIEF_QUEUE": "steward", "CHIEF_SERVICE": "artifact-steward"}, "steward"),
     ({"CHIEF_STEWARD_QUEUE": "x", "CHIEF_QUEUE": "y", "CHIEF_SERVICE": "janitor"}, "x")])
@@ -60,7 +60,7 @@ def test_main_defaults_to_the_single_config_loader(monkeypatch):
         monkeypatch.delenv(k, raising=False)
     import orchestrator.client as CL
     monkeypatch.setattr(CL, "connect", connect)
-    assert asyncio.run(SWK.main(worker_cls=lambda cl, **kw: None, run=False))["queue"] == "chief-den" and "c" in seen
+    assert asyncio.run(SWK.main(worker_cls=lambda cl, **kw: None, run=False))["queue"] == "janitor" and "c" in seen
 
 
 def test_service_slot_shim_points_at_the_steward_worker():

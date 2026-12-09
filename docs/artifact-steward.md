@@ -9,6 +9,10 @@ validated by `config.py`), inventory and design: `docs/artifact-lifecycle.md`.
 * **Temporal choreography only.** `StewardWatch` (fixed id `artifact-steward-watch`, `continue_as_new` every 48 loops of 300 s):
   poll event sources -> handle -> threshold check -> periodic inventory (6 h). `StewardRun`: one-shot (nightly Schedule
   `artifact-steward-nightly`, GUI buttons, approvals). Started by `ensure_watch` when a worker starts on the steward queue.
+* **Own task queue `janitor`** (`steward.queue`, env `CHIEF_STEWARD_QUEUE`, single loader). The loader, `ensure_watch`,
+  `ensure_schedule`, the GUI starter and both workers refuse any live `chief-*`, `security-cve` or `release` queue
+  (`tests/unit/test_steward_queue_isolation_units.py`). The chief worker no longer registers steward workflows on its queue.
+  Unit tests cannot connect to the real Temporal at all (`tests/unit/conftest.py`); integration tests use `steward-it-*`.
 * **Event sources** (`sources.py`): GitHub PR closed/merged and new heads (`gh` poll), release `PackageVerified`/`RolledBack`
   (event store), `ci_job_done` (spool written by the runner post-job hook), scanner DB updated (mtime watch), lockfile changed.
 * **Modules** (`steward/modules/`, one per stack, registry from the YAML): git_worktree, gradle, node, python, docker_images,
@@ -50,10 +54,14 @@ The persistent workers run from `~/grok-handover/worktrees/chief-orch-runtime` (
 `feature/disk-janitor`:
 1. `git -C ~/grok-handover/worktrees/chief-orch-runtime checkout --detach <merged-commit>` (fast-forward, never reset a dirty tree).
 2. `python -m orchestrator.steward.cli init-audit` (creates schema `artifact_steward`, idempotent).
-3. Restart the two approved `com.copur.chief-orch.*` LaunchAgents with the existing `bin/launchd.sh restart` (drain first; no new
-   launchd job). The den worker then starts `artifact-steward-watch` on `chief-den`. In container mode instead:
-   `bin/services.sh up --profile janitor` with `CHIEF_STEWARD_QUEUE=ops-janitor` set for every worker.
-4. `python -m orchestrator.steward.cli schedule` (idempotent; already registered by the build run if Temporal was up).
+3. Pick ONE host for the steward worker on queue `janitor` (never both):
+   a. Host process (today): set `CHIEF_STEWARD_HOST=1` in the environment of the approved `com.copur.chief-orch.den` LaunchAgent
+      (an env change to an existing job, needs Ali's yes; no new launchd job), then `bin/launchd.sh restart --only den` (drain
+      first). The den process then runs a second Temporal worker on `janitor` and keeps `artifact-steward-watch` alive.
+   b. Container (platform-services): `bin/services.sh up --profile janitor`, with the janitor service queue set to `janitor`
+      (or `CHIEF_STEWARD_QUEUE=ops-janitor` everywhere if that branch keeps `ops-janitor`).
+4. `python -m orchestrator.steward.cli schedule` unpauses `artifact-steward-nightly` (registered PAUSED on queue `janitor` by the
+   build run, so it cannot fire before a worker polls `janitor`).
 
 ## Open decisions for Ali
 1. Docker socket in container mode: the steward must delete images/containers, which needs the Engine API. Mounting

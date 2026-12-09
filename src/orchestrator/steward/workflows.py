@@ -10,6 +10,14 @@ with workflow.unsafe.imports_passed_through():
     from .. import config as C
 
 
+def check_queue(q):
+    """The steward runs only on its own queue. Live chief-* / security-cve / release queues are refused before any Temporal call."""
+    from ..config import LIVE_QUEUE_RE
+    if not q or LIVE_QUEUE_RE.match(str(q)):
+        raise ValueError(f"steward refuses live queue {q!r}")
+    return q
+
+
 def _c():
     """The single config loader (one indirection so tests can point the activities at a fake machine)."""
     return C.cfg()
@@ -147,6 +155,7 @@ async def ensure_watch(client, c, queue):
     from temporalio.common import WorkflowIDReusePolicy
     from temporalio.exceptions import WorkflowAlreadyStartedError
     st = c["steward"]
+    check_queue(queue)
     if queue != st["queue"]:
         return {"started": False, "reason": f"queue {queue} is not the steward queue {st['queue']}"}
     try:
@@ -157,20 +166,24 @@ async def ensure_watch(client, c, queue):
         return {"started": False, "reason": "already running"}
 
 
-async def ensure_schedule(client, c, queue=None):
-    """Nightly safety net (03:30 Asia/Dubai by default, from the lifecycle triggers)."""
-    from temporalio.client import Schedule, ScheduleActionStartWorkflow, ScheduleSpec, ScheduleCalendarSpec, ScheduleRange, ScheduleUpdate
+async def ensure_schedule(client, c, queue=None, paused=False):
+    """Nightly safety net (03:30 Asia/Dubai by default, from the lifecycle triggers). paused=True registers it without firing
+    (until the workers on its queue run this code); calling it again with paused=False unpauses it."""
+    from temporalio.client import (Schedule, ScheduleActionStartWorkflow, ScheduleSpec, ScheduleCalendarSpec, ScheduleRange,
+                                   ScheduleState, ScheduleUpdate)
     from temporalio.client import ScheduleAlreadyRunningError
     st, n = c["steward"], c["lifecycle"]["triggers"]["nightly_safety_net"]
+    queue = check_queue(queue or st["queue"])
     minute, hour = (int(x) for x in n["cron"].split()[:2])
     sched = Schedule(action=ScheduleActionStartWorkflow(StewardRun.run, {"trigger": "nightly", "dry_run": st["mode"] != "enforce"},
-                                                        id=f"{st['nightly_schedule_id']}-run", task_queue=queue or st["queue"]),
+                                                        id=f"{st['nightly_schedule_id']}-run", task_queue=queue),
                      spec=ScheduleSpec(calendars=[ScheduleCalendarSpec(hour=[ScheduleRange(hour)], minute=[ScheduleRange(minute)])],
-                                       time_zone_name=n["tz"]))
+                                       time_zone_name=n["tz"]),
+                     state=ScheduleState(paused=paused, note="paused until the steward queue's workers run artifact-steward" if paused else "active"))
     try:
         await client.create_schedule(st["nightly_schedule_id"], sched)
-        return {"schedule": st["nightly_schedule_id"], "created": True}
+        return {"schedule": st["nightly_schedule_id"], "created": True, "paused": paused}
     except ScheduleAlreadyRunningError:
         h = client.get_schedule_handle(st["nightly_schedule_id"])
         await h.update(lambda inp: ScheduleUpdate(schedule=sched))
-        return {"schedule": st["nightly_schedule_id"], "created": False, "updated": True}
+        return {"schedule": st["nightly_schedule_id"], "created": False, "updated": True, "paused": paused}

@@ -57,11 +57,12 @@ def steward_start(c, args):
     from . import client as CL
     from .steward import workflows as SW
     import uuid
+    q = SW.check_queue(c["steward"]["queue"])
 
     async def go():
         cl = await CL.connect()
         wid = f"artifact-steward-gui-{uuid.uuid4().hex[:8]}"
-        await cl.start_workflow(SW.StewardRun.run, args, id=wid, task_queue=c["steward"]["queue"])
+        await cl.start_workflow(SW.StewardRun.run, args, id=wid, task_queue=q)
         return wid
     return asyncio.run_coroutine_threadsafe(go(), _loop()).result(timeout=15)
 

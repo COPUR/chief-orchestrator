@@ -19,7 +19,7 @@ async def main(c=None, connect=None, worker_cls=None, run=True):
     from . import workflows as SW
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     c = c or C.cfg()
-    q = queue_for(c)
+    q = SW.check_queue(queue_for(c))
     c["steward"]["queue"] = q
     cl = await (connect or _connect)()
     log = logging.getLogger("chief.steward")

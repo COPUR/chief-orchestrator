@@ -55,6 +55,7 @@ def main(argv=None, c=None, steward=None, client_factory=None):
         p.add_argument(f)
     p.add_argument("--pr", type=int)
     p.add_argument("--yes", action="store_true")
+    p.add_argument("--paused", action="store_true", help="schedule: register without firing (until the runtime workers have the steward)")
     a = p.parse_args(argv)
     c = c or C.cfg()
     if a.event and a.event not in K.EVENTS:
@@ -65,7 +66,7 @@ def main(argv=None, c=None, steward=None, client_factory=None):
 
         async def go():
             cl = await (client_factory or CL.connect)()
-            return await SW.ensure_schedule(cl, c)
+            return await SW.ensure_schedule(cl, c, paused=a.paused)
         out = asyncio.run(go())
     elif a.cmd == "init-audit":
         s = AU.store(c)

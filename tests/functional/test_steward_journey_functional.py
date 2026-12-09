@@ -82,3 +82,16 @@ def test_approved_items_are_deleted_through_the_guard_and_audited(tmp_path):
     assert acts.count("approve") == 2 and "delete" in acts and "refuse" in acts
     assert json.loads((var / "approvals.json").read_text())[0]["ref"] == "/other"
     assert st.execute_approved(["/nothing"])["executed"] == []
+
+
+def test_approvals_from_different_events_accumulate(tmp_path):
+    c = jfx.make_cfg(tmp_path, "linux")
+    d = jfx.FakeDocker(); jfx.populate(tmp_path, c, d)
+    st = K.Steward(c, ctx=K.Context(c, docker=d, guard=lambda: {"ok": True}), audit=AU.FileAudit(tmp_path / "a.jsonl"), pins=set())
+    var = pathlib.Path(c["steward"]["var_dir"]); var.mkdir(parents=True, exist_ok=True)
+    (var / "approvals.json").write_text(json.dumps([{"ref": "/earlier", "module": "x", "kind": "path", "size": 1, "rule": "x"}]))
+    rep = st.handle(K.Event("safety_sweep"), dry_run=True)
+    refs = [a["ref"] for a in json.loads((var / "approvals.json").read_text())]
+    assert rep["awaiting_approval"] and refs[0] == "/earlier" and "old-stack" in refs and len(refs) == len(set(refs))
+    st.handle(K.Event("safety_sweep"), dry_run=True)
+    assert len(json.loads((var / "approvals.json").read_text())) == len(refs)       # idempotent upsert

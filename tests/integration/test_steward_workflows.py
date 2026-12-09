@@ -55,7 +55,8 @@ def test_steward_run_dry_sweep_then_pr_close_event_then_approval(machine):
     rep = real["reports"][0]
     assert rep["deleted_bytes"] > 0 and rep["failures"] == 0 and not (wt / "node_modules").exists()
     assert ("image", "sha256:pr31") in machine.d.removed
-    assert appr["trigger"] == "approval" and appr["remaining"] == 0
+    assert appr["trigger"] == "approval" and appr["outcomes"] in (["gone"], ["deleted"])
+    assert appr["remaining"] == 1          # the stopped container the dry sweep queued for approval (0.1.0: containers need approval)
     assert AU.verify(machine.audit.rows())["ok"]
 
 
@@ -92,17 +93,24 @@ def test_ensure_watch_and_schedule_on_test_ids(machine):
     async def sc(cl, q):
         c["steward"].update(queue=q, watch_workflow_id=wid(), nightly_schedule_id=f"steward-it-sched-{uuid.uuid4().hex[:6]}",
                             watch_iterations=1, watch_interval_s=3600)
-        other = await SW.ensure_watch(cl, c, "chief-den-not-steward")
+        other = await SW.ensure_watch(cl, c, "steward-it-other-queue")
+        try:
+            await SW.ensure_watch(cl, c, "chief-den")
+            raise AssertionError("a live queue must be refused")
+        except ValueError:
+            pass
         first = await SW.ensure_watch(cl, c, q)
         second = await SW.ensure_watch(cl, c, q)
         await cl.get_workflow_handle(c["steward"]["watch_workflow_id"]).terminate("steward-it cleanup")
-        s1 = await SW.ensure_schedule(cl, c, queue=q)
-        s2 = await SW.ensure_schedule(cl, c, queue=q)
+        s1 = await SW.ensure_schedule(cl, c, queue=q, paused=True)
         h = cl.get_schedule_handle(c["steward"]["nightly_schedule_id"])
+        paused = (await h.describe()).schedule.state.paused
+        s2 = await SW.ensure_schedule(cl, c, queue=q)
         desc = await h.describe()
         await h.delete()
-        return other, first, second, s1, s2, desc
-    other, first, second, s1, s2, desc = run(sc)
+        return other, first, second, s1, s2, desc, paused
+    other, first, second, s1, s2, desc, paused = run(sc)
+    assert paused is True and s1["paused"] is True and desc.schedule.state.paused is False and s2["paused"] is False
     assert other["started"] is False and first == {"started": True} and second == {"started": False, "reason": "already running"}
     assert s1["created"] and s2.get("updated")
     spec = desc.schedule.spec
