@@ -1,0 +1,78 @@
+"""Measured success KPIs for this repo's own TDD rules (Ali, 9 Dec 2026): real coverage, no skips/failures, no
+inherited test missing, every suite still present, locked acceptance files unmodified. Writes var/kpi.json."""
+from __future__ import annotations
+import hashlib, json, pathlib, sys
+import xml.etree.ElementTree as ET
+
+SUITES = ("unit", "functional", "integration", "acceptance")
+COVERAGE_MIN = 85.0
+
+
+def parse_junit(text: str) -> dict:
+    out = {}
+    for tc in ET.fromstring(text).iter("testcase"):
+        tid = f"{tc.get('classname')}::{tc.get('name')}"
+        out[tid] = "failed" if (tc.find("failure") is not None or tc.find("error") is not None) else \
+                   "skipped" if tc.find("skipped") is not None else "passed"
+    return out
+
+
+def suite_of(tid: str) -> str:
+    for s in SUITES:
+        if f"tests.{s}." in tid:
+            return s
+    return "other"
+
+
+def evaluate(results: dict, manifest: list, coverage: float, shas_ok: bool) -> dict:
+    suites = {s: sum(1 for t, o in results.items() if suite_of(t) == s and o == "passed") for s in SUITES}
+    missing = [t for t in manifest if results.get(t) != "passed"]
+    skipped = sum(o == "skipped" for o in results.values())
+    failed = sum(o == "failed" for o in results.values())
+    bad = []
+    if coverage < COVERAGE_MIN:
+        bad.append("coverage")
+    if missing:
+        bad.append("inherited_missing")
+    if skipped:
+        bad.append("skipped")
+    if failed:
+        bad.append("failed")
+    if not shas_ok:
+        bad.append("locked_tests_modified")
+    bad += [f"suite_{s}" for s in SUITES if suites[s] == 0]
+    return {"status": "unmet" if bad else "met", "failed_kpis": bad, "coverage_lines": coverage, "coverage_min": COVERAGE_MIN,
+            "tests_total": len(results), "suites": suites, "skipped": skipped, "failed": failed,
+            "inherited_total": len(manifest), "inherited_missing": len(missing), "inherited_missing_ids": missing[:10],
+            "locked_tests_unmodified": shas_ok}
+
+
+def hashes_ok(sha_file: pathlib.Path, base: pathlib.Path) -> bool:
+    sha_file = pathlib.Path(sha_file)
+    if not sha_file.exists():
+        return False
+    for line in sha_file.read_text().splitlines():
+        if not line.strip():
+            continue
+        digest, name = line.split(None, 1)
+        f = pathlib.Path(base) / name.strip()
+        if not f.exists() or hashlib.sha256(f.read_bytes()).hexdigest() != digest:
+            return False
+    return True
+
+
+def main(junit, cov_json, manifest, out, shas_ok) -> dict:
+    results = parse_junit(pathlib.Path(junit).read_text())
+    cov = json.loads(pathlib.Path(cov_json).read_text())["totals"]["percent_covered"]
+    ids = [l.strip() for l in pathlib.Path(manifest).read_text().splitlines() if l.strip() and not l.startswith("#")]
+    k = evaluate(results, ids, round(cov, 2), shas_ok)
+    pathlib.Path(out).write_text(json.dumps(k, indent=1))
+    return k
+
+
+if __name__ == "__main__":
+    root = pathlib.Path(__file__).resolve().parents[2]
+    k = main(root / "var/junit.xml", root / "var/coverage.json", root / "regression/chief-orch.manifest", root / "var/kpi.json",
+             hashes_ok(root / "acceptance.sha256", root / "tests/acceptance"))
+    print(json.dumps(k, indent=1))
+    sys.exit(0 if k["status"] == "met" else 1)

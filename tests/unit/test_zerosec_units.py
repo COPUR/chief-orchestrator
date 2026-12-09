@@ -130,3 +130,66 @@ def test_canary_security_regression_rolls_back():
     r = canary.evaluate(stats, security_blocked=True)
     assert r["action"] == "rollback" and "security" in r["why"]
     assert canary.evaluate({"by_build": {"v1": 3}, "kpi_met": {"v1": 1.0}}, security_blocked=True)["action"] == "hold"
+
+
+def test_tool_path_falls_back_to_path_lookup(monkeypatch, tmp_path):
+    monkeypatch.setattr(zerosec, "BIN_DIRS", [tmp_path])
+    monkeypatch.setattr(zerosec.shutil, "which", lambda n: "/usr/local/bin/foxguard" if n == "foxguard" else None)
+    assert zerosec.tool_path("foxguard") == "/usr/local/bin/foxguard"
+
+
+def test_xpsd_verdicts_skip_items_without_finding_id_and_accept_dict_form():
+    raw = json.dumps({"verdicts": [{"verdict": {"reachable": "no"}}, {"finding": {"id": "A"}, "verdict": {"reachable": "YES", "confidence": "High"}}]})
+    assert zerosec.parse_xpsd_verdicts(raw) == {"A": {"reachable": "yes", "confidence": "high"}}
+
+
+def test_decide_cve_without_verdicts_file_is_undecided(tmp_path):
+    quiet = tmp_path / "quiet"; quiet.write_text("#!/bin/sh\nexit 0\n"); quiet.chmod(0o755)
+    r = zerosec.decide_cve([{"id": "CVE-1", "purl": "p@1", "severity": "high", "aliases": []}], str(quiet), str(tmp_path))
+    assert r["status"] == "undecided" and "no verdicts" in r["error"]
+
+
+class _Stub:
+    """Replace zerosec._run with a scripted tool-by-tool result so each failure path is exercised for real."""
+    def __init__(self, fail_on):
+        self.fail_on = fail_on
+
+    def __call__(self, cmd, cwd=None, timeout=900):
+        joined = " ".join(map(str, cmd))
+        if "worktree add" in joined:
+            if self.fail_on == "worktree":
+                return 128, "", "bad ref"
+            import tempfile
+            pathlib.Path(cmd[-2]).mkdir(exist_ok=True)
+            return 0, "", ""
+        if "worktree remove" in joined:
+            return 0, "", ""
+        if cmd[1:2] == ["diff"]:
+            return (3, "", "fox crash") if self.fail_on == "foxguard" else (0, '{"findings": []}', "")
+        if "generate" in cmd:
+            return (1, "", "gen crash") if self.fail_on == "generate" else (0, "", "")
+        if "check" in cmd:
+            if self.fail_on == "check":
+                return 1, "", "check crash"
+            pathlib.Path(cmd[cmd.index("-o") + 1]).write_text('{"advisories": []}'); return 0, "", ""
+        if "agent-config" in cmd:
+            if self.fail_on == "agent":
+                return 5, "", "ac crash"
+            pathlib.Path(cmd[cmd.index("-o") + 1]).write_text('{"findings": []}'); return 0, "", ""
+        raise AssertionError(cmd)
+
+
+@pytest.mark.parametrize("stage,needle", [("worktree", "bad ref"), ("foxguard", "foxguard failed"), ("generate", "sbom generate failed"),
+                                          ("check", "sbom check failed"), ("agent", "agent-config failed")])
+def test_scan_converts_every_tool_failure_into_a_blocking_scanner_error(monkeypatch, stage, needle):
+    monkeypatch.setattr(zerosec, "tool_path", lambda n: "/bin/true")
+    monkeypatch.setattr(zerosec, "_run", _Stub(stage))
+    r = zerosec.scan("/repo", "b", "h", ZS)
+    assert r["ok"] is False and r["violations"][0]["code"] == "scanner_error" and needle in r["violations"][0]["detail"]
+
+
+def test_scan_all_clean_with_scripted_tools(monkeypatch):
+    monkeypatch.setattr(zerosec, "tool_path", lambda n: "/bin/true")
+    monkeypatch.setattr(zerosec, "_run", _Stub("none"))
+    r = zerosec.scan("/repo", "b", "h", ZS)
+    assert r["ok"] and r["metrics"]["sbom"]["new_total"] == 0 and r["new_advisories"] == []

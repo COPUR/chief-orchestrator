@@ -210,7 +210,7 @@ class ChiefWorkflow:
         return {"queued": [c["card_key"] for c in self.queue], "running": self.running, "done": self.done}
 
     async def _run_card(self, c, chief):
-        self.running += 1
+        # self.running is incremented by the caller BEFORE this task is scheduled, so the WIP cap cannot race.
         try:
             await workflow.execute_child_workflow(CardWorkflow.run, {**c, "chief": chief}, id=f"card-{c['card_key']}-{workflow.uuid4().hex[:6]}")
         finally:
@@ -219,11 +219,13 @@ class ChiefWorkflow:
     @workflow.run
     async def run(self, a: dict) -> None:
         chief, wip = a["chief"], a.get("wip", 2)
-        self.queue = a.get("queue", [])
+        # signals can arrive before run() starts: keep them, behind the carried-over queue
+        self.queue = list(a.get("queue", [])) + self.queue
         workflow.upsert_search_attributes([CHIEF.value_set(chief), PROGRAM.value_set("chief-loop")])
         while not workflow.info().is_continue_as_new_suggested():
             await workflow.wait_condition(lambda: bool(self.queue) and self.running < wip)
             c = self.queue.pop(0)
+            self.running += 1
             asyncio.ensure_future(self._run_card(c, chief))
         await workflow.wait_condition(lambda: self.running == 0)
         workflow.continue_as_new({"chief": chief, "wip": wip, "queue": self.queue})

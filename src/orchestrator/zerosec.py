@@ -69,10 +69,6 @@ def advisory_key(a) -> str:
     return f"{a['purl']}|{a['id']}"
 
 
-def _fox_key(f) -> str:
-    return f"{f['rule']}|{f['file']}|{f['line']}"
-
-
 def _ac_key(f) -> str:
     return f"{f['rule']}|{f['file']}"
 
