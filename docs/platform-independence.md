@@ -12,7 +12,7 @@ Temporal (workflows, signals, schedules) and the append-only event store: choreo
 | den | worker | orchestrator.worker | chief-den (den-sweep schedule, ChiefWorkflow) | essential | on |
 | security-cve | worker | orchestrator.rescan_worker | security-cve (cve-rescan schedule 02:30 Dubai) | essential | on |
 | release | worker | orchestrator.worker | release | release | off: lanes still run on chief-<slug> (no duplicate pollers) |
-| janitor | worker | orchestrator.janitor_worker | ops-janitor | janitor | off until feature/disk-janitor lands the module |
+| janitor | worker | orchestrator.janitor_worker | janitor | janitor | off until feature/disk-janitor lands the module |
 | web | web | orchestrator.web (authN + RBAC kept) | - | gui | opt-in |
 
 * Registry: `services:` in the one config loader (`src/orchestrator/config.py` defaults, `config/orchestrator.yaml`).

@@ -63,7 +63,7 @@ DEFAULTS = {
         "release": {"kind": "worker", "module": "orchestrator.worker", "queue": "release", "queue_env": "CHIEF_QUEUE",
                     "profile": "release", "enabled": False},
         # Disk/artifact janitor: enabled when feature/disk-janitor lands orchestrator.janitor_worker.
-        "janitor": {"kind": "worker", "module": "orchestrator.janitor_worker", "queue": "ops-janitor", "queue_env": "CHIEF_QUEUE",
+        "janitor": {"kind": "worker", "module": "orchestrator.janitor_worker", "queue": "janitor", "queue_env": "CHIEF_QUEUE",
                     "profile": "janitor", "enabled": False},
         "web": {"kind": "web", "module": "orchestrator.web", "profile": "gui", "enabled": True},
     },
