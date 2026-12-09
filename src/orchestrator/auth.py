@@ -3,7 +3,8 @@ OIDC mode: Authorization Code + PKCE (S256) against the ELMS Keycloak realm; rol
 from __future__ import annotations
 import base64, hashlib, hmac, json, secrets, subprocess, threading, time, urllib.parse
 
-ROLES = {"viewer": {"read"}, "release-manager": {"read", "plan"}}
+# intake.read: see intake work items; intake.submit: chat intake (draft + confirm). Reports by audience are gated separately.
+ROLES = {"viewer": {"read", "intake.read"}, "release-manager": {"read", "plan", "intake.read", "intake.submit"}}
 
 
 class AuthError(RuntimeError):

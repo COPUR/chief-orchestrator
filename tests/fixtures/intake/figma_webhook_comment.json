@@ -1,0 +1,3 @@
+{"event_type": "FILE_COMMENT", "file_key": "FIGMAFAKEFILE0000000", "file_name": "Payments", "comment_id": "900010",
+ "comment": [{"text": "#chief OPF Empty state for invoices"}], "triggered_by": {"id": "111", "handle": "designer-a"},
+ "timestamp": "2026-12-09T09:30:00Z", "webhook_id": "22", "passcode": "passcode-test-only"}

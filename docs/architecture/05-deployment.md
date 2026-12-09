@@ -86,3 +86,10 @@ flowchart TB
 | Workers | launchd processes | runtime worktree | live |
 | Workers as container services | `deploy/compose.yaml` | `feature/platform-services` | built, not switched over |
 | Kubernetes base | `deploy/k8s/base` | `feature/platform-services` | built, not deployed |
+
+## Intake services (`deploy/intake/`, opt-in)
+
+`deploy/intake/compose.yaml` defines `intake-worker` (Temporal worker on queue `intake`) and `intake-http` (webhooks and MCP,
+published on host `127.0.0.1:8770` only) with the platform-services hardening (uid 10001, `cap_drop: ALL`,
+`no-new-privileges`, external network `agent-squads_default`, secrets passed as `CHIEF_SECRET_*` environment). Both sit behind
+profile `intake`, so nothing starts by default; no launchd job is involved. Image: `deploy/intake/Dockerfile`.

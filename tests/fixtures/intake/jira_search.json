@@ -1,0 +1,24 @@
+{"issues": [
+  {"id": "10001", "key": "PAY-12", "fields": {
+    "summary": "Show paid invoices as paid", "updated": "2026-12-09T09:30:12.000+0000",
+    "project": {"key": "PAY"}, "labels": ["backend"], "status": {"name": "To Do"},
+    "priority": {"name": "High"}, "reporter": {"accountId": "557058:abc", "displayName": "PO One"},
+    "description": {"type": "doc", "version": 1, "content": [
+      {"type": "paragraph", "content": [{"type": "text", "text": "Customers see stale status. Design: https://www.figma.com/design/FIGMAFAKEFILE0000000/Pay?node-id=12-34"}]},
+      {"type": "paragraph", "content": [{"type": "text", "text": "KPI: coverage >= 85"}]},
+      {"type": "codeBlock", "attrs": {"language": "gherkin"}, "content": [{"type": "text", "text": "Feature: Paid invoices\n  Scenario: paid shows paid\n    Given an invoice\n    When it is paid\n    Then it shows paid"}]}]},
+    "customfield_10050": null, "attachment": []}},
+  {"id": "10002", "key": "PAY-13", "fields": {
+    "summary": "Refund flow", "updated": "2026-12-09T10:01:00.000+0000", "project": {"key": "PAY"},
+    "labels": ["chief:LEND"], "status": {"name": "To Do"}, "priority": {"name": "Minor"},
+    "reporter": {"accountId": "557058:def", "displayName": "PO Two"},
+    "description": {"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [{"type": "text", "text": "No acceptance yet."}]}]},
+    "customfield_10050": "Feature: Refunds\n  Scenario: refund issued\n    Given a paid invoice\n    When a refund is requested\n    Then the refund is issued",
+    "attachment": []}},
+  {"id": "10003", "key": "PAY-14", "fields": {
+    "summary": "Export CSV", "updated": "2026-12-09T10:05:00.000+0000", "project": {"key": "PAY"}, "labels": [],
+    "status": {"name": "To Do"}, "priority": {"name": "Medium"}, "reporter": {"accountId": "557058:ghi", "displayName": "PO Three"},
+    "description": {"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [{"type": "text", "text": "KPI: export_ms < 500"}]}]},
+    "customfield_10050": null,
+    "attachment": [{"id": "20001", "filename": "export.feature", "size": 120}]}}
+], "isLast": true}

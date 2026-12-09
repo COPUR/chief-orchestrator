@@ -24,6 +24,8 @@ jobs:
           .venv-ci/bin/pip install --quiet -r requirements-dev.txt
       - name: Docs check, repo hygiene, auth/RBAC and single-loader gates
         run: PYTHONPATH=src .venv-ci/bin/python -m pytest tests/unit/test_docs_architecture.py tests/unit/test_repo_hygiene.py tests/unit/test_auth_units.py tests/unit/test_config_units.py -q -p no:cacheprovider
+      - name: Intake and reports, host-independent (unit + adapter contract + functional; fakes on loopback, no live calls)
+        run: PYTHONPATH=src .venv-ci/bin/python -m pytest tests/unit/test_intake_*.py tests/functional/test_intake_*.py -q -p no:cacheprovider
   shift-left-security:
     runs-on: [self-hosted, copur-free, linux, arm64]
     timeout-minutes: 30

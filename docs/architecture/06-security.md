@@ -59,3 +59,26 @@ flowchart LR
 Free-only: self-hosted runners only, no hosted-runner workflow, no paid API. Gates before any push: full local measurement
 (`bin/measure.sh`), gitleaks over history, osv-scanner on lockfiles, trivy fs for critical findings. The CI workflow adds the
 host-independent subset on the self-hosted runner.
+
+## 6.6 Multi-source intake and reports (`feature/multi-source-intake`)
+
+Every entry point authenticates and every action is authorised; the default is deny.
+
+| Entry point | Authentication | Authorisation |
+|---|---|---|
+| Web chat (`/api/intake/chat`, `/api/intake/confirm`, `/api/intake/items`) | existing web session (HttpOnly, SameSite=Strict) + `X-CSRF-Token` | `intake.submit` (role `release-manager`) to draft and confirm, `intake.read` (`viewer` too) to list; confirm needs `confirm: true` |
+| MCP (stdio, or streamable HTTP on `127.0.0.1:8770/mcp`) | per-agent bearer token; only its SHA-256 is stored (`chief.orch.intake-mcp-tokens`), compared in constant time; Origin must be loopback | per tool: `submit_work_item`, `refine_work_item`, `attach_design_ref` need `intake.submit`; `get_work_item_status`, `list_work_items` need `intake.read`; `intake.admin` all; items are owner-scoped |
+| Jira webhook `/webhooks/jira` | HMAC-SHA256 `X-Hub-Signature` with `chief.orch.jira-webhook-secret` | only an enabled Jira source; rejected calls are audited |
+| Figma webhook `/webhooks/figma` | Webhooks V2 passcode (`chief.orch.figma-webhook-passcode`), constant-time compare | only an enabled Figma source |
+| Report sinks | caller identity | `report.engineering` → `engineering_daily`, `report.po` → `po_weekly`, `report.stakeholder` → `stakeholder_weekly`, `report.admin` all; each sink also lists the audiences it accepts |
+
+* **Secrets** come only from `/run/secrets/<name>`, then `CHIEF_SECRET_<NAME>` read through `config.env_secret`, then the
+  macOS keychain (`intake/vault.py`). The repo ships only the template `config/intake.env.example` (names, no values).
+  `mask.py` masks `cio_…` MCP tokens, Atlassian `ATATT…` tokens, Figma `figd_…` tokens and `Basic` headers; the intake store
+  audit is masked recursively before it is hash-chained.
+* **No deletes, no paid APIs:** the HTTP client refuses every method except GET, POST and PUT; adapters never delete. No
+  Vertex, no Gemini key; the optional chat model is a local Ollama on loopback, off by default.
+* **Kaneo stays assign-only:** creating cards or posting comments is not on the allowlist, so the intake records
+  `would_create_card` and the Kaneo sink refuses live writes until Ali extends the allowlist.
+* **Queue guard:** the intake worker refuses `chief-*`, `security-cve`, `release` and `janitor` (`config.check_intake_queue`),
+  and a static test proves intake code starts nothing on them; the chief hand-off is a recorded `would_start_card_workflow`.

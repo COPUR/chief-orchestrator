@@ -25,6 +25,30 @@ bin/measure.sh             # full measurement: all suites, real coverage, writes
 The acceptance tests use their own Temporal (`compose.acceptance.yml`, 127.0.0.1:7243, started by `bin/acc-temporal.sh`).
 They never touch the live one.
 
+## Multi-source intake and reports
+
+Work comes in from **Kaneo, Jira Cloud, Figma, the web chat panel and an MCP server** and becomes one canonical `WorkItem`
+(Gherkin acceptance and KPIs are mandatory; without them the item is `needs_refinement` and never dispatched). The
+`IntakeWorkflow` runs on its own Temporal queue `intake`: normalize, dedupe, Gherkin lint (official parser), KPI check,
+link or (recorded) create the Kaneo card, hand to the chief (recorded in Phase 0), mirror the status back to the source.
+Reports (`engineering_daily`, `po_weekly`, `stakeholder_weekly`) are built only from records and go out through sinks
+(md/html file, JSON, email draft never sent, Kaneo/Jira/Figma comments recorded while dry run). Every input and output is a
+versioned port adapter; adding one needs no core change: [docs/architecture/adapters.md](docs/architecture/adapters.md).
+
+```bash
+PYTHONPATH=src .venv/bin/python -m orchestrator.intake.service adapters            # registered + enabled adapters
+PYTHONPATH=src .venv/bin/python -m orchestrator.intake.service worker              # intake worker on queue intake
+PYTHONPATH=src .venv/bin/python -m orchestrator.intake.service http                # webhooks + MCP on 127.0.0.1:8770
+PYTHONPATH=src .venv/bin/python -m orchestrator.intake.service mcp-stdio           # MCP over stdio (token in CHIEF_INTAKE_MCP_TOKEN)
+PYTHONPATH=src .venv/bin/python -m orchestrator.intake.service poll jira           # one poll round through IntakePollWorkflow
+PYTHONPATH=src .venv/bin/python -m orchestrator.intake.service report po_weekly    # report to the enabled report sinks
+PYTHONPATH=src .venv/bin/python -m orchestrator.intake.tokens <agent> intake.submit,intake.read   # mint an MCP token (hash only stored)
+docker compose -f deploy/intake/compose.yaml --profile intake up -d                # container services (opt-in)
+```
+
+Jira, Figma and Kaneo sources and all external sinks are **disabled by default**; `intake.dry_run` stays `true`. Secret names
+are in `config/intake.env.example` (template only, no values).
+
 ## Configuration: one loader
 
 All configuration is loaded, defaulted and validated in `src/orchestrator/config.py` from `config/orchestrator.yaml` and
