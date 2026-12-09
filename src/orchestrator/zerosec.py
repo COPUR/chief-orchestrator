@@ -99,7 +99,13 @@ def evaluate(zs: dict, fox_new: list, adv_new: list, ac_new: list) -> dict:
     acb = [f for f in ac_new if f["severity"] in ab]
     if acb:
         V.append({"code": "agent_config", "detail": f"{len(acb)} new agent-config finding(s), e.g. {acb[0]['rule']} in {acb[0]['file']}"})
-    return {"ok": not V, "violations": V, "review": [f for f in fox_new if f["severity"] in fr]}
+    review = [{**f, "kind": "foxguard"} for f in fox_new if f["severity"] in fr]
+    sr = {s.lower() for s in zs["sbom"].get("review_severities", [])}
+    review += [{"kind": "advisory", "id": a["id"], "purl": a["purl"], "severity": a["severity"]}
+               for a in adv_new if a["severity"] in sr and not a["malicious"]]
+    ar = {s.lower() for s in zs["agent_config"].get("review_severities", [])}
+    review += [{**f, "kind": "agent_config"} for f in ac_new if f["severity"] in ar]
+    return {"ok": not V, "violations": V, "review": review}
 
 
 # ------------------------------------------------------------------ decide-CVE (Xpsd-compatible adapter)
@@ -214,6 +220,8 @@ def scan(repo: str, base: str, head: str, zs: dict) -> dict:
                             "new_high": sum(f["severity"] == "high" for f in fox_new), "review": ev["review"][:20]},
                "sbom": {"base_total": len(adv_b), "head_total": len(adv_h), "new_total": len(adv_new),
                         "new_high_critical": sum(a["severity"] in hc for a in adv_new),
+                        "new_high": sum(a["severity"] == "high" for a in adv_new),
+                        "new_critical": sum(a["severity"] == "critical" for a in adv_new),
                         "new": [advisory_key(a) for a in adv_new][:30]},
-               "agent_config": {"new_total": len(ac_new)}}
+               "agent_config": {"new_total": len(ac_new), "new_high": sum(f["severity"] == "high" for f in ac_new)}}
     return {"ok": ev["ok"], "violations": ev["violations"], "metrics": metrics, "new_advisories": adv_new}

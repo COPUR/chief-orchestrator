@@ -193,3 +193,33 @@ def test_scan_all_clean_with_scripted_tools(monkeypatch):
     monkeypatch.setattr(zerosec, "_run", _Stub("none"))
     r = zerosec.scan("/repo", "b", "h", ZS)
     assert r["ok"] and r["metrics"]["sbom"]["new_total"] == 0 and r["new_advisories"] == []
+
+
+# ---- 9 Dec 2026 (Ali's decision 5): only CRITICAL blocks; HIGH is recorded for the dashboard
+ZS5 = {**ZS, "sbom": {"block_severities": ["critical"], "review_severities": ["high"], "block_malicious": True},
+       "agent_config": {"block_severities": ["critical"], "review_severities": ["high"]}}
+
+
+def test_high_advisory_and_high_agent_config_are_recorded_not_blocking():
+    adv = zerosec.parse_sbom_check(SBOM); ac = zerosec.parse_agent_config(AC)
+    r = zerosec.evaluate(ZS5, [], [a for a in adv if a["severity"] == "high" and not a["malicious"]], ac)
+    assert r["ok"] is True and r["violations"] == []
+    kinds = {(x["kind"], x.get("id") or x.get("rule")) for x in r["review"]}
+    assert ("advisory", "GHSA-35jh-r3h4-6jhm") in kinds and ("agent_config", "agent-config/secret") in kinds
+
+
+def test_critical_still_blocks_and_malicious_still_blocks():
+    crit = [{"purl": "pkg:npm/x@1", "id": "GHSA-c", "severity": "critical", "malicious": False, "aliases": []}]
+    assert zerosec.evaluate(ZS5, [], crit, [])["violations"][0]["code"] == "new_advisory"
+    assert zerosec.evaluate(ZS5, [], [], [{"rule": "r", "severity": "critical", "file": "f", "line": 1}])["violations"][0]["code"] == "agent_config"
+    assert zerosec.evaluate(ZS5, zerosec.parse_foxguard(FOX), [], [])["violations"][0]["code"] == "foxguard_critical"
+
+
+def test_den_policy_blocks_only_critical_and_records_high():
+    import yaml, pathlib
+    p = yaml.safe_load((pathlib.Path(__file__).resolve().parents[2] / "policy/den.yaml").read_text())["security"]
+    assert p["block_severities"] == ["CRITICAL"] and p["review_severities"] == ["HIGH"]
+    zs = p["zerosec"]
+    assert zs["foxguard"]["block_severities"] == ["critical"] and zs["sbom"]["block_severities"] == ["critical"]
+    assert zs["agent_config"]["block_severities"] == ["critical"] and "high" in zs["sbom"]["review_severities"]
+    assert zs["sbom"]["block_malicious"] is True

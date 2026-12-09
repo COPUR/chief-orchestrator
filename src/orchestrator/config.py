@@ -17,9 +17,10 @@ DEFAULTS = {
     "paths": {"mac_guard": "~/grok-handover/tools/mac_guard.sh", "gui_lock": "~/grok-handover/locks/gui.lock",
               "pqc_probe": "~/grok-handover/security/pqc/pqc_probe.sh", "var_dir": "var"},
     "limiter": {"slots_max": 2, "slots_under_pressure": 1, "swap_pressure_mb": 12000, "stale_seconds": 900,
-                "lock_dir": "var/locks/heavy"},
+                "lock_dir": "var/locks/heavy", "wait_s": 3600, "poll_s": 15},
     "release": {"store": "pg", "pg_container": "agent-squads-postgres-1", "pg_db": "temporal", "pg_user": "temporal_orch",
-                "schema": "chief_release", "file_dir": "var/events", "var_dir": "var/release", "backfill": {}},
+                "schema": "chief_release", "file_dir": "var/events", "var_dir": "var/release", "backfill": {},
+                "export_file": ".release/events.jsonl", "export_dir": "var/export"},
     "web": {"host": "127.0.0.1", "port": 8765, "session_ttl_s": 28800},
     "auth": {"mode": "local", "keychain_service": "chief.orch.web-users",
              "oidc": {"issuer": "", "client_id": "", "redirect_uri": "", "role_claim": "realm_access.roles",
@@ -39,10 +40,31 @@ DEFAULTS = {
                 "extra_workers": [{"slug": "security-cve", "module": "orchestrator.rescan_worker", "queue": "security-cve",
                                    "queue_env": "CVE_RESCAN_QUEUE"}]},
     "canary": {"build_id": "unversioned", "fail": False},
+    # Acceptance runs (Phase 0) get their own queue chief-acceptance-<pid>; the live queues are served by the launchd
+    # workers (com.copur.chief-orch.*) and must never be used or disturbed by a test.
+    "acceptance": {"queue_prefix": "chief-acceptance",
+                   "live_queues": ["chief-den", "security-cve", "release", "chief-den-canary"],
+                   "worker_start_wait_s": 5,
+                   # The acceptance tests' OWN Temporal (compose.acceptance.yml): its own container, compose project, volume
+                   # and loopback port. It may be restarted by A2; the live chief-orch-temporal must never be touched.
+                   "live_containers": ["chief-orch-temporal", "chief-orch-temporal-ui", "chief-orch-temporal-schema",
+                                       "chief-orch-temporal-setup-ns"],
+                   "live_projects": ["chief-orch", "chief-orch-services"],
+                   "temporal": {"host": "127.0.0.1", "port": 7243, "container": "chief-orch-acc-temporal",
+                                "db_container": None, "project": "chief-orch-acc-temporal",
+                                "compose_file": "compose.acceptance.yml", "startup_wait_s": 240,
+                                "lock_file": "~/grok-handover/locks/acceptance-temporal.lock", "lock_wait_s": 3600}},
     "repos": [],
 }
-REPO_DEFAULTS = {"enabled": False, "keychain_service": None, "test_runner": "manifest", "features": {}, "chief": None}
+REPO_DEFAULTS = {"enabled": False, "keychain_service": None, "features": {}, "chief": None,
+                 # Verification re-runs the inherited suite ("command", the default). "manifest" is only a fast pre-check
+                 # of CI-recorded status and is labelled as such everywhere.
+                 "test_runner": "command", "test_command": None, "test_prepare": None, "test_cwd": ".",
+                 "test_timeout_s": 3600, "results_format": "lines", "test_env_passthrough": []}
+RUNNERS = ("command", "manifest")
+RESULT_FORMATS = ("lines", "junit", "cucumber-json")
 LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,62}$")
 SCHEMA_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 
 
@@ -79,6 +101,13 @@ def _apply_env(c, env):
     c["worker"]["log"]["file"] = env.get("CHIEF_LOG_FILE") or c["worker"]["log"]["file"]
     c["launchd"]["agents_dir"] = env.get("CHIEF_LAUNCHD_DIR", c["launchd"]["agents_dir"])
     c["launchd"]["launchctl"] = env.get("CHIEF_LAUNCHCTL", c["launchd"]["launchctl"])
+    if env.get("CHIEF_ACCEPTANCE_QUEUE"):
+        c["acceptance"]["queue"] = env["CHIEF_ACCEPTANCE_QUEUE"]
+    at = c["acceptance"]["temporal"]
+    at["host"] = env.get("CHIEF_ACC_TEMPORAL_HOST", at["host"]); at["port"] = _int(env, "CHIEF_ACC_TEMPORAL_PORT", at["port"])
+    at["container"] = env.get("CHIEF_ACC_TEMPORAL_CONTAINER", at["container"])
+    at["project"] = env.get("CHIEF_ACC_TEMPORAL_PROJECT", at["project"])
+    c["acceptance"]["worker_mode"] = env.get("CHIEF_ACCEPTANCE_WORKER") == "1"      # set by accworker for the worker it spawns
     c["canary"] = {"build_id": env.get("CHIEF_BUILD_ID", c["canary"]["build_id"]),
                    "fail": env.get("CHIEF_CANARY_FAIL", "1" if c["canary"]["fail"] else "0") == "1"}
 
@@ -128,6 +157,12 @@ def _validate(c):
     if not SCHEMA_RE.match(c["release"]["schema"]):
         raise ConfigError("release.schema is not a safe identifier")
     _validate_boot(c)
+    ef = str(c["release"]["export_file"])
+    if ef.startswith("/") or ".." in pathlib.PurePosixPath(ef).parts or not ef:
+        raise ConfigError("release.export_file must be a relative path inside the repo")
+    if c["limiter"]["wait_s"] < 0 or c["limiter"]["poll_s"] < 1:
+        raise ConfigError("limiter.wait_s must be >= 0 and limiter.poll_s >= 1")
+    _validate_acceptance_temporal(c)
     seen = set()
     for r in c["repos"]:
         if not r.get("slug") or not re.match(r"^[a-z0-9-]+$", r["slug"]):
@@ -135,6 +170,65 @@ def _validate(c):
         if r["slug"] in seen:
             raise ConfigError(f"duplicate repo slug {r['slug']}")
         seen.add(r["slug"])
+        if r["test_runner"] not in RUNNERS:
+            raise ConfigError(f"repo {r['slug']}: test_runner must be one of {RUNNERS}")
+        if r["results_format"] not in RESULT_FORMATS:
+            raise ConfigError(f"repo {r['slug']}: results_format must be one of {RESULT_FORMATS}")
+        if r["enabled"] and r["test_runner"] == "command" and not r["test_command"]:
+            raise ConfigError(f"repo {r['slug']}: test_runner command needs test_command (or set test_runner: manifest for the pre-check only)")
+
+
+def _validate_acceptance_temporal(c):
+    """The acceptance Temporal must be provably NOT the live one: other port, other container, other compose project."""
+    a = c["acceptance"]; t = a["temporal"]
+    live_target = str(c["temporal"]["target"])
+    live_port = live_target.rsplit(":", 1)[-1]
+    if t["host"] not in LOOPBACK:
+        raise ConfigError("acceptance.temporal.host must be a loopback address")
+    if not isinstance(t["port"], int) or not 1024 <= t["port"] <= 65535:
+        raise ConfigError("acceptance.temporal.port must be 1024..65535")
+    if a.get("worker_mode"):
+        # The acceptance worker's own process: its temporal.target IS the acceptance server and nothing else.
+        if live_target != f"{t['host']}:{t['port']}" or live_target.endswith(":7233") or t["port"] == 7233:
+            raise ConfigError(f"acceptance worker must connect to the acceptance Temporal {t['host']}:{t['port']}, not {live_target}")
+    elif str(t["port"]) in (live_port, "7233") or f"{t['host']}:{t['port']}" == live_target:
+        raise ConfigError(f"acceptance.temporal.port {t['port']} is the live Temporal endpoint ({live_target}); refusing")
+    db = t.get("db_container") or f"{t['container']}-db"
+    live_names = set(a["live_containers"])
+    for what, name in (("container", t["container"]), ("db_container", db)):
+        if not NAME_RE.match(str(name)):
+            raise ConfigError(f"acceptance.temporal.{what} is not a safe container name")
+        if name in live_names:
+            raise ConfigError(f"acceptance.temporal.{what} {name!r} is a live container; refusing")
+    if t["container"] == db:
+        raise ConfigError("acceptance.temporal.container and db_container must differ")
+    if not NAME_RE.match(str(t["project"])) or t["project"] in set(a["live_projects"]):
+        raise ConfigError(f"acceptance.temporal.project {t['project']!r} is invalid or a live compose project")
+
+
+def acceptance_temporal(c=None) -> dict:
+    """Where the acceptance tests' own Temporal lives: host, port, target, container names, project, files."""
+    c = c or cfg()
+    t = dict(c["acceptance"]["temporal"])
+    t["db_container"] = t.get("db_container") or f"{t['container']}-db"
+    t["target"] = f"{t['host']}:{t['port']}"
+    t["namespace"] = c["temporal"]["namespace"]
+    t["compose_file"] = _abs(t["compose_file"]); t["lock_file"] = _abs(t["lock_file"])
+    return t
+
+
+def live_queues(c) -> set:
+    """Queues owned by long-running workers: every configured repo queue plus the known launchd/canary queues."""
+    return {r["queue"] for r in c["repos"] if r.get("queue")} | set(c["acceptance"]["live_queues"])
+
+
+def acceptance_queue(c=None, pid=None) -> str:
+    c = c or cfg()
+    a = c["acceptance"]
+    q = a.get("queue") or f"{a['queue_prefix']}-{os.getpid() if pid is None else pid}"
+    if q in live_queues(c):
+        raise ConfigError(f"acceptance queue {q!r} is a live queue served by the launchd workers; refusing to use it")
+    return q
 
 
 def load(path=None, env=None) -> dict:
@@ -151,7 +245,7 @@ def load(path=None, env=None) -> dict:
     for k in ("agents_dir", "runtime_root", "state_dir", "log_dir"):
         c["launchd"][k] = str(pathlib.Path(os.path.expanduser(str(c["launchd"][k]))).absolute())
     r = c["release"]
-    r["file_dir"], r["var_dir"] = _abs(r["file_dir"]), _abs(r["var_dir"])
+    r["file_dir"], r["var_dir"], r["export_dir"] = _abs(r["file_dir"]), _abs(r["var_dir"]), _abs(r["export_dir"])
     r["packages_dir"], r["plans_dir"] = str(pathlib.Path(r["var_dir"]) / "packages"), str(pathlib.Path(r["var_dir"]) / "plans")
     r["backfill"] = {k: _abs(v) for k, v in r["backfill"].items()}
     for repo in c["repos"]:

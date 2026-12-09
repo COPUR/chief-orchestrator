@@ -24,8 +24,8 @@ async function boot() {
   $('#canvas').href = rs.canvas_url || '#'; await refresh(); }
 async function refresh() {
   const q = '?repo=' + encodeURIComponent(repo());
-  const [tl, pk, mx, lb, ev, ln] = await Promise.all(['/api/timeline' + q, '/api/packages' + q, '/api/matrix' + q, '/api/leaderboard', '/api/events' + q, '/api/lanes'].map(p => api(p).catch(e => ({ error: e.message }))));
-  renderLeaderboard(lb); renderLanes(ln); renderTimeline(tl); renderPackages(pk); renderMatrix(mx); renderPlanner(tl); renderEvents(ev); }
+  const [tl, pk, mx, lb, ev, ln, fd] = await Promise.all(['/api/timeline' + q, '/api/packages' + q, '/api/matrix' + q, '/api/leaderboard', '/api/events' + q, '/api/lanes', '/api/findings'].map(p => api(p).catch(e => ({ error: e.message }))));
+  renderLeaderboard(lb); renderLanes(ln); renderTimeline(tl); renderPackages(pk); renderMatrix(mx); renderPlanner(tl); renderEvents(ev); renderFindings(fd); }
 function renderLeaderboard(lb) {
   const max = Math.max(1, ...(lb.rows || []).map(r => r.xp)); $('#seed').textContent = lb.seed_as_of ? `seed ${lb.seed_as_of}` : '';
   $('#leaderboard').replaceChildren(el('table', {}, el('tr', {}, el('th', {}, '#'), el('th', {}, 'Chief'), el('th', {}, 'XP'), el('th', {}, 'release XP'), el('th', {}, '')),
@@ -42,12 +42,22 @@ function renderTimeline(tl) {
     el('span', {}, f.history.map(h => el('span', { class: 'ver', title: `PR #${h.pr} ${h.commit}` }, `v${h.version} ${h.mvp || ''}`)))))); }
 function renderPackages(pk) {
   $('#packages').replaceChildren(...(pk.packages || []).map(p => el('div', { class: 'pkg' },
-    el('div', {}, el('b', {}, p.package_id), ' ', badge(p.badge)), el('div', { class: 'muted' }, `${p.mvp} · ${String(p.source_sha).slice(0, 10)} · ${p.tests} tests`),
+    el('div', {}, el('b', {}, p.package_id), ' ', badge(p.badge), ' ', p.evidence ? el('span', { class: 'badge ' + (p.evidence === 're-executed' ? 'green' : 'na'), title: p.evidence_label }, p.evidence === 're-executed' ? 're-executed' : 'pre-check') : ''), el('div', { class: 'muted' }, `${p.mvp} · ${String(p.source_sha).slice(0, 10)} · ${p.tests} tests`),
     el('div', {}, p.features.map(f => el('span', { class: 'ver' }, `${f.id} v${f.version}${f.pinned ? '📌' : ''}`))),
     p.against ? el('div', {}, `vs ${p.against}: `, ...(p.records || []).map(r => el('span', {}, `${r.feature} ${r.byte_equal ? 'byte-equal' : r.expected_matched + ' expected diffs'} `))) : el('div', { class: 'muted' }, p.badge === 'built' ? 'not verified yet' : 'baseline'),
     p.rolled_back.length ? el('div', {}, badge('rollback ' + p.rolled_back.map(r => `${r.id} v${r.from_version}→v${r.to_version}`).join(', '), 'na')) : '',
     p.report ? el('a', { href: p.report, target: '_blank' }, 'diff / verification report') : '')));
   if (!(pk.packages || []).length) $('#packages').append(el('p', { class: 'muted' }, 'veri yok: no packages built yet')); }
+function renderFindings(fd) {
+  if (fd.error) { $('#findings').replaceChildren(el('p', { class: 'muted' }, fd.error)); return; }
+  const rows = fd.prs || [];
+  if (!rows.length) { $('#findings').replaceChildren(el('p', { class: 'muted' }, 'veri yok: no sweep findings recorded yet')); return; }
+  $('#findings-note').textContent = `critical blocks · high is recorded · totals: ${fd.totals.critical} critical, ${fd.totals.high} high`;
+  $('#findings').replaceChildren(el('table', {}, el('tr', {}, ['PR', 'Card', 'Critical (blocks)', 'High (recorded)', 'Status', 'Examples'].map(h => el('th', {}, h))),
+    rows.map(r => el('tr', {}, el('td', {}, '#' + r.pr), el('td', {}, r.card || ''), el('td', {}, r.critical), el('td', {}, r.high),
+      el('td', {}, badge(r.status, r.status === 'blocking' ? 'red' : r.status === 'recorded' ? 'na' : 'green')),
+      el('td', { class: 'muted' }, (r.details || []).slice(0, 3).map(d => `${d.id} ${d.where}`).join(' · '))))));
+}
 function renderMatrix(mx) {
   const rows = mx.rows || []; if (!rows.length) { $('#matrix').replaceChildren(el('p', { class: 'muted' }, 'veri yok')); return; }
   $('#matrix').replaceChildren(el('table', {}, rows.flatMap(r => Object.entries(r.cells).map(([old, cells]) => el('tr', {}, el('td', {}, `${r.package} ← ${old}`),

@@ -2,8 +2,9 @@
 differential verification on golden datasets, next-package planning (replay/pause/rollback), and the DEN demo.
 All settings come from the config loader (config.py)."""
 from __future__ import annotations
-import json, pathlib, subprocess, uuid
-from . import config as C, diffverify as D, events as E, packages as P
+import contextlib, json, os, pathlib, shutil, signal, subprocess, tempfile, time, uuid
+import xml.etree.ElementTree as ET
+from . import config as C, diffverify as D, events as E, gates, limiter as L, packages as P
 
 
 class ReleaseError(RuntimeError):
@@ -21,16 +22,113 @@ def _git(mirror, *a, timeout=60):
     return p.stdout
 
 
-def _manifest_runner(c, rc, pkg, ids):
-    """DEN 'manifest' runner: CI-recorded status in regression/*.manifest at the package source SHA, plus the test
-    location must still exist in that tree. It does not re-execute the suite (a 'command' runner would)."""
-    sha, m = pkg["source_sha"], rc["mirror"]
+def _guard():
+    from . import activities as A
+    return A.mac_guard()
+
+
+def _slots(c):
+    lim = c["limiter"]
+    return L.HeavySlots(lim["lock_dir"], lim["stale_seconds"])
+
+
+def _manifest_texts(rc, sha):
+    m = rc["mirror"]
     files = _git(m, "ls-tree", "-r", "--name-only", sha).splitlines()
-    texts = [_git(m, "show", f"{sha}:{f}") for f in files if f.startswith("regression/") and f.endswith(".manifest")]
-    return P.results_from_manifests(texts, ids, set(files))
+    return [_git(m, "show", f"{sha}:{f}") for f in files if f.startswith("regression/") and f.endswith(".manifest")], set(files)
 
 
-RUNNERS = {"manifest": _manifest_runner}
+def _manifest_runner(c, rc, pkg, ids):
+    """PRE-CHECK only: CI-recorded status in regression/*.manifest at the package source SHA, plus the test location must
+    still exist in that tree. It does NOT re-execute the suite; results are labelled 'precheck'."""
+    texts, files = _manifest_texts(rc, pkg["source_sha"])
+    return P.results_from_manifests(texts, ids, files)
+
+
+def parse_results(fmt, text, ids, locs):
+    """Map a test run's result file to {test id: PASS|FAIL|SKIP|MISSING} for the requested ids."""
+    st = {}
+    try:
+        if fmt == "lines":
+            for ln in text.splitlines():
+                parts = ln.split()
+                if len(parts) >= 2 and not ln.lstrip().startswith("#"):
+                    st[parts[0]] = parts[1].upper()
+        elif fmt == "junit":
+            for tc in ET.fromstring(text).iter("testcase"):
+                bad = tc.find("failure") is not None or tc.find("error") is not None
+                v = "FAIL" if bad else "SKIP" if tc.find("skipped") is not None else "PASS"
+                st[tc.get("name")] = v
+                if tc.get("classname"):
+                    st[f"{tc.get('classname')}::{tc.get('name')}"] = v
+        elif fmt == "cucumber-json":
+            by_loc = {}
+            for feat in json.loads(text):
+                for el in feat.get("elements", []):
+                    if el.get("type") == "background":
+                        continue
+                    res = [(x.get("result") or {}).get("status") for x in el.get("steps", [])]
+                    by_loc[f"{feat.get('uri')}:{el.get('line')}"] = ("PASS" if res and all(r == "passed" for r in res) else
+                                                                     "SKIP" if not res or any(r in ("skipped", "pending", "undefined") for r in res) and "failed" not in res else "FAIL")
+            st = {i: by_loc[locs[i]] for i in ids if i in locs and locs[i] in by_loc}
+        else:
+            raise ReleaseError(f"results_format {fmt!r} is not supported")
+    except (ET.ParseError, ValueError, TypeError, AttributeError) as e:
+        raise ReleaseError(f"cannot parse {fmt} results: {str(e)[:120]}")
+    return {i: st.get(i, "MISSING") for i in ids}
+
+
+def _run_group(cmd, cwd, env, timeout, touch):
+    p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    end = time.monotonic() + timeout
+    while True:
+        try:
+            out, _ = p.communicate(timeout=max(0.05, min(30, end - time.monotonic())))
+            return p.returncode, out or ""
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= end:
+                os.killpg(p.pid, signal.SIGKILL); p.communicate()
+                raise ReleaseError(f"test command timed out after {timeout}s")
+            touch()
+
+
+def _command_runner(c, rc, pkg, ids):
+    """Re-executes the suite in a throwaway worktree of the package source SHA, through the global slot limiter (waits while
+    mac_guard defers), with a minimal environment (no tokens). Results come from the configured result file."""
+    cmd = rc.get("test_command")
+    if not cmd:
+        raise ReleaseError(f"{rc['slug']}: no test_command configured for the command runner")
+    sha, m, lim = pkg["source_sha"], rc["mirror"], c["limiter"]
+    texts, _ = _manifest_texts(rc, sha) if rc["results_format"] == "cucumber-json" else ([], set())
+    locs = {r["id"]: r["loc"] for t in texts for r in gates.parse_manifest(t)["rows"]}
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "TMPDIR") if k in os.environ}
+    env.update({k: os.environ[k] for k in rc.get("test_env_passthrough", []) if k in os.environ}); env["CI"] = "1"
+    slots = _slots(c)
+    with L.slot(f"{rc['slug']}:regress", _guard, slots, lim, lim["wait_s"], lim["poll_s"]) as i:
+        td = pathlib.Path(tempfile.mkdtemp(prefix="reg-")); wt = td / "wt"; results = td / "results.out"
+        _git(m, "worktree", "add", "-q", "--detach", str(wt), sha)
+        try:
+            cwd = wt / rc.get("test_cwd", ".")
+            touch = lambda: slots.touch(i)
+            sub = lambda a: [x.replace("{results}", str(results)) for x in a]
+            if rc.get("test_prepare"):
+                rcode, out = _run_group(sub(rc["test_prepare"]), cwd, env, rc["test_timeout_s"], touch)
+                if rcode != 0:
+                    raise ReleaseError(f"test prepare step failed ({rcode}): {out[-160:]}")
+            _run_group(sub(cmd), cwd, env, rc["test_timeout_s"], touch)       # exit code alone does not decide: results do
+            if not results.exists():
+                raise ReleaseError("test command wrote no results file ({results} not created)")
+            return parse_results(rc["results_format"], results.read_text(), ids, locs)
+        finally:
+            subprocess.run(["git", "-C", m, "worktree", "remove", "--force", str(wt)], capture_output=True)
+            shutil.rmtree(td, ignore_errors=True)
+
+
+RUNNERS = {"manifest": _manifest_runner, "command": _command_runner}
+HEAVY = {"command"}
+EVIDENCE = {"command": "re-executed", "manifest": "precheck"}
+LABELS = {"re-executed": "Re-executed: inherited suite re-run at the package source SHA",
+          "precheck": "Pre-check: CI-recorded status, not re-run"}
 
 
 def rollback_patch(mirror, from_commit, to_commit, paths):
@@ -78,10 +176,16 @@ def regress(c, s, repo, pkg_id, runner=None):
     pkg = _pkg(c, repo, pkg_id); rc = C.repo(c, repo)
     earlier = P.earlier_sharing(pkg, P.load_packages(c["release"]["packages_dir"], repo))
     ids = sorted({t for o in earlier for f in o["features"] for t in f["tests"]} | set(pkg["test_manifest"]))
-    name = runner or rc.get("test_runner", "manifest")
+    name = runner or rc.get("test_runner") or "command"
+    if name not in RUNNERS:
+        raise ReleaseError(f"unknown runner {name}")
     results = RUNNERS[name](c, rc, pkg, ids) if ids else {}
-    rg = {**P.regression(pkg, earlier, results), "runner": name, "package_id": pkg_id,
-          "own_tests": {t: results.get(t, "MISSING") for t in pkg["test_manifest"]} if ids else {}}
+    ev = EVIDENCE.get(name, "precheck")
+    own = {t: results.get(t, "MISSING") for t in pkg["test_manifest"]} if ids else {}
+    own_failing = sorted(t for t, v in own.items() if v not in ("PASS", "FROZEN")) if ev == "re-executed" else []
+    rg = P.regression(pkg, earlier, results)
+    rg.update(ok=rg["ok"] and not own_failing, runner=name, evidence=ev, label=LABELS[ev], package_id=pkg_id,
+              own_tests=own, own_failing=own_failing)
     (_dir(c, "var_dir", repo) / f"{pkg_id}.regression.json").write_text(json.dumps(rg, indent=1))
     return rg
 
@@ -136,7 +240,8 @@ def verify(c, s, repo, pkg_id, against=None):
     rollback = bool(pkg["rolled_back"])
     summary = {"package_id": pkg_id, "against": old["package_id"] if old else None, "rollback": rollback,
                "regression": {"inherited_green": len(rg["inherited"]) - len(rg["lost"]) - len(rg["failing"]),
-                              "lost": len(rg["lost"]), "failing": len(rg["failing"]), "runner": rg["runner"]},
+                              "lost": len(rg["lost"]), "failing": len(rg["failing"]), "runner": rg["runner"],
+                              "evidence": rg["evidence"], "label": rg["label"]},
                "records": [{k: r[k] for k in ("feature", "byte_equal", "dataset_version", "inputs_sha256",
                                                "outputs_old_sha256", "outputs_new_sha256", "feature_versions")} |
                            {"verdict": r["result"]["verdict"], "expected_matched": r["result"]["expected_matched"]} for r in records],
@@ -173,7 +278,7 @@ def _mvp_sha(evs, mvp):
     return shas[-1]
 
 
-async def demo(client, repo, task_queue=None, force=False):
+async def demo(client, repo, task_queue=None, force=False, runner="manifest"):
     """Two packages from real history, cross-package regression + differential verification, then a rollback of the
     changed feature that must be byte-for-byte equal to the first package. All builds run as Temporal BuildPackage."""
     from . import ingest as I, release_wf as RW
@@ -196,12 +301,12 @@ async def demo(client, repo, task_queue=None, force=False):
         return r
     first = None
     for m in mvps:
-        r = await run({"repo": repo, "mvp": m, "source_sha": _mvp_sha(evs, m)}, m)
+        r = await run({"repo": repo, "mvp": m, "source_sha": _mvp_sha(evs, m), "runner": runner}, m)
         first = first or r["package_id"]
     changed = [e["feature"] for e in evs if e["type"] == "FeatureChanged" and e.get("mvp") == mvps[-1]]
     rb = plan(c, s, repo, mvps[-1], rollback={changed[0]: None}, actor="demo") if changed else None
     if rb:
-        await run({"repo": repo, "mvp": mvps[-1], "source_sha": _mvp_sha(evs, mvps[-1]), "plan_id": rb["plan_id"], "against": first}, mvps[-1])
+        await run({"repo": repo, "mvp": mvps[-1], "source_sha": _mvp_sha(evs, mvps[-1]), "plan_id": rb["plan_id"], "against": first, "runner": runner}, mvps[-1])
     pk = P.load_packages(c["release"]["packages_dir"], repo)
     ids = list(runs)
     out = {"packages": [p for p in pk if p["package_id"] in ids], "runs": runs,
