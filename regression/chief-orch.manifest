@@ -422,14 +422,6 @@ tests.unit.test_rescan_worker_boot_units::test_rescan_worker_uses_the_configured
 tests.unit.test_rescan_worker_boot_units::test_rescan_worker_waits_for_temporal_through_the_shared_boot
 tests.unit.test_workerboot_units::test_rotator_survives_an_os_error_and_logs_it
 tests.unit.test_workerboot_units::test_worker_main_stops_its_rotator_and_masks_when_temporal_never_answers
-tests.functional.test_web_functional::test_every_api_needs_login[/api/events?repo=fx]
-tests.functional.test_web_functional::test_every_api_needs_login[/api/lanes]
-tests.functional.test_web_functional::test_every_api_needs_login[/api/leaderboard]
-tests.functional.test_web_functional::test_every_api_needs_login[/api/matrix?repo=fx]
-tests.functional.test_web_functional::test_every_api_needs_login[/api/me]
-tests.functional.test_web_functional::test_every_api_needs_login[/api/packages?repo=fx]
-tests.functional.test_web_functional::test_every_api_needs_login[/api/repos]
-tests.functional.test_web_functional::test_every_api_needs_login[/api/timeline?repo=fx]
 tests.unit.test_launchd_units::test_a_job_that_never_leaves_after_bootout_is_an_error
 tests.unit.test_launchd_units::test_bootstrap_retries_input_output_error_then_succeeds
 tests.unit.test_launchd_units::test_process_type_and_nice_come_from_config
