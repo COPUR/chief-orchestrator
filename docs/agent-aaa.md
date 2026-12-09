@@ -6,7 +6,7 @@ Code: `src/orchestrator/aaa/`. Settings: `config/aaa.yaml`, read ONLY by `aaa/se
 ## Identity model
 - Separate Keycloak platform realm `agents` (machine identities only; customer/CBDC realms stay untouched).
 - One confidential service-account client per agent: `agent-<chief>`, `agent-<chief>-<subagent>` (dev, reviewer),
-  `agent-bdat-<architect>`, `worker-<chief>`, `ci-<chief>`, `release-dashboard-svc` (41 today, derived from
+  `agent-bdat-<architect>`, `worker-<chief>`, `ci-<chief>`, `release-dashboard-svc` (40 today, derived from
   `config/orchestrator.yaml` repos, so a new repo gets its identities automatically).
 - Client auth `private_key_jwt` (PS256). Private keys only in the macOS keychain (`agent.<client_id>.private-key`);
   Keycloak fetches the public JWKS from `${CBDC_AGENTS_JWKS_BASE_URL}/<client_id>.jwks.json`. No client secrets exist.
