@@ -27,12 +27,12 @@ def a_guard():
 
 @activity.defn(name="list_open_prs")
 def a_list(chief, repo):
-    return {"prs": S["prs"], "gh_identity": S["identity"]}
+    return {"prs": S["prs"], "gh_identity": S["identity"], "report_only": S.get("report_only", [])}
 
 
 @activity.defn(name="pr_snapshot")
 def a_snap(chief, repo, pr):
-    return {"pr": pr, "state": "OPEN", "head": f"{pr:040x}", "base": "b" * 40, "checks": [], "events": [], "reviews": [],
+    return {"pr": pr, "state": S.get("snap_state", {}).get(pr, "OPEN"), "head": f"{pr:040x}", "base": "b" * 40, "checks": [], "events": [], "reviews": [],
             "merged_at": None, "merge_state": "CLEAN", "gh_identity": S["identity"]}
 
 
@@ -116,3 +116,38 @@ def test_sweep_only_filter_and_coverage_block():
     r = run({"chief": "DEN", "only": [31]})
     assert [p["pr"] for p in r["prs"]] == [31]
     assert r["prs"][0]["decision"] == "blocked" and set(r["prs"][0]["blocking"]) == {"ci", "coverage>=85"}
+
+
+# ---- report-only mode (Ali 9 Dec 07:57: another worker is changing PRs #30/#31/#32; the sweep may only READ them) ----
+def reset_ro(**kw):
+    reset(report_only=[30, 31, 32], **kw)
+    S["prs"] = S["prs"] + [{"number": 18, "title": "bump", "card": None, "isDraft": False}]
+    S["ci"][18] = True; S["tdd_ok"][18] = True; S["cov"][18] = 90.0
+
+
+def test_report_only_prs_are_read_and_recorded_but_never_given_a_merge_decision():
+    reset_ro()
+    r = run({"chief": "DEN"})
+    got = {p["pr"]: p for p in r["prs"]}
+    for n in (30, 31, 32):
+        assert got[n]["mode"] == "report_only" and got[n]["decision"] == "report_only"
+        assert got[n]["actions"] == [] and "would_block" in got[n]
+    assert not [m for m in S["merges"] if m[0] in (30, 31, 32)]       # merge_decision activity never ran for them
+    assert got[31]["would_block"] == ["ci"] and got[30]["would_block"] == []
+    assert got[18]["mode"] == "normal" and got[18]["decision"] == "would_merge"   # other PRs unchanged
+    assert r["report_only_prs"] == [30, 31, 32] and r["merged_on_github"] is False
+
+
+def test_report_only_comes_from_sweep_input_too():
+    reset()
+    r = run({"chief": "DEN", "report_only": [31]})
+    got = {p["pr"]: p for p in r["prs"]}
+    assert got[31]["decision"] == "report_only" and got[30]["decision"] == "would_merge"
+
+
+def test_report_only_pr_that_vanished_or_merged_is_recorded_not_failed(monkeypatch=None):
+    reset_ro()
+    S["snap_state"] = {30: "MERGED"}
+    r = run({"chief": "DEN"})
+    p30 = {p["pr"]: p for p in r["prs"]}[30]
+    assert p30["pr_state"] == "MERGED" and p30["decision"] == "report_only"

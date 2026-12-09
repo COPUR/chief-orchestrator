@@ -1,4 +1,5 @@
 """Unit tests for orchestrator.schedule_ctl (PAT state from the keychain, unpause entry point). Written BEFORE the code."""
+import asyncio
 import pathlib, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "src"))
 import pytest
@@ -105,3 +106,27 @@ def test_results_never_contain_the_token(monkeypatch):
     r = sc.reconcile_sync(FakeClient(paused=True))
     import json
     assert TOKEN not in json.dumps(r)
+
+
+def test_low_level_runners_and_keychain_token(monkeypatch):
+    assert sc._run(["true"])[0] == 0 and sc._run_in(["cat"], input="x")[1] == "x"
+    monkeypatch.setattr(sc, "_run", lambda cmd, **k: (0, TOKEN + "\n", ""))
+    assert sc._keychain_token() == TOKEN
+    monkeypatch.setattr(sc, "_run", lambda cmd, **k: (0, "not-a-pat", ""))
+    assert sc._keychain_token() is None
+
+
+def test_main_status_and_reconcile_exit_codes(monkeypatch, capsys):
+    import orchestrator.client as C
+    monkeypatch.setattr(C, "connect", lambda: _async(FakeClient(paused=False)))
+    monkeypatch.setattr(sc, "pat_present", lambda: True)
+    monkeypatch.setattr(sc, "probe", lambda: {"status": "ok", "http": 200})
+    assert asyncio.run(sc._main(["status"])) == 0
+    assert '"rule_holds": true' in capsys.readouterr().out
+    monkeypatch.setattr(sc, "probe", lambda: {"status": "invalid", "http": 401})
+    monkeypatch.setattr(C, "connect", lambda: _async(FakeClient(paused=True)))
+    assert asyncio.run(sc._main(["reconcile"])) == 2
+
+
+async def _async(v):
+    return v

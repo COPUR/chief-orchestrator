@@ -31,3 +31,15 @@ def test_record_sweep_appends_masked(tmp_path, monkeypatch):
     r = ActivityEnvironment().run(A.record_sweep, {"chief": "DEN", "note": "tok github_pat_" + "z" * 40, "prs": []})
     txt = (tmp_path / "sweep.dryrun.jsonl").read_text()
     assert r["recorded"] is True and "zzzz" not in txt and "MASKED" in txt
+
+
+def test_policy_lists_report_only_prs_and_activity_returns_them(monkeypatch):
+    assert A.load_policy("DEN")["sweep"]["report_only_prs"] == [30, 31, 32]
+    monkeypatch.setattr(A, "_gh", lambda chief, args: ("[]", "keychain:chief.den.github-pat"))
+    r = ActivityEnvironment().run(A.list_open_prs, "DEN", "COPUR/daily-ev-news-agent")
+    assert r["report_only"] == [30, 31, 32]
+
+
+def test_split_modes():
+    assert sweep.is_report_only(31, [30, 31]) and not sweep.is_report_only(18, [30, 31])
+    assert sweep.merge_report_only([30], [31, 30]) == [30, 31]
