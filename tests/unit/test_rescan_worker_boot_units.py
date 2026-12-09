@@ -22,3 +22,12 @@ def test_rescan_worker_uses_the_configured_queue_when_env_is_unset(monkeypatch):
     monkeypatch.delenv("CVE_RESCAN_QUEUE", raising=False)
     from orchestrator import cverescan as C
     assert C.load_targets()["schedule"]["task_queue"] == "security-cve"
+
+
+def test_rescan_queue_is_resolved_only_by_the_single_loader():
+    """The security-cve queue override comes from config.rescan_queue (env named in the loader), never a literal env read."""
+    from orchestrator import config as CF
+    assert CF.rescan_queue(env={"CVE_RESCAN_QUEUE": "security-cve-x"}, default="security-cve") == "security-cve-x"
+    assert CF.rescan_queue(env={}, default="security-cve") == "security-cve"
+    src = (pathlib.Path(RW.__file__)).read_text()
+    assert "os.environ" not in src and "getenv" not in src
