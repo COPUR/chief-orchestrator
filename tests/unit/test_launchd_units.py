@@ -367,3 +367,25 @@ def test_process_type_and_nice_come_from_config(tmp_path):
     for bad in ({"process_type": "Turbo"}, {"nice": 99}, {"nice": "x"}):
         with pytest.raises(C.ConfigError):
             conf(tmp_path, **bad)
+
+
+REAL_PRINT = """gui/501/com.copur.chief-orch.den = {
+\tactive count = 1
+\tstate = running
+\tpid = 26571
+\tlast exit code = (never exited)
+\tendpoints = {
+\t\tstate = active
+\t}
+\tjob state = running
+}"""
+
+
+def test_print_parser_takes_the_top_level_state_pid_and_exit_only(tmp_path, rt):
+    class Real(FakeCtl):
+        def __call__(self, argv, **kw):
+            if argv[1] == "print":
+                return subprocess.CompletedProcess(argv, 0, REAL_PRINT, "")
+            return super().__call__(argv, **kw)
+    info = api(tmp_path, Real())._print("com.copur.chief-orch.den")
+    assert info == {"state": "running", "pid": 26571, "last_exit": None}
