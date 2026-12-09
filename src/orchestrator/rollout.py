@@ -45,7 +45,7 @@ NODE_SETUP = ('      - name: Setup Node (Node port of the gate, for repos that b
 
 def to_node(workflow: str) -> str:
     """Rewrite the workflow template for the Node port: node instead of python3, plus a pinned setup-node step."""
-    workflow = workflow.replace("python3 -m unittest discover -s scripts/security/tests -v", "node --test scripts/security/tests/")
+    workflow = workflow.replace("python3 -m unittest discover -s scripts/security/tests -v", 'node --test "scripts/security/tests/**/*.test.mjs"')
     workflow = workflow.replace("python3 scripts/security/shiftleft.py", "node scripts/security/shiftleft.mjs")
     anchor = "      - name: Install pinned scanners (sha256-verified)"
     return workflow.replace(anchor, NODE_SETUP + anchor)

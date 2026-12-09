@@ -199,7 +199,7 @@ def test_vendor_node_port_ships_mjs_and_no_python(tmp_path):
     assert "scripts/security/shiftleft.mjs" in files and "scripts/security/tests/shiftleft.test.mjs" in files
     assert not [f for f in files if f.endswith(".py")]
     wf = (tmp_path / ".github/workflows/shift-left-cve.yml").read_text()
-    assert "node scripts/security/shiftleft.mjs" in wf and "node --test scripts/security/tests/" in wf and "python" not in wf
+    assert "node scripts/security/shiftleft.mjs" in wf and "node --test \"scripts/security/tests/**/*.test.mjs\"" in wf and "python" not in wf
     assert "node " in (tmp_path / "scripts/security/shift-left-init.sh").read_text()
     hook = (R.TPL / "pre-push").read_text()   # installed by install_hook / bin/install-hooks; prefers the Node port when present
     assert 'runner=node; tool="$top/scripts/security/shiftleft.mjs"' in hook
