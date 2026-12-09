@@ -24,6 +24,7 @@ DEFAULTS = {
     "SHIFT_LEFT_BASELINE": ".security/cve-baseline.json",
     "SHIFT_LEFT_OSV_DB": "~/.cache/shift-left/osv-db",
     "SHIFT_LEFT_TIMEOUT": "60",
+    "SHIFT_LEFT_OSV_RESOLVE": "false",            # true = resolve pom.xml transitives over the network (slow); images cover jars
     "SHIFT_LEFT_IMAGES": "",                      # "name=context:dockerfile;name2=ctx:file"
     "SHIFT_LEFT_PREBUILD": "",                    # command run before image builds (e.g. a bootJar), empty = none
     "SHIFT_LEFT_K8S_PATHS": "",                   # comma-separated dirs; empty = whole repo
@@ -77,6 +78,9 @@ def load_config(env=None) -> dict:
         raise ConfigError("SHIFT_LEFT_TIMEOUT must be an integer (seconds)")
     if not 1 <= timeout <= 3600:
         raise ConfigError("SHIFT_LEFT_TIMEOUT must be within 1..3600")
+    resolve = v["SHIFT_LEFT_OSV_RESOLVE"].strip().lower()
+    if resolve not in ("true", "false"):
+        raise ConfigError("SHIFT_LEFT_OSV_RESOLVE must be true or false")
     images = []
     for item in [x.strip() for x in v["SHIFT_LEFT_IMAGES"].split(";") if x.strip()]:
         m = re.fullmatch(r"([A-Za-z0-9._-]+)=([^:]+):(.+)", item)
@@ -92,7 +96,7 @@ def load_config(env=None) -> dict:
             "k8s_block": _sevs("SHIFT_LEFT_K8S_BLOCK", v["SHIFT_LEFT_K8S_BLOCK"]),
             "code_block": _sevs("SHIFT_LEFT_CODE_BLOCK", v["SHIFT_LEFT_CODE_BLOCK"]),
             "agent_config_block": _sevs("SHIFT_LEFT_AGENT_CONFIG_BLOCK", v["SHIFT_LEFT_AGENT_CONFIG_BLOCK"]),
-            "baseline": v["SHIFT_LEFT_BASELINE"], "osv_db": os.path.expanduser(v["SHIFT_LEFT_OSV_DB"]), "timeout": timeout,
+            "baseline": v["SHIFT_LEFT_BASELINE"], "osv_resolve": resolve == "true", "osv_db": os.path.expanduser(v["SHIFT_LEFT_OSV_DB"]), "timeout": timeout,
             "images": images, "prebuild": v["SHIFT_LEFT_PREBUILD"].strip(), "k8s_paths": [p.strip() for p in v["SHIFT_LEFT_K8S_PATHS"].split(",") if p.strip()],
             "k8s_scanners": scanners, "tools_dir": os.path.expanduser(v["SHIFT_LEFT_TOOLS_DIR"]), "mac_guard": os.path.expanduser(v["SHIFT_LEFT_MAC_GUARD"]), "bins": bins}
 
@@ -210,6 +214,8 @@ def osv_scan(root, paths: list, c: dict, run=None) -> list:
     run = run or _default_run
     os.makedirs(c["osv_db"], exist_ok=True)
     cmd = [c["bins"]["osv"], "scan", "source", "--offline-vulnerabilities", "--download-offline-databases", "--format", "json"]
+    if not c["osv_resolve"]:
+        cmd.append("--no-resolve")
     for p in paths:
         cmd += ["-L", p]
     env = {**os.environ, "OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY": c["osv_db"]}

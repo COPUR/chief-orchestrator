@@ -359,3 +359,12 @@ def test_image_scan_runs_prebuild_first_and_fails_closed(tmp_path):
     assert r["verdict"] == "pass" and r["prebuild"] == "ok"
     with pytest.raises(S.ScanError):
         S.image_scan(tmp_path, c, set(), tmp_path / "sb", Fake((1, "", "gradle failed")))
+
+
+def test_osv_scan_skips_network_resolution_unless_configured(tmp_path):
+    run = Fake((0, '{"results": []}', ""), (0, '{"results": []}', ""))
+    S.osv_scan(tmp_path, ["pom.xml"], cfg(), run)
+    S.osv_scan(tmp_path, ["pom.xml"], cfg(SHIFT_LEFT_OSV_RESOLVE="true"), run)
+    assert "--no-resolve" in run.calls[0]["cmd"] and "--no-resolve" not in run.calls[1]["cmd"]
+    with pytest.raises(S.ConfigError):
+        cfg(SHIFT_LEFT_OSV_RESOLVE="maybe")
