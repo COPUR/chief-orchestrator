@@ -126,7 +126,9 @@ class Launchd:
         info = {"state": None, "pid": None, "last_exit": None}
         for ln in (r.stdout or "").splitlines():
             k, _, v = ln.strip().partition(" = ")
-            if k == "state":
+            if ln.startswith("\t\t"):
+                continue   # nested blocks (endpoints, events...) have their own `state =` lines
+            if k == "state" and info["state"] is None:
                 info["state"] = v
             elif k == "pid" and v.isdigit():
                 info["pid"] = int(v)
