@@ -40,8 +40,12 @@ def test_planted_cve_blocks_and_is_recorded_on_dashboard_attributes(run_in_worke
 
 
 def test_den_sweep_schedule_stays_paused(run_in_worker):
-    """Ali 9 Dec 05:53: den-sweep stays paused until the DEN PAT is in the keychain."""
+    """Rule (Ali 9 Dec 05:53, generalised 07:08): den-sweep is paused IF AND ONLY IF the DEN PAT keychain entry is missing.
+    Existence check only (no -w): the token is never read or printed."""
     async def scenario(c, q):
         d = await c.get_schedule_handle("den-sweep").describe()
         return d.schedule.state.paused
-    assert run_in_worker(scenario) is True
+    from orchestrator import schedule_ctl
+    paused = run_in_worker(scenario)
+    present = schedule_ctl.pat_present()
+    assert schedule_ctl.rule_holds(present, paused), f"paused={paused} but keychain entry present={present}"
