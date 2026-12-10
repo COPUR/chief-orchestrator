@@ -1,0 +1,39 @@
+@startuml
+title Orkestratör koruma modeli
+class Orkestrator {
+  intake
+  chiefRegistry
+  dagitimYolu : API
+}
+class Sef {
+  chief_id
+  family
+  last_heartbeat
+  status
+}
+class KaneoKarti {
+  anahtar
+  status
+  gherkinKabul
+}
+class Hermes {
+  permission_mode : bounded
+  izinliUygulamalar
+}
+class LaunchAgent {
+  label
+  onayli : bool
+}
+class Handoff {
+  skills
+  rules
+  methodology
+  history
+}
+Orkestrator "1" --> "*" Sef : kaydeder
+Orkestrator "1" --> "*" KaneoKarti : okur
+Orkestrator "1" --> "0..1" Hermes : API düşünce
+Sef "1" --> "*" KaneoKarti : ilerleme yazar
+Sef "1" --> "0..1" Handoff : kapanırken
+Orkestrator "1" --> "*" LaunchAgent : onaylı işler
+@enduml

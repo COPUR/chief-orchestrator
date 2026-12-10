@@ -1,0 +1,11 @@
+@startuml
+title 8770 API hatası
+participant "Çağıran" as U
+participant "127.0.0.1:8770" as API
+participant "İmaj chief-orch-intake:local" as IMG
+participant "Anahtar chief.orch.intake-mcp-tokens" as TOK
+U -> API : iş kabul isteği
+API --> U : bağlantı reddi (port kapalı)
+note over IMG : 10 Aralık 11:25: imaj yok
+note over TOK : 10 Aralık 11:25: keychain kaydı yok
+@enduml

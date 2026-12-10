@@ -1,0 +1,21 @@
+@startuml
+title Şef orkestratörü ürün yol haritası
+skinparam rectangle {
+  BackgroundColor White
+}
+rectangle "Faz 0\n9 Aralık\nTemporal + DEN worker\nFaz 0 ve Faz 1" as F0
+rectangle "Faz 1\nCanlı DEN dağıtımı\nDEN-107 reported_no_pr\nPR #1-#5" as F1
+rectangle "Faz 2\nŞimdi\n8770 kapalı\nden-chief sessiz\nDEN-109 Gherkin eksik\nHermes anahtarı geçersiz" as F2
+rectangle "Faz 3\n5-7 Aralık modeli\nAile başına şef\nKaneo'dan otonom alma\nAPI birincil" as F3
+rectangle "Faz 4\nÜrünleşme\nKalp atışı panosu\nSkill kaydı\nÖzellik bazlı geri alma" as F4
+rectangle "Faz 5\nAlt ürünler\nŞef pazaryeri\nGherkin üretimi\nCI CVE kapısı" as F5
+F0 --> F1
+F1 --> F2
+F2 --> F3
+F3 --> F4
+F4 --> F5
+note bottom of F3
+  Her tur: yolculuk testi önce,
+  TDD, test silinmez, kapsam > %85
+end note
+@enduml

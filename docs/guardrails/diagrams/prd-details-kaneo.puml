@@ -1,0 +1,16 @@
+@startuml
+title Şefin Kaneo'dan iş alması
+participant "Kaneo DEN" as K
+participant "intake-poll-kaneo" as P
+participant "chief-den kuyruğu" as Q
+participant "den-chief" as C
+P -> K : 2 dakikada bir to-do kartları
+P -> P : kabul kriterini denetler
+alt şef kalp atışı TTL içinde
+  P -> Q : işi koyar
+  C -> Q : next_work
+  C -> K : START / PROGRESS / DONE
+else şef sağlıksız
+  P -> P : chief_unhealthy, iş verilmez
+end
+@enduml

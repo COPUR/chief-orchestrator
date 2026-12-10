@@ -1,0 +1,11 @@
+@startuml
+title Ajan handoff ve kapatma
+actor "Engineering Lead" as EL
+participant "Ajan" as A
+database "Handoff dosyası" as H
+EL -> A : gereksiz mi diye kontrol
+EL -> H : skill, kural, metodoloji, konuşma geçmişi yazılır
+note right of H : Metodoloji, skills, rules, briefs, ADR ve konuşma geçmişi silinmez.
+EL -> A : handoff tamamsa kapat
+EL -> EL : kapatılanları rapora yaz
+@enduml

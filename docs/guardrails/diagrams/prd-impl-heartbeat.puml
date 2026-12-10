@@ -1,0 +1,14 @@
+@startuml
+title Kalp atışı izleme
+participant "den-chief" as C
+participant "Şef kaydı" as R
+participant "Orkestratör" as O
+C -> R : heartbeat
+O -> R : yaş kontrolü
+alt yaş <= 900 saniye
+  O -> C : iş verilebilir
+else yaş > 900 saniye
+  O -> O : chief_unhealthy
+  note right : 10 Aralık 11:25: son kalp atışı 04:32, yaklaşık 412 dakika
+end
+@enduml

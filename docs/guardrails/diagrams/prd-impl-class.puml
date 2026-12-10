@@ -1,0 +1,24 @@
+@startuml
+title Uygulama durumu
+class DEN109 {
+  status : to-do
+  assignee : yok
+  intake : needs_refinement
+}
+class DenChief {
+  status : live
+  sonKalpAtisi : 04:32
+}
+class HermesGorevi {
+  id
+  status : blocked
+  neden : Gemini HTTP 400
+}
+class IntakeAPI {
+  port : 8770
+  durum : kapalı
+}
+DEN109 --> DenChief : atanması beklenir
+HermesGorevi --> DEN109 : GUI takibi
+IntakeAPI --> DEN109 : dış iş kabulü yok
+@enduml

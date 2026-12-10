@@ -1,0 +1,16 @@
+@startuml
+title Lead, Hermes, şefler ve Kaneo
+actor Ali
+participant "Engineering Lead" as EL
+participant "Hermes" as H
+participant "Gemini şefleri" as C
+participant "Kaneo DEN-109" as K
+Ali -> EL : orkestratör implementasyonunu önceliklendir
+EL -> K : DEN-109 kartını açar
+EL -> H : şeflerin GUI takibini verir
+H -> C : GUI ekranlarını okur
+C -> K : ilerlemeyi işler
+H -> EL : ilerleme raporu
+EL -> Ali : özet
+note over H : Şu an bloklu: Gemini anahtarı HTTP 400
+@enduml

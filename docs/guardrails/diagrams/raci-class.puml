@@ -1,0 +1,36 @@
+@startuml
+title Sorumluluk modeli
+class Ali {
+  karar
+  onay
+}
+class EngineeringLead {
+  dagitir
+  takip eder
+}
+class Orkestrator {
+  intake
+  dagitim
+}
+class Sef {
+  den-chief
+  isi yapar
+}
+class AltAjan {
+  sefin ekibi
+}
+class Hermes {
+  GUI takibi
+}
+class Kaneo {
+  kartlar
+}
+Ali --> EngineeringLead : talimat
+EngineeringLead --> Orkestrator : iş kutusu / API
+EngineeringLead --> Hermes : yedek ve takip
+Orkestrator --> Sef : sağlıklıysa iş
+Sef --> AltAjan : alt iş
+Sef --> Kaneo : durum
+Hermes --> Sef : ekran okur
+EngineeringLead --> Ali : rapor
+@enduml
