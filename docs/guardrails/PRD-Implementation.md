@@ -1,30 +1,56 @@
 # PRD-Implementation
 
-Durum: koruma belgesi. Ali 10 Aralık 2026 12:00 Dubai'de bu belgelerin `COPUR/chief-orchestrator` deposuna konmasını seçti. Ölçüm zamanı: 10 Aralık 2026, 11:25 Dubai.
+Durum: koruma belgesi (analiz ve eksik tamamlama: `ORCH-2`, eski `DEN-111`). Ali 10 Aralık 2026 12:00 Dubai'de bu belgelerin `COPUR/chief-orchestrator` deposuna konmasını seçti. Ölçüm zamanı: 10 Aralık 2026, 11:25 Dubai; güncelleme: 10 Aralık 2026, 12:30 Dubai.
 
-## Şu anki uygulama
+## Tespit Edilen Eksikler ve Kök Neden Matrisi (f01ac88 Analizi)
 
-Öncelik orkestratör implementasyonunu bitirmektir. İş dağıtım modeli: Ali Kaneo'ya iş ekler, şefler oradan otonom alır. API birincil yoldur. API çalışmazsa GUI yedek olabilir.
+İlk belgede (`f01ac88`) yalnızca 5 maddelik genel bir "yapılacaklar" listesi vardı; 10 Aralık 12:30 itibarıyla kaynak kod (`src/orchestrator/`), `deploy/intake/`, `handoff-report-20261210.md` ve Kaneo `ORCH` verileri incelendiğinde 8 somut uygulama boşluğu ve kök nedeni belirlendi:
 
-DEN-109 açıldı. Kartın kapsamı: 8770 API onarımı, den-chief canlandırma, Hermes Gemini anahtarını yenileme, gereksiz ajanların handoff ile kapatılması, onaylı LaunchAgent'ların başlatılması.
+| # | Tespit Edilen Boşluk | Gözlenen Kök Neden (Dosya / Ölçüm) | Hedef Çözüm / Modül |
+|---|---|---|---|
+| 1 | `ORCH-8` (eski `DEN-109`) Gherkin eksikliği & `ORCH` üyelik bloğu | `DEN-109` Gherkin bloğu olmadan açıldığı için `gherkin_lint.py` → `needs_refinement` verdi; kartlar 12:27–12:29'da `ORCH` (`u1opi2ouhqw9sotunoks4yvy`) projesine taşındı; mevcut MCP ajanlarının `ORCH` üyeliği yok (`403 FORBIDDEN`) | `ORCH-1..7` Gherkin+KPI'lı hazır; `ORCH` RBAC üyeliği Ali/PO onayı için raporlanır; `DELIVERABLE-ORCH.md` içinde kanıt blokları üretilir |
+| 2 | `127.0.0.1:8770` kapalı, `chief-orch-intake:local` ve `chief.orch.intake-mcp-tokens` yok | `deploy/intake/Dockerfile` ve `compose.yaml` (`--profile intake`) mevcut ancak imaj yerel Docker'da derlenmemiş ve token kasası hazırlanmamış | `chief-orch-intake:local` (`@sha256` sabit tabanlı) derlenir, `trivy image` ile taranır, `intake-http` 8770'te doğrulanır |
+| 3 | `den-chief` bayat kalp atışı (`chiefs.json` içinde `live` görünme hatası) | `src/orchestrator/chiefs/registry.py` `_view()` içinde `healthy: False` hesaplıyor ancak `status` alanını `live` bırakıyor; bayat şefin `outbox` işlerini otomatik yeniden kuyruklayan `sweep_stale()` yok | `_view()` içine açık `effective_status` (`live \| stale \| deregistered`) ve `sweep_stale(requeue_wait_s)` + hash zincirli denetim eklenir |
+| 4 | API-to-Hermes köprüsü tamamen eksik | `src/orchestrator/web.py` yalnızca `/api/login`, `/api/logout`, `/api/plan`, `/api/intake/chat`, `/api/intake/confirm` uçlarına sahip; kaynak kodda `hermes` modülü yok | DDD tabanlı `src/orchestrator/hermes.py` + `IntakeHttp` (`/api/hermes/*`, `/api/chiefs/health`, `/api/verification/summary`) + `McpServer` araçları + `web.py` uçları yazılır |
+| 5 | Hermes GUI engeli (`HTTP 400` + `-q` onay bloğu) | Google AI Studio anahtarı geçersiz (`HTTP 400`) VE `hermes-gui-handoff/handoff-report-20261210.md` kaydında tek-sorgu (`-q`) kipinde `computer_use click` onay reddi alındı | API birincil yol tamamlanır; GUI yedek için 24h TTL + 3 uygulama allowlist politikası kodlanır; yeni Gemini anahtarı ve `-q` dışı onay Ali'ye eskalasyon olarak bırakılır |
+| 6 | Ajan kapatma ve korunan dosya koruyucusu eksik | Handoff ve silmeme kuralı (`RULES-COMMON`, `orch-memory-rules`) yalnızca metin kuralıydı; kod düzeyinde engelleyen sınıf yoktu | `src/orchestrator/chiefs/handoff.py` (`AgentHandoffGuard`) eklenir: SHA-256 mühürlü handoff olmadan kapatmayı ve korunan yolları silmeyi reddeder |
+| 7 | Sürüm doğrulama, CVE ve KPI kapılarının birleşik özeti yok | `diffverify.py`, `releasegate.py`, `kpi.py` ayrı modüllerde; Dockerfile `@sha256` sabitleme ve toplu sürüm doğrulama özet servisi yok | `src/orchestrator/verify_gate.py` (`VerificationGate`) ile Dockerfile sabitleme, CVE bloklama, diferansiyel sürüm doğrulama ve KPI kapısı tek doğrulama bağlamında birleştirilir |
+| 8 | `cvedetector` vs `kind + trivy` araç çelişkisi & tekrarlayan `[LOCAL-ENV]` kartları | Kurallar arasında `cvedetector` ve `kind + trivy` çelişkisi açık; `DEN-47` her 30 dakikada `needs_refinement` alıyor | Çelişki çözülmüş gibi gösterilmez, `verify_gate.py` bulguları kaynaktan bağımsız tek sözleşmede değerlendirir; `DEN-47` Gherkin eksiği belgelendi |
 
-Orkestratör DEN-109'u gördü ve `needs_refinement` olarak geri çevirdi. Gerekçe: kabul kriteri boş, Gherkin feature gerekli. Kart yapılacaklarda ve atanmamış.
+## Şu anki uygulama (10 Aralık 2026, 12:30 Dubai)
 
-5–7 Aralık modeline dönüş: her işin bir şefi olur, Engineering Lead yalnızca dağıtır ve takip eder, işi şefler yapar.
+Öncelik orkestratör doküman analizini (`ORCH-1..4`) bitirdikten hemen sonra DDD implementasyon (`ORCH-5`), TDD/kapsam/güvenlik testi (`ORCH-6`) ve yerel Docker Compose dağıtımını (`ORCH-7`) tamamlamaktır.
 
-Ali'nin düzeltmesi: Hermes'e şeflerin GUI takibi verilir. Ali işi Hermes'e verir, Hermes şeflerin GUI ekranlarını okur ve ilerlemeyi bildirir. Bu görev `t_f8bcdf42` olarak açıldı, başladı ve Gemini anahtarı HTTP 400 ile reddedildiği için `blocked` oldu. Önceki GUI görevi `t_d194d72d` de aynı nedenle bloklu. Hermes henüz şef ekranı okuyup rapor vermedi.
+- **İş Dağıtım Modeli:** Ali Kaneo'ya iş ekler (`ORCH` projesi orkestratör için, `DEN` projesi Daily EV News için), şefler API üzerinden otonom alır. API birincil yoldur; API çalışmazsa Hermes sınırlı masaüstü moduyla (`Antigravity`, `Antigravity IDE`, `Docker Desktop`, maks 24 saat) GUI yedek olabilir.
+- **5–7 Aralık Modeli:** Her işin bir şefi olur; Engineering Lead uygulama kodu yazmaz, yalnızca niyet/bellek/skill-map dosyalarını hazırlar, işi dağıtır ve takip eder. Geliştirme yalnızca orkestratör ve Gemini şefleri üzerinden yürür.
+- **Handoff Kanıtı (`handoff-report-20261210.md`):** Hermes `127.0.0.1:8770` ve `8765`'e bağlanamadı (connection refused); Antigravity pencerelerini (`pid 32123`, `1219`/`1221`) görebildi ama `-q` modu yüzünden tıklayamadı ve `PLT-API-HERMES-20261210.md`, `DEN-MONGODB-RESTART-20261210.md`, `DEN-ORCH-DOCS-20261210.md` emirlerini teslim edemedi.
 
-İlerleme Kaneo kartlarından izlenir. Şu an DEN-109 üzerinde şef ilerlemesi yok. den-chief'in son kalp atışı 04:32 Dubai.
+## DDD Uygulama Mimarisi ve Modül Haritası
 
-30 Kasım'dan beri şefler için yapılan işlerin listesi derleniyor. Bu belge o listenin tamamlandığını iddia etmez.
+Uygulama dört sınırlı bağlam (Bounded Context) ve tek yapılandırma yükleyici ilkesiyle kurulur (`os.environ` / `os.getenv` **yalnızca** `src/orchestrator/config.py` içinde bulunur):
 
-## Yapılacaklar, henüz şefler tarafından yapılmadı
+1. **Work Distribution & Hermes Bridge (`src/orchestrator/hermes.py`):**
+   - Değer Nesneleri: `HermesOrder` (Gherkin kabul kriteri ve KPI zorunlu), `DeliveryReceipt`, `BoundedDesktopPolicy` (maks 24 saat TTL = `86400 s`, izinli 3 uygulama).
+   - Toplam (Aggregate): `HermesBridge` — fcntl kilitli `orders.json`, `append_audit` ile hash zincirli `hermes/audit.jsonl`, `mask.py` gizlilik maskelemesi, API-öncelikli yönlendirme ve kapalı/yetkisiz GUI yedek reddi.
+2. **Chief Lifecycle & Handoff Continuity (`src/orchestrator/chiefs/registry.py`, `src/orchestrator/chiefs/handoff.py`):**
+   - `ChiefRegistry._view()` içinde `effective_status` (`live | stale | deregistered`) ve `sweep_stale(requeue_wait_s)` ile bayat işlerin güvenli geri kuyruklanması.
+   - `AgentHandoffGuard` — SHA-256 mühürlü zorunlu handoff kaydı ve metodoloji/skills/rules/briefs/ADR/konuşma geçmişi silme koruması.
+3. **Verification, Security/CVE & Version Verification (`src/orchestrator/verify_gate.py`):**
+   - `check_dockerfile_pinning`: `:latest` ve `@sha256:` olmayan temel imajları reddeder.
+   - `evaluate_cve_findings`: `CRITICAL` ve `KEV` bulgularını engeller, `HIGH`/`MEDIUM` bulgularını raporlar.
+   - `verify_version_parity`: `diffverify.py` (`dataset.yaml` SHA-256 doğrulama, `<ts>`/`<uuid>` normalizasyonu, `FeatureRolledBack` eşlik doğrulaması) üzerinden eski-yeni paket karşılaştırması yapar.
+   - `evaluate_release_readiness`: `kpi.py` (`coverage_lines >= 85.0`, `inherited_missing == 0`, `skipped == 0`, `locked_tests_unmodified == true`) + CVE + imaj sabitleme + sürüm doğrulamasını tek kararda birleştirir.
+4. **Authenticated API & Arena Yüzeyleri (`intake/server.py`, `intake/mcp.py`, `web.py`, `config.py`):**
+   - `IntakeHttp` (`127.0.0.1:8770`): `POST /api/hermes/dispatch` (`intake.submit`), `GET /api/hermes/orders` (`intake.read`), `POST /api/hermes/receipts` (`intake.submit`), `GET /api/chiefs/health` (`intake.read`), `GET /api/verification/summary` (`intake.read`).
+   - `McpServer`: `dispatch_to_hermes`, `list_hermes_orders`, `record_hermes_receipt` (tümü Bearer token + RBAC + maskeleme + denetim).
+   - Chief Arena `web.py` (`127.0.0.1:8765`): oturum + RBAC + `X-CSRF-Token` korumalı `GET /api/chiefs/health`, `GET /api/hermes/orders`, `GET /api/verification/summary` (`viewer+`) ve `POST /api/hermes/dispatch` (`release-manager`).
 
-1. DEN-109'a Gherkin kabul kriteri eklenmeden intake kartı şefe vermez.
-2. 8770 için `chief-orch-intake:local` imajı ve `chief.orch.intake-mcp-tokens` anahtarı eksik.
-3. den-chief kalp atışı TTL dışında. Yeniden başlatma veya handoff ile yeni şef yapılmadı.
-4. Hermes Gemini anahtarı geçersiz. Yeni geçerli anahtar Ali'den gelmeden yenilenemez.
-5. Gereksiz olduğu kanıtlanmayan ajan kapatılmadı.
+## TDD, Güvenlik, CVE ve Sürüm Doğrulama Kontrol Listesi
+
+1. **Sıra Kilidi:** `ORCH-1..4` tamamlanıp `docs/guardrails` (PR #7) güncellenmeden `ORCH-5..7` başlamaz.
+2. **TDD Kırmızı-Yeşil:** Önce `test_hermes_bridge_units.py`, `test_chief_health_handoff_units.py`, `test_verify_gate_units.py`, `test_ddd_orchestrator_api_functional.py`, `test_orch_ddd_journey.py` yazılır ve kırmızı çalıştırılır (`var/tdd-red.log`); sonra kod yazılır.
+3. **Kapsam & Regresyon:** `bin/measure.sh` / `pytest --cov-branch` + `python -m orchestrator.kpi` çıktısında `status == "met"`, `coverage_lines >= 85.0`, `inherited_missing == 0`, `locked_tests_unmodified == true` sağlanır; yeni test kimlikleri `regression/chief-orch.manifest` dosyasına eklenir.
+4. **Güvenlik Kapıları:** `check-no-build-artifacts.sh` (0), `bin/ci-security.sh` (`gitleaks`, `osv-scanner`, `trivy fs` — 0), `test_repo_hygiene.py` (tek config loader & AuthN/RBAC — 0), `trivy image chief-orch-intake:local` temiz olmalıdır.
 
 ## Diyagramlar
 
@@ -44,11 +70,17 @@ Ali'nin düzeltmesi: Hermes'e şeflerin GUI takibi verilir. Ali işi Hermes'e ve
 
 ![Uygulama durumu](diagrams/prd-impl-class.svg)
 
-## Fonksiyonel olmayan gereksinimler
+## Fonksiyonel Olmayan Gereksinimler Uygulama Tablosu
 
-- Güvenlik: kimlik doğrulama ve RBAC zorunlu. Sırlar git'e yazılmaz, kasada tutulur, logda maskelenir.
-- CVE taraması: osv-scanner, gitleaks, 0security, trivy ve SBOM. Kritik bulgu geçmez.
-- Sürüm doğrulama: özellik bazında geri alma ve eski-yeni çıktı karşılaştırması.
-- Silmeme: metodoloji, skills, rules, briefs, ADR ve konuşma geçmişi silinmez.
-- Dağıtım: API tercih edilir. GUI yedektir.
-- Konteyner: yalnızca konteyner servisleri ve Temporal koreografisi. macOS'a bağlanılmaz.
+| NFR ID | Gereksinim | Uygulamadaki Karşılığı & Kanıt | Hedef / Eşik |
+|---|---|---|---|
+| `NFR-01` | Kimlik Doğrulama & RBAC | `auth.py` (PBKDF2/OIDC), `mcp.py` (SHA-256 Bearer), `web.py` (CSRF+SameSite), `mask.py` | Yetkisiz = `401`, düşük rol = `403`, git'te `0` sır |
+| `NFR-02` | Shift-Left CVE & İmaj Sertleştirme | `verify_gate.py`, `bin/ci-security.sh`, `deploy/intake/Dockerfile` (`@sha256`, UID `10001`, `cap_drop: [ALL]`) | `0` CRITICAL/KEV, `0` `:latest` |
+| `NFR-03` | TDD & Gerçek Kapsam | Önce RED testler; `regression/chief-orch.manifest`; `acceptance.sha256` dokunulmaz | `coverage_lines >= 85.0%`, `inherited_missing == 0`, `skipped == 0` |
+| `NFR-04` | Sürüm Doğrulama & Geri Alma | `diffverify.py`, `releasegate.py`, `verify_gate.verify_version_parity`, `canary.py` | Golden SHA-256 `%100`, beklenmeyen fark `== 0` |
+| `NFR-05` | Mac Kaynak Güvenliği | Ağır işten önce `~/grok-handover/tools/mac_guard.sh`, konteyner `512m / 1 CPU`, Temporal `7233` sabit | `mac_guard ok:true`, `temporal_7233_restarted == 0` |
+| `NFR-06` | Platform Bağımsız Tek Config | `src/orchestrator/config.py` (`hermes`, `verification` blokları dahil), `test_repo_hygiene.py` | `config.py` dışı env okuma `== 0`, yeni launchd `== 0` |
+| `NFR-07` | Ücretsiz CI & Prompt Ekonomisi | `.github/workflows/*.yml` (`self-hosted, copur-free`), ADR-024/026 | Ücretli runner `== 0` |
+| `NFR-08` | Denetim İzi & Zaman Dilimi | Hash zincirli `hermes/audit.jsonl`, `chiefs/audit.jsonl`, `ORCH-1..8` protokol blokları | Zincir bozulması `== 0` |
+| `NFR-09` | TTL Sağlık & API-Öncelikli Dağıtım | `ChiefRegistry.sweep_stale`, `HermesBridge` (API birincil, <=24h 3-uygulama yedek) | `ttl_s == 900`, `allowlist_ttl_s <= 86400` |
+| `NFR-10` | Silmeme & Handoff Bütünlüğü | `AgentHandoffGuard` (SHA-256 mühürlü handoff + korunan yol reddi) | Korunan yol silme `== 0`, kapatma handoff `%100` |
