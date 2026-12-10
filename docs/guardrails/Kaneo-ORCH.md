@@ -18,7 +18,11 @@ Orkestratör işinin deposu `COPUR/chief-orchestrator` olur. Daily EV News bu i�
 
 ## Mevcut kartlar
 
-DEN-110, DEN-111, DEN-112, DEN-113 ve DEN-114, 10 Aralık 2026 12:27 Dubai'de ORCH projesine taşındı. ORCH numaraları sırasıyla 1, 2, 3, 4 ve 5 oldu. DEN'de bu beş kart kalmadı.
+DEN-110, DEN-111, DEN-112, DEN-113 ve DEN-114, 10 Aralık 2026 12:27 Dubai'de ORCH projesine taşındı. ORCH numaraları sırasıyla 1, 2, 3, 4 ve 5 oldu.
+
+DEN-109, orkestratör implementasyon kartı, 12:29 Dubai'de ORCH-8 olarak taşındı. DEN'de bu orkestratör kartları kalmadı.
+
+DEN-107 `[orchestrator probe] live DEN dispatch E2E` DEN'de bırakıldı. Bu kart Daily EV News canlı dağıtımını sınar ve DEN şefine atanmıştır.
 
 Test kartı ORCH-6 ve deploy kartı ORCH-7 aynı projede açıldı. İkisi de `to-do` durumundadır.
 
