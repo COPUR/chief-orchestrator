@@ -1,0 +1,47 @@
+server:
+  address: ${SERVER_ADDRESS:127.0.0.1}
+  port: ${SERVER_PORT:8780}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+
+orchestrator:
+  hermes:
+    enabled: true
+    api-url: http://127.0.0.1:8770
+    fallback-gui-enabled: true
+    max-allowlist-ttl-seconds: 86400
+    allowed-apps:
+      - Antigravity
+      - Antigravity IDE
+      - Docker Desktop
+    store-dir: var/hermes-java
+  chiefs:
+    store-dir: var/chiefs-java
+    heartbeat-ttl-seconds: 900
+    requeue-wait-seconds: 300
+  verification:
+    min-coverage-pct: 85.0
+    require-digest-pinning: true
+    block-severities:
+      - CRITICAL
+      - KEV
+    handoff-dir: var/handoffs-java
+    dockerfile-path: ../deploy/intake/Dockerfile
+    protected-paths:
+      - skills
+      - rules
+      - briefs
+      - brief
+      - orders
+      - var/orders
+      - adr
+      - docs/guardrails
+      - intentions
+      - handoff.md
+      - transcript.jsonl
+  security:
+    token-registry-json: ${CHIEF_ORCH_JAVA_TOKENS_JSON:}

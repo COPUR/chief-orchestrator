@@ -91,6 +91,23 @@ chiefs:
   health_check_s: 120
   requeue_wait_s: 300
 
+# Hermes API-first bridge + bounded 24h GUI fallback policy (Ali, 10 Dec 2026).
+hermes:
+  enabled: true
+  api_url: "http://127.0.0.1:8770"
+  fallback_gui_enabled: true
+  max_allowlist_ttl_s: 86400
+  allowed_apps: ["Antigravity", "Antigravity IDE", "Docker Desktop"]
+  store_dir: var/hermes
+
+# Verification, shift-left CVE & version verification gates (Ali, 9-10 Dec 2026).
+verification:
+  min_coverage_pct: 85.0
+  require_digest_pinning: true
+  block_severities: ["CRITICAL", "KEV"]
+  handoff_dir: var/handoffs
+  protected_paths: ["skills", "rules", "briefs", "brief", "orders", "var/orders", "adr", "docs/guardrails", "intentions", "handoff.md", "transcript.jsonl"]
+
 # The base above stays the safe Phase 0 configuration. The live profile is merged on top only for the process that runs
 # it: the approved launchd worker com.copur.chief-orch.den (CHIEF_QUEUE=chief-den), or CHIEF_PROFILE=live for an operator
 # command. Test and measure runs use their own queues and never get it.

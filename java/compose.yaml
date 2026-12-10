@@ -1,0 +1,32 @@
+name: chief-orch-java
+services:
+  chief-orch-java:
+    image: ${CHIEF_ORCH_JAVA_IMAGE:-chief-orch-java:local}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    init: true
+    restart: unless-stopped
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:mode=1777"]
+    networks: [kaneo]
+    mem_limit: 512m
+    cpus: 1
+    ports: ["127.0.0.1:8780:8780"]
+    environment:
+      SERVER_ADDRESS: 0.0.0.0
+      SERVER_PORT: "8780"
+      ORCHESTRATOR_HERMES_API_URL: ${ORCHESTRATOR_HERMES_API_URL:-http://intake-http:8770}
+      CHIEF_ORCH_JAVA_TOKENS_JSON: ${CHIEF_ORCH_JAVA_TOKENS_JSON:?set token registry}
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8780/healthz"]
+      interval: 15s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+networks:
+  kaneo:
+    external: true
+    name: agent-squads_default

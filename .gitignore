@@ -25,6 +25,14 @@ var/
 .venv/
 __pycache__/
 *.pyc
+*.py[cod]
+*.class
+**/bin/main/
+*.jar
+*.war
+.gradle/
+java/build/
+java/.gradle/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/

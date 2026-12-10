@@ -10,6 +10,7 @@ COPY src ./src
 COPY config ./config
 COPY policy ./policy
 COPY intentions ./intentions
+COPY deploy/intake/Dockerfile ./deploy/intake/Dockerfile
 RUN mkdir -p /app/var && chown chief:chief /app/var
 ENV PYTHONPATH=/app/src CHIEF_CONFIG=/app/config/orchestrator.yaml HOME=/home/chief
 USER chief
