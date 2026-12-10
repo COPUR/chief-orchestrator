@@ -26,6 +26,8 @@ Raşet döngüleri: ajanlar kilitli bir ölçüt üzerinde tut-veya-geri-al dön
 
 ## Kurallar
 
+- Orkestratör işinin Kaneo kartları ORCH projesinde açılır, DEN projesinde açılmaz. DEN'de duran orkestratör kartları ORCH'a taşınır. Ayrıntı: `Kaneo-ORCH.md`. Ali, 10 Aralık 2026 12:26 Dubai.
+
 - API öncelikli dağıtım. 10 Aralık 01:20 ve 06:04: iş API üzerinden gider, GUI kırılgan olduğu için kullanılmazdı. 10:40: API çalışmazsa GUI yedek olabilir. 10:56: GUI vermeme kuralı kalktı, API üzerinden devam edilir.
 - Hermes sınırlı masaüstü modunda yalnızca Antigravity, Antigravity IDE ve Docker Desktop'a erişir. Yetki listesi en fazla 24 saat geçerlidir. Süre dolunca sınırsız moda geçilmez.
 - Disk temizliği olay bazlı ve sürekli olur. Her eser, yaşam döngüsü olayıyla silinir. Gece taraması yalnızca güvenlik ağıdır. 10 Aralık'taki talimat: bu iş sırasında disk temizliği yapılmaz.
