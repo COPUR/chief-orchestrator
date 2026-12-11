@@ -2,15 +2,15 @@
 title Hermes GUI yedek yolu
 participant "Orkestratör" as O
 participant "API 8770" as API
-participant "Hermes (sınırlı mod)" as H
-participant "Antigravity / IDE / Docker" as G
+participant "Hermes (sınırlı <= 24h / 86400s)" as H
+participant "Antigravity / IDE / Docker (3 app)" as G
 participant "Gemini şefleri" as C
-O -> API : işi vermeyi dener
+O -> API : işi vermeyi dener (API birincil)
 API --> O : hata (port kapalı veya anahtar geçersiz)
-O -> H : yedek emir
-H -> G : yalnızca izinli uygulamalar
-G -> C : GUI üzerinden iletim
+O -> H : yedek emir (allowlist TTL <= 86400s)
+H -> G : yalnızca 3 izinli uygulama
+G -> C : GUI üzerinden iletim (asla sınırsız değil)
 C --> H : ekrandaki durum
 H --> O : delivered / failed / blocked / expired
-note over H : 10 Aralık: Google AI Studio HTTP 400, anahtar geçersiz. Görevler t_d194d72d ve t_f8bcdf42 blocked.
+note over H : 10-11 Aralık: Google AI Studio HTTP 400\nVE -q modu computer_use click onay reddi.\nGörevler t_d194d72d ve t_f8bcdf42 blocked.
 @enduml

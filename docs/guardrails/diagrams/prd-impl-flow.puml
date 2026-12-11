@@ -1,16 +1,16 @@
 @startuml
-title Lead, Hermes, şefler ve Kaneo
+title Lead, Hermes, şefler ve Kaneo ORCH
 actor Ali
 participant "Engineering Lead" as EL
 participant "Hermes" as H
 participant "Gemini şefleri" as C
-participant "Kaneo DEN-109" as K
-Ali -> EL : orkestratör implementasyonunu önceliklendir
-EL -> K : DEN-109 kartını açar
-EL -> H : şeflerin GUI takibini verir
-H -> C : GUI ekranlarını okur
-C -> K : ilerlemeyi işler
-H -> EL : ilerleme raporu
-EL -> Ali : özet
-note over H : Şu an bloklu: Gemini anahtarı HTTP 400
+participant "Kaneo ORCH (ORCH-1..8)" as K
+Ali -> EL : ORCH-1..4 analizi bitince ORCH-5..8'i başlat
+EL -> K : ORCH-1..4 analiz kartları & sıra kilidi
+EL -> H : API birincil / sınırlı GUI yedek takibi
+H -> C : iş emri / durum okuma
+C -> K : START / PROGRESS / DONE yazar
+H -> EL : teslimat raporu
+EL -> Ali : kanıtlı özet
+note over H : Şu an bloklu: Gemini HTTP 400\nVE -q modu computer_use click reddi.\nORCH MCP: 403 FORBIDDEN (üyelik bekleniyor).
 @enduml

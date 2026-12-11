@@ -1,6 +1,6 @@
 # Product-Roadmap
 
-Durum: ürün yol haritası (analiz ve eksik tamamlama: `ORCH-4`, eski `DEN-113`). Ali 10 Aralık 2026 12:00 Dubai'de bu belgelerin `COPUR/chief-orchestrator` deposuna konmasını seçti. Güncelleme: 10 Aralık 2026, 12:30 Dubai.
+Durum: ürün yol haritası (analiz ve eksik tamamlama: `ORCH-4`, eski `DEN-113`). Ali 10 Aralık 2026 12:00 Dubai'de bu belgelerin `COPUR/chief-orchestrator` deposuna konmasını seçti. Güncelleme: 10 Aralık 2026, 12:30 Dubai; PLT şefi denetim tamamlaması: 11 Aralık 2026, 10:55 Dubai.
 
 Kaynak: 30 Kasım–10 Aralık 2026 şef iş envanteri (`chief-history-20261130-20261210.md`), 7–10 Aralık `handoff.md`, `handoff-2026-12-10_1152-GST.md`, `handoff-report-20261210.md`, ADRs `015..026`, `intentions/*` ve 10 Aralık ölçümleri. Envanter 48 tamamlanmış, 41 yarım kalmış ve 59 kural/skill maddesi sayar; sohbet kayıtları 4 Aralık'ta başlar.
 
@@ -15,6 +15,7 @@ Kaynak: 30 Kasım–10 Aralık 2026 şef iş envanteri (`chief-history-20261130-
    - *Başsız (Headless) Kaneo Ajanları vs Antigravity Şefleri:* 9 Aralık 11:57 handoff'u başsız ajanların (`opf-`, `msf-`, `platform-agent`) iş ürettiğini kaydeder; 9 Aralık 19:44 kuralı ise tüm geliştirmeyi yalnızca orkestratör ve Gemini şeflerine bağlar.
    - *Eski `gui_send_hold` Bayrağı:* 10 Aralık 10:56'da Ali GUI yasağını kaldırdığı halde `watch-state.json` içindeki `gui_send_hold` hâlâ bayat değer taşır.
    - *Amazon AI DLC 10-Adımlı Sunum Boşluğu (`orch-as-ai-dlc-cycle-20261210.md`):* 7–8 Aralık'ta gönderildiği belirtilen 10 adımlı sunum yerel diskte/Drive'da/Gmail'de bulunamamıştır. **10 adım adı asla uydurulmaz**; sunum bulunana dek yer tutucu olarak kalır.
+   - *Python `src/orchestrator/` vs PR #8 Java 26 / Spring Boot 4.1.2 (`@4069849`):* PR #8 (`feature/ddd-orchestrator-product`), `ORCH-1..4` analiz onayı olmadan ve Faz-0 ADR'si yazılmadan `chief-orch-java:local` eklemiş ve `shift-left-security` kapısında FAIL almıştır. Bu teknoloji seçimi çözülmemiş sayılır; Ali/BDAT yığın kararı gelene kadar PR #8 bekletilir.
 4. **Handoff NFR'leri ve Çıkış Kapıları Eksikliği:** Güvenlik, CVE, Verifikasyon ve Sürüm Doğrulama faz çıkış kapıları ile NFR-01..NFR-10 hedefleri eklendi.
 
 ## 1. Alan Güdümlü Tasarım: Sınırlı Bağlamlar ve Bağlam Haritası
@@ -98,6 +99,19 @@ Kaynak: 30 Kasım–10 Aralık 2026 şef iş envanteri (`chief-history-20261130-
 | **Faz 2 (ORCH-8 & Aile Dönüşü — Ali Bağımlılığı)** | Yeni Hermes Gemini anahtarı (Ali), `-q` dışı onay, `ORCH` Kaneo RBAC üyeliği, `den-chief` canlı kalp atışı & 6+ aile şefinin (`CON`, `MSF`, `LEND`, `OPF`, `CBDC`, `PLT`, `AGAP`) kayda dönüşü | `den-chief` TTL `<= 900s`, 9 bekleyen brifingin API üzerinden teslimi, `kaneo_assign` `403` hatasının giderilmesi |
 | **Faz 3 (Otonom AI DLC & Keycloak)** | Bulunan 10 adımlı Amazon AI DLC Temporal iş akışı, Keycloak OIDC PKCE (`ELMS #171` ADR-019), Artifact Steward yaşam döngüsü temizliği, Chief Arena tam UI | OIDC JWKS doğrulaması, PQC hibrit ML-KEM kapısı (31 Mar 2027 hedefi), 4 BDAT onayıyla otonom şefler arası döngü |
 
+### ORCH-1..8 Kart Bağımlılık ve Çıkış Kapısı Tablosu
+
+| Kart | Faz | Kapsam | Sorumlu | Engel / Bağımlılık | Çıkış Kapısı |
+|---|---|---|---|---|---|
+| `ORCH-1` | Faz 0 | `PRD-Details.md` + 6 diyagram | PLT Şefi | `ORCH` MCP `403` (raporla) | PR #7 yeşil + `test_guardrails_docs` |
+| `ORCH-2` | Faz 0 | `PRD-Implementation.md` + 4 diyagram | PLT Şefi | `ORCH-1` | PR #7 yeşil + kök neden matrisi tam |
+| `ORCH-3` | Faz 0 | `RACI-Matrix.md` + `raci-class` | PLT Şefi | `ORCH-2` | PR #7 yeşil + PLT/DEN sınırı net |
+| `ORCH-4` | Faz 0 | `Product-Roadmap.md` + `product-roadmap` | PLT Şefi | `ORCH-3` | PR #7 yeşil + fazlar senkron |
+| `ORCH-5` | Faz 1 | DDD Implementasyon (`hermes`, `sweep_stale`, `handoff`, `verify_gate`, `8770`) | PLT / Gemini Şefleri | **`ORCH-1..4` zorunlu ön koşul** + PR #8 kararı | RED testler + birim/fonksiyonel yeşil |
+| `ORCH-6` | Faz 1 | TDD, `coverage >= 85%`, `manifest`, CVE & `diffverify` testleri | PLT / DevSecOps | `ORCH-5` | `bin/measure.sh` `met` + `ci-security` `0` |
+| `ORCH-7` | Faz 1 | Yerel Docker Compose (`8770`, `read_only: true`, kasa tokenı) & UI/API yolculuğu | PLT Şefi | `ORCH-5`, `ORCH-6` | `DELIVERABLE-ORCH.md` + canlı yolculuk yeşil |
+| `ORCH-8` | Faz 2 | Eski `DEN-109` orkestratör kartı (`to-do`, Gherkin eklenecek) | PLT / Orkestratör | `ORCH-1..4` + `ORCH` RBAC + Hermes anahtarı | Gherkin tam + sağlıklı şef teslimi |
+
 ## 5. Yol haritası diyagramı
 
 ![Şef orkestratörü ürün yol haritası](diagrams/product-roadmap.svg)
@@ -116,3 +130,20 @@ Kaynak: 30 Kasım–10 Aralık 2026 şef iş envanteri (`chief-history-20261130-
 | `NFR-08` | Denetim & Zaman | Hash zincirli JSONL (`chiefs`, `intake`, `hermes`, `kaneo-assign`); UTC→GST (`+4h`) | `audit_chain_broken == 0` |
 | `NFR-09` | TTL Sağlık & API-Öncelik | `900s` TTL + bayat iş requeue; API birincil + maks 24h 3-uygulama GUI yedek | `allowlist_ttl_s <= 86400` |
 | `NFR-10` | Silmeme & Handoff | Metodoloji, skills, rules, briefs, ADR ve konuşma geçmişi (9 Ara 12:08 kuralı) asla silinmez | `protected_deletions == 0` |
+
+## Kabul Kriterleri (Gherkin) ve KPI'lar — ORCH-4
+
+```gherkin
+Özellik: ORCH-4 Product-Roadmap fazları, ORCH-1..8 bağımlılıkları ve yol haritası diyagramı uyumludur
+  Senaryo: Yol haritası belgesi açık çelişkileri gizlemez ve product-roadmap.puml ile eşleşir
+    Diyelim ki docs/guardrails/Product-Roadmap.md ve diagrams/product-roadmap.puml mevcut
+    Eğer tests/unit/test_guardrails_docs.py çalıştırılırsa
+    O zaman Faz 0..3 belge ve diyagramda birebir eşleşir ve eski Faz 4/5 ile DEN-109 kalmaz
+    Ve ORCH-5, ORCH-6, ORCH-7, ORCH-8 kartlarının ORCH-1..4 kapısına bağlı olduğu doğrulanır
+```
+
+| KPI | Hedef | Doğrulama |
+|---|---|---|
+| Belge–diyagram faz uyumu (`Faz 0..3`) | `%100` (eski `Faz 4/5` = `0`) | `tests/unit/test_guardrails_docs.py` |
+| `ORCH-1..8` bağımlılık kapsama oranı | `8 / 8` kart | `Product-Roadmap.md` tablosu |
+| Açık çelişki şeffaflığı (gizlenen çelişki) | `0` | 5 açık çelişki kaydı |

@@ -1,36 +1,60 @@
 @startuml
-title Sorumluluk modeli
+title Sorumluluk modeli (ORCH-3 Genişletilmiş RACI)
 class Ali {
-  karar
-  onay
+  karar (A)
+  onay / tek yonlu kapilar
 }
 class EngineeringLead {
-  dagitir
-  takip eder
+  niyet ve bellek (R)
+  takip / birlestirme
 }
 class Orkestrator {
-  intake
-  dagitim
+  intake / dagitim (R)
+  sweep_stale / diffverify
 }
-class Sef {
-  den-chief
-  isi yapar
+class PLT {
+  ortak altyapi ve ORCH (R)
+  8770 / Hermes koprusu
+}
+class DigerSefler {
+  DEN / CON / MSF / LEND / OPF / CBDC
+  aile ici uygulama (R)
 }
 class AltAjan {
-  sefin ekibi
+  sefin ekibi (<=4)
+}
+class BDAT {
+  4 mimar onayi (R)
+  Faz-0 ADR / tehdit modeli
+}
+class DevSecOps {
+  shift-left CVE / SBOM (R)
+  Kaneo Done kapisi
+}
+class SecurityCve {
+  gece cve-rescan (R)
 }
 class Hermes {
-  GUI takibi
+  24h sinirli GUI yedegi (R)
 }
-class Kaneo {
-  kartlar
+class Kai {
+  backlog hijyeni (C)
 }
-Ali --> EngineeringLead : talimat
-EngineeringLead --> Orkestrator : iş kutusu / API
+class KaneoORCH {
+  ORCH-1..8 (u1opi2ouhqw9sotunoks4yvy)
+  RBAC 403 bekleniyor
+}
+Ali --> EngineeringLead : talimat & onay
+EngineeringLead --> Orkestrator : is kutusu / API
 EngineeringLead --> Hermes : yedek ve takip
-Orkestrator --> Sef : sağlıklıysa iş
-Sef --> AltAjan : alt iş
-Sef --> Kaneo : durum
-Hermes --> Sef : ekran okur
-EngineeringLead --> Ali : rapor
+Orkestrator --> PLT : ORCH & ortak altyapi
+Orkestrator --> DigerSefler : saglikliysa aile isi
+PLT --> KaneoORCH : START / PROGRESS / DONE
+DigerSefler --> AltAjan : alt is (<=4)
+BDAT --> DevSecOps : 4 mimar PR onayi
+DevSecOps --> KaneoORCH : CI/CVE yesil -> Done
+SecurityCve --> Orkestrator : gece CVE taramasi
+Hermes --> PLT : ekran / teslimat raporu
+Kai --> KaneoORCH : backlog hijyeni
+EngineeringLead --> Ali : durum / surum raporu
 @enduml

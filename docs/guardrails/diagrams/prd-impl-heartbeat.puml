@@ -1,14 +1,15 @@
 @startuml
-title Kalp atışı izleme
+title Kalp atışı izleme ve bayat iş geri kuyruklama
 participant "den-chief" as C
-participant "Şef kaydı" as R
+participant "ChiefRegistry" as R
 participant "Orkestratör" as O
 C -> R : heartbeat
-O -> R : yaş kontrolü
+O -> R : yaş kontrolü (TTL = 900s)
 alt yaş <= 900 saniye
-  O -> C : iş verilebilir
+  O -> C : effective_status = live (iş verilebilir)
 else yaş > 900 saniye
-  O -> O : chief_unhealthy
-  note right : 10 Aralık 11:25: son kalp atışı 04:32, yaklaşık 412 dakika
+  R -> R : effective_status = stale
+  O -> R : sweep_stale(requeue_wait_s=300)
+  note right : 11 Aralık 10:55 GST: son kalp atışı\n10 Aralık 04:32:54 GST (>30 saat bayat).\nchiefs.json status="live" hatası düzeltilir.
 end
 @enduml

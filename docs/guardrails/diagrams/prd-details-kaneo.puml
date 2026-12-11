@@ -1,16 +1,17 @@
 @startuml
 title Şefin Kaneo'dan iş alması
-participant "Kaneo DEN" as K
+participant "Kaneo (ORCH + DEN)" as K
 participant "intake-poll-kaneo" as P
-participant "chief-den kuyruğu" as Q
-participant "den-chief" as C
-P -> K : 2 dakikada bir to-do kartları
-P -> P : kabul kriterini denetler
-alt şef kalp atışı TTL içinde
+participant "chief-den / chief-plt kuyruğu" as Q
+participant "Sağlıklı Şef" as C
+P -> K : 2 dakikada bir to-do kartları (şu an yalnız DEN aktif)
+note over K : ORCH (u1opi2ouhqw9sotunoks4yvy)\nMCP çağrıları 403 FORBIDDEN bloklu
+P -> P : Gherkin kabul kriterini denetler
+alt şef kalp atışı TTL <= 900s
   P -> Q : işi koyar
   C -> Q : next_work
   C -> K : START / PROGRESS / DONE
-else şef sağlıksız
-  P -> P : chief_unhealthy, iş verilmez
+else şef sağlıksız (stale)
+  P -> P : chief_unhealthy, iş verilmez / sweep_stale
 end
 @enduml

@@ -1,6 +1,6 @@
 # PRD-Details
 
-Durum: koruma belgesi (analiz ve eksik tamamlama: `ORCH-1`, eski `DEN-110`). Ali 10 Aralık 2026 12:00 Dubai'de bu belgelerin `COPUR/chief-orchestrator` deposuna konmasını seçti. Ölçüm zamanı: 10 Aralık 2026, 11:25 Dubai; ORCH göçü ve belge tamamlama güncellemesi: 10 Aralık 2026, 12:30 Dubai.
+Durum: koruma belgesi (analiz ve eksik tamamlama: `ORCH-1`, eski `DEN-110`). Ali 10 Aralık 2026 12:00 Dubai'de bu belgelerin `COPUR/chief-orchestrator` deposuna konmasını seçti. Ölçüm zamanı: 10 Aralık 2026, 11:25 Dubai; ORCH göçü güncellemesi: 10 Aralık 2026, 12:30 Dubai; PLT şefi çapraz denetim tamamlaması: 11 Aralık 2026, 10:55 Dubai.
 
 ## Amaç
 
@@ -16,6 +16,10 @@ Bu belge, 30 Kasım–10 Aralık 2026 arasında orkestratör ve Gemini şefleri 
 4. **Verifikasyon ve Sürüm Doğrulama (Version Verification) Eksikliği:** `diffverify.py` (SHA-256 korumalı altın veri seti üzerinde eski-yeni paket karşılaştırması ve `<ts>`/`<uuid>` normalizasyonu), `releasegate.py` (`.release/feature.yaml` + hash zincirli `.release/events.jsonl`), `kpi.py` (gerçek dal/satır kapsamı `>= %85`, `inherited_missing == 0`, `id_collisions == 0`), `acceptance.sha256` kilitli grader doğrulaması ve `test_a6_canary_auto_rollback` kanarya geri alma kapısı eksikti.
 5. **Ölçülebilir Handoff NFR Kataloğu Eksikliği:** 7–10 Aralık `handoff.md`, `handoff-2026-12-10_1152-GST.md`, `handoff-report-20261210.md`, `RULES-COMMON.md` v2, ADR-015..026 ve `intentions/*` dosyalarındaki tüm NFR'ler ölçülebilir hedef ve doğrulama kanıtıyla (`NFR-01`..`NFR-10`) tablolaştırılmamıştı.
 6. **Hermes `-q` Modu Onay Engeli:** `handoff-report-20261210.md` kanıtına göre Hermes yalnızca Gemini anahtarı (`HTTP 400`) yüzünden değil, aynı zamanda tek sorgu (`-q`) modunda `computer_use click` onay reddi yüzünden de Antigravity GUI kontrolünü tamamlayamamıştır.
+7. **`config/orchestrator.yaml` Yapılandırma Eksikleri:** `kaneo.expected_owners` (satır 79–85) yalnızca `CON`, `ELMS`, `PLT`, `OPF`, `MSF`, `DEN` projelerini içerir; `ORCH` (`u1opi2ouhqw9sotunoks4yvy`) kayıtlı değildir. `repos:` (satır 68) `plt` ailesini `COPUR/n8n-mcp` olarak eşler ve `COPUR/chief-orchestrator` eksiktir. `profiles.live.intake.sources.kaneo.projects` yalnızca `[DEN]` okur.
+8. **Konteyner `read_only: true` Sertleştirme Boşluğu:** `deploy/intake/compose.yaml` şu an `user: "10001:10001"`, `cap_drop: [ALL]`, `no-new-privileges:true`, `tmpfs`, `mem_limit: 512m`, `cpus: 1` ve `/healthz` sağlık denetimi tanımlar; ancak `read_only: true` henüz eklenmemiştir ve `deploy/intake/Dockerfile` içinde `HEALTHCHECK NONE` yazılıdır (`ORCH-7` kapsamına alınmıştır).
+9. **11 Aralık Canlı Durum & Erken PR #8 Uyarısı:** `den-chief` son kalp atışı (`2026-12-10T00:32:54Z` / `04:32:54 GST`) artık >30 saat bayatlamış olmasına karşın `chiefs.json` içinde `status: "live"` görünmektedir. Yerel Docker'da 10 Aralık öğleden sonra `chief-orch-intake-intake-http-1` (`7831f44236d2`, `127.0.0.1:8770`, sağlıklı) ve `chief-orch-java-chief-orch-java-1` (`d391d5cd452e`, `127.0.0.1:8780`, sağlıklı) ayağa kaldırılmıştır; ancak `ORCH-1..4` analizleri tamamlanmadan açılan PR #8 (`feature/ddd-orchestrator-product` `@4069849`, `shift-left-security` FAIL — 6 `gitleaks` `generic-api-key` bulgusu ve plansız Java 26 yığını) bekletilmektedir. Chief Arena `127.0.0.1:8765` hâlâ kapalıdır ve `docs/guardrails` / `main` üzerinde `8770` için `/api/hermes/*` uçları henüz yoktur.
+10. **Diyagram Senkronizasyonu ve TDD Test Eksikliği:** `91a5485` commit'i yalnızca metni güncellemiş, `docs/guardrails/diagrams/*.puml`/`.svg` dosyalarını ve otomatik doğrulama testini eklememiştir; bu eksiklik `tests/unit/test_guardrails_docs.py` ve yeniden üretilen SVG diyagramlarla kapatılmıştır.
 
 ## 30 Kasım – 10 Aralık Kronolojik Envanter Özeti
 
@@ -71,7 +75,7 @@ Dört aşamalı shift-left ve sürekli tarama zorunludur (`RULES-COMMON.md` v2, 
    - `osv-scanner`: kilit dosyalarında (`requirements.txt`, `requirements-dev.txt`, `package-lock.json`) zafiyet taraması.
    - `0security` fark taraması: yeni eklenen kodda komut enjeksiyonu ve güvenlik açığı engeli.
    - `trivy fs` ve `trivy image` + SBOM: `CRITICAL` ve `CISA KEV` bulguları birleştirmeyi durdurur.
-   - **Konteyner Sertleştirme:** Tüm temel imajlar `@sha256:` özetiyle sabitlenir (`:latest` ve sürümsüz etiket yasak), `USER` non-root (`10001`), `cap_drop: [ALL]`, `no-new-privileges:true`, `read_only` / sınırlı `tmpfs`, `mem_limit` ve `cpus` sınırları tanımlanır.
+   - **Konteyner Sertleştirme:** Tüm temel imajlar `@sha256:` özetiyle sabitlenir (`:latest` ve sürümsüz etiket yasak), `USER` non-root (`10001`), `cap_drop: [ALL]`, `no-new-privileges:true`, `tmpfs` (ve `ORCH-7` ile hedeflenen `read_only: true` + `Dockerfile` dışı compose `/healthz`), `mem_limit` ve `cpus` sınırları tanımlanır. Not: `deploy/intake/compose.yaml` üzerinde `read_only: true` henüz tanımlı değildir.
 4. **Gece Yeniden Tarama (`com.copur.chief-orch.security-cve`):** Temporal `CveRescanWorkflow` ana dal ve çalışan imajları gece yeniden tarar.
 5. **Bilinen Açık Bulgular ve Çelişki Notu (10 Aralık 11:52 GST):** `n8n-mcp` (`mongodb` `GHSA-qmhq-mh7j-xr7c` kritik, `tar` x3 yüksek), `daily-news-agent` (`cross-spawn`, `ws` yüksek), PLT runner imajı (`41 critical / 569 high`), `EV_PNC_pilot-analytics` #11 ve `EV_PNC_infra` #6 (`gitleaks` kırmızı). Not: `cvedetector` ve `kind + trivy` konusunda belgeler arası çelişki sürmektedir; geçici kind/trivy kapısı aktif korunur.
 
@@ -146,3 +150,20 @@ Dört aşamalı shift-left ve sürekli tarama zorunludur (`RULES-COMMON.md` v2, 
 | `NFR-08` | Gözlemlenebilirlik & Denetim | Değiştirilemez hash zincirli JSONL denetim kayıtları; Kaneo kart protokolü (`START/PROGRESS/DONE`); UTC→GST (`+4h`) doğruluğu | Hash zinciri doğrulaması `%100`, `agent_scorecard` uyumu, log rotasyonu `<= 5 MB x 3` | `export.verify_text`, `chiefs/audit.jsonl`, `hermes/audit.jsonl`, `agent_scorecard.py` | `handoff.md`, `kaneo-card-protocol`, `chief-onboarding.md` |
 | `NFR-09` | Güvenilirlik, Sağlık/TTL & Dağıtım | Temporal işçi kesintisinde kaldığı yerden devam; şef TTL (`900 s`) ve bayat iş yeniden kuyruklama; API-öncelikli + 24h sınırlı GUI | `heartbeat_ttl_s == 900`, bayat şefe dağıtım `== 0`, GUI allowlist `<= 3` uygulama ve `<= 86400 s` | `test_a2_resume_after_worker_kill`, `ChiefRegistry.sweep_stale`, `HermesBridge` | `orch-api-hermes-e2e-20261210.yaml`, `handoff-report-20261210.md` |
 | `NFR-10` | Silmeme & Handoff Sürekliliği | Metodoloji, skills, rules, briefs, ADR ve konuşma geçmişi asla silinmez; ajan kapanışında SHA-256 handoff zorunlu | Korunan yol silme girişimi `0` (reddedilir), kapanışta handoff oranı `%100` | `AgentHandoffGuard`, olay bazlı Artifact Steward | `orch-memory-rules-20261210.md`, `handoff-2026-12-10_1152-GST.md` |
+
+## Kabul Kriterleri (Gherkin) ve KPI'lar — ORCH-1
+
+```gherkin
+Özellik: ORCH-1 PRD-Details koruma belgesi ve NFR kataloğu eksiksizdir
+  Senaryo: Denetlenen PRD-Details belgesi canlı kod, config ve diyagramlarla uyumludur
+    Diyelim ki docs/guardrails/PRD-Details.md ve diagrams/prd-details-*.puml dosyaları depoda mevcut
+    Eğer tests/unit/test_guardrails_docs.py ve bin/ci-security.sh çalıştırılırsa
+    O zaman NFR-01..NFR-10 tam tablolaşmış olur ve config/konteyner/durum çelişkisi kalmaz
+    Ve bütün prd-details-*.svg diyagramları hatasız derlenir ve düz metin sır bulunmaz
+```
+
+| KPI | Hedef | Doğrulama |
+|---|---|---|
+| NFR kapsama (`NFR-01..NFR-10`) | `10 / 10` (`%100`) | `tests/unit/test_guardrails_docs.py` |
+| Diyagram senkronizasyonu (`prd-details-*.puml/.svg`) | `6 / 6` geçerli SVG | `plantuml -tsvg` + test |
+| Düz metin sır / anahtar sayısı | `0` | `gitleaks` + `test_guardrails_docs.py` |

@@ -1,17 +1,17 @@
 @startuml
-title Gherkin iyileştirme döngüsü
-participant "Kaneo DEN-109" as K
+title Gherkin iyileştirme döngüsü (ORCH-8)
+participant "Kaneo ORCH-8" as K
 participant "intake" as I
-participant "Şef" as C
+participant "Sağlıklı Şef" as C
 I -> K : kartı okur
-I -> I : kabul kriteri boş mu?
+I -> I : kabul kriteri (Gherkin + KPI) boş mu?
 I -> K : needs_refinement
 note right : "acceptance is empty: a Gherkin feature is required"
-K -> K : Gherkin eklenir
+K -> K : Gherkin ve KPI eklenir
 I -> K : sonraki turda yeniden okur
-alt kriter tamam ve şef sağlıklı
+alt kriter tamam ve şef TTL <= 900s sağlıklı
   I -> C : işi verir
-else şef sağlıksız
-  I -> I : dağıtmaz
+else şef sağlıksız (stale)
+  I -> I : dağıtmaz / sweep_stale
 end
 @enduml

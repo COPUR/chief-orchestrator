@@ -1,11 +1,11 @@
 @startuml
-title 8770 API hatası
+title 8770 API ve erken PR #8 durumu
 participant "Çağıran" as U
 participant "127.0.0.1:8770" as API
 participant "İmaj chief-orch-intake:local" as IMG
 participant "Anahtar chief.orch.intake-mcp-tokens" as TOK
-U -> API : iş kabul isteği
-API --> U : bağlantı reddi (port kapalı)
-note over IMG : 10 Aralık 11:25: imaj yok
-note over TOK : 10 Aralık 11:25: keychain kaydı yok
+U -> API : /api/hermes/* veya MCP isteği
+API --> U : 10 Ara 11:25 kapalı -> 11 Ara 8770 canlı,\nancak main/guardrails üzerinde /api/hermes/* yok
+note over IMG : chief-orch-intake-intake-http-1 (7831f44236d2)\n8770'te çalışıyor (Up 22h); read_only: true eksik.\nPR #8 (@4069849) gitleaks 6 bulguyla FAIL ve beklemede.
+note over TOK : 8765 Chief Arena kapalı; token kasası ORCH-7'de doğrulanır.
 @enduml

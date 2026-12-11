@@ -1,11 +1,13 @@
 @startuml
 title Ajan handoff ve kapatma
-actor "Engineering Lead" as EL
-participant "Ajan" as A
-database "Handoff dosyası" as H
-EL -> A : gereksiz mi diye kontrol
-EL -> H : skill, kural, metodoloji, konuşma geçmişi yazılır
-note right of H : Metodoloji, skills, rules, briefs, ADR ve konuşma geçmişi silinmez.
+actor Ali
+participant "Engineering Lead" as EL
+participant "AgentHandoffGuard" as H
+participant "Gereksiz ajan" as A
+EL -> H : SHA-256 mühürlü handoff dosyası yaz
+H -> H : korunan dizin silme girişimi? (reddet)
+note right of H : Metodoloji, skills, rules, briefs,\nADR ve konuşma geçmişi asla silinmez.\nKapanışta %100 SHA-256 handoff zorunlu.
+H --> EL : handoff SHA-256 doğrulandı
 EL -> A : handoff tamamsa kapat
 EL -> EL : kapatılanları rapora yaz
 @enduml

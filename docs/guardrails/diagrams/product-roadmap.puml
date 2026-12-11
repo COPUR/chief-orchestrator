@@ -1,21 +1,20 @@
 @startuml
-title Şef orkestratörü ürün yol haritası
+title Şef orkestratörü ürün yol haritası (ORCH-1..8)
 skinparam rectangle {
   BackgroundColor White
 }
-rectangle "Faz 0\n9 Aralık\nTemporal + DEN worker\nFaz 0 ve Faz 1" as F0
-rectangle "Faz 1\nCanlı DEN dağıtımı\nDEN-107 reported_no_pr\nPR #1-#5" as F1
-rectangle "Faz 2\nŞimdi\n8770 kapalı\nden-chief sessiz\nDEN-109 Gherkin eksik\nHermes anahtarı geçersiz" as F2
-rectangle "Faz 3\n5-7 Aralık modeli\nAile başına şef\nKaneo'dan otonom alma\nAPI birincil" as F3
-rectangle "Faz 4\nÜrünleşme\nKalp atışı panosu\nSkill kaydı\nÖzellik bazlı geri alma" as F4
-rectangle "Faz 5\nAlt ürünler\nŞef pazaryeri\nGherkin üretimi\nCI CVE kapısı" as F5
-F0 --> F1
-F1 --> F2
-F2 --> F3
-F3 --> F4
-F4 --> F5
-note bottom of F3
-  Her tur: yolculuk testi önce,
-  TDD, test silinmez, kapsam > %85
+rectangle "Temel (9 Ara, Tamamlandı)\nPR #1-#5 (@a94878bd)\n826 test, %96.69 kapsam\nCanlı DEN sonda (DEN-107)" as BASE
+rectangle "Faz 0 (ORCH-1..4 — Şimdi)\n4 Koruma Belgesi + NFR-01..10\nDDD / Spotify / Amazon + PR #7\nAnaliz bitmeden kod yazılmaz" as F0
+rectangle "Faz 1 (ORCH-5..7 — Sıradaki)\nHermesBridge + sweep_stale + HandoffGuard\nVerificationGate + 8770/8765 RBAC\nTDD >=%85 + Yerel Compose (read_only)" as F1
+rectangle "Faz 2 (ORCH-8 & Aile Dönüşü)\nORCH RBAC 403 çözümü\nHermes HTTP 400 / -q onayı (Ali)\nden-chief + 6 Aile Şefi kayda döner" as F2
+rectangle "Faz 3 (Otonom AI DLC & Keycloak)\n10-Adım AI DLC (sunum beklenir)\nKeycloak OIDC PKCE (ELMS #171)\nPQC hibrit ML-KEM (31 Mar 2027)" as F3
+BASE --> F0
+F0 --> F1 : ORCH-1..4 Kapısı
+F1 --> F2 : ORCH-5..7 + DELIVERABLE-ORCH
+F2 --> F3 : 4 BDAT Onayı
+note bottom of F1
+  Her faz: önce RED test, TDD, test silinmez,
+  kapsam >= %85, shift-left CVE = 0 CRITICAL/KEV,
+  bitiş tanımı = yerelde çalışır + UI/API yolculuk yeşil.
 end note
 @enduml

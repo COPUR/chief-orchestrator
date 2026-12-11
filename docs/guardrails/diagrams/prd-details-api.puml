@@ -2,19 +2,19 @@
 title API üzerinden iş dağıtımı
 actor Ali
 participant "Engineering Lead" as EL
-participant "Kaneo DEN" as K
+participant "Kaneo (ORCH / DEN)" as K
 participant "Orkestratör intake" as I
-participant "API 8770" as API
-participant "den-chief" as C
-Ali -> K : iş kartı ekler
-I -> K : DEN, to-do kartlarını okur
+participant "API 8770 (Bearer + RBAC)" as API
+participant "Hermes / Sağlıklı Şef" as C
+Ali -> K : iş kartı ekler (ORCH veya DEN)
+I -> K : to-do kartlarını okur (ORCH RBAC bekleniyor)
 alt kartta Gherkin kabul kriteri var
-  I -> API : işi verir
-  API -> C : dağıtır (şef sağlıklıysa)
-  C -> K : ilerlemeyi yazar
+  I -> API : işi verir (API birincil)
+  API -> C : dağıtır (şef TTL <= 900s sağlıklıysa)
+  C -> K : START / PROGRESS / DONE yazar
 else Gherkin yok
   I -> K : needs_refinement yorumu
 end
 EL -> K : durumu okur
-EL -> Ali : rapor
+EL -> Ali : kanıtlı rapor
 @enduml

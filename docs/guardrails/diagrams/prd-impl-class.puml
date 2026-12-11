@@ -1,24 +1,38 @@
 @startuml
-title Uygulama durumu
-class DEN109 {
+title Uygulama durumu (11 Aralık 2026)
+class ORCH8 {
   status : to-do
   assignee : yok
-  intake : needs_refinement
+  intake : needs_refinement (Gherkin gerekli)
+  gate : ORCH-1..4 tamamlanana dek bekler
 }
 class DenChief {
-  status : live
-  sonKalpAtisi : 04:32
+  status : live (chiefs.json ham)
+  effective_status : stale (>30 saat)
+  sonKalpAtisi : 2026-12-10T00:32:54Z
 }
-class HermesGorevi {
-  id
+class HermesBridge {
+  id : t_d194d72d / t_f8bcdf42
   status : blocked
-  neden : Gemini HTTP 400
+  neden : Gemini HTTP 400 + -q click reddi
 }
 class IntakeAPI {
-  port : 8770
-  durum : kapalı
+  port : 8770 (Up 22h) / 8780 (PR #8 Java)
+  arena_8765 : kapalı
+  durum : PR #8 shift-left FAIL (gitleaks x6)
 }
-DEN109 --> DenChief : atanması beklenir
-HermesGorevi --> DEN109 : GUI takibi
-IntakeAPI --> DEN109 : dış iş kabulü yok
+class VerificationGate {
+  cve_critical_kev : 0
+  coverage_min : 85.0%
+  diffverify : sha256_golden
+}
+class AgentHandoffGuard {
+  handoff_sha256 : zorunlu
+  protected_delete : reddedilir
+}
+ORCH8 --> DenChief : healthy=false -> sweep_stale() gerekli
+HermesBridge --> ORCH8 : API birincil / 24h GUI yedek
+IntakeAPI --> ORCH8 : ORCH-5 resmi kapıdan sonra açılır
+VerificationGate --> ORCH8 : PR kapısı (ORCH-6)
+AgentHandoffGuard --> DenChief : kapatma öncesi SHA-256 handoff
 @enduml
