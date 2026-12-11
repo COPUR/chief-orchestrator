@@ -144,7 +144,18 @@ DEFAULTS = {
         "token_registry_secret": "chief.orch.chief-tokens", "token_env": "CHIEF_GATEWAY_TOKEN",
         "token_secret_env": "CHIEF_GATEWAY_TOKEN_SECRET", "protocol_version": "2025-06-18",
     },
+    "hermes": {
+        "enabled": True, "api_url": "http://127.0.0.1:8770", "fallback_gui_enabled": True,
+        "max_allowlist_ttl_s": 86400, "allowed_apps": ["Antigravity", "Antigravity IDE", "Docker Desktop"],
+        "store_dir": "var/hermes", "token_secret": "chief.orch.hermes-token",
+    },
+    "verification": {
+        "min_coverage_pct": 85.0, "require_digest_pinning": True, "block_severities": ["CRITICAL", "KEV"],
+        "handoff_dir": "var/handoffs",
+        "protected_paths": ["skills", "rules", "briefs", "brief", "orders", "var/orders", "adr", "docs/guardrails", "intentions", "handoff.md", "transcript.jsonl"],
+    },
 }
+HERMES_ALLOWED_DESKTOP_APPS = {"Antigravity", "Antigravity IDE", "Docker Desktop"}
 # Queues the intake worker may never use (Ali, 9 Dec 2026): the chiefs', the CVE rescan's, the release lanes', the steward's.
 INTAKE_FORBIDDEN_QUEUES = ("security-cve", "release", "janitor")
 INTAKE_FORBIDDEN_PREFIXES = ("chief-",)
@@ -206,6 +217,11 @@ def _apply_env(c, env):
     if env.get("CHIEF_INTAKE_IN_CONTAINER") == "1":           # set only by deploy/intake/compose.yaml
         i["http"]["in_container"], i["http"]["host"] = True, env.get("CHIEF_INTAKE_HTTP_HOST", "0.0.0.0")
     c["reports"]["dir"] = env.get("CHIEF_REPORTS_DIR", c["reports"]["dir"])
+    hm = c["hermes"]
+    hm["store_dir"] = env.get("CHIEF_HERMES_STORE_DIR", hm["store_dir"])
+    hm["api_url"] = env.get("CHIEF_HERMES_API_URL", hm["api_url"])
+    if "CHIEF_HERMES_FALLBACK_GUI" in env:
+        hm["fallback_gui_enabled"] = env["CHIEF_HERMES_FALLBACK_GUI"] == "1"
     c["canary"] = {"build_id": env.get("CHIEF_BUILD_ID", c["canary"]["build_id"]),
                    "fail": env.get("CHIEF_CANARY_FAIL", "1" if c["canary"]["fail"] else "0") == "1"}
 
@@ -291,6 +307,24 @@ def _validate_live(c):
          "chiefs.health_check_s must be >= 1 and below heartbeat_ttl_s")
     _req(isinstance(ch["requeue_wait_s"], int) and ch["requeue_wait_s"] >= 1, "chiefs.requeue_wait_s must be >= 1")
     _req(NAME_RE.match(str(ch["token_registry_secret"])) is not None, "chiefs.token_registry_secret is not a safe name")
+    hm = c["hermes"]
+    _req(isinstance(hm.get("enabled"), bool), "hermes.enabled must be true or false")
+    _req(isinstance(hm.get("fallback_gui_enabled"), bool), "hermes.fallback_gui_enabled must be true or false")
+    _req(not hm.get("api_url") or _loopback_url(hm["api_url"]), "hermes.api_url must be a loopback URL")
+    ttl = hm.get("max_allowlist_ttl_s")
+    _req(isinstance(ttl, int) and not isinstance(ttl, bool) and 1 <= ttl <= 86400, "hermes.max_allowlist_ttl_s must be 1..86400")
+    apps = hm.get("allowed_apps")
+    _req(isinstance(apps, list) and apps and set(apps) <= HERMES_ALLOWED_DESKTOP_APPS,
+         "hermes.allowed_apps must be a non-empty subset of Antigravity, Antigravity IDE, Docker Desktop")
+    _req(NAME_RE.match(str(hm.get("token_secret"))) is not None, "hermes.token_secret is not a safe name")
+    vf = c["verification"]
+    cov = vf.get("min_coverage_pct")
+    _req(isinstance(cov, (int, float)) and not isinstance(cov, bool) and 85.0 <= float(cov) <= 100.0,
+         "verification.min_coverage_pct must be 85.0..100.0")
+    _req(isinstance(vf.get("require_digest_pinning"), bool), "verification.require_digest_pinning must be true or false")
+    sevs = {str(s).upper() for s in (vf.get("block_severities") or [])}
+    _req({"CRITICAL", "KEV"} <= sevs, "verification.block_severities must include CRITICAL and KEV")
+    _req(isinstance(vf.get("protected_paths"), list) and bool(vf["protected_paths"]), "verification.protected_paths must be non-empty")
 
 
 def is_live(c, chief) -> bool:
@@ -478,6 +512,8 @@ def load(path=None, env=None) -> dict:
         c["paths"][k] = _abs(c["paths"][k])
     c["limiter"]["lock_dir"] = _abs(c["limiter"]["lock_dir"])
     c["chiefs"]["store_dir"] = _abs(c["chiefs"]["store_dir"])
+    c["hermes"]["store_dir"] = _abs(c["hermes"]["store_dir"])
+    c["verification"]["handoff_dir"] = _abs(c["verification"]["handoff_dir"])
     r = c["release"]
     r["file_dir"], r["var_dir"], r["export_dir"] = _abs(r["file_dir"]), _abs(r["var_dir"]), _abs(r["export_dir"])
     r["packages_dir"], r["plans_dir"] = str(pathlib.Path(r["var_dir"]) / "packages"), str(pathlib.Path(r["var_dir"]) / "plans")

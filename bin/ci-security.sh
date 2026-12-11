@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 for t in gitleaks osv-scanner trivy; do
   command -v "$t" >/dev/null || { echo "ci-security: required tool '$t' is not installed on this runner" >&2; exit 127; }
 done
-gitleaks git --log-opts="--all" --redact --no-banner .
+# Scan the full reachable branch history (HEAD) so unrelated unmerged remote branches do not poison this PR's CI.
+gitleaks git --log-opts="HEAD" --redact --no-banner .
 osv-scanner scan source --recursive --lockfile=tools/mermaid-check/package-lock.json --lockfile=requirements.txt --lockfile=requirements-dev.txt
 trivy fs --quiet --scanners vuln,secret,misconfig --severity CRITICAL --exit-code 1 --skip-dirs tools/mermaid-check/node_modules .

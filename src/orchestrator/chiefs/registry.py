@@ -63,7 +63,9 @@ class ChiefRegistry:
 
     def _view(self, rec):
         age = self.clock() - rec["last_heartbeat"]
-        return {**rec, "healthy": rec["status"] == "live" and age <= self.ttl_s, "heartbeat_age_s": round(age, 1),
+        is_healthy = rec["status"] == "live" and age <= self.ttl_s
+        eff = "deregistered" if rec["status"] == "deregistered" else ("live" if is_healthy else "stale")
+        return {**rec, "healthy": is_healthy, "effective_status": eff, "heartbeat_age_s": round(age, 1),
                 "last_heartbeat_at": _iso(rec["last_heartbeat"])}
 
     @staticmethod
@@ -179,6 +181,39 @@ class ChiefRegistry:
     def history(self, chief_id) -> list:
         with self._tx(write=False) as d:
             return list(d["history"].get(chief_id, []))
+
+    def sweep_stale(self, requeue_wait_s: int = 300) -> dict:
+        """Detect live chiefs whose heartbeat exceeded TTL and requeue stalled outbox items past requeue_wait_s."""
+        now = self.clock()
+        stale_chiefs: list[str] = []
+        requeued: list[dict] = []
+        with self._tx() as d:
+            for cid, rec in sorted(d["chiefs"].items()):
+                if rec.get("status") != "live":
+                    continue
+                if (now - float(rec["last_heartbeat"])) <= self.ttl_s:
+                    continue
+                stale_chiefs.append(cid)
+                for item in d["outbox"].get(cid, []):
+                    if item.get("state") not in ("dispatched", "taken"):
+                        continue
+                    ts_raw = item.get("taken_at") or item.get("dispatched_at")
+                    elapsed = requeue_wait_s
+                    if ts_raw:
+                        try:
+                            elapsed = now - dt.datetime.fromisoformat(str(ts_raw)).timestamp()
+                        except ValueError:
+                            elapsed = requeue_wait_s
+                    if elapsed >= requeue_wait_s:
+                        item["state"] = "requeued"
+                        item["requeued_at"] = _iso(now)
+                        item["requeue_reason"] = "chief_heartbeat_stale"
+                        requeued.append({"chief_id": cid, "card_key": item["card_key"], "workflow_id": item["workflow_id"]})
+        for cid in stale_chiefs:
+            self._audit("stale_detected", "orchestrator", chief_id=cid)
+        for rq in requeued:
+            self._audit("work_requeued", "orchestrator", chief_id=rq["chief_id"], card=rq["card_key"], workflow_id=rq["workflow_id"])
+        return {"stale_chiefs": stale_chiefs, "requeued": requeued}
 
 
 def from_config(c, clock=time.time) -> ChiefRegistry:

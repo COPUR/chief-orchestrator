@@ -5,7 +5,8 @@ and an AuditAction event for every planner action. No secrets are ever sent to t
 from __future__ import annotations
 import asyncio, http.cookies, json, pathlib, secrets, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from . import auth as A, config as C, decisions as D, events as E, gamify as G, packages as P, release as R
+from . import auth as A, config as C, decisions as D, events as E, gamify as G, hermes as H, packages as P, release as R, verify_gate as VG
+from .chiefs import registry as CR
 
 def dt_iso(t):
     import datetime as dt
@@ -213,6 +214,22 @@ class App:
         svc, _ = self.intake()
         return {"items": svc.list(limit=int((q.get("limit") or ["20"])[0]))}
 
+    def v_chiefs_health(self, q):
+        return {"chiefs": CR.from_config(self.c).list()}
+
+    def v_hermes_orders(self, q):
+        return {"orders": H.HermesBridge.from_config(self.c).list_orders()}
+
+    def v_verification_summary(self, q):
+        return VG.VerificationGate.from_config(self.c).summary(self.c["root"], self.c["reports"]["kpi_file"])
+
+    def hermes_dispatch(self, sess, body):
+        try:
+            rec = H.HermesBridge.from_config(self.c).dispatch(body, actor=sess["user"])
+            return 202, {"order": rec}
+        except H.HermesError as e:
+            return 422, {"error": str(e)}
+
     def login(self, body):
         u, pw = str(body.get("user", "")), str(body.get("password", ""))
         with self.lock:
@@ -231,7 +248,8 @@ class App:
 
 GETS = {"/api/repos": "v_repos", "/api/timeline": "v_timeline", "/api/packages": "v_packages", "/api/matrix": "v_matrix",
         "/api/leaderboard": "v_leaderboard", "/api/findings": "v_findings", "/api/events": "v_events", "/api/report": "v_report",
-        "/api/intake/items": "v_intake_items"}
+        "/api/intake/items": "v_intake_items", "/api/chiefs/health": "v_chiefs_health",
+        "/api/hermes/orders": "v_hermes_orders", "/api/verification/summary": "v_verification_summary"}
 GET_ACTION = {"/api/intake/items": "intake.read"}
 
 
@@ -329,6 +347,11 @@ def handler(app):
                 if not D.decide({"user": sess["user"], "role": sess["role"], "via": "gui"}, "intake.submit", u.path):
                     return self._send(403, {"error": "intake.submit role required"})
                 code, obj = (app.intake_chat if u.path.endswith("chat") else app.intake_confirm)(sess, body or {})
+                return self._send(code, obj)
+            if u.path == "/api/hermes/dispatch":
+                if not D.decide({"user": sess["user"], "role": sess["role"], "via": "gui"}, "plan", (body or {}).get("family")):
+                    return self._send(403, {"error": "release-manager role required"})
+                code, obj = app.hermes_dispatch(sess, body or {})
                 return self._send(code, obj)
             return self._send(404, {"error": "not found"})
     return H

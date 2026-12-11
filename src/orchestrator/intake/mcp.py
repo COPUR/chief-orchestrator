@@ -4,7 +4,7 @@ Every call needs an authenticated identity (per-agent bearer token, stored only 
 an RBAC role: intake.submit, intake.read or intake.admin. Default deny. Tokens are never logged and are masked in output."""
 from __future__ import annotations
 import hashlib, hmac, json, sys
-from .. import config as C
+from .. import config as C, hermes as H
 from ..mask import mask
 from . import model as M
 from .core import Forbidden
@@ -29,6 +29,14 @@ TOOLS = {
                         "inputSchema": {"type": "object", "properties": {"source": {"type": "string"}, "status": {"type": "string"}, "limit": {"type": "integer"}}}},
     "attach_design_ref": {"role": "intake.submit", "description": "Attach a Figma file/frame URL to a work item you submitted.",
                           "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}, "url": {"type": "string"}}, "required": ["id", "url"]}},
+}
+HERMES_TOOLS = {
+    "dispatch_to_hermes": {"role": "intake.submit", "description": "Dispatch a work order API-first to Hermes (bounded 24h GUI fallback only on API failure).",
+                           "inputSchema": {"type": "object", "properties": {"work_id": {"type": "string"}, "chief": {"type": "string"}, "family": {"type": "string"}, "command": {"type": "string"}, "acceptance": {"type": "string"}, "kpis": {"type": "array"}}, "required": ["work_id", "chief", "family", "command", "acceptance", "kpis"]}},
+    "list_hermes_orders": {"role": "intake.read", "description": "List Hermes work orders and current delivery receipts.",
+                           "inputSchema": {"type": "object", "properties": {"chief": {"type": "string"}, "status": {"type": "string"}}}},
+    "record_hermes_receipt": {"role": "intake.submit", "description": "Record a Hermes delivery receipt (delivered, failed, blocked, expired).",
+                              "inputSchema": {"type": "object", "properties": {"work_id": {"type": "string"}, "status": {"type": "string"}, "detail": {"type": "string"}}, "required": ["work_id", "status"]}},
 }
 UNAUTHENTICATED, FORBIDDEN, INVALID = -32001, -32003, -32602
 
@@ -64,16 +72,23 @@ def load_registry(ctx) -> TokenRegistry:
         return TokenRegistry(None)
 
 
-def allowed(identity, tool) -> bool:
-    spec = TOOLS.get(tool)
+def allowed(identity, tool, catalog=None) -> bool:
+    spec = (catalog or TOOLS).get(tool)
     roles = set((identity or {}).get("roles") or [])
     return bool(spec) and (spec["role"] in roles or "intake.admin" in roles)
 
 
 class McpServer:
-    def __init__(self, c, service, audit=None):
+    def __init__(self, c, service, audit=None, hermes=None):
         self.c, self.svc = c, service
         self.audit = audit or (lambda **kw: None)
+        self._hermes = hermes
+
+    def _catalog(self):
+        return {**TOOLS, **HERMES_TOOLS} if self._hermes is not None else TOOLS
+
+    def _hermes_bridge(self):
+        return self._hermes or H.HermesBridge.from_config(self.c)
 
     def _ok(self, mid, result):
         return {"jsonrpc": "2.0", "id": mid, "result": result}
@@ -99,20 +114,22 @@ class McpServer:
         if identity is None:
             return self._err(mid, UNAUTHENTICATED, "unauthenticated: a valid agent token is required")
         if method == "tools/list":
+            cat = self._catalog()
             return self._ok(mid, {"tools": [{"name": n, "description": t["description"], "inputSchema": t["inputSchema"]}
-                                            for n, t in TOOLS.items() if allowed(identity, n)]})
+                                            for n, t in cat.items() if allowed(identity, n, cat)]})
         if method != "tools/call":
             return self._err(mid, -32601, f"method not found: {method}")
         tool, args = params.get("name"), params.get("arguments") or {}
-        if tool not in TOOLS:
+        full_cat = {**TOOLS, **HERMES_TOOLS}
+        if tool not in full_cat:
             return self._err(mid, INVALID, f"unknown tool {tool!r}")
-        if not allowed(identity, tool):
+        if not allowed(identity, tool, full_cat):
             self.audit(event="mcp_deny", actor=identity.get("user"), tool=tool)
-            return self._err(mid, FORBIDDEN, f"forbidden: {tool} needs role {TOOLS[tool]['role']}")
+            return self._err(mid, FORBIDDEN, f"forbidden: {tool} needs role {full_cat[tool]['role']}")
         self.audit(event="mcp_allow", actor=identity.get("user"), tool=tool)
         try:
             return self._ok(mid, self._tool_result(getattr(self, "t_" + tool)(args, identity)))
-        except (M.ValidationError, StoreError, Forbidden, ValueError, TypeError) as e:
+        except (M.ValidationError, StoreError, Forbidden, H.HermesError, ValueError, TypeError) as e:
             return self._ok(mid, self._tool_result({"error": f"{type(e).__name__}: {e}"}, is_error=True))
 
     def t_submit_work_item(self, a, ident):
@@ -136,6 +153,20 @@ class McpServer:
 
     def t_attach_design_ref(self, a, ident):
         return self.svc.attach_design_ref(str(a.get("id", "")), str(a.get("url", "")), ident)
+
+    def t_dispatch_to_hermes(self, a, ident):
+        return self._hermes_bridge().dispatch(a, actor=ident.get("user", "mcp"))
+
+    def t_list_hermes_orders(self, a, ident):
+        return {"orders": self._hermes_bridge().list_orders(chief=a.get("chief"), status=a.get("status"))}
+
+    def t_record_hermes_receipt(self, a, ident):
+        return self._hermes_bridge().record_receipt(
+            str(a.get("work_id") or ""),
+            str(a.get("status") or ""),
+            detail=str(a.get("detail") or ""),
+            actor=ident.get("user", "hermes"),
+        )
 
 
 def serve_stdio(server: McpServer, identity, stdin=None, stdout=None):
