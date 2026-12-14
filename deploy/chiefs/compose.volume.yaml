@@ -1,0 +1,22 @@
+# Layer 2 nightly/on-demand production-scale volume container for ai_inventory (PLT-152).
+# Opt-in profile `volume`; bounded resources, non-root, read-only rootfs, network isolated, digest-pinned base image.
+name: chief-orch-volume
+services:
+  ai-inventory-volume:
+    image: ${CHIEF_INTAKE_IMAGE:-chief-orch-intake:local}
+    build: {context: ../.., dockerfile: deploy/intake/Dockerfile}
+    init: true
+    restart: "no"
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    network_mode: none
+    mem_limit: 512m
+    cpus: 1
+    pids_limit: 128
+    tmpfs:
+      - "/tmp:size=128m,mode=1777"
+      - "/home/chief:size=16m,uid=10001,gid=10001,mode=0700"
+    command: ["python", "-m", "orchestrator.chiefs.volume"]
+    profiles: [volume]
