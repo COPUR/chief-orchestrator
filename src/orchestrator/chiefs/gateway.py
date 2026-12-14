@@ -15,17 +15,29 @@ from .registry import RegistryError, from_config
 ROLES = ("chief.self", "orchestrator.admin")
 UNAUTHENTICATED, FORBIDDEN, INVALID = -32001, -32003, -32602
 _ID = {"chief_id": {"type": "string", "description": "your chief id (defaults to the token's chief)"}}
+_AI_MODELS_SCHEMA = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "properties": {"provider": {"type": "string"}, "model": {"type": "string"}, "version": {"type": "string"}},
+        "required": ["provider", "model", "version"],
+    },
+}
 TOOLS = {
-    "register_chief": {"description": "Register (or re-register) this chief: family, task queue, capabilities/skills, Kaneo user and identity reference.",
+    "register_chief": {"description": "Register (or re-register) this chief: family, task queue, capabilities/skills, Kaneo user, identity reference and AI models.",
                        "inputSchema": {"type": "object", "properties": {**_ID, "family": {"type": "string"}, "task_queue": {"type": "string"},
                                        "capabilities": {"type": "array", "items": {"type": "string"}}, "kaneo_user": {"type": "string"},
-                                       "identity_ref": {"type": "string", "description": "vault reference such as keychain:chief.den.orch-token"}},
+                                       "identity_ref": {"type": "string", "description": "vault reference such as keychain:chief.den.orch-token"},
+                                       "entity_type": {"type": "string", "enum": ["chief", "agent"]}, "ai_models": _AI_MODELS_SCHEMA},
                                        "required": ["family", "task_queue", "kaneo_user", "identity_ref"]}},
-    "heartbeat": {"description": "Keep this chief live. Missing heartbeats beyond the TTL return its cards to the queue.",
-                  "inputSchema": {"type": "object", "properties": dict(_ID)}},
+    "heartbeat": {"description": "Keep this chief live (optionally refreshing active AI models). Missing heartbeats beyond the TTL return its cards to the queue.",
+                  "inputSchema": {"type": "object", "properties": {**_ID, "ai_models": _AI_MODELS_SCHEMA}}},
     "deregister": {"description": "Take this chief out of dispatch (kept on record).", "inputSchema": {"type": "object", "properties": dict(_ID)}},
-    "list_chiefs": {"description": "Read-only list of registered chiefs and their health.",
-                    "inputSchema": {"type": "object", "properties": {"family": {"type": "string"}}}},
+    "list_chiefs": {"description": "Read-only list of registered chiefs, their health and optional live AI inventory.",
+                    "inputSchema": {"type": "object", "properties": {"family": {"type": "string"}, "include_ai_inventory": {"type": "boolean"},
+                                    "include_deregistered": {"type": "boolean"},
+                                    "limit": {"type": "integer", "minimum": 1},
+                                    "offset": {"type": "integer", "minimum": 0}}}},
     "next_work": {"description": "Pull the next card dispatched to you, or none.",
                   "inputSchema": {"type": "object", "properties": {"family": {"type": "string"}}, "required": ["family"]}},
     "report_progress": {"description": "Report progress on a card you are working on (signalled to its CardWorkflow).",
@@ -35,7 +47,8 @@ TOOLS = {
                       "inputSchema": {"type": "object", "properties": {"card_key": {"type": "string"}, "pr": {"type": "integer"}, "note": {"type": "string"}},
                                       "required": ["card_key"]}},
 }
-PUBLIC_FIELDS = ("chief_id", "family", "task_queue", "capabilities", "status", "healthy", "heartbeat_age_s", "last_heartbeat_at", "registered_at")
+PUBLIC_FIELDS = ("chief_id", "family", "entity_type", "task_queue", "capabilities", "ai_models", "status", "healthy",
+                 "heartbeat_age_s", "last_heartbeat_at", "registered_at")
 
 
 def token_hash(token: str) -> str:
@@ -141,6 +154,8 @@ class ChiefGateway:
         fam = args.get("family")
         if fam is not None and str(fam) != identity["family"]:
             raise Forbidden("chief.self may act only on its own family")
+        if tool == "list_chiefs" and args.get("include_ai_inventory") and fam is None:
+            raise Forbidden("chief.self must scope ai_inventory to its own family")
 
     def _target(self, a, ident):
         return a.get("chief_id") or ident["chief_id"]
@@ -150,17 +165,39 @@ class ChiefGateway:
         fam = str(a.get("family", ""))
         if fam not in self.families:
             raise ValueError(f"family {fam} has no configured repo; ask the orchestrator admin to add it to the config")
+        etype = a["entity_type"] if "entity_type" in a else "chief"
         return self.reg.register(self._target(a, ident), fam, a.get("task_queue"), a.get("capabilities") or [], a.get("kaneo_user"),
-                                 a.get("identity_ref"), by=ident["user"])
+                                 a.get("identity_ref"), by=ident["user"], ai_models=a.get("ai_models"), entity_type=etype)
 
     def t_heartbeat(self, a, ident):
-        return self._public(self.reg.heartbeat(self._target(a, ident), by=ident["user"]))
+        return self._public(self.reg.heartbeat(self._target(a, ident), by=ident["user"], ai_models=a.get("ai_models")))
 
     def t_deregister(self, a, ident):
         return self._public(self.reg.deregister(self._target(a, ident), by=ident["user"]))
 
     def t_list_chiefs(self, a, ident):
-        return {"chiefs": [self._public(r) for r in self.reg.list(a.get("family"))]}
+        offset = a.get("offset", 0)
+        ai_cfg = (self.c.get("chiefs") or {}).get("ai_inventory") or {}
+        ai_enabled = self.reg.ai_inventory_enabled and bool(ai_cfg.get("enabled", True))
+        include_inv = bool(a.get("include_ai_inventory", False))
+        chiefs_page, inv, total, eff_limit = self.reg.list_and_inventory(
+            family=a.get("family"),
+            include_deregistered=bool(a.get("include_deregistered", False)),
+            include_ai_inventory=include_inv,
+            limit=a.get("limit"),
+            offset=offset,
+            ai_enabled=ai_enabled,
+        )
+        res = {
+            "chiefs": [self._public(r) for r in chiefs_page],
+            "total": total,
+            "limit": eff_limit,
+            "offset": offset,
+            "has_more": (offset + len(chiefs_page)) < total,
+        }
+        if include_inv:
+            res["ai_inventory"] = inv
+        return res
 
     def t_next_work(self, a, ident):
         cid = ident["chief_id"] if "orchestrator.admin" not in self.roles(ident) else a.get("chief_id", ident["chief_id"])

@@ -143,6 +143,12 @@ DEFAULTS = {
         "store_dir": "var/chiefs", "heartbeat_ttl_s": 900, "health_check_s": 120, "requeue_wait_s": 300,
         "token_registry_secret": "chief.orch.chief-tokens", "token_env": "CHIEF_GATEWAY_TOKEN",
         "token_secret_env": "CHIEF_GATEWAY_TOKEN_SECRET", "protocol_version": "2025-06-18",
+        "ai_inventory": {
+            "enabled": True,
+            "default_limit": 100,
+            "max_limit": 500,
+            "io_budget": {"max_reads": 1, "max_audit_writes": 1, "max_latency_ms": 250},
+        },
     },
 }
 # Queues the intake worker may never use (Ali, 9 Dec 2026): the chiefs', the CVE rescan's, the release lanes', the steward's.
@@ -291,6 +297,16 @@ def _validate_live(c):
          "chiefs.health_check_s must be >= 1 and below heartbeat_ttl_s")
     _req(isinstance(ch["requeue_wait_s"], int) and ch["requeue_wait_s"] >= 1, "chiefs.requeue_wait_s must be >= 1")
     _req(NAME_RE.match(str(ch["token_registry_secret"])) is not None, "chiefs.token_registry_secret is not a safe name")
+    ai = ch.get("ai_inventory")
+    _req(isinstance(ai, dict), "chiefs.ai_inventory must be a mapping")
+    _req(isinstance(ai.get("enabled"), bool), "chiefs.ai_inventory.enabled must be true or false")
+    dl, ml = ai.get("default_limit"), ai.get("max_limit")
+    _req(type(dl) is int and type(ml) is int and 1 <= dl <= ml <= 1000,
+         "chiefs.ai_inventory.default_limit/max_limit must satisfy 1 <= default_limit <= max_limit <= 1000")
+    b = ai.get("io_budget")
+    _req(isinstance(b, dict), "chiefs.ai_inventory.io_budget must be a mapping")
+    for k in ("max_reads", "max_audit_writes", "max_latency_ms"):
+        _req(type(b.get(k)) is int and b[k] >= 1, f"chiefs.ai_inventory.io_budget.{k} must be an integer >= 1")
 
 
 def is_live(c, chief) -> bool:
