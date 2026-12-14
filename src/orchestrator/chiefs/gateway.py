@@ -35,7 +35,9 @@ TOOLS = {
     "deregister": {"description": "Take this chief out of dispatch (kept on record).", "inputSchema": {"type": "object", "properties": dict(_ID)}},
     "list_chiefs": {"description": "Read-only list of registered chiefs, their health and optional live AI inventory.",
                     "inputSchema": {"type": "object", "properties": {"family": {"type": "string"}, "include_ai_inventory": {"type": "boolean"},
-                                    "include_deregistered": {"type": "boolean"}}}},
+                                    "include_deregistered": {"type": "boolean"},
+                                    "limit": {"type": "integer", "minimum": 1},
+                                    "offset": {"type": "integer", "minimum": 0}}}},
     "next_work": {"description": "Pull the next card dispatched to you, or none.",
                   "inputSchema": {"type": "object", "properties": {"family": {"type": "string"}}, "required": ["family"]}},
     "report_progress": {"description": "Report progress on a card you are working on (signalled to its CardWorkflow).",
@@ -174,12 +176,27 @@ class ChiefGateway:
         return self._public(self.reg.deregister(self._target(a, ident), by=ident["user"]))
 
     def t_list_chiefs(self, a, ident):
-        res = {"chiefs": [self._public(r) for r in self.reg.list(a.get("family"))]}
-        if bool(a.get("include_ai_inventory", False)):
-            res["ai_inventory"] = self.reg.ai_inventory(
-                family=a.get("family"),
-                include_deregistered=bool(a.get("include_deregistered", False)),
-            )
+        offset = a.get("offset", 0)
+        ai_cfg = (self.c.get("chiefs") or {}).get("ai_inventory") or {}
+        ai_enabled = self.reg.ai_inventory_enabled and bool(ai_cfg.get("enabled", True))
+        include_inv = bool(a.get("include_ai_inventory", False))
+        chiefs_page, inv, total, eff_limit = self.reg.list_and_inventory(
+            family=a.get("family"),
+            include_deregistered=bool(a.get("include_deregistered", False)),
+            include_ai_inventory=include_inv,
+            limit=a.get("limit"),
+            offset=offset,
+            ai_enabled=ai_enabled,
+        )
+        res = {
+            "chiefs": [self._public(r) for r in chiefs_page],
+            "total": total,
+            "limit": eff_limit,
+            "offset": offset,
+            "has_more": (offset + len(chiefs_page)) < total,
+        }
+        if include_inv:
+            res["ai_inventory"] = inv
         return res
 
     def t_next_work(self, a, ident):

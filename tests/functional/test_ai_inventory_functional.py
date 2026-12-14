@@ -240,3 +240,110 @@ def test_stdio_gateway_exposes_ai_inventory_end_to_end(tmp_path):
     assert json.loads(cli_proc.stdout)["entries"][0]["ai_models"] == [
         {"provider": "openai", "model": "gpt-5.1", "version": "2026-11"}
     ]
+
+
+def test_ai_inventory_io_and_latency_budget_from_config(tmp_path, monkeypatch):
+    from orchestrator import config as C
+
+    cfg = C.load(path=ROOT / "config/orchestrator.yaml", env={})
+    ai_cfg = cfg["chiefs"]["ai_inventory"]
+    budget = ai_cfg["io_budget"]
+    assert ai_cfg["enabled"] is True and budget["max_reads"] == 1 and budget["max_audit_writes"] == 1
+
+    clk = Clock()
+    metrics = []
+    reg = R.ChiefRegistry(
+        tmp_path / "chiefs",
+        ttl_s=60,
+        clock=clk,
+        default_limit=ai_cfg["default_limit"],
+        max_limit=ai_cfg["max_limit"],
+        ai_inventory_enabled=ai_cfg["enabled"],
+        on_metric=metrics.append,
+    )
+    tok_den, e1 = T.mint("den-chief-000", "DEN", ["chief.self"])
+    tokens = G.TokenRegistry({"chiefs": e1})
+    ident_den = tokens.authenticate(tok_den)
+    cfg_run = {
+        **cfg,
+        "repos": [{"chief": "DEN", "slug": "den", "queue": "chief-den", "enabled": True}],
+    }
+    gw = G.ChiefGateway(cfg_run, reg, audit=lambda **kw: None)
+
+    for i in range(150):
+        reg.register(
+            f"den-chief-{i:03d}",
+            "DEN",
+            "chief-den",
+            ["tdd"],
+            "FP3XXQXgsueYPRTktCuoxuanTJsbiNjw",
+            "keychain:chief.den.orch-token",
+            by="ops",
+            ai_models=[{"provider": "google", "model": "gemini-2.5-pro", "version": "001"}],
+        )
+
+    read_calls = 0
+    orig_read = reg._read
+
+    def count_read():
+        nonlocal read_calls
+        read_calls += 1
+        return orig_read()
+
+    audit_calls = 0
+    orig_audit = R.append_audit
+
+    def count_audit(*a, **kw):
+        nonlocal audit_calls
+        audit_calls += 1
+        return orig_audit(*a, **kw)
+
+    monkeypatch.setattr(reg, "_read", count_read)
+    monkeypatch.setattr(R, "append_audit", count_audit)
+
+    import time
+
+    t0 = time.perf_counter()
+    resp = ok(call(gw, ident_den, "list_chiefs", family="DEN", include_ai_inventory=True, limit=50, offset=0))
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert read_calls <= budget["max_reads"]
+    assert elapsed_ms <= budget["max_latency_ms"]
+    assert resp["total"] == 150 and len(resp["chiefs"]) == 50 and resp["has_more"] is True
+    inv = resp["ai_inventory"]
+    assert inv["enabled"] is True
+    assert inv["total_registered"] == 150
+    assert inv["returned"] == 50 and inv["limit"] == 50 and inv["offset"] == 0
+    assert inv["has_more"] is True and inv["next_offset"] == 50
+    assert inv["agents_with_ai_provider_and_model_listed_pct"] == 100.0
+
+    read_calls = 0
+    audit_calls = 0
+    ok(
+        call(
+            gw,
+            ident_den,
+            "heartbeat",
+            ai_models=[{"provider": "anthropic", "model": "claude-opus-4-1", "version": "20250805"}],
+        )
+    )
+    assert read_calls <= budget["max_reads"]
+    assert audit_calls <= budget["max_audit_writes"]
+    assert any(m["op"] == "list_and_inventory" and m["io_reads"] == 1 for m in metrics)
+
+    # Kill switch off: zero chiefs.json reads for inventory
+    reg_off = R.ChiefRegistry(tmp_path / "chiefs", ttl_s=60, clock=clk, ai_inventory_enabled=False)
+    gw_off = G.ChiefGateway(cfg_run, reg_off, audit=lambda **kw: None)
+    off_reads = 0
+    orig_off_read = reg_off._read
+
+    def count_off_read():
+        nonlocal off_reads
+        off_reads += 1
+        return orig_off_read()
+
+    monkeypatch.setattr(reg_off, "_read", count_off_read)
+    off_inv = reg_off.ai_inventory(family="DEN")
+    assert off_inv["enabled"] is False and off_inv["entries"] == [] and off_reads == 0
+    gw_off_resp = ok(call(gw_off, ident_den, "list_chiefs", family="DEN", include_ai_inventory=True))
+    assert gw_off_resp["ai_inventory"]["enabled"] is False
+    assert gw_off_resp["ai_inventory"]["entries"] == []

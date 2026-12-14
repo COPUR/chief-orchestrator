@@ -59,11 +59,47 @@ def _validate_ai_models(ai_models) -> list[dict]:
 
 
 class ChiefRegistry:
-    def __init__(self, root, ttl_s: int, clock=time.time):
+    def __init__(self, root, ttl_s: int, clock=time.time, *, default_limit: int = 100, max_limit: int = 500,
+                 ai_inventory_enabled: bool = True, on_metric=None):
         self.root, self.ttl_s, self.clock = pathlib.Path(root), int(ttl_s), clock
+        self.default_limit = int(default_limit)
+        self.max_limit = int(max_limit)
+        self.ai_inventory_enabled = bool(ai_inventory_enabled)
+        self.on_metric = on_metric
         self.doc_path = self.root / "chiefs.json"
         self.audit_path = self.root / "audit.jsonl"
         self._tl = threading.Lock()
+        self._metrics = {"calls": 0, "errors": 0, "io_reads": 0, "io_writes": 0, "audit_writes": 0,
+                         "last_latency_ms": 0.0, "max_latency_ms": 0.0}
+
+    def metrics_snapshot(self) -> dict:
+        with self._tl:
+            return dict(self._metrics)
+
+    def _record_metric(self, op: str, t0: float, io_reads: int = 0, io_writes: int = 0,
+                       audit_writes: int = 0, error: bool = False) -> None:
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        with self._tl:
+            self._metrics["calls"] += 1
+            if error:
+                self._metrics["errors"] += 1
+            self._metrics["io_reads"] += io_reads
+            self._metrics["io_writes"] += io_writes
+            self._metrics["audit_writes"] += audit_writes
+            self._metrics["last_latency_ms"] = latency_ms
+            if latency_ms > self._metrics["max_latency_ms"]:
+                self._metrics["max_latency_ms"] = latency_ms
+        if self.on_metric is not None:
+            self.on_metric({"op": op, "latency_ms": latency_ms, "io_reads": io_reads, "io_writes": io_writes,
+                            "audit_writes": audit_writes, "error": error})
+
+    def _validate_page(self, limit, offset) -> tuple[int, int]:
+        eff_limit = self.default_limit if limit is None else limit
+        if type(eff_limit) is not int or eff_limit < 1 or eff_limit > self.max_limit:
+            raise RegistryError(f"limit must be an integer between 1 and {self.max_limit}")
+        if type(offset) is not int or offset < 0:
+            raise RegistryError("offset must be an integer >= 0")
+        return eff_limit, offset
 
     # ------------------------------------------------------------------ storage
     @contextlib.contextmanager
@@ -136,21 +172,30 @@ class ChiefRegistry:
         return self._view(rec)
 
     def heartbeat(self, chief_id, by, ai_models=None) -> dict:
-        self._cid(chief_id)
-        validated_models = _validate_ai_models(ai_models) if ai_models is not None else None
-        changed = False
-        with self._tx() as d:
-            rec = d["chiefs"].get(chief_id)
-            if not rec or rec["status"] != "live":
-                raise RegistryError(f"chief {chief_id} is not registered (register_chief first)")
-            rec["last_heartbeat"] = self.clock()
-            if validated_models is not None and list(rec.get("ai_models", [])) != validated_models:
-                rec["ai_models"] = validated_models
-                changed = True
-        self._audit("heartbeat", by, chief_id=chief_id)
-        if changed:
-            self._audit("ai_models_updated", by, chief_id=chief_id, count=len(validated_models))
-        return self._view(rec)
+        t0 = time.perf_counter()
+        reads = writes = audits = 0
+        try:
+            self._cid(chief_id)
+            validated_models = _validate_ai_models(ai_models) if ai_models is not None else None
+            changed = False
+            with self._tx() as d:
+                reads = 1
+                rec = d["chiefs"].get(chief_id)
+                if not rec or rec["status"] != "live":
+                    raise RegistryError(f"chief {chief_id} is not registered (register_chief first)")
+                rec["last_heartbeat"] = self.clock()
+                if validated_models is not None and list(rec.get("ai_models", [])) != validated_models:
+                    rec["ai_models"] = validated_models
+                    changed = True
+                writes = 1
+            extra = {"ai_models_updated": True, "ai_models_count": len(validated_models)} if changed else {}
+            self._audit("heartbeat", by, chief_id=chief_id, **extra)
+            audits = 1
+            self._record_metric("heartbeat", t0, io_reads=reads, io_writes=writes, audit_writes=audits)
+            return self._view(rec)
+        except Exception:
+            self._record_metric("heartbeat", t0, io_reads=reads, io_writes=writes, audit_writes=audits, error=True)
+            raise
 
     def deregister(self, chief_id, by) -> dict:
         self._cid(chief_id)
@@ -167,10 +212,20 @@ class ChiefRegistry:
             rec = d["chiefs"].get(chief_id)
         return self._view(rec) if rec else None
 
-    def list(self, family=None) -> list:
-        with self._tx(write=False) as d:
-            recs = list(d["chiefs"].values())
-        return [self._view(r) for r in sorted(recs, key=lambda r: r["chief_id"]) if family is None or r["family"] == family]
+    def list(self, family=None, limit=None, offset=0) -> list:
+        t0 = time.perf_counter()
+        reads = 0
+        try:
+            eff_limit, eff_offset = self._validate_page(limit, offset)
+            with self._tx(write=False) as d:
+                reads = 1
+                recs = list(d["chiefs"].values())
+            items = [self._view(r) for r in sorted(recs, key=lambda r: r["chief_id"]) if family is None or r["family"] == family]
+            self._record_metric("list", t0, io_reads=reads)
+            return items[eff_offset : eff_offset + eff_limit]
+        except Exception:
+            self._record_metric("list", t0, io_reads=reads, error=True)
+            raise
 
     def healthy(self, chief_id) -> bool:
         r = self.get(chief_id)
@@ -180,9 +235,24 @@ class ChiefRegistry:
         live = [r for r in self.list(family) if r["healthy"]]
         return max(live, key=lambda r: r["last_heartbeat"]) if live else None
 
-    def ai_inventory(self, family=None, include_deregistered=False) -> dict:
-        recs = [r for r in self.list(family) if include_deregistered or r["status"] == "live"]
-        entries = []
+    def _disabled_inventory(self, eff_limit: int, eff_offset: int) -> dict:
+        return {
+            "enabled": False,
+            "entries": [],
+            "returned": 0,
+            "limit": eff_limit,
+            "offset": eff_offset,
+            "has_more": False,
+            "next_offset": None,
+            "providers_summary": {},
+            "total_registered": 0,
+            "with_ai_models": 0,
+            "agents_with_ai_provider_and_model_listed_pct": 100.0,
+            "generated_at": _iso(self.clock()),
+        }
+
+    def _build_inventory(self, recs: list, *, eff_limit: int, eff_offset: int) -> dict:
+        all_entries = []
         providers_summary: dict[str, int] = {}
         with_models = 0
         for r in recs:
@@ -192,7 +262,7 @@ class ChiefRegistry:
                 with_models += 1
             for p in providers:
                 providers_summary[p] = providers_summary.get(p, 0) + 1
-            entries.append({
+            all_entries.append({
                 "chief_id": r["chief_id"],
                 "family": r["family"],
                 "entity_type": r.get("entity_type", "chief"),
@@ -202,16 +272,71 @@ class ChiefRegistry:
                 "providers": providers,
                 "last_heartbeat_at": r["last_heartbeat_at"],
             })
-        total = len(entries)
+        total = len(all_entries)
         pct = round((with_models / total) * 100.0, 2) if total else 100.0
+        page = all_entries[eff_offset : eff_offset + eff_limit]
+        has_more = (eff_offset + len(page)) < total
         return {
-            "entries": entries,
+            "enabled": True,
+            "entries": page,
+            "returned": len(page),
+            "limit": eff_limit,
+            "offset": eff_offset,
+            "has_more": has_more,
+            "next_offset": (eff_offset + len(page)) if has_more else None,
             "providers_summary": dict(sorted(providers_summary.items())),
             "total_registered": total,
             "with_ai_models": with_models,
             "agents_with_ai_provider_and_model_listed_pct": pct,
             "generated_at": _iso(self.clock()),
         }
+
+    def ai_inventory(self, family=None, include_deregistered=False, limit=None, offset=0) -> dict:
+        t0 = time.perf_counter()
+        reads = 0
+        try:
+            eff_limit, eff_offset = self._validate_page(limit, offset)
+            if not self.ai_inventory_enabled:
+                out = self._disabled_inventory(eff_limit, eff_offset)
+                self._record_metric("ai_inventory", t0, io_reads=0)
+                return out
+            with self._tx(write=False) as d:
+                reads = 1
+                raw = list(d["chiefs"].values())
+            recs = [self._view(r) for r in sorted(raw, key=lambda r: r["chief_id"])
+                    if (family is None or r["family"] == family) and (include_deregistered or r["status"] == "live")]
+            out = self._build_inventory(recs, eff_limit=eff_limit, eff_offset=eff_offset)
+            self._record_metric("ai_inventory", t0, io_reads=reads)
+            return out
+        except Exception:
+            self._record_metric("ai_inventory", t0, io_reads=reads, error=True)
+            raise
+
+    def list_and_inventory(self, family=None, include_deregistered=False, include_ai_inventory=False,
+                           limit=None, offset=0, ai_enabled=None) -> tuple[list, dict | None, int, int]:
+        t0 = time.perf_counter()
+        reads = 0
+        try:
+            eff_limit, eff_offset = self._validate_page(limit, offset)
+            with self._tx(write=False) as d:
+                reads = 1
+                raw = list(d["chiefs"].values())
+            views = [self._view(r) for r in sorted(raw, key=lambda r: r["chief_id"])
+                     if family is None or r["family"] == family]
+            chiefs_page = views[eff_offset : eff_offset + eff_limit]
+            inv = None
+            if include_ai_inventory:
+                inv_on = self.ai_inventory_enabled if ai_enabled is None else bool(ai_enabled)
+                if not inv_on:
+                    inv = self._disabled_inventory(eff_limit, eff_offset)
+                else:
+                    inv_recs = [r for r in views if include_deregistered or r["status"] == "live"]
+                    inv = self._build_inventory(inv_recs, eff_limit=eff_limit, eff_offset=eff_offset)
+            self._record_metric("list_and_inventory", t0, io_reads=reads)
+            return chiefs_page, inv, len(views), eff_limit
+        except Exception:
+            self._record_metric("list_and_inventory", t0, io_reads=reads, error=True)
+            raise
 
     # ------------------------------------------------------------------ outbox (pull-based work)
     def enqueue_work(self, chief_id, work: dict) -> dict:
@@ -261,9 +386,18 @@ class ChiefRegistry:
             return list(d["history"].get(chief_id, []))
 
 
-def from_config(c, clock=time.time) -> ChiefRegistry:
+def from_config(c, clock=time.time, on_metric=None) -> ChiefRegistry:
     ch = c["chiefs"]
-    return ChiefRegistry(pathlib.Path(os.path.expanduser(ch["store_dir"])), ttl_s=ch["heartbeat_ttl_s"], clock=clock)
+    ai = ch.get("ai_inventory") or {}
+    return ChiefRegistry(
+        pathlib.Path(os.path.expanduser(ch["store_dir"])),
+        ttl_s=ch["heartbeat_ttl_s"],
+        clock=clock,
+        default_limit=ai.get("default_limit", 100),
+        max_limit=ai.get("max_limit", 500),
+        ai_inventory_enabled=ai.get("enabled", True),
+        on_metric=on_metric,
+    )
 
 
 def main(argv=None, env=None, out=None) -> int:
@@ -274,10 +408,13 @@ def main(argv=None, env=None, out=None) -> int:
     ap = argparse.ArgumentParser(description="Generate live AI provider and model inventory per agent and chief")
     ap.add_argument("--family", default=None)
     ap.add_argument("--include-deregistered", action="store_true")
+    ap.add_argument("--limit", type=int, default=None)
+    ap.add_argument("--offset", type=int, default=0)
     ns = ap.parse_args(argv)
     e = dict(os.environ) if env is None else env
     c = C.load(env=e)
-    inv = from_config(c).ai_inventory(family=ns.family, include_deregistered=ns.include_deregistered)
+    inv = from_config(c).ai_inventory(family=ns.family, include_deregistered=ns.include_deregistered,
+                                       limit=ns.limit, offset=ns.offset)
     dest = out or sys.stdout
     dest.write(json.dumps(inv, indent=2, sort_keys=True) + "\n")
     return 0

@@ -77,7 +77,10 @@ def test_heartbeat_updates_ai_models_live_and_records_audit_without_manual_edit(
     assert upd["ai_models"] == updated_models
 
     events = [json.loads(line) for line in r.audit_path.read_text().splitlines() if line.strip()]
-    assert [e["event"] for e in events].count("ai_models_updated") == 1
+    assert [e["event"] for e in events] == ["register", "heartbeat", "heartbeat"]
+    assert "ai_models_updated" not in events[1]
+    assert events[2]["ai_models_updated"] is True
+    assert events[2]["ai_models_count"] == 1
     assert KA.verify_audit_chain(r.audit_path) is True
 
     inv = r.ai_inventory()
@@ -196,3 +199,76 @@ def test_register_rejects_invalid_entity_type(tmp_path, bad_entity_type):
     r = make_reg(tmp_path)
     with pytest.raises(R.RegistryError):
         reg_entity(r, "den-chief", entity_type=bad_entity_type)
+
+
+def test_ai_inventory_pagination_and_bounds(tmp_path):
+    r = R.ChiefRegistry(tmp_path / "chiefs", ttl_s=60, clock=Clock(), default_limit=5, max_limit=10)
+    for i in range(12):
+        reg_entity(
+            r,
+            f"den-agent-{i:02d}",
+            entity_type="agent",
+            ai_models=[{"provider": "google", "model": "gemini-2.5-flash", "version": "001"}],
+        )
+
+    p1 = r.ai_inventory()
+    assert p1["limit"] == 5 and p1["offset"] == 0 and p1["returned"] == 5
+    assert p1["total_registered"] == 12 and p1["agents_with_ai_provider_and_model_listed_pct"] == 100.0
+    assert p1["has_more"] is True and p1["next_offset"] == 5
+
+    p2 = r.ai_inventory(limit=5, offset=5)
+    assert p2["returned"] == 5 and p2["has_more"] is True and p2["next_offset"] == 10
+
+    p3 = r.ai_inventory(limit=5, offset=10)
+    assert p3["returned"] == 2 and p3["has_more"] is False and p3["next_offset"] is None
+
+    assert [e["chief_id"] for e in r.list(limit=3, offset=1)] == ["den-agent-01", "den-agent-02", "den-agent-03"]
+
+    for bad_kw in ({"limit": 0}, {"limit": 11}, {"limit": True}, {"offset": -1}, {"offset": False}):
+        with pytest.raises(R.RegistryError):
+            r.ai_inventory(**bad_kw)
+
+
+def test_ai_inventory_kill_switch_and_metrics(tmp_path):
+    events = []
+    r_off = R.ChiefRegistry(tmp_path / "chiefs", ttl_s=60, clock=Clock(), ai_inventory_enabled=False, on_metric=events.append)
+    inv = r_off.ai_inventory()
+    assert inv["enabled"] is False and inv["entries"] == [] and inv["returned"] == 0 and inv["has_more"] is False
+
+    with pytest.raises(R.RegistryError):
+        r_off.ai_inventory(limit=0)
+    snap = r_off.metrics_snapshot()
+    assert snap["calls"] == 2 and snap["errors"] == 1 and snap["io_reads"] == 0
+    assert events[-1]["op"] == "ai_inventory" and events[-1]["error"] is True
+
+
+def test_chiefs_ai_inventory_config_is_loaded_and_validated(tmp_path):
+    import yaml
+    from orchestrator import config as C
+
+    root = pathlib.Path(__file__).resolve().parents[2]
+    base = yaml.safe_load((root / "config/orchestrator.yaml").read_text())
+    cfg = C.load(path=root / "config/orchestrator.yaml", env={})
+    ai = cfg["chiefs"]["ai_inventory"]
+    assert ai == {
+        "enabled": True,
+        "default_limit": 100,
+        "max_limit": 500,
+        "io_budget": {"max_reads": 1, "max_audit_writes": 1, "max_latency_ms": 250},
+    }
+
+    for bad in (
+        {"enabled": "yes"},
+        {"default_limit": 0},
+        {"default_limit": 600, "max_limit": 500},
+        {"max_limit": 1001},
+        {"io_budget": {"max_reads": 0}},
+        {"io_budget": {"max_audit_writes": 0}},
+        {"io_budget": {"max_latency_ms": 0}},
+    ):
+        doc = json.loads(json.dumps(base))
+        doc.setdefault("chiefs", {})["ai_inventory"] = bad
+        p = tmp_path / "bad.yaml"
+        p.write_text(yaml.safe_dump(doc))
+        with pytest.raises(C.ConfigError):
+            C.load(path=p, env={})
