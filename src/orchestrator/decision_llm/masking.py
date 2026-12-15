@@ -10,7 +10,7 @@ import re
 
 from .. import mask as _base_mask
 
-MASKER_VERSION = "1.0.0"
+MASKER_VERSION = "1.1.0"
 
 _ROLE_PRESERVE = frozenset(
     {
@@ -29,9 +29,36 @@ _ROLE_PRESERVE = frozenset(
     }
 )
 
+_NON_PERSON_ALLOWLIST = frozenset(
+    {
+        "Engineering Lead",
+        "Business Architect",
+        "Data Architect",
+        "Application Architect",
+        "Technology Architect",
+        "Product Owner",
+        "Open Finance",
+        "Digital Dirham",
+        "Docker Desktop",
+        "GitHub Actions",
+        "Colab Pro",
+        "MacBook Pro",
+        "Apple Silicon",
+        "Java LTS",
+        "Phase Zero",
+        "Pull Request",
+        "Model Slot",
+        "Decision Layer",
+        "Delta Net",
+        "Qwen VL",
+    }
+)
+
+_PERSON_NAME_RE = re.compile(r"\b([A-Z][a-z]{1,20}\s+[A-Z][a-z]{1,20}(?:\s+[A-Z][a-z]{1,20})?)\b")
+
 _SECRET_PATTERNS = [
     *_base_mask._PATTERNS,
-    re.compile(r"(?i)cookie\s*:\s*(?!<SECRET>)[^\n;]+"),
+    re.compile(r"(?i)cookie\s*:\s*([^\n;]+)"),
     re.compile(r"ya29\.[A-Za-z0-9_.-]+"),
     re.compile(r"AIza[0-9A-Za-z_-]{20,}"),
     re.compile(r"sk-[A-Za-z0-9]{16,}"),
@@ -48,17 +75,18 @@ _RULES: list[tuple[re.Pattern, str]] = [
     (re.compile(r"figd_[A-Za-z0-9_-]{20,}"), "<SECRET>"),
     (re.compile(r"ya29\.[A-Za-z0-9_.-]+"), "<SECRET>"),
     (re.compile(r"AIza[0-9A-Za-z_-]{20,}"), "<SECRET>"),
+    (re.compile(r"sk-[A-Za-z0-9]{16,}"), "<SECRET>"),
     (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-]{12,}"), r"\1<SECRET>"),
     (re.compile(r"(?i)(basic\s+)[A-Za-z0-9+/=]{12,}"), r"\1<SECRET>"),
     (re.compile(r"(?i)((?:password|passwd|pwd|secret|token|api[_-]?key)\s*[=:]\s*)\S+"), r"\1<SECRET>"),
-    (re.compile(r"(?i)(cookie\s*:\s*)[^\n;]+"), r"\1<SECRET>"),
+    (re.compile(r"(?i)(cookie\s*:\s*)([^\n;]+)"), r"\1<SECRET>"),
     (re.compile(r"keychain:[A-Za-z0-9._-]+"), "<KEYCHAIN>"),
     (re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"), "<EMAIL>"),
     (re.compile(r"\+\d[\d\s-]{6,}\d"), "<PHONE>"),
     (re.compile(r"\b(?:ACCT|CUST|ACC|IBAN)-[A-Z0-9]{4,}\b", re.IGNORECASE), "<ACCOUNT_ID>"),
     (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"), "<IP>"),
     (re.compile(r"/(?:Users|home)/[A-Za-z0-9._-]+(?:/[^\s,;'\"]*)?"), "<PATH>"),
-    (re.compile(r"\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:corp\.local|internal|local)\b", re.IGNORECASE), "<HOST>"),
+    (re.compile(r"\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:corp\.local|internal|local|example\.com|example\.org|example\.net)\b", re.IGNORECASE), "<HOST>"),
 ]
 
 _RESIDUAL_PII_PATTERNS = [
@@ -72,13 +100,23 @@ class MaskingExportBlocked(RuntimeError):
     pass
 
 
+def _mask_person_names(text: str) -> str:
+    def _repl(m: re.Match) -> str:
+        phrase = m.group(1)
+        if phrase in _NON_PERSON_ALLOWLIST or phrase.lower().replace(" ", "_") in _ROLE_PRESERVE:
+            return phrase
+        return "<PERSON>"
+
+    return _PERSON_NAME_RE.sub(_repl, text)
+
+
 def mask_text(text: str) -> str:
     if not isinstance(text, str):
         text = str(text)
     out = text
     for pat, repl in _RULES:
         out = pat.sub(repl, out)
-    return out
+    return _mask_person_names(out)
 
 
 def _walk_mask(val):
@@ -96,7 +134,11 @@ def scan_text(text: str) -> list[str]:
     for pat in (*_SECRET_PATTERNS, *_RESIDUAL_PII_PATTERNS):
         for m in pat.finditer(text):
             val = m.group(0)
-            if "<SECRET>" in val or "***MASKED***" in val:
+            tail = m.group(m.lastindex) if m.lastindex else val
+            # Allow only when the entire captured secret value is a clean placeholder
+            if tail.strip() in ("<SECRET>", "***MASKED***"):
+                continue
+            if val.strip() in ("<SECRET>", "***MASKED***"):
                 continue
             findings.append(pat.pattern)
             break
@@ -105,7 +147,7 @@ def scan_text(text: str) -> list[str]:
 
 def mask_record(record: dict) -> tuple[dict, dict]:
     masked = copy.deepcopy(record)
-    for section in ("subject", "inputs", "advice", "decision", "rationale", "outcome"):
+    for section in ("subject", "inputs", "advice", "decision", "rationale", "outcome", "confirmed_by"):
         if section in masked and masked[section] is not None:
             masked[section] = _walk_mask(masked[section])
     serialized = json.dumps(masked, sort_keys=True, ensure_ascii=False)

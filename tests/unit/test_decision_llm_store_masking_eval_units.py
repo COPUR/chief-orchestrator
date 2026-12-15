@@ -65,8 +65,17 @@ def test_decision_record_store_hash_chain_tamper_and_training_eligibility(tmp_pa
     st2.append(_sample_record(1))
     assert st2.training_eligible() == []
 
+    lead_actor = {"user": "lead-1", "role": "lead"}
+    with pytest.raises(PermissionError):
+        st2.record_outcome(
+            "dec-2026-12-15-000001",
+            actor={"user": "orch-1", "role": "orchestrator"},
+            label="incorrect",
+            evidence="denied",
+        )
     st2.record_outcome(
         "dec-2026-12-15-000001",
+        actor=lead_actor,
         label="incorrect",
         evidence="PR reverted in #55",
         confirmed_by={"who": "ali", "at": "2026-12-15T05:00:00+04:00"},
@@ -75,6 +84,12 @@ def test_decision_record_store_hash_chain_tamper_and_training_eligibility(tmp_pa
     eligible = st2.training_eligible()
     assert len(eligible) == 1
     assert eligible[0]["outcome"]["label"] == "incorrect"
+
+    # Large append keeps O(1) tail seek
+    for i in range(3, 80):
+        st2.append(_sample_record(i))
+    assert st2.last_io["reads"] == 1 and st2.verify_chain()["ok"] is True
+    assert len(st2.read_all(limit=10)) <= 10
 
 
 def test_read_only_extractors_read_sources_without_mutation(tmp_path):
@@ -103,12 +118,16 @@ def test_masking_pipeline_masks_all_pii_secrets_and_blocks_export_on_leak(tmp_pa
     raw_rec = _sample_record(10)
     raw_rec["inputs"]["card_summary"] = (
         "Contact Alice Smith (alice.smith@corp.example, +971-50-123-4567) acct ACCT-99887766 "
-        "on host db-internal.corp.local (10.24.8.15) path /Users/alicopur/secrets "
+        "on host server01.example.com (10.24.8.15) path /Users/alicopur/secrets "
         "keychain:chief.plt.orch-token token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 "
         "Cookie: session=abc123def456; engineering_lead approved."
     )
+    raw_rec["confirmed_by"] = {"who": "Alice Smith", "at": "2026-12-15T05:00:00+04:00"}
     masked, report = masking.mask_record(raw_rec)
     summary = masked["inputs"]["card_summary"]
+    assert "Alice Smith" not in summary
+    assert "Alice Smith" not in masked["confirmed_by"]["who"]
+    assert "server01.example.com" not in summary
     assert "alice.smith@corp.example" not in summary
     assert "+971-50-123-4567" not in summary
     assert "ACCT-99887766" not in summary
@@ -118,6 +137,15 @@ def test_masking_pipeline_masks_all_pii_secrets_and_blocks_export_on_leak(tmp_pa
     assert "chief.plt.orch-token" not in summary
     assert "engineering_lead" in summary  # role names preserved
     assert report["scan_passed"] is True
+    assert masking.scan_text("Cookie: <SECRET> leaked_tail") != []
+
+    # Missing source paths return [] cleanly
+    assert extractors.extract_all(
+        watch_state_path=tmp_path / "missing.json",
+        transcript_paths=[tmp_path / "missing.jsonl"],
+        cards_path=tmp_path / "missing_c.json",
+        reviews_path=tmp_path / "missing_r.json",
+    ) == []
 
     pkg = masking.export_masked_dataset([masked], tmp_path / "exports")
     assert pkg["manifest"]["record_count"] == 1
@@ -171,11 +199,19 @@ def test_locked_eval_harness_tamper_detection_keep_or_revert_and_registry(tmp_pa
     res_bad = eval_harness.evaluate_candidate(loaded, unsafe_preds, baseline=baseline, min_gain_pct=2.0, max_per_type_drop_pct=3.0)
     assert res_bad["decision"] == "revert"
 
-    # Model registry & rollback
+    # Model registry & RBAC-gated promote/rollback
     reg = eval_harness.ModelRegistry(tmp_path / "registry.json")
     reg.register(version="v1", base_model="Qwen3.5-9B", adapter_hash="a1", exported_model_hash="g1", eval_scores={"overall_acc": 80.0})
     reg.register(version="v2", base_model="Qwen3.5-9B", adapter_hash="a2", exported_model_hash="g2", eval_scores={"overall_acc": 90.0})
-    reg.promote("v2")
+    lead_actor = {"user": "lead-1", "role": "lead"}
+    with pytest.raises(PermissionError):
+        reg.promote("v2", actor={"user": "orch-1", "role": "orchestrator"})
+    reg.promote("v2", actor=lead_actor)
     assert reg.active()["version"] == "v2"
-    reg.rollback("v1")
+    reg.rollback("v1", actor=lead_actor)
     assert reg.active()["version"] == "v1"
+
+    # Committed locked eval fixture loads cleanly
+    from orchestrator import config as C
+    c = C.load(env={})
+    assert len(eval_harness.load_locked_eval(c["decision_llm"]["eval"]["set_file"], c["decision_llm"]["eval"]["sha256_file"])) == 6

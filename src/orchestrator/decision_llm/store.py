@@ -1,11 +1,14 @@
-"""Append-only, hash-linked JSONL decision record store."""
+"""Append-only, hash-linked JSONL decision record store with O(1) tail seek and RBAC on labelling."""
 from __future__ import annotations
 
 import datetime as dt
 import hashlib
 import json
+import os
 import pathlib
 import threading
+
+from . import rbac
 
 DECISION_TYPES = frozenset(
     {
@@ -73,14 +76,14 @@ def make_record(
 
 
 class DecisionRecordStore:
-    """Append-only hash-linked JSONL store with append-only outcome-label events."""
+    """Append-only hash-linked JSONL store with O(1) tail seek for append."""
 
     def __init__(self, path: str | pathlib.Path):
         self.path = pathlib.Path(path)
         self._lock = threading.Lock()
         self.last_io = {"reads": 0, "writes": 0}
 
-    def _read_raw_lines(self) -> list[dict]:
+    def _read_raw_lines(self, *, limit: int | None = None) -> list[dict]:
         if not self.path.exists():
             return []
         self.last_io["reads"] += 1
@@ -90,20 +93,31 @@ class DecisionRecordStore:
                 s = line.strip()
                 if s:
                     rows.append(json.loads(s))
+                    if limit is not None and len(rows) >= limit:
+                        break
         return rows
 
     def _tail_hash(self) -> str:
+        """Read only the last JSONL line via seek-from-end (O(1) I/O)."""
         if not self.path.exists():
             return ""
-        self.last_io["reads"] += 1
-        last_line = ""
-        with self.path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                if line.strip():
-                    last_line = line
-        if not last_line:
+        size = self.path.stat().st_size
+        if size == 0:
             return ""
-        return json.loads(last_line).get("hash", "")
+        self.last_io["reads"] += 1
+        chunk = 4096
+        with self.path.open("rb") as fh:
+            pos = max(0, size - chunk)
+            while True:
+                fh.seek(pos)
+                buf = fh.read(size - pos)
+                lines = [ln for ln in buf.splitlines() if ln.strip()]
+                if pos == 0 or len(lines) >= 2 or buf.startswith(b"\n"):
+                    last_line = lines[-1].decode("utf-8") if lines else ""
+                    break
+                chunk *= 2
+                pos = max(0, size - chunk)
+        return json.loads(last_line).get("hash", "") if last_line else ""
 
     def append(self, record: dict) -> dict:
         with self._lock:
@@ -122,18 +136,32 @@ class DecisionRecordStore:
         self,
         record_id: str,
         *,
+        actor: dict | None,
         label: str,
         evidence: str,
         confirmed_by: dict | None = None,
         labelled_at: str | None = None,
     ) -> dict:
+        rbac.require_role(actor, "decision.label")
         if label not in OUTCOME_LABELS:
             raise ValueError(f"invalid outcome label {label!r}")
         with self._lock:
-            rows = self._read_raw_lines()
-            if not any(r.get("record_id") == record_id and r.get("entry_kind", "record") == "record" for r in rows):
+            self.last_io = {"reads": 0, "writes": 0}
+            found = False
+            prev = ""
+            if self.path.exists():
+                self.last_io["reads"] += 1
+                with self.path.open("r", encoding="utf-8") as fh:
+                    for line in fh:
+                        s = line.strip()
+                        if not s:
+                            continue
+                        row = json.loads(s)
+                        prev = row.get("hash", "")
+                        if row.get("record_id") == record_id and row.get("entry_kind", "record") == "record":
+                            found = True
+            if not found:
                 raise KeyError(f"unknown record_id {record_id!r}")
-            prev = rows[-1]["hash"] if rows else ""
             evt = {
                 "entry_kind": "outcome_label",
                 "record_id": record_id,
@@ -147,10 +175,10 @@ class DecisionRecordStore:
             self.last_io["writes"] += 1
             return evt
 
-    def read_all(self) -> list[dict]:
+    def read_all(self, *, limit: int | None = None) -> list[dict]:
         with self._lock:
             self.last_io = {"reads": 0, "writes": 0}
-            rows = self._read_raw_lines()
+            rows = self._read_raw_lines(limit=limit)
         by_id: dict[str, dict] = {}
         order: list[str] = []
         for row in rows:
@@ -169,19 +197,26 @@ class DecisionRecordStore:
     def verify_chain(self) -> dict:
         with self._lock:
             self.last_io = {"reads": 0, "writes": 0}
-            rows = self._read_raw_lines()
-        prev = ""
-        for idx, row in enumerate(rows, 1):
-            if row.get("prev_hash") != prev:
-                return {"ok": False, "broken_at": idx, "count": len(rows)}
-            if _link_hash(prev, _canonical_body(row)) != row.get("hash"):
-                return {"ok": False, "broken_at": idx, "count": len(rows)}
-            prev = row["hash"]
-        return {"ok": True, "broken_at": None, "count": len(rows)}
+            if not self.path.exists():
+                return {"ok": True, "broken_at": None, "count": 0}
+            self.last_io["reads"] += 1
+            prev = ""
+            count = 0
+            with self.path.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    count += 1
+                    row = json.loads(s)
+                    if row.get("prev_hash") != prev or _link_hash(prev, _canonical_body(row)) != row.get("hash"):
+                        return {"ok": False, "broken_at": count, "count": count}
+                    prev = row["hash"]
+        return {"ok": True, "broken_at": None, "count": count}
 
-    def training_eligible(self) -> list[dict]:
+    def training_eligible(self, *, limit: int | None = None) -> list[dict]:
         out = []
-        for rec in self.read_all():
+        for rec in self.read_all(limit=limit):
             lbl = (rec.get("outcome") or {}).get("label")
             ev = ((rec.get("outcome") or {}).get("evidence") or "").strip()
             confirmed = rec.get("confirmed_by")

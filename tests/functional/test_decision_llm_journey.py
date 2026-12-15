@@ -184,3 +184,29 @@ def test_negative_invalid_model_output_injection_linux_stub_and_io_budget(tmp_pa
     assert metrics["writes"] <= budget["max_writes"]
     assert metrics["network_calls"] <= budget["max_network_calls"]
     assert elapsed_ms <= budget["max_latency_ms"]
+
+    # Deterministic rules cover all 6 decision types + ModelSlotLock preserves owner text on failed lock
+    for dtype, facts in (
+        ("card_readiness", {"has_ac": True, "has_journey": False}),
+        ("owner_question", {"needs_owner": True}),
+        ("dod_check", {"ci": "green", "coverage_pct": 91.0}),
+        ("route_to_chief", {"chief": "PLT"}),
+        ("prioritization", {"priority": "urgent"}),
+    ):
+        r = port.rules_advise(port.DecisionRequest(decision_type=dtype, subject={"chief": "PLT"}, facts=facts))
+        assert r.suggested and r.model_version == "rules-only"
+
+    lock = port.ModelSlotLock(tmp_path / "slot2.lock")
+    with lock.acquire("owner-one"):
+        with pytest.raises(port.SlotBusyError):
+            with lock.acquire("owner-two"):
+                pass
+        assert (tmp_path / "slot2.lock").read_text() == "owner-one"
+
+    # Resource gate negative paths & kill-switch
+    gate_cfg = c["decision_llm"]["resource_gate"]
+    assert port.check_resource_gate({"pressure_normal": False}, gate_cfg) == (False, "memory_pressure_abnormal")
+    assert port.check_resource_gate({"pressure_normal": True, "reclaimable_gib": 5.0}, gate_cfg) == (False, "reclaimable_memory_low")
+    assert port.check_resource_gate({"pressure_normal": True, "reclaimable_gib": 12.0, "swap_mb": 900.0}, gate_cfg) == (False, "swap_above_limit")
+    assert port.check_resource_gate({"pressure_normal": True, "reclaimable_gib": 12.0, "swap_mb": 0.0, "free_disk_gb": 5.0}, gate_cfg) == (False, "free_disk_low")
+    assert port.check_resource_gate({"pressure_normal": True, "reclaimable_gib": 12.0, "swap_mb": 0.0, "free_disk_gb": 20.0, "load1": 50.0}, gate_cfg) == (False, "load1_above_limit")

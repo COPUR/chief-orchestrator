@@ -5,13 +5,14 @@ import abc
 import dataclasses
 import hashlib
 import json
+import logging
 import os
 import pathlib
 import subprocess
 
-from . import masking
+from . import masking, rbac
 
-_mask_secret = masking.mask_text
+log = logging.getLogger("chief.decision_llm.training")
 
 
 class TrainingBudgetError(RuntimeError):
@@ -65,7 +66,7 @@ class TrainingPort(abc.ABC):
         """Return compute-unit budget status."""
 
     @abc.abstractmethod
-    def run_training(self, job: TrainingJob) -> TrainingResult:
+    def run_training(self, job: TrainingJob, *, actor: dict | None) -> TrainingResult:
         """Run ephemeral training session and always stop it in finally."""
 
     @abc.abstractmethod
@@ -109,15 +110,21 @@ class ColabCliAdapter(TrainingPort):
 
     def _exec_cli(self, args: list[str], *, timeout: int = 120) -> tuple[int, str, str]:
         rc, out, err = self.run([self.cli, *args], timeout=timeout)
-        return rc, _mask_secret(out or ""), _mask_secret(err or "")
+        return rc, masking.mask_text(out or ""), masking.mask_text(err or "")
 
     def check_budget(self, estimated_units: float = 0.0) -> BudgetStatus:
-        rc, out, err = self._exec_cli(["usage", "--json"])
+        try:
+            rc, out, err = self._exec_cli(["usage", "--json"])
+        except subprocess.TimeoutExpired as exc:
+            raise TrainingTimeoutError("colab usage timed out") from exc
         if rc != 0:
             if "auth" in err.lower() or "login" in err.lower():
                 raise TrainingAuthError("colab usage authentication failed")
             raise RuntimeError(f"colab usage failed: {err}")
-        data = json.loads(out)
+        try:
+            data = json.loads(out)
+        except ValueError as exc:
+            raise RuntimeError(f"malformed colab usage output: {out[:120]}") from exc
         balance = float(data.get("balance", 0.0))
         monthly_used = float(data.get("monthly_used", 0.0))
         monthly_cap = float(self.colab_cfg["monthly_budget_cap_units"])
@@ -143,7 +150,8 @@ class ColabCliAdapter(TrainingPort):
                 return gpu
         raise RuntimeError(f"no Colab GPU available from {fallbacks}")
 
-    def run_training(self, job: TrainingJob) -> TrainingResult:
+    def run_training(self, job: TrainingJob, *, actor: dict | None) -> TrainingResult:
+        rbac.require_role(actor, "training.run")
         _verify_masked_dataset(job)
         budget = self.check_budget(job.estimated_units)
         if not budget.allowed:
@@ -164,10 +172,13 @@ class ColabCliAdapter(TrainingPort):
             if self.colab_cfg.get("background", True):
                 exec_args.append("--background")
             exec_args.extend(["-f", "train.py"])
-            rc_ex, out_ex, err_ex = self._exec_cli(exec_args, timeout=int(self.colab_cfg["activity_timeout_s"]))
+            try:
+                rc_ex, out_ex, err_ex = self._exec_cli(exec_args, timeout=int(self.colab_cfg["activity_timeout_s"]))
+            except subprocess.TimeoutExpired as exc:
+                raise TrainingTimeoutError("colab exec timed out") from exc
             if rc_ex != 0:
                 raise RuntimeError(f"exec failed: {err_ex}")
-            excerpt = _mask_secret(out_ex)[:500]
+            excerpt = masking.mask_text(out_ex)[:500]
             try:
                 meta = json.loads(out_ex)
                 units_used = float(meta.get("units_used", job.estimated_units))
@@ -194,10 +205,14 @@ class ColabCliAdapter(TrainingPort):
         return {"run_id": run_id, "exists": d.exists(), "dir": str(d)}
 
     def stop(self, session_name: str) -> None:
-        for _ in range(2):
-            rc, _, _ = self._exec_cli(["stop", "-s", session_name])
-            if rc == 0:
-                return
+        for attempt in range(1, 3):
+            try:
+                rc, _, err = self._exec_cli(["stop", "-s", session_name])
+                if rc == 0:
+                    return
+                log.warning("colab stop %s attempt %d failed (rc=%s): %s", session_name, attempt, rc, err)
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                log.warning("colab stop %s attempt %d error: %s", session_name, attempt, type(exc).__name__)
 
 
 class FakeTrainingAdapter(TrainingPort):
@@ -220,7 +235,8 @@ class FakeTrainingAdapter(TrainingPort):
         reason = "ok" if allowed else "budget_exceeded"
         return BudgetStatus(self.balance_units, self.monthly_used, cap, allowed, reason)
 
-    def run_training(self, job: TrainingJob) -> TrainingResult:
+    def run_training(self, job: TrainingJob, *, actor: dict | None) -> TrainingResult:
+        rbac.require_role(actor, "training.run")
         _verify_masked_dataset(job)
         b = self.check_budget(job.estimated_units)
         if not b.allowed:

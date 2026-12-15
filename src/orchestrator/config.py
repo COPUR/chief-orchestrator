@@ -161,6 +161,7 @@ DEFAULTS = {
         },
     },
     "decision_llm": {
+        "enabled": True,
         "adapter": "container",
         "shadow_mode": False,
         "active_model_version": "v1",
@@ -403,11 +404,14 @@ def _validate_live(c):
 
 def _validate_decision_and_training(c):
     dl = c["decision_llm"]
+    _req(isinstance(dl.get("enabled"), bool), "decision_llm.enabled must be true or false")
     _req(dl.get("adapter") in ("container", "darwin", "linux"), "decision_llm.adapter must be container, darwin or linux")
     _req(isinstance(dl.get("shadow_mode"), bool), "decision_llm.shadow_mode must be true or false")
     dw = dl["darwin"]
     _req(dw.get("host") in LOOPBACK, "decision_llm.darwin.host must be a loopback address")
     _req(isinstance(dw.get("port"), int) and 1024 <= dw["port"] <= 65535, "decision_llm.darwin.port must be 1024..65535")
+    _req(isinstance(dw.get("context_size"), int) and 512 <= dw["context_size"] <= 16384, "decision_llm.darwin.context_size must be 512..16384")
+    _req(isinstance(dw.get("timeout_s"), (int, float)) and 1 <= float(dw["timeout_s"]) <= 120, "decision_llm.darwin.timeout_s must be 1..120")
     rg = dl["resource_gate"]
     _req(float(rg["min_reclaimable_gib"]) >= 10.0, "decision_llm.resource_gate.min_reclaimable_gib must be >= 10.0")
     _req(0 <= float(rg["max_swap_mb"]) <= 512.0, "decision_llm.resource_gate.max_swap_mb must be 0..512")

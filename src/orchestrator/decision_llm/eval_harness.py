@@ -7,6 +7,9 @@ import json
 import pathlib
 
 
+from . import rbac
+
+
 class EvalTamperError(RuntimeError):
     pass
 
@@ -141,7 +144,8 @@ class ModelRegistry:
         self._save(doc)
         return entry
 
-    def promote(self, version: str) -> dict:
+    def promote(self, version: str, *, actor: dict | None) -> dict:
+        rbac.require_role(actor, "model.promote")
         doc = self._load()
         if version not in doc["versions"]:
             raise KeyError(f"unknown model version {version!r}")
@@ -149,8 +153,14 @@ class ModelRegistry:
         self._save(doc)
         return doc["versions"][version]
 
-    def rollback(self, version: str) -> dict:
-        return self.promote(version)
+    def rollback(self, version: str, *, actor: dict | None) -> dict:
+        rbac.require_role(actor, "model.rollback")
+        doc = self._load()
+        if version not in doc["versions"]:
+            raise KeyError(f"unknown model version {version!r}")
+        doc["active_version"] = version
+        self._save(doc)
+        return doc["versions"][version]
 
     def active(self) -> dict | None:
         doc = self._load()
