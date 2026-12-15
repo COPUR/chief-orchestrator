@@ -67,6 +67,7 @@ def test_journey_gui_delivery_darwin_ax_tree_docker_pause_and_rollback(tmp_path)
     gd["watch_state_file"] = str(tmp_path / "watch-state.json")
     pathlib.Path(gd["watch_state_file"]).write_text("{}")
     gd["resource_gate"]["slot_lock"] = str(tmp_path / "model-slot.lock")
+    c["release"]["file_dir"] = str(tmp_path / "events")
 
     srv = _start_fake_llama_text_server(
         {
@@ -152,6 +153,8 @@ def test_journey_gui_delivery_darwin_ax_tree_docker_pause_and_rollback(tmp_path)
         assert ("docker_quit",) in events and ("docker_reopen",) in events
         assert ("llama_start",) in events and ("llama_stop",) in events
         assert len(list((tmp_path / "snapshots").glob("*.json"))) == 1
+        assert len(list((tmp_path / "events").glob("*.jsonl"))) == 1
+        assert port.build_adapter("darwin", gd).read_reply("ORD-20261215-01", "DEN")["status"] == "acknowledged"
     finally:
         srv.shutdown()
 
@@ -166,6 +169,7 @@ def test_negative_resource_gate_timeout_rollback_rbac_and_io_budget(tmp_path, mo
     gd["watch_state_file"] = str(tmp_path / "watch-state.json")
     pathlib.Path(gd["watch_state_file"]).write_text("{}")
     gd["resource_gate"]["slot_lock"] = str(tmp_path / "model-slot.lock")
+    c["release"]["file_dir"] = str(tmp_path / "events")
 
     # 1. Unauthorized role refused
     with pytest.raises(PermissionError):
@@ -263,13 +267,16 @@ def test_negative_resource_gate_timeout_rollback_rbac_and_io_budget(tmp_path, mo
     assert rt_fail.llama_stopped is True
     assert rt_fail.docker_reopened is True
 
-    # 5. Container simulator + I/O budget gate (zero directory scans on hot path)
+    # 5. Container simulator + I/O budget gate (zero directory scans on hot path, full budget assertions)
     def forbid_scan(*args, **kwargs):
         raise AssertionError("hot path must not scan filesystem")
 
     monkeypatch.setattr(os, "walk", forbid_scan)
     monkeypatch.setattr(pathlib.Path, "glob", forbid_scan)
+    monkeypatch.setattr(pathlib.Path, "rglob", forbid_scan)
     c["gui_delivery"]["adapter"] = "container"
+    c["release"]["file_dir"] = str(tmp_path / "events_sim")
+    t0 = time.perf_counter()
     res_sim = activities.run_gui_delivery_activity(
         c,
         actor={"user": "orch-1", "role": "orchestrator"},
@@ -279,5 +286,10 @@ def test_negative_resource_gate_timeout_rollback_rbac_and_io_budget(tmp_path, mo
         app_bundle_id="com.google.antigravity",
         order_text="Order ORD-SIM-1",
     )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    budget = c["gui_delivery"]["io_budget"]
     assert res_sim["status"] == "acknowledged"
-    assert res_sim["io_metrics"]["reads"] <= c["gui_delivery"]["io_budget"]["max_reads"]
+    assert res_sim["io_metrics"]["reads"] <= budget["max_reads"]
+    assert res_sim["io_metrics"]["writes"] <= budget["max_writes"]
+    assert res_sim["io_metrics"]["network_calls"] <= budget["max_network_calls"]
+    assert elapsed_ms <= budget["max_latency_ms"]

@@ -1,19 +1,21 @@
 """Temporal gui-delivery activity with RBAC enforcement."""
 from __future__ import annotations
 
+from temporalio import activity
+
 from .. import auth as _auth
 from . import port
 
 
+@activity.defn
 def run_gui_delivery_activity(
     cfg: dict,
-    *,
-    actor: dict | None,
-    order_id: str,
-    chief: str,
-    chat_title: str,
-    app_bundle_id: str,
-    order_text: str,
+    actor: dict | None = None,
+    order_id: str = "",
+    chief: str = "",
+    chat_title: str = "",
+    app_bundle_id: str = "",
+    order_text: str = "",
     runtime=None,
 ) -> dict:
     role = (actor or {}).get("role")
@@ -28,4 +30,4 @@ def run_gui_delivery_activity(
         app_bundle_id=app_bundle_id,
         order_text=order_text,
     )
-    return adapter.deliver(req)
+    return adapter.deliver(req, release_cfg=cfg.get("release"))

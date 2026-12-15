@@ -8,6 +8,8 @@ ROLES = {
     "viewer": {"read", "intake.read"},
     "release-manager": {"read", "plan", "intake.read", "intake.submit"},
     "orchestrator": {"read", "decision.advise", "decision.record", "gui.deliver", "gui.read"},
+    "lead": {"read", "decision.advise", "decision.record", "decision.label", "model.promote", "model.rollback"},
+    "trainer": {"read", "training.run"},
 }
 
 

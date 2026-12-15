@@ -383,7 +383,13 @@ def _validate_gui_delivery(c):
     _req(0 < int(dw["hard_cap_s"]) <= 600, "gui_delivery.darwin.hard_cap_s must be 1..600")
     rg = gd["resource_gate"]
     _req(float(rg["min_reclaimable_gib"]) >= 10.0, "gui_delivery.resource_gate.min_reclaimable_gib must be >= 10.0")
-    _req(float(rg["abort_freeable_gib"]) >= 1.0, "gui_delivery.resource_gate.abort_freeable_gib must be >= 1.0")
+    _req(float(rg["abort_freeable_gib"]) >= 3.0, "gui_delivery.resource_gate.abort_freeable_gib must be >= 3.0")
+    _req(0 <= float(rg["max_swap_gb"]) <= 10.0, "gui_delivery.resource_gate.max_swap_gb must be 0..10")
+    _req(float(rg["min_free_disk_gb"]) >= 15.0, "gui_delivery.resource_gate.min_free_disk_gb must be >= 15.0")
+    _req(0 < float(rg["max_load1"]) <= 40.0, "gui_delivery.resource_gate.max_load1 must be 0..40")
+    ib = gd["io_budget"]
+    for k in ("max_reads", "max_writes", "max_network_calls", "max_latency_ms"):
+        _req(type(ib.get(k)) is int and ib[k] >= 1, f"gui_delivery.io_budget.{k} must be an integer >= 1")
 
 
 def is_live(c, chief) -> bool:
