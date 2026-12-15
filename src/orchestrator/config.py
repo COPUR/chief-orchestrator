@@ -160,6 +160,23 @@ DEFAULTS = {
             "baseline_file": "regression/ai-inventory-volume-baseline.json",
         },
     },
+    "container_limits": {
+        "max_always_on_runner_cpus": 4.0,
+        "mcp_agent": {"mem_limit": "256m", "memswap_limit": "256m", "cpus": 0.25, "restart": "unless-stopped"},
+        "ci_runners": {
+            "runner-elms": {"mem_limit": "2g", "memswap_limit": "2g", "cpus": 1.2},
+            "runner-den": {"mem_limit": "3g", "memswap_limit": "3g", "cpus": 1.0},
+            "runner-orch": {"mem_limit": "2g", "memswap_limit": "2g", "cpus": 0.7},
+            "runner-plt": {"mem_limit": "2g", "memswap_limit": "2g", "cpus": 0.55},
+            "runner-msf": {"mem_limit": "2g", "memswap_limit": "2g", "cpus": 0.55},
+        },
+        "on_demand_proposal": {
+            "runner-jeff": {"cpus": 0.5, "mem_limit": "2g"},
+            "runner-den-mail": {"cpus": 0.5, "mem_limit": "1g"},
+            "runner-den-media": {"cpus": 0.5, "mem_limit": "1g"},
+            "runner-opf-v3": {"cpus": 0.5, "mem_limit": "1536m"},
+        },
+    },
 }
 # Queues the intake worker may never use (Ali, 9 Dec 2026): the chiefs', the CVE rescan's, the release lanes', the steward's.
 INTAKE_FORBIDDEN_QUEUES = ("security-cve", "release", "janitor")
@@ -249,6 +266,7 @@ def _validate(c):
     _validate_acceptance_temporal(c)
     _validate_intake(c)
     _validate_live(c)
+    _validate_container_limits(c)
     seen = set()
     for r in c["repos"]:
         if not r.get("slug") or not re.match(r"^[a-z0-9-]+$", r["slug"]):
@@ -331,6 +349,15 @@ def _validate_live(c):
          "chiefs.ai_inventory_volume.fault_delay_ms must be an integer >= 0")
     _req(isinstance(v.get("baseline_file"), str) and bool(v["baseline_file"].strip()),
          "chiefs.ai_inventory_volume.baseline_file must be a non-empty string")
+
+
+def _validate_container_limits(c):
+    cl = c["container_limits"]
+    cap = float(cl["max_always_on_runner_cpus"])
+    _req(0 < cap <= 6.0, "container_limits.max_always_on_runner_cpus must be 0..6")
+    total = sum(float(v["cpus"]) for v in cl["ci_runners"].values())
+    _req(total <= cap + 1e-9, f"container_limits.ci_runners cpu sum {total} exceeds cap {cap}")
+    _req(cl["mcp_agent"]["restart"] == "unless-stopped", "container_limits.mcp_agent.restart must be unless-stopped")
 
 
 def is_live(c, chief) -> bool:
