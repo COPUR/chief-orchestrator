@@ -1,0 +1,6 @@
+{
+  "audits_per_write": 1.0,
+  "error_rate": 0.0,
+  "p95_ms": 150.0,
+  "reads_per_op": 1.0
+}

@@ -98,6 +98,15 @@ chiefs:
       max_reads: 1
       max_audit_writes: 1
       max_latency_ms: 250
+  ai_inventory_volume:
+    records: 10000
+    seed: 42
+    iterations: 12
+    page_limit: 100
+    max_p95_regression_pct: 10.0
+    min_free_disk_gb: 5.0
+    fault_delay_ms: 0
+    baseline_file: regression/ai-inventory-volume-baseline.json
 
 # The base above stays the safe Phase 0 configuration. The live profile is merged on top only for the process that runs
 # it: the approved launchd worker com.copur.chief-orch.den (CHIEF_QUEUE=chief-den), or CHIEF_PROFILE=live for an operator

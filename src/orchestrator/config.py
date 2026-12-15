@@ -149,6 +149,16 @@ DEFAULTS = {
             "max_limit": 500,
             "io_budget": {"max_reads": 1, "max_audit_writes": 1, "max_latency_ms": 250},
         },
+        "ai_inventory_volume": {
+            "records": 10000,
+            "seed": 42,
+            "iterations": 12,
+            "page_limit": 100,
+            "max_p95_regression_pct": 10.0,
+            "min_free_disk_gb": 5.0,
+            "fault_delay_ms": 0,
+            "baseline_file": "regression/ai-inventory-volume-baseline.json",
+        },
     },
 }
 # Queues the intake worker may never use (Ali, 9 Dec 2026): the chiefs', the CVE rescan's, the release lanes', the steward's.
@@ -307,6 +317,20 @@ def _validate_live(c):
     _req(isinstance(b, dict), "chiefs.ai_inventory.io_budget must be a mapping")
     for k in ("max_reads", "max_audit_writes", "max_latency_ms"):
         _req(type(b.get(k)) is int and b[k] >= 1, f"chiefs.ai_inventory.io_budget.{k} must be an integer >= 1")
+    v = ch.get("ai_inventory_volume")
+    _req(isinstance(v, dict), "chiefs.ai_inventory_volume must be a mapping")
+    _req(type(v.get("records")) is int and v["records"] >= 100, "chiefs.ai_inventory_volume.records must be an integer >= 100")
+    _req(type(v.get("seed")) is int, "chiefs.ai_inventory_volume.seed must be an integer")
+    _req(type(v.get("iterations")) is int and v["iterations"] >= 1, "chiefs.ai_inventory_volume.iterations must be an integer >= 1")
+    _req(type(v.get("page_limit")) is int and 1 <= v["page_limit"] <= ml,
+         "chiefs.ai_inventory_volume.page_limit must be 1..max_limit")
+    for fk in ("max_p95_regression_pct", "min_free_disk_gb"):
+        val = v.get(fk)
+        _req(type(val) in (int, float) and val >= 0, f"chiefs.ai_inventory_volume.{fk} must be a number >= 0")
+    _req(type(v.get("fault_delay_ms")) is int and v["fault_delay_ms"] >= 0,
+         "chiefs.ai_inventory_volume.fault_delay_ms must be an integer >= 0")
+    _req(isinstance(v.get("baseline_file"), str) and bool(v["baseline_file"].strip()),
+         "chiefs.ai_inventory_volume.baseline_file must be a non-empty string")
 
 
 def is_live(c, chief) -> bool:
