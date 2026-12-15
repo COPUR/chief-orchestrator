@@ -107,6 +107,17 @@ def test_volume_runner_checks_free_disk_cleans_up_dataset_and_detects_fault_inje
         V.run_volume_suite(cfg, records=100, iterations=2, tmp_parent=tmp_path)
     assert list(tmp_path.iterdir()) == []
 
+    with pytest.raises(ValueError, match="min_free_disk_gb"):
+        V.run_volume_suite(cfg, records=100, iterations=2, min_free_disk_gb=-0.1, tmp_parent=tmp_path)
+
+    # 128 MiB container tmpfs (0.125 GiB) fails default 5.0 GiB guard, succeeds with min_free_disk_gb=0.05
+    TmpfsUsage = type("U", (), {"total": 128 * 1024**2, "used": 1 * 1024**2, "free": 127 * 1024**2})
+    monkeypatch.setattr(V.shutil, "disk_usage", lambda _: TmpfsUsage())
+    with pytest.raises(RuntimeError, match="free disk"):
+        V.run_volume_suite(cfg, records=100, iterations=2, tmp_parent=tmp_path)
+    bounded = V.run_volume_suite(cfg, records=120, iterations=2, page_limit=50, min_free_disk_gb=0.05, tmp_parent=tmp_path)
+    assert bounded["cleaned_up"] is True and list(tmp_path.iterdir()) == []
+
     # Sufficient free disk runs cleanly, cleans up temp dir, and slow-I/O fault increases p95
     OkUsage = type("U", (), {"total": 100 * 1024**3, "used": 50 * 1024**3, "free": 50 * 1024**3})
     monkeypatch.setattr(V.shutil, "disk_usage", lambda _: OkUsage())
@@ -132,5 +143,15 @@ def test_volume_compose_is_bounded_and_hardened():
     assert "no-new-privileges:true" in svc["security_opt"]
     assert "volume" in svc["profiles"]
     assert svc["tmpfs"]
+    assert "../../regression:/app/regression:ro" in svc["volumes"]
+    assert svc["command"] == [
+        "python",
+        "-m",
+        "orchestrator.chiefs.volume",
+        "--min-free-disk-gb",
+        "0.05",
+        "--baseline",
+        "/app/regression/ai-inventory-volume-baseline.json",
+    ]
     df = (ROOT / "deploy/intake/Dockerfile").read_text()
     assert "@sha256:" in df and ":latest" not in df

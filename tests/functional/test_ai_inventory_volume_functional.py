@@ -45,12 +45,24 @@ def test_volume_cli_entrypoint_runs_and_ratchets_atomically(tmp_path):
     bpath.write_text(json.dumps({"p95_ms": 5000.0, "error_rate": 0.0, "reads_per_op": 1.0, "audits_per_write": 1.0}))
 
     out = io.StringIO()
-    rc = V.main(["--records", "200", "--iterations", "5", "--baseline", str(bpath), "--ratchet"], env=env, out=out)
+    rc = V.main(["--records", "200", "--iterations", "5", "--min-free-disk-gb", "0.05", "--baseline", str(bpath), "--ratchet"], env=env, out=out)
     assert rc == 0
     payload = json.loads(out.getvalue())
     assert payload["comparison"]["ok"] is True and payload["ratcheted"] is True
     updated = json.loads(bpath.read_text())
     assert updated["p95_ms"] < 5000.0
+
+    # Missing baseline without --ratchet must fail closed (never pass silently)
+    out_missing = io.StringIO()
+    rc_missing = V.main(
+        ["--records", "150", "--iterations", "2", "--baseline", str(tmp_path / "missing.json")],
+        env=env,
+        out=out_missing,
+    )
+    assert rc_missing == 1
+    missing_payload = json.loads(out_missing.getvalue())
+    assert missing_payload["comparison"]["ok"] is False
+    assert any("missing baseline" in r for r in missing_payload["comparison"]["reasons"])
 
     # Forced regression via slow-disk fault injection against a tight baseline must fail non-zero
     tight = tmp_path / "tight.json"

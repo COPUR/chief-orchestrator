@@ -153,7 +153,8 @@ def compare_baseline(result: dict, baseline: dict, *, max_p95_regression_pct: fl
 
 def run_volume_suite(cfg: dict, *, records: int | None = None, seed: int | None = None,
                      iterations: int | None = None, page_limit: int | None = None,
-                     fault_delay_ms: int | None = None, tmp_parent: pathlib.Path | None = None) -> dict:
+                     fault_delay_ms: int | None = None, min_free_disk_gb: float | None = None,
+                     tmp_parent: pathlib.Path | None = None) -> dict:
     """Run bounded Layer 2 volume + fault-injection suite against a temporary seeded dataset and clean up."""
     ai = cfg["chiefs"]["ai_inventory"]
     vol = cfg["chiefs"]["ai_inventory_volume"]
@@ -162,12 +163,15 @@ def run_volume_suite(cfg: dict, *, records: int | None = None, seed: int | None 
     eff_iters = int(vol["iterations"] if iterations is None else iterations)
     eff_limit = int(vol["page_limit"] if page_limit is None else page_limit)
     eff_fault = int(vol["fault_delay_ms"] if fault_delay_ms is None else fault_delay_ms)
+    eff_min_disk = float(vol["min_free_disk_gb"] if min_free_disk_gb is None else min_free_disk_gb)
+    if eff_min_disk < 0:
+        raise ValueError("min_free_disk_gb must be >= 0")
 
     check_dir = pathlib.Path(tmp_parent) if tmp_parent is not None else pathlib.Path(tempfile.gettempdir())
     check_dir.mkdir(parents=True, exist_ok=True)
     free_gb = shutil.disk_usage(check_dir).free / (1024**3)
-    if free_gb < float(vol["min_free_disk_gb"]):
-        raise RuntimeError(f"insufficient free disk: {free_gb:.2f} GiB < {vol['min_free_disk_gb']} GiB")
+    if free_gb < eff_min_disk:
+        raise RuntimeError(f"insufficient free disk: {free_gb:.2f} GiB < {eff_min_disk} GiB")
 
     work_dir = pathlib.Path(tempfile.mkdtemp(prefix="ai-inv-vol-", dir=check_dir))
     now = 1_700_000_000.0
@@ -276,6 +280,7 @@ def main(argv=None, env=None, out=None) -> int:
     ap.add_argument("--iterations", type=int, default=None)
     ap.add_argument("--page-limit", type=int, default=None)
     ap.add_argument("--fault-delay-ms", type=int, default=None)
+    ap.add_argument("--min-free-disk-gb", type=float, default=None)
     ap.add_argument("--baseline", default=None)
     ap.add_argument("--ratchet", action="store_true")
     ns = ap.parse_args(argv)
@@ -290,9 +295,9 @@ def main(argv=None, env=None, out=None) -> int:
         iterations=ns.iterations,
         page_limit=ns.page_limit,
         fault_delay_ms=ns.fault_delay_ms,
+        min_free_disk_gb=ns.min_free_disk_gb,
     )
     bpath = pathlib.Path(ns.baseline) if ns.baseline else (pathlib.Path(__file__).resolve().parents[3] / vol["baseline_file"])
-    comparison = {"ok": True, "reasons": [], "should_ratchet": False}
     ratcheted = False
     if bpath.exists():
         base = load_baseline(bpath)
@@ -302,7 +307,10 @@ def main(argv=None, env=None, out=None) -> int:
             ratcheted = True
     elif ns.ratchet:
         write_baseline(bpath, res)
+        comparison = {"ok": True, "reasons": [], "should_ratchet": True}
         ratcheted = True
+    else:
+        comparison = {"ok": False, "reasons": [f"missing baseline file: {bpath}"], "should_ratchet": False}
 
     dest = out or sys.stdout
     dest.write(json.dumps({"result": res, "comparison": comparison, "ratcheted": ratcheted}, indent=2, sort_keys=True) + "\n")
