@@ -223,7 +223,7 @@ DEFAULTS = {
             "min_reclaimable_gib": 10.0,
             "max_swap_mb": 512.0,
             "min_free_disk_gb": 15.0,
-            "max_load1": 40.0,
+            "max_load1": 20.0,
             "slot_lock": "~/grok-handover/locks/model-slot.lock",
         },
         "io_budget": {"max_reads": 2, "max_writes": 2, "max_network_calls": 1, "max_latency_ms": 250},
@@ -253,6 +253,7 @@ DEFAULTS = {
         "shadow_mode": True,
         "advisory_mode": False,
         "advisory_agreement_threshold": None,
+        "halt_state_file": "var/gui-delivery/halt-state.json",
         "retry": {"initial_s": 1, "backoff": 2.0, "max_interval_s": 30, "max_attempts": 3},
         "activity_timeout_s": 60,
         "io_budget": {"max_reads": 6, "max_writes": 6, "max_network_calls": 1, "max_latency_ms": 500},
@@ -465,7 +466,7 @@ def _validate_gui_delivery(c):
     _req(float(rg["abort_freeable_gib"]) >= 3.0, "gui_delivery.resource_gate.abort_freeable_gib must be >= 3.0")
     _req(0 <= float(rg["max_swap_gb"]) <= 10.0, "gui_delivery.resource_gate.max_swap_gb must be 0..10")
     _req(float(rg["min_free_disk_gb"]) >= 15.0, "gui_delivery.resource_gate.min_free_disk_gb must be >= 15.0")
-    _req(0 < float(rg["max_load1"]) <= 40.0, "gui_delivery.resource_gate.max_load1 must be 0..40")
+    _req(0 < float(rg["max_load1"]) <= 20.0, "gui_delivery.resource_gate.max_load1 must be 0..20")
     ib = gd["io_budget"]
     for k in ("max_reads", "max_writes", "max_network_calls", "max_latency_ms"):
         _req(type(ib.get(k)) is int and ib[k] >= 1, f"gui_delivery.io_budget.{k} must be an integer >= 1")
@@ -485,7 +486,7 @@ def _validate_decision_and_training(c):
     _req(float(rg["min_reclaimable_gib"]) >= 10.0, "decision_llm.resource_gate.min_reclaimable_gib must be >= 10.0")
     _req(0 <= float(rg["max_swap_mb"]) <= 512.0, "decision_llm.resource_gate.max_swap_mb must be 0..512")
     _req(float(rg["min_free_disk_gb"]) >= 15.0, "decision_llm.resource_gate.min_free_disk_gb must be >= 15.0")
-    _req(0 < float(rg["max_load1"]) <= 40.0, "decision_llm.resource_gate.max_load1 must be 0..40")
+    _req(0 < float(rg["max_load1"]) <= 20.0, "decision_llm.resource_gate.max_load1 must be 0..20")
     ib = dl["io_budget"]
     for k in ("max_reads", "max_writes", "max_network_calls", "max_latency_ms"):
         _req(type(ib.get(k)) is int and ib[k] >= 1, f"decision_llm.io_budget.{k} must be an integer >= 1")
@@ -723,6 +724,7 @@ def load(path=None, env=None) -> dict:
     tr = c["training"]["colab"]
     tr["cli_bin"] = _abs(tr["cli_bin"])
     tr["artifact_dir"] = _abs(tr["artifact_dir"])
+    c["gui_orchestrator"]["halt_state_file"] = _abs(c["gui_orchestrator"]["halt_state_file"])
     r = c["release"]
     r["file_dir"], r["var_dir"], r["export_dir"] = _abs(r["file_dir"]), _abs(r["var_dir"]), _abs(r["export_dir"])
     r["packages_dir"], r["plans_dir"] = str(pathlib.Path(r["var_dir"]) / "packages"), str(pathlib.Path(r["var_dir"]) / "plans")

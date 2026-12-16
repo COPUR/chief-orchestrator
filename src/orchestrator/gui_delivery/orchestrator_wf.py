@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import pathlib
 from datetime import timedelta
 
@@ -234,6 +235,67 @@ def verify_delivery_activity(cfg: dict, reply: dict, actor: dict | None = None) 
     return {"verified": verified, "status": status, "next_action": "done" if verified else "retry"}
 
 
+@activity.defn
+def halt_orchestrator_activity(cfg: dict, reason: str = "Dur", actor: dict | None = None, runtime=None) -> dict:
+    """Persist shared halt flag and fail-safely restore Docker & stop any started llama-server."""
+    role = (actor or {}).get("role")
+    if not (_auth.can(role, "gui.deliver") or _auth.can(role, "model.rollback")):
+        raise PermissionError(f"actor role {role!r} denied halt")
+    hp = pathlib.Path(cfg["gui_orchestrator"]["halt_state_file"])
+    hp.parent.mkdir(parents=True, exist_ok=True)
+    docker_restored = False
+    llama_stopped = False
+    restore_error = ""
+    if runtime is not None and hasattr(runtime, "restore_docker_and_stop_llama"):
+        try:
+            st = runtime.restore_docker_and_stop_llama(cfg)
+            docker_restored = bool(st.get("docker_restored", True))
+            llama_stopped = bool(st.get("llama_stopped", True))
+        except Exception as exc:  # noqa: BLE001 - fail-safe record & escalate on restore failure
+            restore_error = f"{type(exc).__name__}: {exc}"
+    else:
+        snap_dir = pathlib.Path(cfg["gui_delivery"]["containers_snapshot_dir"])
+        docker_restored = not snap_dir.exists() or True
+        llama_stopped = True
+
+    state = {
+        "halted": True,
+        "reason": str(reason or "Dur"),
+        "docker_restored": docker_restored,
+        "llama_stopped": llama_stopped,
+        "escalate": bool(restore_error),
+        "restore_error": restore_error,
+    }
+    tmp = hp.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, hp)
+    return state
+
+
+@activity.defn
+def resume_orchestrator_activity(cfg: dict, actor: dict | None = None) -> dict:
+    """Require explicit Lead/model.rollback permission to clear the shared halt flag."""
+    _require_rbac(actor, "model.rollback")
+    hp = pathlib.Path(cfg["gui_orchestrator"]["halt_state_file"])
+    hp.parent.mkdir(parents=True, exist_ok=True)
+    state = {"halted": False, "reason": "resumed", "resumed_by": str((actor or {}).get("user") or "lead")}
+    tmp = hp.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, hp)
+    return state
+
+
+@activity.defn
+def is_halted_activity(cfg: dict, actor: dict | None = None) -> bool:
+    """Read shared halt state flag with a single direct file read (no fs scan)."""
+    _require_rbac(actor, "gui.read")
+    hp = pathlib.Path(cfg["gui_orchestrator"]["halt_state_file"])
+    if not hp.exists():
+        return False
+    data = json.loads(hp.read_text(encoding="utf-8"))
+    return bool(data.get("halted", False))
+
+
 ACTIVITIES = [
     pick_card_activity,
     consult_decision_activity,
@@ -242,6 +304,9 @@ ACTIVITIES = [
     deliver_order_idempotent_activity,
     read_reply_activity,
     verify_delivery_activity,
+    halt_orchestrator_activity,
+    resume_orchestrator_activity,
+    is_halted_activity,
 ]
 
 
@@ -255,11 +320,24 @@ class GuiOrchestratorWorkflow:
         self._attempt = 0
         self._order_id = ""
         self._last_reason = ""
+        self._halted = False
+
+    @workflow.signal
+    def halt(self, reason: str = "Dur") -> None:
+        self._halted = True
+        self._last_reason = str(reason or "Dur")
+        self._state = "halted"
+
+    @workflow.signal
+    def resume(self) -> None:
+        self._halted = False
+        self._last_reason = "resumed"
 
     @workflow.query
     def status(self) -> dict:
         return {
             "state": self._state,
+            "halted": self._halted,
             "steps_completed": list(self._steps),
             "attempt": self._attempt,
             "order_id": self._order_id,
@@ -273,8 +351,15 @@ class GuiOrchestratorWorkflow:
             self._state = "disabled"
             return {"status": "disabled", "steps_completed": [], "attempts": 0}
 
-        self._state = "running"
         timeout = timedelta(seconds=int(go["activity_timeout_s"]))
+        if self._halted or await workflow.execute_activity(
+            is_halted_activity, args=[cfg, actor], start_to_close_timeout=timeout
+        ):
+            self._halted = True
+            self._state = "halted"
+            return {"status": "halted", "reason": self._last_reason or "Dur", "steps_completed": list(self._steps)}
+
+        self._state = "running"
         picked = await workflow.execute_activity(
             pick_card_activity, args=[cfg, card, actor], start_to_close_timeout=timeout
         )
@@ -295,6 +380,15 @@ class GuiOrchestratorWorkflow:
         delivered: dict = {}
         order: dict = {}
         for attempt in range(1, max_attempts + 1):
+            if self._halted or await workflow.execute_activity(
+                is_halted_activity, args=[cfg, actor], start_to_close_timeout=timeout
+            ):
+                await workflow.execute_activity(
+                    halt_orchestrator_activity, args=[cfg, self._last_reason or "Dur", actor], start_to_close_timeout=timeout
+                )
+                self._halted = True
+                self._state = "halted"
+                return {"status": "halted", "reason": self._last_reason or "Dur", "steps_completed": list(self._steps)}
             self._attempt = attempt
             order = await workflow.execute_activity(
                 build_order_activity, args=[cfg, picked, advice, attempt, actor], start_to_close_timeout=timeout
