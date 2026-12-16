@@ -21,11 +21,31 @@ jobs:
       - name: Install pinned dependencies
         run: |
           python3 -m venv .venv-ci
+          ln -sfn .venv-ci .venv
           .venv-ci/bin/pip install --quiet -r requirements-dev.txt
       - name: Docs check, repo hygiene, auth/RBAC, single-loader, and compose limit gates
         run: PYTHONPATH=src .venv-ci/bin/python -m pytest tests/unit/test_docs_architecture.py tests/unit/test_repo_hygiene.py tests/unit/test_auth_units.py tests/unit/test_config_units.py tests/unit/test_container_limits_units.py -q -p no:cacheprovider
       - name: Intake and reports, host-independent (unit + adapter contract + functional; fakes on loopback, no live calls)
         run: PYTHONPATH=src .venv-ci/bin/python -m pytest tests/unit/test_intake_*.py tests/functional/test_intake_*.py -q -p no:cacheprovider
+      - name: Host-independent unit + functional coverage gate (>=85%; PLT-152 volume timing tests run in bin/measure.sh)
+        run: |
+          PYTHONPATH=src .venv-ci/bin/python -m pytest tests/unit \
+            --ignore=tests/unit/test_ai_inventory_volume_units.py \
+            tests/functional/test_decision_llm_journey.py \
+            tests/functional/test_gui_delivery_journey.py \
+            tests/functional/test_intake_*.py \
+            tests/functional/test_ai_inventory_functional.py \
+            tests/functional/test_acceptance_temporal_functional.py \
+            tests/functional/test_measure_scope_functional.py \
+            tests/functional/test_decisions_functional.py \
+            tests/functional/test_chief_gateway_functional.py \
+            tests/functional/test_cvedetector_functional.py \
+            tests/functional/test_web_functional.py \
+            tests/functional/test_policy_decisions_functional.py \
+            tests/functional/test_release_cli_functional.py \
+            tests/functional/test_release_functional.py \
+            tests/functional/test_release_more_functional.py \
+            -q -p no:cacheprovider --cov=src/orchestrator --cov-config=.coveragerc --cov-report=term-missing:skip-covered --cov-fail-under=85
   shift-left-security:
     runs-on: [self-hosted, copur-free, linux, arm64]
     timeout-minutes: 30
