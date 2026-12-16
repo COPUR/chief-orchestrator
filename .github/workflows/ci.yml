@@ -27,9 +27,7 @@ jobs:
         run: PYTHONPATH=src .venv-ci/bin/python -m pytest tests/unit/test_docs_architecture.py tests/unit/test_repo_hygiene.py tests/unit/test_auth_units.py tests/unit/test_config_units.py tests/unit/test_container_limits_units.py -q -p no:cacheprovider
       - name: Intake and reports, host-independent (unit + adapter contract + functional; fakes on loopback, no live calls)
         run: PYTHONPATH=src .venv-ci/bin/python -m pytest tests/unit/test_intake_*.py tests/functional/test_intake_*.py -q -p no:cacheprovider
-      - name: Timing-sensitive volume tests (uninstrumented, no coverage tracer skew)
-        run: PYTHONPATH=src .venv-ci/bin/python -m pytest tests/unit/test_ai_inventory_volume_units.py -q -p no:cacheprovider
-      - name: Host-independent unit + functional coverage gate (>=85%)
+      - name: Host-independent unit + functional coverage gate (>=85%; PLT-152 volume timing tests run in bin/measure.sh)
         run: |
           PYTHONPATH=src .venv-ci/bin/python -m pytest tests/unit \
             --ignore=tests/unit/test_ai_inventory_volume_units.py \
