@@ -160,6 +160,23 @@ DEFAULTS = {
             "baseline_file": "regression/ai-inventory-volume-baseline.json",
         },
     },
+    "container_limits": {
+        "max_always_on_runner_cpus": 4.0,
+        "mcp_agent": {"mem_limit": "256m", "memswap_limit": "256m", "cpus": 0.25, "restart": "unless-stopped"},
+        "ci_runners": {
+            "runner-elms": {"mem_limit": "2g", "memswap_limit": "2g", "cpus": 1.2},
+            "runner-den": {"mem_limit": "3g", "memswap_limit": "3g", "cpus": 1.0},
+            "runner-orch": {"mem_limit": "2g", "memswap_limit": "2g", "cpus": 0.7},
+            "runner-plt": {"mem_limit": "2g", "memswap_limit": "2g", "cpus": 0.55},
+            "runner-msf": {"mem_limit": "2g", "memswap_limit": "2g", "cpus": 0.55},
+        },
+        "on_demand_proposal": {
+            "runner-jeff": {"cpus": 0.5, "mem_limit": "2g"},
+            "runner-den-mail": {"cpus": 0.5, "mem_limit": "1g"},
+            "runner-den-media": {"cpus": 0.5, "mem_limit": "1g"},
+            "runner-opf-v3": {"cpus": 0.5, "mem_limit": "1536m"},
+        },
+    },
     "gui_delivery": {
         "adapter": "container",
         "pilot_stage": 1,
@@ -256,6 +273,24 @@ DEFAULTS = {
         "retry": {"initial_s": 1, "backoff": 2.0, "max_interval_s": 30, "max_attempts": 3},
         "activity_timeout_s": 60,
         "io_budget": {"max_reads": 6, "max_writes": 6, "max_network_calls": 1, "max_latency_ms": 500},
+    },
+    "decision_pipeline": {
+        "enabled": True,
+        "chain": {
+            "compressed": True,
+            "output_dir": "var/decision-llm/chains",
+            "state_file": "var/decision-llm/chain_cursor.json",
+            "summaries_db": "~/.gemini/antigravity/conversation_summaries.db",
+            "merge_log_path": "~/grok-handover/merge-decisions.jsonl",
+            "max_failure_summary_chars": 500,
+            "io_budget": {"max_reads": 6, "max_writes": 3, "max_network_calls": 0, "max_latency_ms": 500},
+        },
+        "labelling": {
+            "output_file": "var/decision-llm/labelled_chains.jsonl.gz",
+            "training_export_file": "var/decision-llm/training_closed.jsonl",
+            "preference_pairs_file": "var/decision-llm/preference_pairs.jsonl",
+            "io_budget": {"max_reads": 6, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
+        },
     },
 }
 # Queues the intake worker may never use (Ali, 9 Dec 2026): the chiefs', the CVE rescan's, the release lanes', the steward's.
@@ -364,9 +399,11 @@ def _validate(c):
     _validate_acceptance_temporal(c)
     _validate_intake(c)
     _validate_live(c)
+    _validate_container_limits(c)
     _validate_gui_delivery(c)
     _validate_decision_and_training(c)
     _validate_gui_orchestrator(c)
+    _validate_decision_pipeline(c)
     seen = set()
     for r in c["repos"]:
         if not r.get("slug") or not re.match(r"^[a-z0-9-]+$", r["slug"]):
@@ -451,6 +488,15 @@ def _validate_live(c):
          "chiefs.ai_inventory_volume.baseline_file must be a non-empty string")
 
 
+def _validate_container_limits(c):
+    cl = c["container_limits"]
+    cap = float(cl["max_always_on_runner_cpus"])
+    _req(0 < cap <= 6.0, "container_limits.max_always_on_runner_cpus must be 0..6")
+    total = sum(float(v["cpus"]) for v in cl["ci_runners"].values())
+    _req(total <= cap + 1e-9, f"container_limits.ci_runners cpu sum {total} exceeds cap {cap}")
+    _req(cl["mcp_agent"]["restart"] == "unless-stopped", "container_limits.mcp_agent.restart must be unless-stopped")
+
+
 def _validate_gui_delivery(c):
     gd = c["gui_delivery"]
     _req(gd.get("adapter") in ("container", "darwin", "linux"), "gui_delivery.adapter must be container, darwin or linux")
@@ -519,6 +565,21 @@ def _validate_gui_orchestrator(c):
     ib = go["io_budget"]
     for k in ("max_reads", "max_writes", "max_network_calls", "max_latency_ms"):
         _req(type(ib.get(k)) is int and ib[k] >= 1, f"gui_orchestrator.io_budget.{k} must be an integer >= 1")
+
+
+def _validate_decision_pipeline(c):
+    dp = c["decision_pipeline"]
+    _req(isinstance(dp.get("enabled"), bool), "decision_pipeline.enabled must be true or false")
+    ch = dp["chain"]
+    _req(isinstance(ch.get("compressed"), bool), "decision_pipeline.chain.compressed must be true or false")
+    _req(type(ch.get("max_failure_summary_chars")) is int and 64 <= ch["max_failure_summary_chars"] <= 2000,
+         "decision_pipeline.chain.max_failure_summary_chars must be 64..2000")
+    for sub_name in ("chain", "labelling"):
+        ib = dp[sub_name]["io_budget"]
+        for k in ("max_reads", "max_writes", "max_latency_ms"):
+            _req(type(ib.get(k)) is int and ib[k] >= 1, f"decision_pipeline.{sub_name}.io_budget.{k} must be an integer >= 1")
+        _req(type(ib.get("max_network_calls")) is int and ib["max_network_calls"] >= 0,
+             f"decision_pipeline.{sub_name}.io_budget.max_network_calls must be an integer >= 0")
 
 
 def is_live(c, chief) -> bool:
@@ -723,6 +784,12 @@ def load(path=None, env=None) -> dict:
     tr = c["training"]["colab"]
     tr["cli_bin"] = _abs(tr["cli_bin"])
     tr["artifact_dir"] = _abs(tr["artifact_dir"])
+    ch = c["decision_pipeline"]["chain"]
+    for k in ("output_dir", "state_file", "summaries_db", "merge_log_path"):
+        ch[k] = _abs(ch[k])
+    lbl = c["decision_pipeline"]["labelling"]
+    for k in ("output_file", "training_export_file", "preference_pairs_file"):
+        lbl[k] = _abs(lbl[k])
     r = c["release"]
     r["file_dir"], r["var_dir"], r["export_dir"] = _abs(r["file_dir"]), _abs(r["var_dir"]), _abs(r["export_dir"])
     r["packages_dir"], r["plans_dir"] = str(pathlib.Path(r["var_dir"]) / "packages"), str(pathlib.Path(r["var_dir"]) / "plans")

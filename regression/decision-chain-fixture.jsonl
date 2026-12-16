@@ -1,0 +1,2 @@
+{"card_key":"ORCH-17","pr":15,"head_sha":"036359fe","expected_subagents":["sub-rev-1","sub-impl-2"],"complete":true}
+{"card_key":"ORCH-18","pr":16,"head_sha":"e1248298","expected_subagents":["sub-rev-2","sub-qa-1"],"complete":true}
