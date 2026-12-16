@@ -160,6 +160,61 @@ DEFAULTS = {
             "baseline_file": "regression/ai-inventory-volume-baseline.json",
         },
     },
+    "decision_llm": {
+        "enabled": True,
+        "adapter": "container",
+        "shadow_mode": False,
+        "active_model_version": "v1",
+        "store_file": "var/decision-llm/records.jsonl",
+        "export_dir": "var/decision-llm/exports",
+        "registry_file": "var/decision-llm/registry.json",
+        "eval": {
+            "set_file": "regression/decision-eval.jsonl",
+            "sha256_file": "regression/decision-eval.jsonl.sha256",
+            "min_gain_pct": 2.0,
+            "max_per_type_drop_pct": 3.0,
+        },
+        "darwin": {
+            "host": "127.0.0.1",
+            "port": 8091,
+            "model_id": "Qwen3.5-9B",
+            "fallback_model_id": "Qwen3.5-4B",
+            "model_path": "~/grok-handover/models/decision-llm/Qwen3.5-9B-Q4_K_M.gguf",
+            "model_sha256": "",
+            "context_size": 8192,
+            "timeout_s": 15,
+            "retrieval_top_k": 5,
+            "confidence_threshold": 0.7,
+        },
+        "resource_gate": {
+            "min_reclaimable_gib": 10.0,
+            "max_swap_mb": 512.0,
+            "min_free_disk_gb": 15.0,
+            "max_load1": 40.0,
+            "slot_lock": "~/grok-handover/locks/model-slot.lock",
+        },
+        "io_budget": {"max_reads": 2, "max_writes": 2, "max_network_calls": 1, "max_latency_ms": 250},
+    },
+    "training": {
+        "adapter": "fake",
+        "enabled": False,
+        "colab": {
+            "cli_bin": "~/.local/bin/colab",
+            "auth_mode": "oauth2",
+            "gpu": "A100",
+            "gpu_fallbacks": ["A100", "L4", "T4"],
+            "high_mem": True,
+            "session_prefix": "orch-decision-llm",
+            "background": True,
+            "monthly_budget_cap_units": 100.0,
+            "per_run_budget_cap_units": 25.0,
+            "min_balance_units": 10.0,
+            "idle_timeout_s": 1800,
+            "activity_timeout_s": 10800,
+            "max_retries": 2,
+            "artifact_dir": "var/decision-llm/artifacts",
+        },
+    },
 }
 # Queues the intake worker may never use (Ali, 9 Dec 2026): the chiefs', the CVE rescan's, the release lanes', the steward's.
 INTAKE_FORBIDDEN_QUEUES = ("security-cve", "release", "janitor")
@@ -224,6 +279,19 @@ def _apply_env(c, env):
     c["reports"]["dir"] = env.get("CHIEF_REPORTS_DIR", c["reports"]["dir"])
     c["canary"] = {"build_id": env.get("CHIEF_BUILD_ID", c["canary"]["build_id"]),
                    "fail": env.get("CHIEF_CANARY_FAIL", "1" if c["canary"]["fail"] else "0") == "1"}
+    dl = c["decision_llm"]
+    if env.get("CHIEF_DECISION_ADAPTER"):
+        dl["adapter"] = env["CHIEF_DECISION_ADAPTER"]
+    if env.get("CHIEF_DECISION_MODEL_VERSION"):
+        dl["active_model_version"] = env["CHIEF_DECISION_MODEL_VERSION"]
+    tr = c["training"]
+    if env.get("CHIEF_TRAINING_ADAPTER"):
+        tr["adapter"] = env["CHIEF_TRAINING_ADAPTER"]
+    if "CHIEF_TRAINING_MONTHLY_CAP" in env:
+        try:
+            tr["colab"]["monthly_budget_cap_units"] = float(env["CHIEF_TRAINING_MONTHLY_CAP"])
+        except ValueError:
+            raise ConfigError("CHIEF_TRAINING_MONTHLY_CAP must be a number")
 
 
 def _validate(c):
@@ -249,6 +317,7 @@ def _validate(c):
     _validate_acceptance_temporal(c)
     _validate_intake(c)
     _validate_live(c)
+    _validate_decision_and_training(c)
     seen = set()
     for r in c["repos"]:
         if not r.get("slug") or not re.match(r"^[a-z0-9-]+$", r["slug"]):
@@ -331,6 +400,34 @@ def _validate_live(c):
          "chiefs.ai_inventory_volume.fault_delay_ms must be an integer >= 0")
     _req(isinstance(v.get("baseline_file"), str) and bool(v["baseline_file"].strip()),
          "chiefs.ai_inventory_volume.baseline_file must be a non-empty string")
+
+
+def _validate_decision_and_training(c):
+    dl = c["decision_llm"]
+    _req(isinstance(dl.get("enabled"), bool), "decision_llm.enabled must be true or false")
+    _req(dl.get("adapter") in ("container", "darwin", "linux"), "decision_llm.adapter must be container, darwin or linux")
+    _req(isinstance(dl.get("shadow_mode"), bool), "decision_llm.shadow_mode must be true or false")
+    dw = dl["darwin"]
+    _req(dw.get("host") in LOOPBACK, "decision_llm.darwin.host must be a loopback address")
+    _req(isinstance(dw.get("port"), int) and 1024 <= dw["port"] <= 65535, "decision_llm.darwin.port must be 1024..65535")
+    _req(isinstance(dw.get("context_size"), int) and 512 <= dw["context_size"] <= 16384, "decision_llm.darwin.context_size must be 512..16384")
+    _req(isinstance(dw.get("timeout_s"), (int, float)) and 1 <= float(dw["timeout_s"]) <= 120, "decision_llm.darwin.timeout_s must be 1..120")
+    rg = dl["resource_gate"]
+    _req(float(rg["min_reclaimable_gib"]) >= 10.0, "decision_llm.resource_gate.min_reclaimable_gib must be >= 10.0")
+    _req(0 <= float(rg["max_swap_mb"]) <= 512.0, "decision_llm.resource_gate.max_swap_mb must be 0..512")
+    _req(float(rg["min_free_disk_gb"]) >= 15.0, "decision_llm.resource_gate.min_free_disk_gb must be >= 15.0")
+    _req(0 < float(rg["max_load1"]) <= 40.0, "decision_llm.resource_gate.max_load1 must be 0..40")
+    ib = dl["io_budget"]
+    for k in ("max_reads", "max_writes", "max_network_calls", "max_latency_ms"):
+        _req(type(ib.get(k)) is int and ib[k] >= 1, f"decision_llm.io_budget.{k} must be an integer >= 1")
+    tr = c["training"]
+    _req(tr.get("adapter") in ("fake", "colab_cli"), "training.adapter must be fake or colab_cli")
+    _req(isinstance(tr.get("enabled"), bool), "training.enabled must be true or false")
+    co = tr["colab"]
+    _req(co.get("auth_mode") in ("oauth2", "adc"), "training.colab.auth_mode must be oauth2 or adc")
+    _req(co.get("gpu") in ("A100", "L4", "T4"), "training.colab.gpu must be A100, L4 or T4")
+    _req(float(co["monthly_budget_cap_units"]) > 0, "training.colab.monthly_budget_cap_units must be > 0")
+    _req(float(co["per_run_budget_cap_units"]) > 0, "training.colab.per_run_budget_cap_units must be > 0")
 
 
 def is_live(c, chief) -> bool:
@@ -518,6 +615,16 @@ def load(path=None, env=None) -> dict:
         c["paths"][k] = _abs(c["paths"][k])
     c["limiter"]["lock_dir"] = _abs(c["limiter"]["lock_dir"])
     c["chiefs"]["store_dir"] = _abs(c["chiefs"]["store_dir"])
+    dl = c["decision_llm"]
+    for k in ("store_file", "export_dir", "registry_file"):
+        dl[k] = _abs(dl[k])
+    dl["eval"]["set_file"] = _abs(dl["eval"]["set_file"])
+    dl["eval"]["sha256_file"] = _abs(dl["eval"]["sha256_file"])
+    dl["darwin"]["model_path"] = _abs(dl["darwin"]["model_path"])
+    dl["resource_gate"]["slot_lock"] = _abs(dl["resource_gate"]["slot_lock"])
+    tr = c["training"]["colab"]
+    tr["cli_bin"] = _abs(tr["cli_bin"])
+    tr["artifact_dir"] = _abs(tr["artifact_dir"])
     r = c["release"]
     r["file_dir"], r["var_dir"], r["export_dir"] = _abs(r["file_dir"]), _abs(r["var_dir"]), _abs(r["export_dir"])
     r["packages_dir"], r["plans_dir"] = str(pathlib.Path(r["var_dir"]) / "packages"), str(pathlib.Path(r["var_dir"]) / "plans")
