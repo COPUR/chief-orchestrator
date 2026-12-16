@@ -256,6 +256,12 @@ DEFAULTS = {
         "halt_state_file": "var/gui-delivery/halt-state.json",
         "retry": {"initial_s": 1, "backoff": 2.0, "max_interval_s": 30, "max_attempts": 3},
         "activity_timeout_s": 60,
+        "verify": {
+            "min_coverage_pct": 85.0,
+            "max_rework_rounds": 2,
+            "verify_records_file": "var/gui-delivery/verify-records.jsonl",
+            "io_budget": {"max_reads": 4, "max_writes": 2, "max_network_calls": 1, "max_latency_ms": 300},
+        },
         "io_budget": {"max_reads": 6, "max_writes": 6, "max_network_calls": 1, "max_latency_ms": 500},
     },
 }
@@ -520,6 +526,13 @@ def _validate_gui_orchestrator(c):
     ib = go["io_budget"]
     for k in ("max_reads", "max_writes", "max_network_calls", "max_latency_ms"):
         _req(type(ib.get(k)) is int and ib[k] >= 1, f"gui_orchestrator.io_budget.{k} must be an integer >= 1")
+    vf = go["verify"]
+    _req(float(vf["min_coverage_pct"]) >= 85.0, "gui_orchestrator.verify.min_coverage_pct must be >= 85.0")
+    _req(type(vf.get("max_rework_rounds")) is int and 1 <= vf["max_rework_rounds"] <= 10,
+         "gui_orchestrator.verify.max_rework_rounds must be 1..10")
+    vib = vf["io_budget"]
+    for k in ("max_reads", "max_writes", "max_network_calls", "max_latency_ms"):
+        _req(type(vib.get(k)) is int and vib[k] >= 1, f"gui_orchestrator.verify.io_budget.{k} must be an integer >= 1")
 
 
 def is_live(c, chief) -> bool:
@@ -725,6 +738,7 @@ def load(path=None, env=None) -> dict:
     tr["cli_bin"] = _abs(tr["cli_bin"])
     tr["artifact_dir"] = _abs(tr["artifact_dir"])
     c["gui_orchestrator"]["halt_state_file"] = _abs(c["gui_orchestrator"]["halt_state_file"])
+    c["gui_orchestrator"]["verify"]["verify_records_file"] = _abs(c["gui_orchestrator"]["verify"]["verify_records_file"])
     r = c["release"]
     r["file_dir"], r["var_dir"], r["export_dir"] = _abs(r["file_dir"]), _abs(r["var_dir"]), _abs(r["export_dir"])
     r["packages_dir"], r["plans_dir"] = str(pathlib.Path(r["var_dir"]) / "packages"), str(pathlib.Path(r["var_dir"]) / "plans")
