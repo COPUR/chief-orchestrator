@@ -177,6 +177,39 @@ DEFAULTS = {
             "runner-opf-v3": {"cpus": 0.5, "mem_limit": "1536m"},
         },
     },
+    "gui_delivery": {
+        "adapter": "container",
+        "pilot_stage": 1,
+        "allowed_apps": ["com.google.antigravity", "com.google.antigravity-ide"],
+        "action_log": "var/gui-delivery/actions.jsonl",
+        "receipts_file": "var/gui-delivery/receipts.jsonl",
+        "containers_snapshot_dir": "var/gui-delivery/snapshots",
+        "watch_state_file": "~/grok-handover/watch-state.json",
+        "kaneo_url": "http://127.0.0.1:5173",
+        "temporal_target": "127.0.0.1:7233",
+        "darwin": {
+            "host": "127.0.0.1",
+            "port": 8089,
+            "chiefax_path": "~/grok-handover/tools/chiefax",
+            "llama_server_bin": "llama-server",
+            "model_id": "Qwen3VL-8B-Instruct-Q4_K_M",
+            "model_path": "~/grok-handover/models/gui-delivery/Qwen3VL-8B-Instruct-Q4_K_M.gguf",
+            "model_sha256": "67d1659bfe71b89d50b45a4ad1a9e5b997e5bb16ce5da66a6a6167abd569e9e2",
+            "mmproj_path": "~/grok-handover/models/gui-delivery/mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf",
+            "mmproj_sha256": "c6ba85508d82f42590e6eb77d5340369ab6fecf107a7561d809523d8aa5f3bfd",
+            "context_size": 8192,
+            "hard_cap_s": 600,
+        },
+        "resource_gate": {
+            "min_reclaimable_gib": 10.0,
+            "abort_freeable_gib": 3.0,
+            "max_swap_gb": 10.0,
+            "min_free_disk_gb": 15.0,
+            "max_load1": 20.0,
+            "slot_lock": "~/grok-handover/locks/model-slot.lock",
+        },
+        "io_budget": {"max_reads": 4, "max_writes": 4, "max_network_calls": 2, "max_latency_ms": 500},
+    },
     "decision_llm": {
         "enabled": True,
         "adapter": "container",
@@ -296,6 +329,11 @@ def _apply_env(c, env):
     c["reports"]["dir"] = env.get("CHIEF_REPORTS_DIR", c["reports"]["dir"])
     c["canary"] = {"build_id": env.get("CHIEF_BUILD_ID", c["canary"]["build_id"]),
                    "fail": env.get("CHIEF_CANARY_FAIL", "1" if c["canary"]["fail"] else "0") == "1"}
+    gd = c["gui_delivery"]
+    if env.get("CHIEF_GUI_DELIVERY_ADAPTER"):
+        gd["adapter"] = env["CHIEF_GUI_DELIVERY_ADAPTER"]
+    if "CHIEF_GUI_PILOT_STAGE" in env:
+        gd["pilot_stage"] = _int(env, "CHIEF_GUI_PILOT_STAGE", gd["pilot_stage"])
     dl = c["decision_llm"]
     if env.get("CHIEF_DECISION_ADAPTER"):
         dl["adapter"] = env["CHIEF_DECISION_ADAPTER"]
@@ -335,6 +373,7 @@ def _validate(c):
     _validate_intake(c)
     _validate_live(c)
     _validate_container_limits(c)
+    _validate_gui_delivery(c)
     _validate_decision_and_training(c)
     seen = set()
     for r in c["repos"]:
@@ -427,6 +466,26 @@ def _validate_container_limits(c):
     total = sum(float(v["cpus"]) for v in cl["ci_runners"].values())
     _req(total <= cap + 1e-9, f"container_limits.ci_runners cpu sum {total} exceeds cap {cap}")
     _req(cl["mcp_agent"]["restart"] == "unless-stopped", "container_limits.mcp_agent.restart must be unless-stopped")
+
+
+def _validate_gui_delivery(c):
+    gd = c["gui_delivery"]
+    _req(gd.get("adapter") in ("container", "darwin", "linux"), "gui_delivery.adapter must be container, darwin or linux")
+    _req(gd.get("pilot_stage") in (1, 3, 7), "gui_delivery.pilot_stage must be 1, 3 or 7")
+    _req(all("hermes" not in str(a).lower() for a in gd.get("allowed_apps", [])), "hermes is forbidden")
+    dw = gd["darwin"]
+    _req(dw.get("host") in LOOPBACK, "gui_delivery.darwin.host must be loopback")
+    _req(isinstance(dw.get("port"), int) and 1024 <= dw["port"] <= 65535, "gui_delivery.darwin.port must be 1024..65535")
+    _req(0 < int(dw["hard_cap_s"]) <= 600, "gui_delivery.darwin.hard_cap_s must be 1..600")
+    rg = gd["resource_gate"]
+    _req(float(rg["min_reclaimable_gib"]) >= 10.0, "gui_delivery.resource_gate.min_reclaimable_gib must be >= 10.0")
+    _req(float(rg["abort_freeable_gib"]) >= 3.0, "gui_delivery.resource_gate.abort_freeable_gib must be >= 3.0")
+    _req(0 <= float(rg["max_swap_gb"]) <= 10.0, "gui_delivery.resource_gate.max_swap_gb must be 0..10")
+    _req(float(rg["min_free_disk_gb"]) >= 15.0, "gui_delivery.resource_gate.min_free_disk_gb must be >= 15.0")
+    _req(0 < float(rg["max_load1"]) <= 40.0, "gui_delivery.resource_gate.max_load1 must be 0..40")
+    ib = gd["io_budget"]
+    for k in ("max_reads", "max_writes", "max_network_calls", "max_latency_ms"):
+        _req(type(ib.get(k)) is int and ib[k] >= 1, f"gui_delivery.io_budget.{k} must be an integer >= 1")
 
 
 def _validate_decision_and_training(c):
@@ -642,6 +701,13 @@ def load(path=None, env=None) -> dict:
         c["paths"][k] = _abs(c["paths"][k])
     c["limiter"]["lock_dir"] = _abs(c["limiter"]["lock_dir"])
     c["chiefs"]["store_dir"] = _abs(c["chiefs"]["store_dir"])
+    gd = c["gui_delivery"]
+    for k in ("action_log", "receipts_file", "containers_snapshot_dir", "watch_state_file"):
+        gd[k] = _abs(gd[k])
+    gd["darwin"]["chiefax_path"] = _abs(gd["darwin"]["chiefax_path"])
+    gd["darwin"]["model_path"] = _abs(gd["darwin"]["model_path"])
+    gd["darwin"]["mmproj_path"] = _abs(gd["darwin"]["mmproj_path"])
+    gd["resource_gate"]["slot_lock"] = _abs(gd["resource_gate"]["slot_lock"])
     dl = c["decision_llm"]
     for k in ("store_file", "export_dir", "registry_file"):
         dl[k] = _abs(dl[k])
