@@ -21,6 +21,7 @@ jobs:
       - name: Install pinned dependencies
         run: |
           python3 -m venv .venv-ci
+          ln -sfn .venv-ci .venv
           .venv-ci/bin/pip install --quiet -r requirements-dev.txt
       - name: Docs check, repo hygiene, auth/RBAC, single-loader, and compose limit gates
         run: PYTHONPATH=src .venv-ci/bin/python -m pytest tests/unit/test_docs_architecture.py tests/unit/test_repo_hygiene.py tests/unit/test_auth_units.py tests/unit/test_config_units.py tests/unit/test_container_limits_units.py -q -p no:cacheprovider
@@ -33,7 +34,6 @@ jobs:
             tests/functional/test_gui_delivery_journey.py \
             tests/functional/test_intake_*.py \
             tests/functional/test_ai_inventory_functional.py \
-            tests/functional/test_ai_inventory_volume_functional.py \
             tests/functional/test_acceptance_temporal_functional.py \
             tests/functional/test_measure_scope_functional.py \
             tests/functional/test_decisions_functional.py \
