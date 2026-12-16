@@ -26,6 +26,7 @@ ROLES = {
         "model.promote",
         "model.rollback",
         "pipeline.label",
+        "pipeline.mask",
         "pipeline.eval",
     },
     "trainer": {"read", "training.run", "pipeline.train"},
