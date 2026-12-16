@@ -248,6 +248,12 @@ DEFAULTS = {
             "artifact_dir": "var/decision-llm/artifacts",
         },
     },
+    "gui_orchestrator": {
+        "enabled": False,
+        "retry": {"initial_s": 1, "backoff": 2.0, "max_interval_s": 30, "max_attempts": 3},
+        "activity_timeout_s": 60,
+        "io_budget": {"max_reads": 6, "max_writes": 6, "max_network_calls": 1, "max_latency_ms": 500},
+    },
 }
 # Queues the intake worker may never use (Ali, 9 Dec 2026): the chiefs', the CVE rescan's, the release lanes', the steward's.
 INTAKE_FORBIDDEN_QUEUES = ("security-cve", "release", "janitor")
@@ -357,6 +363,7 @@ def _validate(c):
     _validate_live(c)
     _validate_gui_delivery(c)
     _validate_decision_and_training(c)
+    _validate_gui_orchestrator(c)
     seen = set()
     for r in c["repos"]:
         if not r.get("slug") or not re.match(r"^[a-z0-9-]+$", r["slug"]):
@@ -487,6 +494,23 @@ def _validate_decision_and_training(c):
     _req(co.get("gpu") in ("A100", "L4", "T4"), "training.colab.gpu must be A100, L4 or T4")
     _req(float(co["monthly_budget_cap_units"]) > 0, "training.colab.monthly_budget_cap_units must be > 0")
     _req(float(co["per_run_budget_cap_units"]) > 0, "training.colab.per_run_budget_cap_units must be > 0")
+
+
+def _validate_gui_orchestrator(c):
+    go = c["gui_orchestrator"]
+    _req(isinstance(go.get("enabled"), bool), "gui_orchestrator.enabled must be true or false")
+    rt = go["retry"]
+    _req(type(rt.get("initial_s")) is int and rt["initial_s"] >= 1, "gui_orchestrator.retry.initial_s must be integer >= 1")
+    _req(float(rt["backoff"]) >= 1.0, "gui_orchestrator.retry.backoff must be >= 1.0")
+    _req(type(rt.get("max_interval_s")) is int and rt["max_interval_s"] >= rt["initial_s"],
+         "gui_orchestrator.retry.max_interval_s must be >= initial_s")
+    _req(type(rt.get("max_attempts")) is int and 1 <= rt["max_attempts"] <= 10,
+         "gui_orchestrator.retry.max_attempts must be 1..10")
+    _req(type(go.get("activity_timeout_s")) is int and go["activity_timeout_s"] >= 1,
+         "gui_orchestrator.activity_timeout_s must be integer >= 1")
+    ib = go["io_budget"]
+    for k in ("max_reads", "max_writes", "max_network_calls", "max_latency_ms"):
+        _req(type(ib.get(k)) is int and ib[k] >= 1, f"gui_orchestrator.io_budget.{k} must be an integer >= 1")
 
 
 def is_live(c, chief) -> bool:
