@@ -259,6 +259,12 @@ DEFAULTS = {
             "max_failure_summary_chars": 500,
             "io_budget": {"max_reads": 6, "max_writes": 3, "max_network_calls": 0, "max_latency_ms": 500},
         },
+        "labelling": {
+            "output_file": "var/decision-llm/labelled_chains.jsonl.gz",
+            "training_export_file": "var/decision-llm/training_closed.jsonl",
+            "preference_pairs_file": "var/decision-llm/preference_pairs.jsonl",
+            "io_budget": {"max_reads": 6, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
+        },
     },
 }
 # Queues the intake worker may never use (Ali, 9 Dec 2026): the chiefs', the CVE rescan's, the release lanes', the steward's.
@@ -509,11 +515,12 @@ def _validate_decision_pipeline(c):
     _req(isinstance(ch.get("compressed"), bool), "decision_pipeline.chain.compressed must be true or false")
     _req(type(ch.get("max_failure_summary_chars")) is int and 64 <= ch["max_failure_summary_chars"] <= 2000,
          "decision_pipeline.chain.max_failure_summary_chars must be 64..2000")
-    ib = ch["io_budget"]
-    for k in ("max_reads", "max_writes", "max_latency_ms"):
-        _req(type(ib.get(k)) is int and ib[k] >= 1, f"decision_pipeline.chain.io_budget.{k} must be an integer >= 1")
-    _req(type(ib.get("max_network_calls")) is int and ib["max_network_calls"] >= 0,
-         "decision_pipeline.chain.io_budget.max_network_calls must be an integer >= 0")
+    for sub_name in ("chain", "labelling"):
+        ib = dp[sub_name]["io_budget"]
+        for k in ("max_reads", "max_writes", "max_latency_ms"):
+            _req(type(ib.get(k)) is int and ib[k] >= 1, f"decision_pipeline.{sub_name}.io_budget.{k} must be an integer >= 1")
+        _req(type(ib.get("max_network_calls")) is int and ib["max_network_calls"] >= 0,
+             f"decision_pipeline.{sub_name}.io_budget.max_network_calls must be an integer >= 0")
 
 
 def is_live(c, chief) -> bool:
@@ -721,6 +728,9 @@ def load(path=None, env=None) -> dict:
     ch = c["decision_pipeline"]["chain"]
     for k in ("output_dir", "state_file", "summaries_db", "merge_log_path"):
         ch[k] = _abs(ch[k])
+    lbl = c["decision_pipeline"]["labelling"]
+    for k in ("output_file", "training_export_file", "preference_pairs_file"):
+        lbl[k] = _abs(lbl[k])
     r = c["release"]
     r["file_dir"], r["var_dir"], r["export_dir"] = _abs(r["file_dir"]), _abs(r["var_dir"]), _abs(r["export_dir"])
     r["packages_dir"], r["plans_dir"] = str(pathlib.Path(r["var_dir"]) / "packages"), str(pathlib.Path(r["var_dir"]) / "plans")
