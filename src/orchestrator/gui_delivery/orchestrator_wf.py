@@ -236,6 +236,91 @@ def verify_delivery_activity(cfg: dict, reply: dict, actor: dict | None = None) 
 
 
 @activity.defn
+def verify_pr_and_gates_activity(
+    cfg: dict,
+    evidence: dict,
+    rework_round: int = 0,
+    actor: dict | None = None,
+    release_rollback_fn=None,
+) -> dict:
+    """Deterministically verify CI, gates, coverage (>85%), deleted tests, gitleaks, and SLO rollback (idempotent per head_sha)."""
+    _require_rbac(actor, "gui.read")
+    vf = cfg["gui_orchestrator"]["verify"]
+    rec_file = pathlib.Path(vf["verify_records_file"])
+    head_sha = str((evidence or {}).get("head_sha") or "unknown")
+    reads = 0
+    existing_lines: list[dict] = []
+    if rec_file.exists():
+        reads = 1
+        existing_lines = [json.loads(l) for l in rec_file.read_text(encoding="utf-8").splitlines() if l.strip()]
+        for row in existing_lines:
+            if row.get("head_sha") == head_sha and int(row.get("rework_round", 0)) == int(rework_round):
+                return {**row, "deduplicated": True, "io_metrics": {"reads": reads, "writes": 0, "network_calls": 0}}
+
+    slo_breach = bool((evidence or {}).get("slo_breach", False))
+    rollout_stage = str((evidence or {}).get("rollout_stage") or "100%")
+    rollback_triggered = False
+    if slo_breach:
+        if callable(release_rollback_fn):
+            release_rollback_fn(head_sha, rollout_stage)
+        rollback_triggered = True
+        record = {
+            "head_sha": head_sha,
+            "rework_round": int(rework_round),
+            "verified": False,
+            "action": "rollback",
+            "rollback_triggered": True,
+            "rollout_stage": rollout_stage,
+            "reason": "slo_breach_auto_rollback",
+        }
+    else:
+        ci_ok = bool((evidence or {}).get("ci_green", False))
+        gates_ok = bool((evidence or {}).get("gates_green", False))
+        cov = float((evidence or {}).get("coverage_pct", 0.0))
+        min_cov = float(vf["min_coverage_pct"])
+        deleted = int((evidence or {}).get("deleted_tests", 0) or 0)
+        gitleaks_ok = bool((evidence or {}).get("gitleaks_clean", True))
+        passed = ci_ok and gates_ok and (cov > min_cov) and deleted == 0 and gitleaks_ok
+
+        # Advisory-only shadow DecisionPort consult on failure (never alters deterministic verdict)
+        if not passed and _auth.can((actor or {}).get("role"), "decision.advise"):
+            consult_decision_activity(
+                cfg,
+                {
+                    "decision_type": "rework_or_escalate",
+                    "subject": {"card": (evidence or {}).get("card_key") or "unknown"},
+                    "facts": {"rework_rounds": int(rework_round), "deterministic_decided": True},
+                    "card_summary": str((evidence or {}).get("failure_summary") or "Gate failure")[:200],
+                },
+                actor=actor,
+            )
+
+        max_rw = int(vf["max_rework_rounds"])
+        action = "done" if passed else ("escalate" if int(rework_round) >= max_rw else "rework")
+        record = {
+            "head_sha": head_sha,
+            "rework_round": int(rework_round),
+            "verified": passed,
+            "action": action,
+            "rollback_triggered": False,
+            "coverage_pct": cov,
+            "failure_summary": str((evidence or {}).get("failure_summary") or "")[:300],
+        }
+
+    rec_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = rec_file.with_suffix(".tmp")
+    lines_out = existing_lines + [record]
+    tmp.write_text("\n".join(json.dumps(r, sort_keys=True) for r in lines_out) + "\n", encoding="utf-8")
+    os.replace(tmp, rec_file)
+    return {
+        **record,
+        "deduplicated": False,
+        "rollback_triggered": rollback_triggered,
+        "io_metrics": {"reads": reads, "writes": 1, "network_calls": 0},
+    }
+
+
+@activity.defn
 def halt_orchestrator_activity(cfg: dict, reason: str = "Dur", actor: dict | None = None, runtime=None) -> dict:
     """Persist shared halt flag and fail-safely restore Docker & stop any started llama-server."""
     role = (actor or {}).get("role")
@@ -304,6 +389,7 @@ ACTIVITIES = [
     deliver_order_idempotent_activity,
     read_reply_activity,
     verify_delivery_activity,
+    verify_pr_and_gates_activity,
     halt_orchestrator_activity,
     resume_orchestrator_activity,
     is_halted_activity,
@@ -425,11 +511,59 @@ class GuiOrchestratorWorkflow:
             verify_delivery_activity, args=[cfg, reply, actor], start_to_close_timeout=timeout
         )
         self._steps.append("verify")
+
+        rework_rounds_sent = 0
+        verify_ev = (card or {}).get("verify_evidence")
+        if isinstance(verify_ev, dict):
+            max_rw = int(go["verify"]["max_rework_rounds"])
+            for rw_idx in range(0, max_rw + 1):
+                v_res = await workflow.execute_activity(
+                    verify_pr_and_gates_activity, args=[cfg, verify_ev, rw_idx, actor], start_to_close_timeout=timeout
+                )
+                act_name = v_res["action"]
+                if act_name == "done":
+                    break
+                if act_name == "rollback":
+                    self._state = "rolled_back"
+                    return {
+                        "status": "rolled_back",
+                        "order_id": order["order_id"],
+                        "attempts": self._attempt,
+                        "rework_rounds_sent": rework_rounds_sent,
+                        "shadow_decisions_count": int(advice.get("shadow_decisions_count", 0)),
+                        "steps_completed": list(self._steps),
+                        "verdict": v_res,
+                    }
+                if act_name == "escalate" or rw_idx >= max_rw:
+                    self._state = "escalated"
+                    return {
+                        "status": "escalated",
+                        "escalated": True,
+                        "order_id": order["order_id"],
+                        "attempts": self._attempt,
+                        "rework_rounds_sent": rework_rounds_sent,
+                        "shadow_decisions_count": int(advice.get("shadow_decisions_count", 0)),
+                        "steps_completed": list(self._steps),
+                        "verdict": v_res,
+                    }
+                # Bounded rework delivery
+                rework_rounds_sent += 1
+                rw_order = {
+                    **order,
+                    "order_id": f"{order['order_id']}-rw{rework_rounds_sent}",
+                    "attempt": rework_rounds_sent,
+                    "order_text": f"[REWORK {rework_rounds_sent}] {v_res.get('failure_summary') or 'Fix CI/gates'}",
+                }
+                await workflow.execute_activity(
+                    deliver_order_idempotent_activity, args=[cfg, rw_order, actor], start_to_close_timeout=timeout
+                )
+
         self._state = "completed" if verdict["verified"] else "escalated"
         return {
             "status": self._state,
             "order_id": order["order_id"],
             "attempts": self._attempt,
+            "rework_rounds_sent": rework_rounds_sent,
             "shadow_decisions_count": int(advice.get("shadow_decisions_count", 0)),
             "steps_completed": list(self._steps),
             "verdict": verdict,
