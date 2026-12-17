@@ -1,0 +1,2 @@
+{"card_key":"MM-1","area_tags":["data"],"loop_closed":true,"final_label":"negative","later_outcome":"reverted","trace_signals":[{"kind":"ci_run","status":"FAILURE","summary":"missing Postgres index caused N+1 latency spike"}],"subagent_steps":[]}
+{"card_key":"MM-2","area_tags":["implementation"],"loop_closed":true,"final_label":"negative","later_outcome":"reopened","trace_signals":[{"kind":"review_event","verdict":"REQUEST_CHANGES","summary":"hardcoded port outside single config loader"}],"subagent_steps":[]}
