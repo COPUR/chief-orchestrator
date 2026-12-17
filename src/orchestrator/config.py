@@ -274,6 +274,41 @@ DEFAULTS = {
             "max_retries": 2,
             "artifact_dir": "var/decision-llm/artifacts",
         },
+        "runtime": {
+            "attempts": [{"adapter": "rented_notebook_gpu", "tier": "gpu_24g"}],
+            "adapters": {
+                "rented_notebook_gpu": {
+                    "accelerator": "gpu",
+                    "billing_class": "included",
+                    "provider_unit_per_hour": 2.73,
+                    "credential_ref": "colab_oauth2",
+                },
+                "local_container": {
+                    "accelerator": "cpu",
+                    "billing_class": "free",
+                    "provider_unit_per_hour": 0.0,
+                    "credential_ref": None,
+                },
+            },
+            "io_budget": {"max_reads": 20, "max_writes": 20, "max_network_calls": 4, "max_latency_ms": 2000},
+        },
+        "budget": {
+            "neutral_units": 10.0,
+            "allow_paid": False,
+            "owner_paid_approval": False,
+        },
+        "locked_eval": {
+            "sha256": "",
+            "tolerance": 0.02,
+        },
+        "store": {
+            "adapter": "local",
+            "dir": "var/decision-llm/artifact-store",
+        },
+        "gates": {
+            "require_triple_leak_zero": True,
+            "verify_release_always": True,
+        },
     },
     "gui_orchestrator": {
         "enabled": False,
@@ -574,6 +609,21 @@ def _validate_decision_and_training(c):
     _req(co.get("gpu") in ("A100", "L4", "T4"), "training.colab.gpu must be A100, L4 or T4")
     _req(float(co["monthly_budget_cap_units"]) > 0, "training.colab.monthly_budget_cap_units must be > 0")
     _req(float(co["per_run_budget_cap_units"]) > 0, "training.colab.per_run_budget_cap_units must be > 0")
+    rt = tr["runtime"]
+    _req(isinstance(rt.get("attempts"), list) and len(rt["attempts"]) >= 1,
+         "training.runtime.attempts must be a non-empty list")
+    _req(isinstance(rt.get("adapters"), dict) and len(rt["adapters"]) >= 1,
+         "training.runtime.adapters must define at least one adapter")
+    ib_rt = rt["io_budget"]
+    for k in ("max_reads", "max_writes", "max_network_calls", "max_latency_ms"):
+        _req(type(ib_rt.get(k)) is int and ib_rt[k] >= 1, f"training.runtime.io_budget.{k} must be an integer >= 1")
+    bg = tr["budget"]
+    _req(float(bg["neutral_units"]) > 0.0, "training.budget.neutral_units must be > 0")
+    _req(isinstance(bg.get("allow_paid"), bool), "training.budget.allow_paid must be true or false")
+    _req(isinstance(bg.get("owner_paid_approval"), bool), "training.budget.owner_paid_approval must be true or false")
+    _req(float(tr["locked_eval"]["tolerance"]) >= 0.0, "training.locked_eval.tolerance must be >= 0")
+    _req(tr["store"].get("adapter") in ("local", "cloud_drive", "git_branch"),
+         "training.store.adapter must be local, cloud_drive, or git_branch")
 
 
 def _validate_gui_orchestrator(c):
@@ -835,6 +885,7 @@ def load(path=None, env=None) -> dict:
     tr = c["training"]["colab"]
     tr["cli_bin"] = _abs(tr["cli_bin"])
     tr["artifact_dir"] = _abs(tr["artifact_dir"])
+    c["training"]["store"]["dir"] = _abs(c["training"]["store"]["dir"])
     c["gui_orchestrator"]["halt_state_file"] = _abs(c["gui_orchestrator"]["halt_state_file"])
     ch = c["decision_pipeline"]["chain"]
     for k in ("output_dir", "state_file", "summaries_db", "merge_log_path"):
