@@ -302,6 +302,14 @@ DEFAULTS = {
             "output_file": "var/decision-llm/tagged_chains.jsonl.gz",
             "io_budget": {"max_reads": 6, "max_writes": 3, "max_network_calls": 0, "max_latency_ms": 500},
         },
+        "colab_masking": {
+            "runtime": "colab_cpu",
+            "export_dir": "var/decision-llm/colab-export",
+            "high_risk_areas": ["implementation", "data"],
+            "audit_sample_rate_high_risk": 0.5,
+            "audit_sample_rate_default": 0.1,
+            "io_budget": {"max_reads": 10, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
+        },
     },
 }
 # Queues the intake worker may never use (Ali, 9 Dec 2026): the chiefs', the CVE rescan's, the release lanes', the steward's.
@@ -587,7 +595,12 @@ def _validate_decision_pipeline(c):
          "decision_pipeline.chain.max_failure_summary_chars must be 64..2000")
     _req(isinstance(dp["area"].get("areas"), list) and len(dp["area"]["areas"]) == 5,
          "decision_pipeline.area.areas must contain all 5 knowledge areas")
-    for sub_name in ("chain", "labelling", "area"):
+    cm = dp["colab_masking"]
+    _req(isinstance(cm.get("runtime"), str) and bool(cm["runtime"]),
+         "decision_pipeline.colab_masking.runtime must be set")
+    _req(0.0 < float(cm["audit_sample_rate_default"]) <= float(cm["audit_sample_rate_high_risk"]) <= 1.0,
+         "decision_pipeline.colab_masking audit sample rates must satisfy 0 < default <= high_risk <= 1")
+    for sub_name in ("chain", "labelling", "area", "colab_masking"):
         ib = dp[sub_name]["io_budget"]
         for k in ("max_reads", "max_writes", "max_latency_ms"):
             _req(type(ib.get(k)) is int and ib[k] >= 1, f"decision_pipeline.{sub_name}.io_budget.{k} must be an integer >= 1")
@@ -804,6 +817,7 @@ def load(path=None, env=None) -> dict:
     for k in ("output_file", "training_export_file", "preference_pairs_file"):
         lbl[k] = _abs(lbl[k])
     c["decision_pipeline"]["area"]["output_file"] = _abs(c["decision_pipeline"]["area"]["output_file"])
+    c["decision_pipeline"]["colab_masking"]["export_dir"] = _abs(c["decision_pipeline"]["colab_masking"]["export_dir"])
     r = c["release"]
     r["file_dir"], r["var_dir"], r["export_dir"] = _abs(r["file_dir"]), _abs(r["var_dir"]), _abs(r["export_dir"])
     r["packages_dir"], r["plans_dir"] = str(pathlib.Path(r["var_dir"]) / "packages"), str(pathlib.Path(r["var_dir"]) / "plans")
