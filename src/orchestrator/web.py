@@ -5,7 +5,7 @@ and an AuditAction event for every planner action. No secrets are ever sent to t
 from __future__ import annotations
 import asyncio, http.cookies, json, pathlib, secrets, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from . import auth as A, config as C, decisions as D, events as E, gamify as G, packages as P, release as R
+from . import arena_feed as AF, auth as A, config as C, decisions as D, events as E, gamify as G, packages as P, release as R
 
 def dt_iso(t):
     import datetime as dt
@@ -52,13 +52,63 @@ def temporal_lanes(c):
         return {"error": f"temporal: {type(e).__name__}"}
 
 
+def reconcile_lanes(raw_lanes, stale_after_s=14400, now_ts=None):
+    """Mark stale RUNNING Temporal lanes as STALE_CLEARED while preserving full workflow history."""
+    if not isinstance(raw_lanes, dict) or "error" in raw_lanes:
+        return raw_lanes
+    import datetime as dt
+    now_v = time.time() if now_ts is None else float(now_ts)
+    out = {}
+    for slug, rows in raw_lanes.items():
+        if not isinstance(rows, list):
+            out[slug] = rows
+            continue
+        items = []
+        for w in rows:
+            item = dict(w)
+            st = str(item.get("status") or "UNKNOWN")
+            stale = False
+            if st == "RUNNING":
+                raw_start = item.get("start")
+                try:
+                    parsed = dt.datetime.fromisoformat(str(raw_start).replace("Z", "+00:00"))
+                    if parsed.tzinfo is None:
+                        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+                    stale = (now_v - parsed.timestamp()) >= stale_after_s
+                except (ValueError, TypeError):
+                    stale = True
+            item["reconciled_status"] = "STALE_CLEARED" if stale else st
+            item["reconciled"] = stale
+            item["history_preserved"] = True
+            items.append(item)
+        out[slug] = items
+    return out
+
+
 class App:
-    def __init__(self, c, users, store, lanes, intake=None):
+    def __init__(self, c, users, store, lanes, intake=None, arena_snapshot=None):
         self.c, self.users, self.s, self.lanes = c, users, store, lanes
         self._intake, self._ilock = intake, threading.Lock()
+        self._arena_fn, self._alock = arena_snapshot, threading.Lock()
+        self._arena_cache = None
         self.sessions = A.Sessions(c["web"]["session_ttl_s"])
         self.fails, self.lock = {}, threading.Lock()
         self.enabled = [r["slug"] for r in c["repos"] if r["enabled"]]
+
+    def arena(self):
+        with self._alock:
+            now_v = time.monotonic()
+            if self._arena_cache and (now_v - self._arena_cache[0]) < 15.0:
+                return self._arena_cache[1]
+            if self._arena_fn is not None:
+                snap = self._arena_fn(self.c)
+            elif any(str(r.get("repo") or "").startswith("COPUR/") for r in self.c["repos"]):
+                snap = AF.collect_snapshot(self.c)
+            else:
+                snap = {"live_only": bool(self.c.get("arena", {}).get("live_only", True)), "as_of": dt_iso(time.time()),
+                        "chiefs": {}, "bosses": [], "events": [], "io_usage": {"reads": 0, "writes": 0, "network_calls": 0, "latency_ms": 0.0}}
+            self._arena_cache = (now_v, snap)
+            return snap
 
     def repo(self, q):
         r = (q.get("repo") or [self.enabled[0] if self.enabled else ""])[0]
@@ -157,8 +207,25 @@ class App:
     def v_leaderboard(self, q):
         evs = [e for r in self.enabled for e in self.evs(r)]
         rel = G.release_xp(evs, self.c["xp"])
-        chiefs = {r["slug"]: r.get("chief") or r["slug"].upper() for r in self.c["repos"]}
+        chiefs = {r["slug"]: str(r.get("chief") or r["slug"]).upper() for r in self.c["repos"]}
+        snap = self.arena()
+        if self.c.get("arena", {}).get("live_only"):
+            chief_rel = {chiefs.get(slug, slug.upper()): rdata for slug, rdata in rel.items()}
+            names = list(dict.fromkeys([*AF.ALL_CHIEFS, *chiefs.values()])) if any(
+                str(r.get("repo") or "").startswith("COPUR/") for r in self.c["repos"]
+            ) else list(dict.fromkeys(chiefs.values()))
+            return {"repos": rel, "rows": G.live_leaderboard(names, chief_rel, snap.get("events") or [], self.c["xp"]),
+                    "live_only": True, "as_of": snap.get("as_of"), "seed_as_of": None}
         return {"repos": rel, "rows": G.leaderboard(rel, self.c["xp"]["seed"], chiefs), "seed_as_of": self.c["xp"]["seed"].get("as_of")}
+
+    def v_chiefs(self, q):
+        snap = self.arena()
+        return {"chiefs": snap.get("chiefs") or {}, "as_of": snap.get("as_of"), "live_only": snap.get("live_only", True)}
+
+    def v_bosses(self, q):
+        snap = self.arena()
+        bosses = snap.get("bosses") or []
+        return {"bosses": bosses, "total": len(bosses), "as_of": snap.get("as_of")}
 
     def v_events(self, q):
         repo = self.repo(q); rows = self.s.read(repo)
@@ -231,7 +298,7 @@ class App:
 
 GETS = {"/api/repos": "v_repos", "/api/timeline": "v_timeline", "/api/packages": "v_packages", "/api/matrix": "v_matrix",
         "/api/leaderboard": "v_leaderboard", "/api/findings": "v_findings", "/api/events": "v_events", "/api/report": "v_report",
-        "/api/intake/items": "v_intake_items"}
+        "/api/intake/items": "v_intake_items", "/api/chiefs": "v_chiefs", "/api/bosses": "v_bosses"}
 GET_ACTION = {"/api/intake/items": "intake.read"}
 
 
@@ -296,7 +363,7 @@ def handler(app):
             if u.path == "/api/me":
                 return self._send(200, {"user": sess["user"], "role": sess["role"], "can_plan": A.can(sess["role"], "plan")})
             if u.path == "/api/lanes":
-                return self._send(200, app.lanes(app.c))
+                return self._send(200, reconcile_lanes(app.lanes(app.c), stale_after_s=app.c["arena"]["stale_running_after_s"]))
             if u.path not in GETS:
                 return self._send(404, {"error": "not found"})
             try:
@@ -334,10 +401,10 @@ def handler(app):
     return H
 
 
-def make_server(c, users=None, store=None, lanes=None, port=None, intake=None):
+def make_server(c, users=None, store=None, lanes=None, port=None, intake=None, arena_snapshot=None):
     if users is None:
         users = A.Users(A.load_users(c["auth"]["keychain_service"]))
-    app = App(c, users, store if store is not None else E.store(c), lanes or temporal_lanes, intake=intake)
+    app = App(c, users, store if store is not None else E.store(c), lanes or temporal_lanes, intake=intake, arena_snapshot=arena_snapshot)
     srv = ThreadingHTTPServer((c["web"]["host"], c["web"]["port"] if port is None else port), handler(app))
     srv.daemon_threads = True
     return srv

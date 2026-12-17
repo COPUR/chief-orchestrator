@@ -49,3 +49,54 @@ def leaderboard(release, seed, chief_of):
         row = rows.setdefault(n, {"name": n, "xp": 0, "base_xp": 0, "release_xp": 0})
         row["release_xp"] += r["xp"]; row["xp"] = row["base_xp"] + row["release_xp"]
     return sorted(rows.values(), key=lambda r: (-r["xp"], r["name"]))
+
+
+def live_leaderboard(chiefs, release, live_events, xp):
+    """Recompute leaderboard, XP, streaks, and badges strictly from real events (zero demo/seed base XP)."""
+    kind_pts = {
+        "merged_pr": int(xp.get("merged_pr", 25)),
+        "green_ci": int(xp.get("green_ci", 10)),
+        "kaneo_closed": int(xp.get("kaneo_closed", 15)),
+        "transcript": int(xp.get("transcript", 5)),
+    }
+    state = {ch: {"name": ch, "xp": 0, "base_xp": 0, "release_xp": 0, "streak_days": 0, "badges": [],
+                  "_days": set(), "_cve": False, "_rej": False} for ch in chiefs}
+    for slug, r in (release or {}).items():
+        ch = str(slug).upper()
+        if ch in state:
+            state[ch]["release_xp"] += int(r.get("xp", 0))
+            state[ch]["xp"] += int(r.get("xp", 0))
+            if r.get("rejected"):
+                state[ch]["_rej"] = True
+            if "cve-clean" in (r.get("badges") or []):
+                state[ch]["_cve"] = True
+    for ev in live_events or []:
+        ch = str(ev.get("chief") or "").upper()
+        if ch not in state:
+            continue
+        pts = kind_pts.get(ev.get("kind"), 0)
+        state[ch]["xp"] += pts
+        ts = str(ev.get("ts") or "")
+        if len(ts) >= 10:
+            state[ch]["_days"].add(ts[:10])
+        if ev.get("cve_clean"):
+            state[ch]["_cve"] = True
+    out = []
+    for ch, row in state.items():
+        days = sorted(dt.date.fromisoformat(x) for x in row.pop("_days"))
+        streak = 0
+        if days:
+            streak, cur = 1, days[-1]
+            while cur - dt.timedelta(days=1) in days:
+                streak += 1; cur -= dt.timedelta(days=1)
+        rej = row.pop("_rej")
+        cve = row.pop("_cve")
+        badges = []
+        if row["xp"] > 0 and not rej:
+            badges.append("zero-regression")
+        if cve:
+            badges.append("cve-clean")
+        row["streak_days"] = streak
+        row["badges"] = badges
+        out.append(row)
+    return sorted(out, key=lambda r: (-r["xp"], r["name"]))

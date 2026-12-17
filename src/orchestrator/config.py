@@ -26,7 +26,17 @@ DEFAULTS = {
              "oidc": {"issuer": "", "client_id": "", "redirect_uri": "", "role_claim": "realm_access.roles",
                       "role_map": {"release-manager": "release-manager", "viewer": "viewer"}}},
     "xp": {"verified_package": 40, "rejected_package": -20, "green_inherited_test": 5, "green_inherited_cap": 50,
-           "clean_rollback": 30, "seed": {"as_of": None, "chiefs": {}}, "canvas_url": ""},
+           "clean_rollback": 30, "merged_pr": 25, "green_ci": 10, "kaneo_closed": 15, "transcript": 5,
+           "seed": {"as_of": None, "chiefs": {}}, "canvas_url": ""},
+    "arena": {
+        "live_only": True,
+        "stale_running_after_s": 14400,
+        "summaries_db": "~/.gemini/antigravity/conversation_summaries.db",
+        "locks_dir": "~/grok-handover/locks",
+        "watch_state_file": "~/kaneo-pm-work/agent-runner/watch-state.json",
+        "github_limit": 20,
+        "io_budget": {"max_reads": 6, "max_writes": 0, "max_network_calls": 32, "max_latency_ms": 5000},
+    },
     "worker": {"queue": None},
     "canary": {"build_id": "unversioned", "fail": False},
     # Acceptance runs (Phase 0) get their own queue chief-acceptance-<pid>; the live queues are served by the launchd
@@ -424,6 +434,7 @@ def _validate(c):
     _validate_decision_and_training(c)
     _validate_gui_orchestrator(c)
     _validate_decision_pipeline(c)
+    _validate_arena(c)
     seen = set()
     for r in c["repos"]:
         if not r.get("slug") or not re.match(r"^[a-z0-9-]+$", r["slug"]):
@@ -607,6 +618,19 @@ def _validate_decision_pipeline(c):
             _req(type(ib.get(k)) is int and ib[k] >= 1, f"decision_pipeline.{sub_name}.io_budget.{k} must be an integer >= 1")
         _req(type(ib.get("max_network_calls")) is int and ib["max_network_calls"] >= 0,
              f"decision_pipeline.{sub_name}.io_budget.max_network_calls must be an integer >= 0")
+
+
+def _validate_arena(c):
+    ar = c["arena"]
+    _req(isinstance(ar.get("live_only"), bool), "arena.live_only must be true or false")
+    _req(type(ar.get("stale_running_after_s")) is int and ar["stale_running_after_s"] >= 60,
+         "arena.stale_running_after_s must be integer >= 60")
+    _req(type(ar.get("github_limit")) is int and 1 <= ar["github_limit"] <= 100,
+         "arena.github_limit must be 1..100")
+    ib = ar["io_budget"]
+    for k in ("max_reads", "max_network_calls", "max_latency_ms"):
+        _req(type(ib.get(k)) is int and ib[k] >= 1, f"arena.io_budget.{k} must be an integer >= 1")
+    _req(type(ib.get("max_writes")) is int and ib["max_writes"] == 0, "arena.io_budget.max_writes must be 0")
 
 
 def is_live(c, chief) -> bool:
@@ -820,6 +844,9 @@ def load(path=None, env=None) -> dict:
         lbl[k] = _abs(lbl[k])
     c["decision_pipeline"]["area"]["output_file"] = _abs(c["decision_pipeline"]["area"]["output_file"])
     c["decision_pipeline"]["colab_masking"]["export_dir"] = _abs(c["decision_pipeline"]["colab_masking"]["export_dir"])
+    ar = c["arena"]
+    for k in ("summaries_db", "locks_dir", "watch_state_file"):
+        ar[k] = _abs(ar[k])
     r = c["release"]
     r["file_dir"], r["var_dir"], r["export_dir"] = _abs(r["file_dir"]), _abs(r["var_dir"]), _abs(r["export_dir"])
     r["packages_dir"], r["plans_dir"] = str(pathlib.Path(r["var_dir"]) / "packages"), str(pathlib.Path(r["var_dir"]) / "plans")
