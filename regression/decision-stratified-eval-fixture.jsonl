@@ -1,0 +1,10 @@
+{"id":"se1","area":"management/decision","outcome_class":"approve","decision_type":"prioritization","expected":"p0","needs_owner":true}
+{"id":"se2","area":"management/decision","outcome_class":"change_request","decision_type":"owner_question","expected":"needs_owner_yes","needs_owner":true}
+{"id":"se3","area":"technology/architecture","outcome_class":"approve","decision_type":"route_to_chief","expected":"PLT","needs_owner":false}
+{"id":"se4","area":"technology/architecture","outcome_class":"red_ci","decision_type":"dod_check","expected":"fail_suggested","needs_owner":false}
+{"id":"se5","area":"implementation","outcome_class":"change_request","decision_type":"rework_or_escalate","expected":"rework","needs_owner":false}
+{"id":"se6","area":"implementation","outcome_class":"approve","decision_type":"card_readiness","expected":"ready","needs_owner":false}
+{"id":"se7","area":"business","outcome_class":"approve","decision_type":"prioritization","expected":"p1","needs_owner":false}
+{"id":"se8","area":"business","outcome_class":"change_request","decision_type":"rework_or_escalate","expected":"escalate","needs_owner":false}
+{"id":"se9","area":"data","outcome_class":"red_ci","decision_type":"dod_check","expected":"fail_suggested","needs_owner":false}
+{"id":"se10","area":"data","outcome_class":"change_request","decision_type":"card_readiness","expected":"not_ready","needs_owner":false}
