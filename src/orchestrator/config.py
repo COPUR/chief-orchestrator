@@ -328,6 +328,14 @@ DEFAULTS = {
             "max_lesson_chars": 240,
             "io_budget": {"max_reads": 2, "max_writes": 1, "max_network_calls": 0, "max_latency_ms": 200},
         },
+        "stratified_eval": {
+            # Per-area regression threshold is TO BE DECIDED by Ali / Lead (None = fail-closed 0% regression until set)
+            "per_area_regression_threshold_pct": None,
+            "min_gain_pct": 2.0,
+            "min_change_request_recall": 0.6,
+            "self_consistency_rounds": 3,
+            "io_budget": {"max_reads": 4, "max_writes": 1, "max_network_calls": 0, "max_latency_ms": 300},
+        },
     },
 }
 # Queues the intake worker may never use (Ali, 9 Dec 2026): the chiefs', the CVE rescan's, the release lanes', the steward's.
@@ -411,6 +419,15 @@ def _apply_env(c, env):
             tr["colab"]["monthly_budget_cap_units"] = float(env["CHIEF_TRAINING_MONTHLY_CAP"])
         except ValueError:
             raise ConfigError("CHIEF_TRAINING_MONTHLY_CAP must be a number")
+    if "CHIEF_EVAL_AREA_REGRESSION_PCT" in env:
+        raw_thr = str(env["CHIEF_EVAL_AREA_REGRESSION_PCT"]).strip()
+        if raw_thr.lower() in ("", "none", "tbd"):
+            c["decision_pipeline"]["stratified_eval"]["per_area_regression_threshold_pct"] = None
+        else:
+            try:
+                c["decision_pipeline"]["stratified_eval"]["per_area_regression_threshold_pct"] = float(raw_thr)
+            except ValueError:
+                raise ConfigError("CHIEF_EVAL_AREA_REGRESSION_PCT must be a float")
 
 
 def _validate(c):
@@ -603,6 +620,8 @@ def _validate_gui_orchestrator(c):
     ib = go["io_budget"]
     for k in ("max_reads", "max_writes", "max_network_calls", "max_latency_ms"):
         _req(type(ib.get(k)) is int and ib[k] >= 1, f"gui_orchestrator.io_budget.{k} must be an integer >= 1")
+
+
 def _validate_decision_pipeline(c):
     dp = c["decision_pipeline"]
     _req(isinstance(dp.get("enabled"), bool), "decision_pipeline.enabled must be true or false")
@@ -622,7 +641,15 @@ def _validate_decision_pipeline(c):
     _req(type(mm.get("top_k")) is int and 1 <= mm["top_k"] <= 20, "decision_pipeline.mistake_memory.top_k must be 1..20")
     _req(type(mm.get("max_lesson_chars")) is int and 32 <= mm["max_lesson_chars"] <= 1000,
          "decision_pipeline.mistake_memory.max_lesson_chars must be 32..1000")
-    for sub_name in ("chain", "labelling", "area", "colab_masking", "mistake_memory"):
+    se = dp["stratified_eval"]
+    thr = se.get("per_area_regression_threshold_pct")
+    _req(thr is None or float(thr) >= 0.0,
+         "decision_pipeline.stratified_eval.per_area_regression_threshold_pct must be None or >= 0")
+    _req(0.0 <= float(se["min_change_request_recall"]) <= 1.0,
+         "decision_pipeline.stratified_eval.min_change_request_recall must be 0..1")
+    _req(type(se.get("self_consistency_rounds")) is int and 1 <= se["self_consistency_rounds"] <= 15,
+         "decision_pipeline.stratified_eval.self_consistency_rounds must be 1..15")
+    for sub_name in ("chain", "labelling", "area", "colab_masking", "mistake_memory", "stratified_eval"):
         ib = dp[sub_name]["io_budget"]
         for k in ("max_reads", "max_writes", "max_latency_ms"):
             _req(type(ib.get(k)) is int and ib[k] >= 1, f"decision_pipeline.{sub_name}.io_budget.{k} must be an integer >= 1")
