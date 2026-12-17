@@ -19,6 +19,7 @@ import urllib.error
 import urllib.request
 
 from .. import events as _events
+from ..resource_slot import ModelSlotLock, SlotBusyError, check_shared_thresholds
 
 ALLOWED_ACTIONS = frozenset({"focus", "type", "send", "read", "scroll"})
 
@@ -27,58 +28,12 @@ class GuiDeliveryRefused(PermissionError):
     pass
 
 
-class SlotBusyError(RuntimeError):
-    pass
-
-
 def _now_iso() -> str:
     return dt.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-class ModelSlotLock:
-    """Mutual exclusion lock shared with ORCH-17 decision-layer model."""
-
-    def __init__(self, lock_path: str | pathlib.Path):
-        self.lock_path = pathlib.Path(os.path.expanduser(str(lock_path)))
-
-    @contextlib.contextmanager
-    def acquire(self, owner: str):
-        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fh = self.lock_path.open("a+", encoding="utf-8")
-        acquired = False
-        try:
-            try:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                acquired = True
-            except BlockingIOError as exc:
-                raise SlotBusyError(f"model slot lock busy ({self.lock_path})") from exc
-            fh.seek(0)
-            fh.truncate()
-            fh.write(owner)
-            fh.flush()
-            yield
-        finally:
-            try:
-                if acquired:
-                    fh.seek(0)
-                    fh.truncate()
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-            finally:
-                fh.close()
-
-
 def check_resource_gate(probe: dict, gate_cfg: dict) -> tuple[bool, str]:
-    if not probe.get("pressure_normal", False):
-        return False, "memory_pressure_abnormal"
-    if float(probe.get("freeable_gib", 0.0)) < float(gate_cfg["min_reclaimable_gib"]):
-        return False, "freeable_below_10gib"
-    if float(probe.get("swap_used_gb", 99.0)) >= float(gate_cfg["max_swap_gb"]):
-        return False, "swap_above_limit"
-    if float(probe.get("load1", 999.0)) >= float(gate_cfg["max_load1"]):
-        return False, "load1_above_limit"
-    if float(probe.get("free_disk_gb", 0.0)) < float(gate_cfg["min_free_disk_gb"]):
-        return False, "free_disk_low"
-    return True, "ok"
+    return check_shared_thresholds(probe, gate_cfg, style="gui")
 
 
 def validate_app_allowed(app_bundle_id: str, allowed_apps: list[str]) -> None:

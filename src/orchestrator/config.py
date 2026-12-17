@@ -26,7 +26,17 @@ DEFAULTS = {
              "oidc": {"issuer": "", "client_id": "", "redirect_uri": "", "role_claim": "realm_access.roles",
                       "role_map": {"release-manager": "release-manager", "viewer": "viewer"}}},
     "xp": {"verified_package": 40, "rejected_package": -20, "green_inherited_test": 5, "green_inherited_cap": 50,
-           "clean_rollback": 30, "seed": {"as_of": None, "chiefs": {}}, "canvas_url": ""},
+           "clean_rollback": 30, "merged_pr": 25, "green_ci": 10, "kaneo_closed": 15, "transcript": 5,
+           "seed": {"as_of": None, "chiefs": {}}, "canvas_url": ""},
+    "arena": {
+        "live_only": True,
+        "stale_running_after_s": 14400,
+        "summaries_db": "~/.gemini/antigravity/conversation_summaries.db",
+        "locks_dir": "~/grok-handover/locks",
+        "watch_state_file": "~/kaneo-pm-work/agent-runner/watch-state.json",
+        "github_limit": 20,
+        "io_budget": {"max_reads": 6, "max_writes": 0, "max_network_calls": 32, "max_latency_ms": 5000},
+    },
     "worker": {"queue": None},
     "canary": {"build_id": "unversioned", "fail": False},
     # Acceptance runs (Phase 0) get their own queue chief-acceptance-<pid>; the live queues are served by the launchd
@@ -160,6 +170,23 @@ DEFAULTS = {
             "baseline_file": "regression/ai-inventory-volume-baseline.json",
         },
     },
+    "container_limits": {
+        "max_always_on_runner_cpus": 4.0,
+        "mcp_agent": {"mem_limit": "256m", "memswap_limit": "256m", "cpus": 0.25, "restart": "unless-stopped"},
+        "ci_runners": {
+            "runner-elms": {"mem_limit": "2g", "memswap_limit": "2g", "cpus": 1.2},
+            "runner-den": {"mem_limit": "3g", "memswap_limit": "3g", "cpus": 1.0},
+            "runner-orch": {"mem_limit": "2g", "memswap_limit": "2g", "cpus": 0.7},
+            "runner-plt": {"mem_limit": "2g", "memswap_limit": "2g", "cpus": 0.55},
+            "runner-msf": {"mem_limit": "2g", "memswap_limit": "2g", "cpus": 0.55},
+        },
+        "on_demand_proposal": {
+            "runner-jeff": {"cpus": 0.5, "mem_limit": "2g"},
+            "runner-den-mail": {"cpus": 0.5, "mem_limit": "1g"},
+            "runner-den-media": {"cpus": 0.5, "mem_limit": "1g"},
+            "runner-opf-v3": {"cpus": 0.5, "mem_limit": "1536m"},
+        },
+    },
     "gui_delivery": {
         "adapter": "container",
         "pilot_stage": 1,
@@ -223,7 +250,7 @@ DEFAULTS = {
             "min_reclaimable_gib": 10.0,
             "max_swap_mb": 512.0,
             "min_free_disk_gb": 15.0,
-            "max_load1": 40.0,
+            "max_load1": 20.0,
             "slot_lock": "~/grok-handover/locks/model-slot.lock",
         },
         "io_budget": {"max_reads": 2, "max_writes": 2, "max_network_calls": 1, "max_latency_ms": 250},
@@ -247,6 +274,16 @@ DEFAULTS = {
             "max_retries": 2,
             "artifact_dir": "var/decision-llm/artifacts",
         },
+    },
+    "gui_orchestrator": {
+        "enabled": False,
+        "shadow_mode": True,
+        "advisory_mode": False,
+        "advisory_agreement_threshold": None,
+        "halt_state_file": "var/gui-delivery/halt-state.json",
+        "retry": {"initial_s": 1, "backoff": 2.0, "max_interval_s": 30, "max_attempts": 3},
+        "activity_timeout_s": 60,
+        "io_budget": {"max_reads": 6, "max_writes": 6, "max_network_calls": 1, "max_latency_ms": 500},
     },
     "decision_pipeline": {
         "enabled": True,
@@ -399,9 +436,12 @@ def _validate(c):
     _validate_acceptance_temporal(c)
     _validate_intake(c)
     _validate_live(c)
+    _validate_container_limits(c)
     _validate_gui_delivery(c)
     _validate_decision_and_training(c)
+    _validate_gui_orchestrator(c)
     _validate_decision_pipeline(c)
+    _validate_arena(c)
     seen = set()
     for r in c["repos"]:
         if not r.get("slug") or not re.match(r"^[a-z0-9-]+$", r["slug"]):
@@ -486,6 +526,15 @@ def _validate_live(c):
          "chiefs.ai_inventory_volume.baseline_file must be a non-empty string")
 
 
+def _validate_container_limits(c):
+    cl = c["container_limits"]
+    cap = float(cl["max_always_on_runner_cpus"])
+    _req(0 < cap <= 6.0, "container_limits.max_always_on_runner_cpus must be 0..6")
+    total = sum(float(v["cpus"]) for v in cl["ci_runners"].values())
+    _req(total <= cap + 1e-9, f"container_limits.ci_runners cpu sum {total} exceeds cap {cap}")
+    _req(cl["mcp_agent"]["restart"] == "unless-stopped", "container_limits.mcp_agent.restart must be unless-stopped")
+
+
 def _validate_gui_delivery(c):
     gd = c["gui_delivery"]
     _req(gd.get("adapter") in ("container", "darwin", "linux"), "gui_delivery.adapter must be container, darwin or linux")
@@ -500,7 +549,7 @@ def _validate_gui_delivery(c):
     _req(float(rg["abort_freeable_gib"]) >= 3.0, "gui_delivery.resource_gate.abort_freeable_gib must be >= 3.0")
     _req(0 <= float(rg["max_swap_gb"]) <= 10.0, "gui_delivery.resource_gate.max_swap_gb must be 0..10")
     _req(float(rg["min_free_disk_gb"]) >= 15.0, "gui_delivery.resource_gate.min_free_disk_gb must be >= 15.0")
-    _req(0 < float(rg["max_load1"]) <= 40.0, "gui_delivery.resource_gate.max_load1 must be 0..40")
+    _req(0 < float(rg["max_load1"]) <= 20.0, "gui_delivery.resource_gate.max_load1 must be 0..20")
     ib = gd["io_budget"]
     for k in ("max_reads", "max_writes", "max_network_calls", "max_latency_ms"):
         _req(type(ib.get(k)) is int and ib[k] >= 1, f"gui_delivery.io_budget.{k} must be an integer >= 1")
@@ -520,7 +569,7 @@ def _validate_decision_and_training(c):
     _req(float(rg["min_reclaimable_gib"]) >= 10.0, "decision_llm.resource_gate.min_reclaimable_gib must be >= 10.0")
     _req(0 <= float(rg["max_swap_mb"]) <= 512.0, "decision_llm.resource_gate.max_swap_mb must be 0..512")
     _req(float(rg["min_free_disk_gb"]) >= 15.0, "decision_llm.resource_gate.min_free_disk_gb must be >= 15.0")
-    _req(0 < float(rg["max_load1"]) <= 40.0, "decision_llm.resource_gate.max_load1 must be 0..40")
+    _req(0 < float(rg["max_load1"]) <= 20.0, "decision_llm.resource_gate.max_load1 must be 0..20")
     ib = dl["io_budget"]
     for k in ("max_reads", "max_writes", "max_network_calls", "max_latency_ms"):
         _req(type(ib.get(k)) is int and ib[k] >= 1, f"decision_llm.io_budget.{k} must be an integer >= 1")
@@ -534,6 +583,26 @@ def _validate_decision_and_training(c):
     _req(float(co["per_run_budget_cap_units"]) > 0, "training.colab.per_run_budget_cap_units must be > 0")
 
 
+def _validate_gui_orchestrator(c):
+    go = c["gui_orchestrator"]
+    _req(isinstance(go.get("enabled"), bool), "gui_orchestrator.enabled must be true or false")
+    _req(isinstance(go.get("shadow_mode"), bool), "gui_orchestrator.shadow_mode must be true or false")
+    _req(isinstance(go.get("advisory_mode"), bool), "gui_orchestrator.advisory_mode must be true or false")
+    athr = go.get("advisory_agreement_threshold")
+    _req(athr is None or 0.0 <= float(athr) <= 1.0,
+         "gui_orchestrator.advisory_agreement_threshold must be None or 0..1")
+    rt = go["retry"]
+    _req(type(rt.get("initial_s")) is int and rt["initial_s"] >= 1, "gui_orchestrator.retry.initial_s must be integer >= 1")
+    _req(float(rt["backoff"]) >= 1.0, "gui_orchestrator.retry.backoff must be >= 1.0")
+    _req(type(rt.get("max_interval_s")) is int and rt["max_interval_s"] >= rt["initial_s"],
+         "gui_orchestrator.retry.max_interval_s must be >= initial_s")
+    _req(type(rt.get("max_attempts")) is int and 1 <= rt["max_attempts"] <= 10,
+         "gui_orchestrator.retry.max_attempts must be 1..10")
+    _req(type(go.get("activity_timeout_s")) is int and go["activity_timeout_s"] >= 1,
+         "gui_orchestrator.activity_timeout_s must be integer >= 1")
+    ib = go["io_budget"]
+    for k in ("max_reads", "max_writes", "max_network_calls", "max_latency_ms"):
+        _req(type(ib.get(k)) is int and ib[k] >= 1, f"gui_orchestrator.io_budget.{k} must be an integer >= 1")
 def _validate_decision_pipeline(c):
     dp = c["decision_pipeline"]
     _req(isinstance(dp.get("enabled"), bool), "decision_pipeline.enabled must be true or false")
@@ -561,6 +630,17 @@ def _validate_decision_pipeline(c):
              f"decision_pipeline.{sub_name}.io_budget.max_network_calls must be an integer >= 0")
 
 
+def _validate_arena(c):
+    ar = c["arena"]
+    _req(isinstance(ar.get("live_only"), bool), "arena.live_only must be true or false")
+    _req(type(ar.get("stale_running_after_s")) is int and ar["stale_running_after_s"] >= 60,
+         "arena.stale_running_after_s must be integer >= 60")
+    _req(type(ar.get("github_limit")) is int and 1 <= ar["github_limit"] <= 100,
+         "arena.github_limit must be 1..100")
+    ib = ar["io_budget"]
+    for k in ("max_reads", "max_network_calls", "max_latency_ms"):
+        _req(type(ib.get(k)) is int and ib[k] >= 1, f"arena.io_budget.{k} must be an integer >= 1")
+    _req(type(ib.get("max_writes")) is int and ib["max_writes"] == 0, "arena.io_budget.max_writes must be 0")
 def is_live(c, chief) -> bool:
     """True only for a family whose repo is enabled AND live (every other family stays dry run)."""
     return str(chief or "").upper() in live_families(c)
@@ -763,6 +843,7 @@ def load(path=None, env=None) -> dict:
     tr = c["training"]["colab"]
     tr["cli_bin"] = _abs(tr["cli_bin"])
     tr["artifact_dir"] = _abs(tr["artifact_dir"])
+    c["gui_orchestrator"]["halt_state_file"] = _abs(c["gui_orchestrator"]["halt_state_file"])
     ch = c["decision_pipeline"]["chain"]
     for k in ("output_dir", "state_file", "summaries_db", "merge_log_path"):
         ch[k] = _abs(ch[k])
@@ -772,6 +853,9 @@ def load(path=None, env=None) -> dict:
     c["decision_pipeline"]["area"]["output_file"] = _abs(c["decision_pipeline"]["area"]["output_file"])
     c["decision_pipeline"]["colab_masking"]["export_dir"] = _abs(c["decision_pipeline"]["colab_masking"]["export_dir"])
     c["decision_pipeline"]["mistake_memory"]["store_file"] = _abs(c["decision_pipeline"]["mistake_memory"]["store_file"])
+    ar = c["arena"]
+    for k in ("summaries_db", "locks_dir", "watch_state_file"):
+        ar[k] = _abs(ar[k])
     r = c["release"]
     r["file_dir"], r["var_dir"], r["export_dir"] = _abs(r["file_dir"]), _abs(r["var_dir"]), _abs(r["export_dir"])
     r["packages_dir"], r["plans_dir"] = str(pathlib.Path(r["var_dir"]) / "packages"), str(pathlib.Path(r["var_dir"]) / "plans")
