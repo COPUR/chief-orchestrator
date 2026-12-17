@@ -329,6 +329,21 @@ DEFAULTS = {
             "io_budget": {"max_reads": 2, "max_writes": 1, "max_network_calls": 0, "max_latency_ms": 200},
         },
     },
+    "subagent_sweep": {
+        "enabled": False,
+        "stall_minutes": 30,
+        "repeated_error_threshold": 3,
+        "tail_bytes": 262144,
+        "max_tail_lines": 200,
+        "sources": {
+            "summaries_db": "~/.gemini/antigravity/conversation_summaries.db",
+            "brain_dir": "~/.gemini/antigravity/brain",
+        },
+        "state_file": "var/subagent-sweep/state.json",
+        "dataset_dir": "var/subagent-sweep/dataset",
+        "economy_file": "var/subagent-sweep/economy-signals.json",
+        "io_budget": {"max_reads": 200, "max_writes": 6, "max_network_calls": 0, "max_latency_ms": 2000},
+    },
 }
 # Queues the intake worker may never use (Ali, 9 Dec 2026): the chiefs', the CVE rescan's, the release lanes', the steward's.
 INTAKE_FORBIDDEN_QUEUES = ("security-cve", "release", "janitor")
@@ -442,6 +457,7 @@ def _validate(c):
     _validate_gui_orchestrator(c)
     _validate_decision_pipeline(c)
     _validate_arena(c)
+    _validate_subagent_sweep(c)
     seen = set()
     for r in c["repos"]:
         if not r.get("slug") or not re.match(r"^[a-z0-9-]+$", r["slug"]):
@@ -641,6 +657,24 @@ def _validate_arena(c):
     for k in ("max_reads", "max_network_calls", "max_latency_ms"):
         _req(type(ib.get(k)) is int and ib[k] >= 1, f"arena.io_budget.{k} must be an integer >= 1")
     _req(type(ib.get("max_writes")) is int and ib["max_writes"] == 0, "arena.io_budget.max_writes must be 0")
+
+
+def _validate_subagent_sweep(c):
+    sw = c["subagent_sweep"]
+    _req(isinstance(sw.get("enabled"), bool), "subagent_sweep.enabled must be true or false")
+    _req(type(sw.get("stall_minutes")) is int and sw["stall_minutes"] >= 1,
+         "subagent_sweep.stall_minutes must be integer >= 1")
+    _req(type(sw.get("repeated_error_threshold")) is int and sw["repeated_error_threshold"] >= 2,
+         "subagent_sweep.repeated_error_threshold must be integer >= 2")
+    _req(type(sw.get("tail_bytes")) is int and sw["tail_bytes"] >= 1024,
+         "subagent_sweep.tail_bytes must be integer >= 1024")
+    _req(type(sw.get("max_tail_lines")) is int and 1 <= sw["max_tail_lines"] <= 5000,
+         "subagent_sweep.max_tail_lines must be 1..5000")
+    ib = sw["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(type(ib.get(k)) is int and ib[k] >= 1, f"subagent_sweep.io_budget.{k} must be integer >= 1")
+    _req(type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+         "subagent_sweep.io_budget.max_network_calls must be 0")
 def is_live(c, chief) -> bool:
     """True only for a family whose repo is enabled AND live (every other family stays dry run)."""
     return str(chief or "").upper() in live_families(c)
@@ -856,6 +890,11 @@ def load(path=None, env=None) -> dict:
     ar = c["arena"]
     for k in ("summaries_db", "locks_dir", "watch_state_file"):
         ar[k] = _abs(ar[k])
+    sw = c["subagent_sweep"]
+    for k in ("state_file", "dataset_dir", "economy_file"):
+        sw[k] = _abs(sw[k])
+    sw["sources"]["summaries_db"] = _abs(sw["sources"]["summaries_db"])
+    sw["sources"]["brain_dir"] = _abs(sw["sources"]["brain_dir"])
     r = c["release"]
     r["file_dir"], r["var_dir"], r["export_dir"] = _abs(r["file_dir"]), _abs(r["var_dir"]), _abs(r["export_dir"])
     r["packages_dir"], r["plans_dir"] = str(pathlib.Path(r["var_dir"]) / "packages"), str(pathlib.Path(r["var_dir"]) / "plans")
