@@ -388,7 +388,7 @@ class FakeNeutralRuntimeAdapter(RuntimeTrainingPort):
             tier_class=handle.tier_class,
             billing_class=handle.billing_class,
             provider_amount=units * 2.73,
-            provider_unit="compute_units",
+            provider_unit="fake_units",
             neutral_units=units,
             wall_seconds=0.0 if point != "after" else 60.0,
             accelerator_seconds=0.0 if point != "after" else 55.0,
