@@ -614,6 +614,11 @@ def _validate_decision_and_training(c):
          "training.runtime.attempts must be a non-empty list")
     _req(isinstance(rt.get("adapters"), dict) and len(rt["adapters"]) >= 1,
          "training.runtime.adapters must define at least one adapter")
+    for idx, att in enumerate(rt["attempts"]):
+        _req(isinstance(att, dict) and att.get("adapter") in rt["adapters"],
+             f"training.runtime.attempts[{idx}].adapter must reference a configured adapter")
+        _req(isinstance(att.get("tier"), str) and bool(att["tier"]),
+             f"training.runtime.attempts[{idx}].tier must be a non-empty string")
     ib_rt = rt["io_budget"]
     for k in ("max_reads", "max_writes", "max_network_calls", "max_latency_ms"):
         _req(type(ib_rt.get(k)) is int and ib_rt[k] >= 1, f"training.runtime.io_budget.{k} must be an integer >= 1")
@@ -624,6 +629,11 @@ def _validate_decision_and_training(c):
     _req(float(tr["locked_eval"]["tolerance"]) >= 0.0, "training.locked_eval.tolerance must be >= 0")
     _req(tr["store"].get("adapter") in ("local", "cloud_drive", "git_branch"),
          "training.store.adapter must be local, cloud_drive, or git_branch")
+    gt = tr["gates"]
+    _req(isinstance(gt.get("require_triple_leak_zero"), bool),
+         "training.gates.require_triple_leak_zero must be true or false")
+    _req(isinstance(gt.get("verify_release_always"), bool),
+         "training.gates.verify_release_always must be true or false")
 
 
 def _validate_gui_orchestrator(c):
