@@ -60,12 +60,12 @@ repos:
         paths: [nodejs/src/services/newsPublishing/guardrails.ts]
         probe: {module: nodejs/src/services/newsPublishing/guardrails.ts, functions: [containsPublishingSecret, redactPublishingData]}
         golden: tests/fixtures/golden/DEN-S2/v1
-  - {slug: con, chief: CON, repo: COPUR/EV_PnC_Consent_decision, enabled: false}
-  - {slug: opf, chief: OPF, repo: COPUR/OPF_Agentive_Platform_V4, enabled: false}
-  - {slug: msf, chief: MSF, repo: COPUR/MasruFi_Framework, enabled: false}
-  - {slug: lend, chief: LEND, repo: COPUR/enhanced-loan-management, enabled: false}
-  - {slug: cbdc, chief: CBDC, repo: COPUR/enterprise-loan-management-system, enabled: false}
-  - {slug: plt, chief: PLT, repo: COPUR/n8n-mcp, enabled: false}
+  - {slug: con, chief: CON, repo: COPUR/EV_PnC_Consent_decision, enabled: true, test_runner: manifest}
+  - {slug: opf, chief: OPF, repo: COPUR/OPF_Agentive_Platform_V4, enabled: true, test_runner: manifest}
+  - {slug: msf, chief: MSF, repo: COPUR/MasruFi_Framework, enabled: true, test_runner: manifest}
+  - {slug: lend, chief: LEND, repo: COPUR/enhanced-loan-management, enabled: true, test_runner: manifest}
+  - {slug: cbdc, chief: CBDC, repo: COPUR/enterprise-loan-management-system, enabled: true, test_runner: manifest}
+  - {slug: plt, chief: PLT, repo: COPUR/n8n-mcp, enabled: true, test_runner: manifest}
 
 # Assign-only Kaneo client (Ali approved 9 Dec 2026 10:31 Dubai, relayed by Kai). Enforced in src/orchestrator/kaneo_assign.py:
 # only GET /api/task/{taskId} + PUT /api/task/assignee/{taskId}; the assignee must be the expected owner of the card's project.
