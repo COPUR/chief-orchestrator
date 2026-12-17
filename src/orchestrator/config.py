@@ -327,6 +327,13 @@ DEFAULTS = {
             "audit_sample_rate_default": 0.1,
             "io_budget": {"max_reads": 10, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
         },
+        "mistake_memory": {
+            "enabled": True,
+            "store_file": "var/decision-llm/mistake_memory.jsonl",
+            "top_k": 3,
+            "max_lesson_chars": 240,
+            "io_budget": {"max_reads": 2, "max_writes": 1, "max_network_calls": 0, "max_latency_ms": 200},
+        },
     },
 }
 # Queues the intake worker may never use (Ali, 9 Dec 2026): the chiefs', the CVE rescan's, the release lanes', the steward's.
@@ -625,7 +632,12 @@ def _validate_decision_pipeline(c):
          "decision_pipeline.colab_masking.runtime must be set")
     _req(0.0 < float(cm["audit_sample_rate_default"]) <= float(cm["audit_sample_rate_high_risk"]) <= 1.0,
          "decision_pipeline.colab_masking audit sample rates must satisfy 0 < default <= high_risk <= 1")
-    for sub_name in ("chain", "labelling", "area", "colab_masking"):
+    mm = dp["mistake_memory"]
+    _req(isinstance(mm.get("enabled"), bool), "decision_pipeline.mistake_memory.enabled must be true or false")
+    _req(type(mm.get("top_k")) is int and 1 <= mm["top_k"] <= 20, "decision_pipeline.mistake_memory.top_k must be 1..20")
+    _req(type(mm.get("max_lesson_chars")) is int and 32 <= mm["max_lesson_chars"] <= 1000,
+         "decision_pipeline.mistake_memory.max_lesson_chars must be 32..1000")
+    for sub_name in ("chain", "labelling", "area", "colab_masking", "mistake_memory"):
         ib = dp[sub_name]["io_budget"]
         for k in ("max_reads", "max_writes", "max_latency_ms"):
             _req(type(ib.get(k)) is int and ib[k] >= 1, f"decision_pipeline.{sub_name}.io_budget.{k} must be an integer >= 1")
@@ -644,8 +656,6 @@ def _validate_arena(c):
     for k in ("max_reads", "max_network_calls", "max_latency_ms"):
         _req(type(ib.get(k)) is int and ib[k] >= 1, f"arena.io_budget.{k} must be an integer >= 1")
     _req(type(ib.get("max_writes")) is int and ib["max_writes"] == 0, "arena.io_budget.max_writes must be 0")
-
-
 def is_live(c, chief) -> bool:
     """True only for a family whose repo is enabled AND live (every other family stays dry run)."""
     return str(chief or "").upper() in live_families(c)
@@ -858,6 +868,7 @@ def load(path=None, env=None) -> dict:
         lbl[k] = _abs(lbl[k])
     c["decision_pipeline"]["area"]["output_file"] = _abs(c["decision_pipeline"]["area"]["output_file"])
     c["decision_pipeline"]["colab_masking"]["export_dir"] = _abs(c["decision_pipeline"]["colab_masking"]["export_dir"])
+    c["decision_pipeline"]["mistake_memory"]["store_file"] = _abs(c["decision_pipeline"]["mistake_memory"]["store_file"])
     ar = c["arena"]
     for k in ("summaries_db", "locks_dir", "watch_state_file"):
         ar[k] = _abs(ar[k])
