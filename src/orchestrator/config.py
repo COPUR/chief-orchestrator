@@ -267,6 +267,9 @@ DEFAULTS = {
     },
     "gui_orchestrator": {
         "enabled": False,
+        "shadow_mode": True,
+        "advisory_mode": False,
+        "advisory_agreement_threshold": None,
         "retry": {"initial_s": 1, "backoff": 2.0, "max_interval_s": 30, "max_attempts": 3},
         "activity_timeout_s": 60,
         "io_budget": {"max_reads": 6, "max_writes": 6, "max_network_calls": 1, "max_latency_ms": 500},
@@ -556,6 +559,11 @@ def _validate_decision_and_training(c):
 def _validate_gui_orchestrator(c):
     go = c["gui_orchestrator"]
     _req(isinstance(go.get("enabled"), bool), "gui_orchestrator.enabled must be true or false")
+    _req(isinstance(go.get("shadow_mode"), bool), "gui_orchestrator.shadow_mode must be true or false")
+    _req(isinstance(go.get("advisory_mode"), bool), "gui_orchestrator.advisory_mode must be true or false")
+    athr = go.get("advisory_agreement_threshold")
+    _req(athr is None or 0.0 <= float(athr) <= 1.0,
+         "gui_orchestrator.advisory_agreement_threshold must be None or 0..1")
     rt = go["retry"]
     _req(type(rt.get("initial_s")) is int and rt["initial_s"] >= 1, "gui_orchestrator.retry.initial_s must be integer >= 1")
     _req(float(rt["backoff"]) >= 1.0, "gui_orchestrator.retry.backoff must be >= 1.0")

@@ -10,6 +10,7 @@ from temporalio import activity, workflow
 
 with workflow.unsafe.imports_passed_through():
     from .. import auth as _auth
+    from ..decision_llm import activities as _dl_acts, port as _dl_port
     from . import activities as _gd_acts, port as _gd_port
 
 
@@ -42,14 +43,108 @@ def pick_card_activity(cfg: dict, card: dict, actor: dict | None = None) -> dict
 
 
 @activity.defn
+def consult_decision_activity(cfg: dict, spec: dict, actor: dict | None = None, host_probe=None) -> dict:
+    """Consult DecisionPort via run_decision_activity in shadow mode with 100% rules fallback."""
+    _require_rbac(actor, "decision.advise", "decision.record")
+    req = _dl_port.DecisionRequest(
+        decision_type=str(spec.get("decision_type") or "route_to_chief"),
+        subject=dict(spec.get("subject") or {}),
+        facts=dict(spec.get("facts") or {}),
+        card_summary=str(spec.get("card_summary") or ""),
+        rules_in_force=list(spec.get("rules_in_force") or []),
+        retrieved_precedents=list(spec.get("retrieved_precedents") or []),
+    )
+    fallback_reason = "ok"
+    try:
+        dl_res = _dl_acts.run_decision_activity(
+            cfg,
+            actor=actor,
+            request=req,
+            taken_by="rules",
+            rationale="GUI orchestrator shadow consultation",
+            host_probe=host_probe,
+        )
+        advice = dl_res["advice"]
+        status = str(advice.get("status") or "ok")
+        if status != "ok":
+            fallback_reason = status
+        rec = dl_res["record"]
+    except TimeoutError:
+        rule_adv = _dl_port.rules_advise(req)
+        advice = rule_adv.to_dict()
+        advice["status"] = "timeout"
+        fallback_reason = "timeout"
+        dl_res = _dl_acts.run_decision_activity(
+            cfg,
+            actor=actor,
+            request=_dl_port.DecisionRequest(
+                decision_type=req.decision_type,
+                subject=req.subject,
+                facts={**req.facts, "deterministic_decided": True},
+                card_summary=req.card_summary,
+                rules_in_force=req.rules_in_force,
+                retrieved_precedents=req.retrieved_precedents,
+            ),
+            taken_by="rules",
+            rationale="Rules fallback after DecisionPort timeout",
+        )
+        rec = dl_res["record"]
+
+    rule_suggested = rec["decision"]["taken"]
+    return {
+        "decision_type": req.decision_type,
+        "taken": rule_suggested,
+        "taken_by": "rules",
+        "shadow_advice": advice,
+        "shadow_applied": False,
+        "gate_bypassed": False,
+        "answered_for_owner": False if req.decision_type == "owner_question" else None,
+        "fallback_reason": fallback_reason,
+        "record_id": rec["record_id"],
+    }
+
+
+def can_enable_advisory_mode(cfg: dict, *, shadow_agreement: float, ali_approved: bool) -> dict:
+    """Gate advisory mode promotion behind Ali approval AND configured agreement threshold."""
+    go = cfg["gui_orchestrator"]
+    thr = go.get("advisory_agreement_threshold")
+    if not ali_approved:
+        return {"advisory_mode": False, "reason": "ali_approval_required"}
+    if thr is None or float(shadow_agreement) < float(thr):
+        return {"advisory_mode": False, "reason": "agreement_below_or_tbd_threshold"}
+    return {"advisory_mode": True, "reason": "approved"}
+
+
+@activity.defn
 def decision_advice_rules_activity(cfg: dict, picked: dict, actor: dict | None = None) -> dict:
-    """Step 1 placeholder deterministic routing advice (upgraded to DecisionPort in ORCH-30)."""
+    """Consult DecisionPort in shadow mode for card_readiness, route_to_chief, and prioritization (rules applied)."""
     _require_rbac(actor, "gui.deliver")
+    chief = picked["chief"]
+    shadow_count = 0
+    decisions: dict[str, dict] = {}
+    if _auth.can((actor or {}).get("role"), "decision.advise"):
+        specs = [
+            ("card_readiness", {"card": picked["card_key"]}, {"has_ac": True, "has_journey": True, "deterministic_decided": True}),
+            ("route_to_chief", {"card": picked["card_key"], "chief": chief}, {"chief": chief}),
+            ("prioritization", {"card": picked["card_key"]}, {"priority": picked.get("priority", "p1")}),
+        ]
+        for dtype, subj, facts in specs:
+            decisions[dtype] = consult_decision_activity(
+                cfg,
+                {"decision_type": dtype, "subject": subj, "facts": facts, "card_summary": picked.get("title", "")},
+                actor=actor,
+            )
+            shadow_count += 1
+        routed = decisions["route_to_chief"]["taken"]
+    else:
+        routed = chief
     return {
         "decision_type": "route_to_chief",
-        "suggested": picked["chief"],
+        "suggested": routed,
         "taken_by": "rules",
         "ready": bool(picked.get("ready", True)),
+        "shadow_decisions_count": shadow_count,
+        "decisions": decisions,
     }
 
 
@@ -141,6 +236,7 @@ def verify_delivery_activity(cfg: dict, reply: dict, actor: dict | None = None) 
 
 ACTIVITIES = [
     pick_card_activity,
+    consult_decision_activity,
     decision_advice_rules_activity,
     build_order_activity,
     deliver_order_idempotent_activity,
@@ -240,6 +336,7 @@ class GuiOrchestratorWorkflow:
             "status": self._state,
             "order_id": order["order_id"],
             "attempts": self._attempt,
+            "shadow_decisions_count": int(advice.get("shadow_decisions_count", 0)),
             "steps_completed": list(self._steps),
             "verdict": verdict,
         }
