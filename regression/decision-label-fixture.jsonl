@@ -1,0 +1,4 @@
+{"card_key":"FX-1","area_tags":["implementation"],"ci_runs":[{"run":1,"status":"FAILURE"},{"run":2,"status":"SUCCESS"}],"pr_merged":false,"gates_green":true,"later_outcome":"","expected_label":null}
+{"card_key":"FX-2","area_tags":["technology/architecture"],"ci_runs":[{"run":1,"status":"FAILURE"},{"run":2,"status":"SUCCESS"}],"pr_merged":true,"gates_green":true,"later_outcome":"merged","expected_label":"positive"}
+{"card_key":"FX-3","area_tags":["data"],"ci_runs":[{"run":1,"status":"SUCCESS"}],"pr_merged":true,"gates_green":true,"later_outcome":"reverted","expected_label":"negative"}
+{"card_key":"FX-4","area_tags":["business"],"ci_runs":[{"run":1,"status":"SUCCESS"}],"pr_merged":false,"gates_green":false,"later_outcome":"reopened","expected_label":"negative"}
