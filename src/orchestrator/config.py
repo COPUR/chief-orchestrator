@@ -329,6 +329,32 @@ DEFAULTS = {
             "io_budget": {"max_reads": 2, "max_writes": 1, "max_network_calls": 0, "max_latency_ms": 200},
         },
     },
+    "anonymization": {
+        "enabled": False,
+        "on_premise_only": True,
+        "key_version": "v1",
+        "key_ref": "env:ANONYMIZATION_HMAC_KEY",
+        "timestamp_granularity": "date",
+        "count_bucket_size": 10,
+        "keep_coverage_exact": True,
+        "min_k_anonymity": 3,
+        "allowlist_fields": [
+            "record_id",
+            "conversation_id",
+            "decision_type",
+            "area",
+            "decision_date",
+            "coverage_pct",
+            "step_count_bucket",
+            "inputs",
+            "decision",
+            "rationale",
+            "outcome",
+        ],
+        "export_dir": "var/decision-llm/anonymized",
+        "wipe_log": "var/decision-llm/wipe-audit.jsonl",
+        "io_budget": {"max_reads": 10, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
+    },
 }
 # Queues the intake worker may never use (Ali, 9 Dec 2026): the chiefs', the CVE rescan's, the release lanes', the steward's.
 INTAKE_FORBIDDEN_QUEUES = ("security-cve", "release", "janitor")
@@ -442,6 +468,7 @@ def _validate(c):
     _validate_gui_orchestrator(c)
     _validate_decision_pipeline(c)
     _validate_arena(c)
+    _validate_anonymization(c)
     seen = set()
     for r in c["repos"]:
         if not r.get("slug") or not re.match(r"^[a-z0-9-]+$", r["slug"]):
@@ -641,6 +668,26 @@ def _validate_arena(c):
     for k in ("max_reads", "max_network_calls", "max_latency_ms"):
         _req(type(ib.get(k)) is int and ib[k] >= 1, f"arena.io_budget.{k} must be an integer >= 1")
     _req(type(ib.get("max_writes")) is int and ib["max_writes"] == 0, "arena.io_budget.max_writes must be 0")
+
+
+def _validate_anonymization(c):
+    an = c["anonymization"]
+    _req(isinstance(an.get("enabled"), bool), "anonymization.enabled must be true or false")
+    _req(isinstance(an.get("on_premise_only"), bool) and an["on_premise_only"] is True,
+         "anonymization.on_premise_only must stay true")
+    _req(an.get("timestamp_granularity") in ("date", "month"),
+         "anonymization.timestamp_granularity must be date or month")
+    _req(type(an.get("count_bucket_size")) is int and an["count_bucket_size"] >= 1,
+         "anonymization.count_bucket_size must be integer >= 1")
+    _req(type(an.get("min_k_anonymity")) is int and an["min_k_anonymity"] >= 1,
+         "anonymization.min_k_anonymity must be integer >= 1")
+    _req(isinstance(an.get("allowlist_fields"), list) and len(an["allowlist_fields"]) >= 1,
+         "anonymization.allowlist_fields must be non-empty list")
+    ib = an["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(type(ib.get(k)) is int and ib[k] >= 1, f"anonymization.io_budget.{k} must be integer >= 1")
+    _req(type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+         "anonymization.io_budget.max_network_calls must be 0")
 def is_live(c, chief) -> bool:
     """True only for a family whose repo is enabled AND live (every other family stays dry run)."""
     return str(chief or "").upper() in live_families(c)
@@ -856,6 +903,9 @@ def load(path=None, env=None) -> dict:
     ar = c["arena"]
     for k in ("summaries_db", "locks_dir", "watch_state_file"):
         ar[k] = _abs(ar[k])
+    an = c["anonymization"]
+    an["export_dir"] = _abs(an["export_dir"])
+    an["wipe_log"] = _abs(an["wipe_log"])
     r = c["release"]
     r["file_dir"], r["var_dir"], r["export_dir"] = _abs(r["file_dir"]), _abs(r["var_dir"]), _abs(r["export_dir"])
     r["packages_dir"], r["plans_dir"] = str(pathlib.Path(r["var_dir"]) / "packages"), str(pathlib.Path(r["var_dir"]) / "plans")
