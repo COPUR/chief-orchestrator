@@ -1,0 +1,342 @@
+"""ORCH-29: Temporal GuiOrchestratorWorkflow & idempotent delivery activities."""
+from __future__ import annotations
+
+import hashlib
+import json
+import pathlib
+from datetime import timedelta
+
+from temporalio import activity, workflow
+
+with workflow.unsafe.imports_passed_through():
+    from .. import auth as _auth
+    from ..decision_llm import activities as _dl_acts, port as _dl_port
+    from . import activities as _gd_acts, port as _gd_port
+
+
+def _require_rbac(actor: dict | None, *actions: str) -> None:
+    role = (actor or {}).get("role")
+    for act_name in actions:
+        if not _auth.can(role, act_name):
+            raise PermissionError(f"actor role {role!r} denied {act_name}")
+
+
+def _idempotency_key(order: dict) -> str:
+    return f"{order.get('order_id', '')}:{order.get('chief', '')}:{order.get('attempt', 1)}"
+
+
+@activity.defn
+def pick_card_activity(cfg: dict, card: dict, actor: dict | None = None) -> dict:
+    """Validate RBAC and parse untrusted card text as inert data for delivery."""
+    _require_rbac(actor, "gui.deliver")
+    card_key = str((card or {}).get("key") or "UNKNOWN")
+    chief = str((card or {}).get("chief") or "PLT").upper()
+    title = str((card or {}).get("title") or "")[:300]
+    digest = hashlib.sha256(f"{card_key}:{chief}:{title}".encode("utf-8")).hexdigest()[:8]
+    return {
+        "card_key": card_key,
+        "chief": chief,
+        "title": title,
+        "ready": bool((card or {}).get("ready", True)),
+        "order_id": f"ORD-{card_key}-{digest}",
+    }
+
+
+@activity.defn
+def consult_decision_activity(cfg: dict, spec: dict, actor: dict | None = None, host_probe=None) -> dict:
+    """Consult DecisionPort via run_decision_activity in shadow mode with 100% rules fallback."""
+    _require_rbac(actor, "decision.advise", "decision.record")
+    req = _dl_port.DecisionRequest(
+        decision_type=str(spec.get("decision_type") or "route_to_chief"),
+        subject=dict(spec.get("subject") or {}),
+        facts=dict(spec.get("facts") or {}),
+        card_summary=str(spec.get("card_summary") or ""),
+        rules_in_force=list(spec.get("rules_in_force") or []),
+        retrieved_precedents=list(spec.get("retrieved_precedents") or []),
+    )
+    fallback_reason = "ok"
+    try:
+        dl_res = _dl_acts.run_decision_activity(
+            cfg,
+            actor=actor,
+            request=req,
+            taken_by="rules",
+            rationale="GUI orchestrator shadow consultation",
+            host_probe=host_probe,
+        )
+        advice = dl_res["advice"]
+        status = str(advice.get("status") or "ok")
+        if status != "ok":
+            fallback_reason = status
+        rec = dl_res["record"]
+    except TimeoutError:
+        rule_adv = _dl_port.rules_advise(req)
+        advice = rule_adv.to_dict()
+        advice["status"] = "timeout"
+        fallback_reason = "timeout"
+        dl_res = _dl_acts.run_decision_activity(
+            cfg,
+            actor=actor,
+            request=_dl_port.DecisionRequest(
+                decision_type=req.decision_type,
+                subject=req.subject,
+                facts={**req.facts, "deterministic_decided": True},
+                card_summary=req.card_summary,
+                rules_in_force=req.rules_in_force,
+                retrieved_precedents=req.retrieved_precedents,
+            ),
+            taken_by="rules",
+            rationale="Rules fallback after DecisionPort timeout",
+        )
+        rec = dl_res["record"]
+
+    rule_suggested = rec["decision"]["taken"]
+    return {
+        "decision_type": req.decision_type,
+        "taken": rule_suggested,
+        "taken_by": "rules",
+        "shadow_advice": advice,
+        "shadow_applied": False,
+        "gate_bypassed": False,
+        "answered_for_owner": False if req.decision_type == "owner_question" else None,
+        "fallback_reason": fallback_reason,
+        "record_id": rec["record_id"],
+    }
+
+
+def can_enable_advisory_mode(cfg: dict, *, shadow_agreement: float, ali_approved: bool) -> dict:
+    """Gate advisory mode promotion behind Ali approval AND configured agreement threshold."""
+    go = cfg["gui_orchestrator"]
+    thr = go.get("advisory_agreement_threshold")
+    if not ali_approved:
+        return {"advisory_mode": False, "reason": "ali_approval_required"}
+    if thr is None or float(shadow_agreement) < float(thr):
+        return {"advisory_mode": False, "reason": "agreement_below_or_tbd_threshold"}
+    return {"advisory_mode": True, "reason": "approved"}
+
+
+@activity.defn
+def decision_advice_rules_activity(cfg: dict, picked: dict, actor: dict | None = None) -> dict:
+    """Consult DecisionPort in shadow mode for card_readiness, route_to_chief, and prioritization (rules applied)."""
+    _require_rbac(actor, "gui.deliver")
+    chief = picked["chief"]
+    shadow_count = 0
+    decisions: dict[str, dict] = {}
+    if _auth.can((actor or {}).get("role"), "decision.advise"):
+        specs = [
+            ("card_readiness", {"card": picked["card_key"]}, {"has_ac": True, "has_journey": True, "deterministic_decided": True}),
+            ("route_to_chief", {"card": picked["card_key"], "chief": chief}, {"chief": chief}),
+            ("prioritization", {"card": picked["card_key"]}, {"priority": picked.get("priority", "p1")}),
+        ]
+        for dtype, subj, facts in specs:
+            decisions[dtype] = consult_decision_activity(
+                cfg,
+                {"decision_type": dtype, "subject": subj, "facts": facts, "card_summary": picked.get("title", "")},
+                actor=actor,
+            )
+            shadow_count += 1
+        routed = decisions["route_to_chief"]["taken"]
+    else:
+        routed = chief
+    return {
+        "decision_type": "route_to_chief",
+        "suggested": routed,
+        "taken_by": "rules",
+        "ready": bool(picked.get("ready", True)),
+        "shadow_decisions_count": shadow_count,
+        "decisions": decisions,
+    }
+
+
+@activity.defn
+def build_order_activity(cfg: dict, picked: dict, advice: dict, attempt: int = 1, actor: dict | None = None) -> dict:
+    """Construct idempotent delivery order payload keyed by order_id + chief + attempt."""
+    _require_rbac(actor, "gui.deliver")
+    gd_cfg = cfg["gui_delivery"]
+    allowed = list(gd_cfg.get("allowed_apps") or [])
+    default_app = allowed[0] if allowed else "com.google.antigravity"
+    chief = str(advice.get("suggested") or picked["chief"])
+    order_id = str(picked["order_id"])
+    return {
+        "order_id": order_id,
+        "chief": chief,
+        "attempt": int(attempt),
+        "idempotency_key": f"{order_id}:{chief}:{int(attempt)}",
+        "chat_title": f"{chief} Chief",
+        "app_bundle_id": str(picked.get("app_bundle_id") or default_app),
+        "order_text": f"[{picked['card_key']}] {picked['title']}",
+    }
+
+
+@activity.defn
+def deliver_order_idempotent_activity(cfg: dict, order: dict, actor: dict | None = None, runtime=None) -> dict:
+    """Deliver through run_gui_delivery_activity after checking existing hash-linked receipt."""
+    _require_rbac(actor, "gui.deliver", "gui.read")
+    gd_cfg = cfg["gui_delivery"]
+    order_id = str(order.get("order_id") or "")
+    chief = str(order.get("chief") or "")
+    idem_key = _idempotency_key(order)
+
+    # Check hash-linked receipt store before re-sending so retries never duplicate deliveries
+    existing = _gd_port._find_receipt(gd_cfg["receipts_file"], order_id, chief)
+    if existing and existing.get("status") == "acknowledged":
+        return {
+            "status": existing["status"],
+            "reply_text": existing.get("reply_excerpt", ""),
+            "receipt": existing,
+            "deduplicated": True,
+            "idempotency_key": idem_key,
+            "io_metrics": {"reads": 1, "writes": 0, "network_calls": 0},
+        }
+
+    sim_status = (cfg.get("gui_orchestrator") or {}).get("simulate_deliver_status")
+    if sim_status in ("deferred_resources", "slot_busy"):
+        return {
+            "status": sim_status,
+            "reply_text": "",
+            "receipt": None,
+            "deduplicated": False,
+            "idempotency_key": idem_key,
+            "io_metrics": {"reads": 1, "writes": 0, "network_calls": 0},
+        }
+
+    res = _gd_acts.run_gui_delivery_activity(
+        cfg,
+        actor=actor,
+        order_id=order_id,
+        chief=chief,
+        chat_title=str(order.get("chat_title") or ""),
+        app_bundle_id=str(order.get("app_bundle_id") or ""),
+        order_text=str(order.get("order_text") or ""),
+        runtime=runtime,
+    )
+    out = dict(res)
+    out["deduplicated"] = False
+    out["idempotency_key"] = idem_key
+    return out
+
+
+@activity.defn
+def read_reply_activity(cfg: dict, order_id: str, chief: str, actor: dict | None = None, runtime=None) -> dict:
+    """Read chief reply receipt through configured GuiDeliveryPort adapter."""
+    _require_rbac(actor, "gui.read")
+    gd_cfg = cfg["gui_delivery"]
+    adapter = _gd_port.build_adapter(gd_cfg["adapter"], gd_cfg, runtime=runtime)
+    return adapter.read_reply(order_id, chief)
+
+
+@activity.defn
+def verify_delivery_activity(cfg: dict, reply: dict, actor: dict | None = None) -> dict:
+    """Verify untrusted chief reply payload as pure data."""
+    _require_rbac(actor, "gui.read")
+    status = str((reply or {}).get("status") or "").lower()
+    verified = status == "acknowledged" and bool((reply or {}).get("receipt"))
+    return {"verified": verified, "status": status, "next_action": "done" if verified else "retry"}
+
+
+ACTIVITIES = [
+    pick_card_activity,
+    consult_decision_activity,
+    decision_advice_rules_activity,
+    build_order_activity,
+    deliver_order_idempotent_activity,
+    read_reply_activity,
+    verify_delivery_activity,
+]
+
+
+@workflow.defn
+class GuiOrchestratorWorkflow:
+    """Temporal workflow driving pick -> advice -> order -> idempotent deliver -> read_reply -> verify."""
+
+    def __init__(self) -> None:
+        self._state = "init"
+        self._steps: list[str] = []
+        self._attempt = 0
+        self._order_id = ""
+        self._last_reason = ""
+
+    @workflow.query
+    def status(self) -> dict:
+        return {
+            "state": self._state,
+            "steps_completed": list(self._steps),
+            "attempt": self._attempt,
+            "order_id": self._order_id,
+            "last_reason": self._last_reason,
+        }
+
+    @workflow.run
+    async def run(self, cfg: dict, card: dict, actor: dict | None = None) -> dict:
+        go = cfg["gui_orchestrator"]
+        if not go.get("enabled", False):
+            self._state = "disabled"
+            return {"status": "disabled", "steps_completed": [], "attempts": 0}
+
+        self._state = "running"
+        timeout = timedelta(seconds=int(go["activity_timeout_s"]))
+        picked = await workflow.execute_activity(
+            pick_card_activity, args=[cfg, card, actor], start_to_close_timeout=timeout
+        )
+        self._order_id = picked["order_id"]
+        self._steps.append("pick")
+
+        advice = await workflow.execute_activity(
+            decision_advice_rules_activity, args=[cfg, picked, actor], start_to_close_timeout=timeout
+        )
+        self._steps.append("advice")
+
+        retry_cfg = go["retry"]
+        max_attempts = int(retry_cfg["max_attempts"])
+        initial_s = float(retry_cfg["initial_s"])
+        backoff = float(retry_cfg["backoff"])
+        max_interval_s = float(retry_cfg["max_interval_s"])
+
+        delivered: dict = {}
+        order: dict = {}
+        for attempt in range(1, max_attempts + 1):
+            self._attempt = attempt
+            order = await workflow.execute_activity(
+                build_order_activity, args=[cfg, picked, advice, attempt, actor], start_to_close_timeout=timeout
+            )
+            if "build_order" not in self._steps:
+                self._steps.append("build_order")
+            delivered = await workflow.execute_activity(
+                deliver_order_idempotent_activity, args=[cfg, order, actor], start_to_close_timeout=timeout
+            )
+            d_status = str(delivered.get("status") or "")
+            if d_status not in ("deferred_resources", "slot_busy"):
+                self._steps.append("deliver")
+                break
+            self._last_reason = d_status
+            if attempt < max_attempts:
+                delay_s = min(max_interval_s, initial_s * (backoff ** (attempt - 1)))
+                await workflow.sleep(timedelta(seconds=delay_s))
+        else:
+            self._state = "escalated"
+            return {
+                "status": "escalated",
+                "escalated": True,
+                "attempts": self._attempt,
+                "reason": self._last_reason,
+                "steps_completed": list(self._steps),
+            }
+
+        reply = await workflow.execute_activity(
+            read_reply_activity, args=[cfg, order["order_id"], order["chief"], actor], start_to_close_timeout=timeout
+        )
+        self._steps.append("read_reply")
+
+        verdict = await workflow.execute_activity(
+            verify_delivery_activity, args=[cfg, reply, actor], start_to_close_timeout=timeout
+        )
+        self._steps.append("verify")
+        self._state = "completed" if verdict["verified"] else "escalated"
+        return {
+            "status": self._state,
+            "order_id": order["order_id"],
+            "attempts": self._attempt,
+            "shadow_decisions_count": int(advice.get("shadow_decisions_count", 0)),
+            "steps_completed": list(self._steps),
+            "verdict": verdict,
+        }
