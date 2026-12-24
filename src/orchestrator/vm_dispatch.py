@@ -17,6 +17,7 @@ from typing import Any, Callable
 
 from temporalio import activity
 
+from . import kaneo_assign
 from .mask import mask
 
 LOG = logging.getLogger(__name__)
@@ -80,14 +81,25 @@ def _redact(value: Any, secret: str | None) -> Any:
 
 
 def load_vm_secret(secret_file: str) -> str | None:
-    """Read a VM-local secret file (e.g. /etc/agent-host/...). Never touches Mac keychain."""
+    """Read a VM-local secret file (raw key or KEY=VALUE .env). Never touches Mac keychain or alters permissions."""
     if not secret_file:
         return None
     _assert_portable_str(secret_file, "secret_file")
     p = pathlib.Path(os.path.expanduser(secret_file))
     if not p.exists():
         return None
-    val = p.read_text(encoding="utf-8").strip()
+    try:
+        raw = p.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("KANEO_API_KEY="):
+            val = s.split("=", 1)[1].strip().strip('"').strip("'")
+            return val or None
+    val = raw.strip()
     return val or None
 
 
@@ -106,13 +118,19 @@ def check_hold_markers(hold_dir: str, family: str, card_key: str, released_cards
     if card_key and card_key in released:
         return
     base = pathlib.Path(os.path.expanduser(hold_dir))
-    if not base.exists():
-        return
+    if not base.exists() or not base.is_dir():
+        raise HoldBlockedError(
+            f"dispatch blocked: hold directory missing (fail-closed): {base}",
+            outcome={"status": "blocked", "reason": "hold_dir_missing", "hold_dir": str(base)},
+        )
     candidates = (f"{family}.hold", f"{family}.stop", "GLOBAL.hold", "GLOBAL.stop", "halt", "stop")
     for name in candidates:
         marker = base / name
         if marker.exists():
-            raise HoldBlockedError(f"dispatch blocked by active marker {marker.name}")
+            raise HoldBlockedError(
+                f"dispatch blocked by active marker {marker.name}",
+                outcome={"status": "blocked", "reason": f"marker:{marker.name}"},
+            )
 
 
 def build_dispatch_command(
@@ -134,20 +152,6 @@ def build_dispatch_command(
 
 def _default_runner(cmd: list[str], *, timeout: int) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, shell=False, text=True, capture_output=True, timeout=timeout)
-
-
-def _default_kaneo_poster(base_url: str, api_key: str, card_key: str, comment_text: str) -> dict:
-    url = f"{base_url.rstrip('/')}/api/comment/{card_key}"
-    body = json.dumps({"comment": comment_text}).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=body,
-        method="POST",
-        headers={"x-api-key": api_key, "content-type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
-    return {"ok": True, "status": resp.status, "body": raw[:500]}
 
 
 def _load_idempotency_store(state_file: pathlib.Path) -> dict:
@@ -200,18 +204,55 @@ def _format_kaneo_comment(family: str, order_path: str, status: str, result_path
     )
 
 
+def _vm_kaneo_transport(base_url: str, api_key: str):
+    """VM-local HTTP transport for kaneo_assign.KaneoClient (no Docker container, no Mac host)."""
+    def call(method: str, path: str, body: dict | None = None):
+        url = f"{base_url.rstrip('/')}{path}"
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(
+            url,
+            data=data,
+            method=method,
+            headers={"x-api-key": api_key, "content-type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(raw) if raw else {}
+            except ValueError:
+                parsed = {"raw": raw[:500]}
+            return resp.status, parsed
+    return call
+
+
 def _record_kaneo(
+    cfg: dict,
     vcfg: dict,
     secret: str | None,
     card_key: str,
+    task_id: str,
     comment_text: str,
     kaneo_poster: Callable[..., dict] | None,
-) -> bool:
-    if not card_key or not secret:
-        return False
-    poster = kaneo_poster or _default_kaneo_poster
-    poster(vcfg.get("kaneo_base_url", "http://127.0.0.1:5173"), secret, card_key, comment_text)
-    return True
+    kaneo_transport: Callable[..., tuple[int, dict]] | None = None,
+) -> tuple[bool, str]:
+    if not card_key and not task_id:
+        return False, "skipped-no-card"
+    if not secret and kaneo_transport is None:
+        return False, "blocked-on-EL"
+    if kaneo_poster is not None:
+        kaneo_poster(vcfg.get("kaneo_base_url", "http://127.0.0.1:5173"), secret, task_id or card_key, comment_text)
+        return True, "commented"
+    if not task_id:
+        return False, "blocked-no-task-id"
+    transport = kaneo_transport or _vm_kaneo_transport(vcfg.get("kaneo_base_url", "http://127.0.0.1:5173"), secret or "")
+    kaneo_cfg = cfg.get("kaneo")
+    if kaneo_cfg is None:
+        from . import config as _config
+        kaneo_cfg = {**_config.DEFAULTS["kaneo"], "writes_enabled": True}
+    client = kaneo_assign.KaneoClient({"kaneo": kaneo_cfg}, transport=transport)
+    res = client.comment(task_id, comment_text, card=card_key)
+    ok = res.get("result") == "commented"
+    return ok, str(res.get("result", "failed"))
 
 
 @activity.defn
@@ -222,9 +263,11 @@ def dispatch_vm_chief_order(
     card_key: str = "",
     attempt_key: str = "",
     conversation_id: str | None = None,
+    task_id: str = "",
     runner: Callable[..., subprocess.CompletedProcess] | None = None,
     kaneo_poster: Callable[..., dict] | None = None,
     legacy_dispatch: Callable[[], dict] | None = None,
+    kaneo_transport: Callable[..., tuple[int, dict]] | None = None,
 ) -> dict:
     """Dispatch a family chief order inside the Linux VM and record outcome in Kaneo + Temporal."""
     vcfg = cfg["vm_dispatch"]
@@ -276,7 +319,8 @@ def dispatch_vm_chief_order(
         )
         _save_idempotency_record(state_file, idem_key, outcome)
         comment = _redact(_format_kaneo_comment(fam, str(order_path), "timeout", "", ts_tsi), secret)
-        _record_kaneo(vcfg, secret, card_key, comment, kaneo_poster)
+        k_ok, k_st = _record_kaneo(cfg, vcfg, secret, card_key, task_id, comment, kaneo_poster, kaneo_transport)
+        outcome["kaneo_recorded"], outcome["kaneo_status"] = k_ok, k_st
         raise DispatchTimeoutError(f"VM dispatch timed out after {timeout_s}s", outcome=outcome) from exc
 
     result_path = _extract_result_path(proc.stdout)
@@ -304,7 +348,9 @@ def dispatch_vm_chief_order(
         secret,
     )
     comment = _redact(_format_kaneo_comment(fam, str(order_path), final_status, str(result_path), ts_tsi), secret)
-    outcome["kaneo_recorded"] = _record_kaneo(vcfg, secret, card_key, comment, kaneo_poster)
+    k_ok, k_st = _record_kaneo(cfg, vcfg, secret, card_key, task_id, comment, kaneo_poster, kaneo_transport)
+    outcome["kaneo_recorded"] = k_ok
+    outcome["kaneo_status"] = k_st
     _save_idempotency_record(state_file, idem_key, outcome)
     LOG.info("vm_dispatch completed: family=%s card=%s status=%s", fam, card_key, final_status)
 

@@ -41,7 +41,7 @@ DEFAULTS = {
     "vm_dispatch": {
         "enabled": False,
         "script_path": "/opt/agent-host/bin/agy_dispatch.sh",
-        "families": ["DEN", "PLT", "CON", "MSF", "OPF", "CBDC", "LEND", "ELMS"],
+        "families": ["DEN", "PLT", "CON", "MSF", "OPF", "CBDC", "LEND", "ELMS", "AGAP", "FBX", "XBF"],
         "timeout_s": 2700,
         "result_dir": "~/grok-handover/var/agy-results",
         "state_file": "var/vm_dispatch/idempotency.json",

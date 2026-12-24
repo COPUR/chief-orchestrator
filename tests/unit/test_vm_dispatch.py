@@ -11,10 +11,13 @@ import pytest
 from orchestrator import vm_dispatch
 
 
-def _base_cfg(tmp_path: pathlib.Path, *, enabled: bool = True, families=None, released_cards=None, timeout_s: int = 30) -> dict:
+def _base_cfg(tmp_path: pathlib.Path, *, enabled: bool = True, families=None, released_cards=None, timeout_s: int = 30, create_hold_dir: bool = True) -> dict:
     secret_file = tmp_path / "etc" / "agent-host" / "kaneo-orchestrator.key"
     secret_file.parent.mkdir(parents=True, exist_ok=True)
     secret_file.write_text("kaneo-super-secret-token-99999\n", encoding="utf-8")
+    hold_dir = tmp_path / "locks"
+    if create_hold_dir:
+        hold_dir.mkdir(parents=True, exist_ok=True)
     return {
         "vm_dispatch": {
             "enabled": enabled,
@@ -23,7 +26,7 @@ def _base_cfg(tmp_path: pathlib.Path, *, enabled: bool = True, families=None, re
             "timeout_s": timeout_s,
             "result_dir": str(tmp_path / "agy-results"),
             "state_file": str(tmp_path / "state" / "idempotency.json"),
-            "hold_dir": str(tmp_path / "locks"),
+            "hold_dir": str(hold_dir),
             "kaneo_secret_file": str(secret_file),
             "kaneo_base_url": "http://127.0.0.1:5173",
             "released_cards": released_cards if released_cards is not None else [],
@@ -347,3 +350,133 @@ def test_vm_portability_no_limactl_no_mac_paths_no_keychain(tmp_path):
     bad_cfg["vm_dispatch"]["kaneo_secret_file"] = "/Users/ali/secret.key"
     with pytest.raises(vm_dispatch.PortabilityError):
         vm_dispatch.load_vm_secret(bad_cfg["vm_dispatch"]["kaneo_secret_file"])
+
+
+# --- Round 2 TDD tests (Findings 1-5) ---
+
+def test_finding4_missing_hold_dir_fails_closed(tmp_path):
+    cfg = _base_cfg(tmp_path, enabled=True, create_hold_dir=False)
+    runner = MagicMock()
+    with pytest.raises(vm_dispatch.HoldBlockedError) as exc_info:
+        vm_dispatch.dispatch_vm_chief_order(
+            cfg=cfg,
+            family="DEN",
+            order_path="~/grok-handover/orders/den.md",
+            card_key="ORCH-82",
+            attempt_key="ORCH-82:den:missing-hold",
+            runner=runner,
+        )
+    assert exc_info.value.outcome.get("status") == "blocked"
+    runner.assert_not_called()
+
+
+def test_finding5_default_families_include_agap_fbx_xbf():
+    from orchestrator import config as _config
+    fams = set(_config.DEFAULTS["vm_dispatch"]["families"])
+    for expected in ("DEN", "PLT", "CON", "MSF", "OPF", "CBDC", "LEND", "ELMS", "AGAP", "FBX", "XBF"):
+        assert expected in fams
+    assert vm_dispatch.validate_family("AGAP", list(fams)) == "AGAP"
+    assert vm_dispatch.validate_family("FBX", list(fams)) == "FBX"
+    assert vm_dispatch.validate_family("XBF", list(fams)) == "XBF"
+
+
+def test_finding2_kaneo_comment_uses_kaneo_client_with_content_and_task_id(tmp_path):
+    from orchestrator import config as _config
+    cfg = _base_cfg(tmp_path, enabled=True)
+    cfg["kaneo"] = {
+        **_config.DEFAULTS["kaneo"],
+        "writes_enabled": True,
+        "audit_file": str(tmp_path / "kaneo-audit.jsonl"),
+    }
+    result_file = _write_result(
+        tmp_path / "agy-results",
+        "PLT-kaneo.json",
+        {"family": "PLT", "order": "ord.md", "exit_code": 0, "conversation_id": "c-k1", "status": "ok", "result": {}},
+    )
+    calls = []
+
+    def fake_transport(method, path, body=None):
+        calls.append((method, path, body))
+        if method == "GET" and path == "/api/task/task-orch-82":
+            return 200, {"id": "task-orch-82", "projectId": "jz60n9vjznpcmi3u0g63qngm", "number": 82}
+        if method == "POST" and path == "/api/comment/task-orch-82":
+            return 201, {"id": "cmt-1"}
+        return 404, {}
+
+    out = vm_dispatch.dispatch_vm_chief_order(
+        cfg=cfg,
+        family="PLT",
+        order_path="ord.md",
+        card_key="ORCH-82",
+        attempt_key="ORCH-82:ord.md:kaneo-client",
+        task_id="task-orch-82",
+        runner=lambda cmd, *, timeout: subprocess.CompletedProcess(cmd, 0, stdout=str(result_file) + "\n", stderr=""),
+        kaneo_transport=fake_transport,
+    )
+    assert out["kaneo_recorded"] is True
+    assert out["kaneo_status"] == "commented"
+    post_calls = [c for c in calls if c[0] == "POST"]
+    assert len(post_calls) == 1
+    assert post_calls[0][1] == "/api/comment/task-orch-82"
+    assert "content" in post_calls[0][2]
+    assert "PLT" in post_calls[0][2]["content"]
+
+
+def test_finding3_missing_credential_reports_blocked_on_el_and_env_format(tmp_path):
+    cfg = _base_cfg(tmp_path, enabled=True)
+    cfg["vm_dispatch"]["kaneo_secret_file"] = str(tmp_path / "nonexistent.env")
+    result_file = _write_result(
+        tmp_path / "agy-results",
+        "PLT-nocred.json",
+        {"family": "PLT", "order": "ord.md", "exit_code": 0, "conversation_id": "c-nc", "status": "ok", "result": {}},
+    )
+    out = vm_dispatch.dispatch_vm_chief_order(
+        cfg=cfg,
+        family="PLT",
+        order_path="ord.md",
+        card_key="ORCH-82",
+        attempt_key="ORCH-82:ord.md:nocred",
+        task_id="task-orch-82",
+        runner=lambda cmd, *, timeout: subprocess.CompletedProcess(cmd, 0, stdout=str(result_file) + "\n", stderr=""),
+    )
+    assert out["kaneo_recorded"] is False
+    assert out["kaneo_status"] == "blocked-on-EL"
+
+    # Also test .env format parsing
+    env_file = tmp_path / "bot.env"
+    env_file.write_text("KANEO_BASE_URL=http://127.0.0.1:5173\nKANEO_API_KEY=env-secret-key-42\n", encoding="utf-8")
+    assert vm_dispatch.load_vm_secret(str(env_file)) == "env-secret-key-42"
+
+
+def test_finding1_chief_workflow_wires_vm_dispatch_behind_flag(monkeypatch):
+    import asyncio
+    from orchestrator import workflows as W
+
+    act_calls = []
+    child_calls = []
+
+    async def fake_act(fn, *args, **kw):
+        act_calls.append((fn, args, kw))
+        return {"status": "ok", "family": args[1], "card_key": args[3]}
+
+    async def fake_child(fn, arg, **kw):
+        child_calls.append((fn, arg, kw))
+        return {"state": "done"}
+
+    monkeypatch.setattr(W, "act", fake_act)
+    monkeypatch.setattr(W.workflow, "execute_child_workflow", fake_child)
+    monkeypatch.setattr(W.workflow, "uuid4", lambda: type("U", (), {"hex": "abcdef123456"})())
+
+    wf = W.ChiefWorkflow()
+    wf.running = 1
+    asyncio.run(wf._run_card({"card_key": "ORCH-82", "task_id": "task-82", "order_path": "/tmp/o.md", "vm_dispatch_enabled": True, "vm_dispatch_cfg": {"vm_dispatch": {"enabled": True}}}, "PLT"))
+    assert len(act_calls) == 1
+    assert act_calls[0][0] is vm_dispatch.dispatch_vm_chief_order
+    assert len(child_calls) == 0
+    assert wf.board()["vm_dispatches"][0]["status"] == "ok"
+
+    wf2 = W.ChiefWorkflow()
+    wf2.running = 1
+    asyncio.run(wf2._run_card({"card_key": "ORCH-82", "repo": "r"}, "PLT"))
+    assert len(child_calls) == 1
+    assert wf2.board()["vm_dispatches"] == []
