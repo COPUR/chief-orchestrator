@@ -7,6 +7,7 @@ import hashlib
 import json
 import pathlib
 import subprocess
+import sys
 import urllib.error
 
 import pytest
@@ -267,7 +268,7 @@ def test_finding5_setup_chief_workers_preserves_repos_kaneo_temporal_vmdispatch_
 
     out_yaml = tmp_path / "orchestrator.vm.yaml"
     r = subprocess.run(
-        ["bash", str(script), "generate-config", str(ROOT / "config/orchestrator.yaml"), str(out_yaml), str(ROOT / ".venv/bin/python")],
+        ["bash", str(script), "generate-config", str(ROOT / "config/orchestrator.yaml"), str(out_yaml), sys.executable],
         capture_output=True,
         text=True,
         timeout=30,
