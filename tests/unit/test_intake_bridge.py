@@ -362,3 +362,36 @@ def test_amend02_invalid_draft_discarded_and_valid_appends_rules_and_pagination_
     assert [t["id"] for t in got] == ["t1", "t2", "t3"]
     assert got[0]["description"] == "hydrated-desc"
     assert got[0]["descriptionDeferred"] is False
+
+
+def test_amend03_generated_vm_config_loads_and_builds_chief_plt_workers_and_keeps_original_commands(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+    from orchestrator import worker as WKR
+    from orchestrator.intake import worker as IW
+
+    script = ROOT / "deploy" / "vm" / "setup-chief-workers.sh"
+    text = script.read_text(encoding="utf-8")
+    for required in ("remotes()", "status()", "chiefs()", "c = C.load()", "mv -f \"$CFG.new\" \"$CFG\""):
+        assert required in text, f"missing {required!r} in setup-chief-workers.sh"
+
+    out_yaml = tmp_path / "orchestrator.vm.yaml"
+    r = subprocess.run(
+        ["bash", str(script), "generate-config", str(ROOT / "config/orchestrator.yaml"), str(out_yaml), sys.executable],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert r.returncode == 0, r.stderr
+
+    # Load generated config through the real single config loader!
+    loaded = C.load(path=out_yaml, env={"CHIEF_QUEUE": "chief-plt"})
+    assert loaded["intake"]["colocate_on"] == "chief-plt"
+    assert loaded["intake"]["handoff"]["mode"] == "chief_enqueue"
+    assert loaded["vm_dispatch"]["enabled"] is True
+    assert loaded["vm_dispatch"]["timeout_s"] == 930
+
+    # Build chief-plt workers (main + colocated intake worker)
+    monkeypatch.setattr(WKR, "Worker", MagicMock(return_value=MagicMock()))
+    monkeypatch.setattr(IW, "Worker", MagicMock(return_value=MagicMock()))
+    ws = WKR.build_workers(MagicMock(), loaded)
+    assert len(ws) == 2

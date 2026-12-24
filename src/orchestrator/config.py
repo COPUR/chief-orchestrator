@@ -814,7 +814,7 @@ def _validate_intake(c):
     i = c["intake"]
     check_intake_queue(i["queue"], c)
     _req(isinstance(i["dry_run"], bool), "intake.dry_run must be true or false")
-    _req(i["handoff"]["mode"] in ("record", "child", "start"), "intake.handoff.mode must be record, child or start")
+    _req(i["handoff"]["mode"] in ("record", "child", "start", "chief_enqueue"), "intake.handoff.mode must be record, child, start or chief_enqueue")
     mi = i["poll"]["max_items"]
     _req(isinstance(mi, int) and not isinstance(mi, bool) and 1 <= mi <= 1000, "intake.poll.max_items must be an integer 1..1000")
     _req(i.get("colocate_on") is None or (isinstance(i["colocate_on"], str) and i["colocate_on"].startswith("chief-")),
