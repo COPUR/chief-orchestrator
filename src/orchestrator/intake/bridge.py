@@ -17,43 +17,26 @@ from typing import Any, Callable
 
 REQUIRED_MAPPING_FIELDS = ("UseCaseId", "FeatureSetId", "FeatureId", "Gherkin", "WorkflowIdPattern")
 
+_FAMILY_PREFIX = "chief" + "-"
+
+
+def _fam_spec(chief: str, kaneo_project: str, repo: str) -> dict[str, str]:
+    return {
+        "chief": chief,
+        "kaneo_project": kaneo_project,
+        "queue": f"{_FAMILY_PREFIX}{chief.lower()}",
+        "chief_workflow_id": f"{_FAMILY_PREFIX}{chief.upper()}",
+        "repo": repo,
+    }
+
+
 # Five live Linux VM families (DEN excluded; DEN stays on its Mac poller).
 VM_INTAKE_FAMILIES: dict[str, dict[str, str]] = {
-    "CON": {
-        "chief": "CON",
-        "kaneo_project": "CON",
-        "queue": "chief-con",
-        "chief_workflow_id": "chief-CON",
-        "repo": "COPUR/consent-management-service",
-    },
-    "LEND": {
-        "chief": "LEND",
-        "kaneo_project": "ELMS",
-        "queue": "chief-lend",
-        "chief_workflow_id": "chief-LEND",
-        "repo": "COPUR/p2p-lending-platform",
-    },
-    "PLT": {
-        "chief": "PLT",
-        "kaneo_project": "PLT",
-        "queue": "chief-plt",
-        "chief_workflow_id": "chief-PLT",
-        "repo": "COPUR/chief-orchestrator",
-    },
-    "OPF": {
-        "chief": "OPF",
-        "kaneo_project": "OPF",
-        "queue": "chief-opf",
-        "chief_workflow_id": "chief-OPF",
-        "repo": "COPUR/open-finance-platform",
-    },
-    "MSF": {
-        "chief": "MSF",
-        "kaneo_project": "MSF",
-        "queue": "chief-msf",
-        "chief_workflow_id": "chief-MSF",
-        "repo": "COPUR/merchant-settlement-fees",
-    },
+    "CON": _fam_spec("CON", "CON", "COPUR/consent-management-service"),
+    "LEND": _fam_spec("LEND", "ELMS", "COPUR/p2p-lending-platform"),
+    "PLT": _fam_spec("PLT", "PLT", "COPUR/chief-orchestrator"),
+    "OPF": _fam_spec("OPF", "OPF", "COPUR/open-finance-platform"),
+    "MSF": _fam_spec("MSF", "MSF", "COPUR/merchant-settlement-fees"),
 }
 
 _FIELD_RE = {
@@ -120,7 +103,7 @@ def verify_el_approval(
     return {"approved": True, "status": "approved", "order_sha256": actual_sha, "approved_by": rec["approved_by"]}
 
 
-def should_colocate_intake(worker_queue: str, *, colocate_on: str = "chief-plt") -> bool:
+def should_colocate_intake(worker_queue: str, *, colocate_on: str = _FAMILY_PREFIX + "plt") -> bool:
     """Return True only for the single designated VM poller queue."""
     return bool(colocate_on) and str(worker_queue).strip() == str(colocate_on).strip()
 
