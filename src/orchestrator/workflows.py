@@ -10,6 +10,7 @@ from temporalio.exceptions import ApplicationError
 
 with workflow.unsafe.imports_passed_through():
     from . import activities as A
+    from . import config as _config
     from . import mergegates as MG
     from . import vm_dispatch as VMD
     from .sweep import select_prs, is_report_only, merge_report_only, findings_summary
@@ -276,6 +277,7 @@ class ChiefWorkflow:
     """Long-lived per-chief loop: WIP-capped child CardWorkflows; continue-as-new keeps history small."""
     def __init__(self):
         self.queue, self.running, self.done, self.vm_dispatches = [], 0, 0, []
+        self._vm_cfg = None
 
     @workflow.signal
     def enqueue(self, card: dict) -> None:
@@ -289,8 +291,8 @@ class ChiefWorkflow:
     async def _run_card(self, c, chief):
         # self.running is incremented by the caller BEFORE this task is scheduled, so the WIP cap cannot race.
         try:
-            if c.get("vm_dispatch_enabled") is True:
-                vm_cfg = c.get("vm_dispatch_cfg") or {"vm_dispatch": {"enabled": True}}
+            vm_cfg = self._vm_cfg if self._vm_cfg is not None else _config.cfg()
+            if bool((vm_cfg.get("vm_dispatch") or {}).get("enabled")):
                 outcome = await act(
                     VMD.dispatch_vm_chief_order,
                     vm_cfg,
@@ -311,6 +313,8 @@ class ChiefWorkflow:
     @workflow.run
     async def run(self, a: dict) -> None:
         chief, wip = a["chief"], a.get("wip", 2)
+        if a.get("vm_dispatch_cfg") is not None:
+            self._vm_cfg = a["vm_dispatch_cfg"]
         # signals can arrive before run() starts: keep them, behind the carried-over queue
         self.queue = list(a.get("queue", [])) + self.queue
         workflow.upsert_search_attributes([CHIEF.value_set(chief), PROGRAM.value_set("chief-loop")])

@@ -468,8 +468,9 @@ def test_finding1_chief_workflow_wires_vm_dispatch_behind_flag(monkeypatch):
     monkeypatch.setattr(W.workflow, "uuid4", lambda: type("U", (), {"hex": "abcdef123456"})())
 
     wf = W.ChiefWorkflow()
+    wf._vm_cfg = {"vm_dispatch": {"enabled": True}}
     wf.running = 1
-    asyncio.run(wf._run_card({"card_key": "ORCH-82", "task_id": "task-82", "order_path": "/tmp/o.md", "vm_dispatch_enabled": True, "vm_dispatch_cfg": {"vm_dispatch": {"enabled": True}}}, "PLT"))
+    asyncio.run(wf._run_card({"card_key": "ORCH-82", "task_id": "task-82", "order_path": "/tmp/o.md"}, "PLT"))
     assert len(act_calls) == 1
     assert act_calls[0][0] is vm_dispatch.dispatch_vm_chief_order
     assert len(child_calls) == 0
@@ -480,3 +481,74 @@ def test_finding1_chief_workflow_wires_vm_dispatch_behind_flag(monkeypatch):
     asyncio.run(wf2._run_card({"card_key": "ORCH-82", "repo": "r"}, "PLT"))
     assert len(child_calls) == 1
     assert wf2.board()["vm_dispatches"] == []
+
+
+# --- Round 3 TDD tests (Gaps 1-3) ---
+
+def test_r3_gap1_default_kaneo_secret_file_and_vm_local_url():
+    from orchestrator import config as _config
+    vcfg = _config.DEFAULTS["vm_dispatch"]
+    assert vcfg["kaneo_secret_file"] == "/etc/agent-host/kaneo-orchestrator.env"
+    assert vcfg["kaneo_base_url"] == "http://127.0.0.1:5173"
+
+
+def test_r3_gap2_orch_project_in_expected_owners_and_refusal_is_failure(tmp_path):
+    from orchestrator import config as _config
+    owners = _config.DEFAULTS["kaneo"]["expected_owners"]
+    assert "u1opi2ouhqw9sotunoks4yvy" in owners
+    assert owners["u1opi2ouhqw9sotunoks4yvy"]["project"] == "ORCH"
+
+    # Refusal from KaneoClient (unconfigured project) must show as failure status, not silent success
+    cfg = _base_cfg(tmp_path, enabled=True)
+    cfg["kaneo"] = {**_config.DEFAULTS["kaneo"], "writes_enabled": False, "audit_file": str(tmp_path / "ka.jsonl")}
+    result_file = _write_result(
+        tmp_path / "agy-results",
+        "PLT-refused.json",
+        {"family": "PLT", "order": "ord.md", "exit_code": 0, "conversation_id": "c-r3", "status": "ok", "result": {}},
+    )
+
+    def refusing_transport(method, path, body=None):
+        if method == "GET":
+            return 200, {"id": "task-unknown", "projectId": "unconfigured-project-id", "number": 1}
+        return 403, {"message": "forbidden"}
+
+    out = vm_dispatch.dispatch_vm_chief_order(
+        cfg=cfg,
+        family="PLT",
+        order_path="ord.md",
+        card_key="UNK-1",
+        attempt_key="UNK-1:ord.md:r3-refusal",
+        task_id="task-unknown",
+        runner=lambda cmd, *, timeout: subprocess.CompletedProcess(cmd, 0, stdout=str(result_file) + "\n", stderr=""),
+        kaneo_transport=refusing_transport,
+    )
+    assert out["kaneo_recorded"] is False
+    assert out["kaneo_status"].startswith("refused")
+
+
+def test_r3_gap3_card_cannot_enable_vm_dispatch_when_worker_flag_off(monkeypatch):
+    import asyncio
+    from orchestrator import workflows as W
+
+    act_calls = []
+    child_calls = []
+
+    async def fake_act(fn, *args, **kw):
+        act_calls.append(fn)
+        return {"status": "ok"}
+
+    async def fake_child(fn, arg, **kw):
+        child_calls.append(fn)
+        return {"state": "done"}
+
+    monkeypatch.setattr(W, "act", fake_act)
+    monkeypatch.setattr(W.workflow, "execute_child_workflow", fake_child)
+    monkeypatch.setattr(W.workflow, "uuid4", lambda: type("U", (), {"hex": "abcdef123456"})())
+
+    # Worker config has vm_dispatch.enabled=False -> even if card sets vm_dispatch_enabled=True, must NOT call VM dispatch!
+    wf = W.ChiefWorkflow()
+    wf._vm_cfg = {"vm_dispatch": {"enabled": False}}
+    wf.running = 1
+    asyncio.run(wf._run_card({"card_key": "ORCH-82", "repo": "r", "vm_dispatch_enabled": True, "order_path": "/tmp/o.md"}, "PLT"))
+    assert len(act_calls) == 0
+    assert len(child_calls) == 1

@@ -46,7 +46,7 @@ DEFAULTS = {
         "result_dir": "~/grok-handover/var/agy-results",
         "state_file": "var/vm_dispatch/idempotency.json",
         "hold_dir": "~/grok-handover/locks",
-        "kaneo_secret_file": "/etc/agent-host/kaneo-orchestrator.key",
+        "kaneo_secret_file": "/etc/agent-host/kaneo-orchestrator.env",
         "kaneo_base_url": "http://127.0.0.1:5173",
         "released_cards": [],
     },
@@ -156,6 +156,7 @@ DEFAULTS = {
             "z0hc9rp9wi8l08j5nlhab18k": {"project": "OPF", "user_id": "H0rkmIlSdepK4GKcW4nTAqAxOcSVFhOh", "agent": "opf-agent"},
             "fdgk0wqrvruqk4e4dwetv1qp": {"project": "MSF", "user_id": "82rJFuduuzJL29jg0tJ1R4uR2PrXBQfK", "agent": "msf-agent"},
             "rnfye6azt9632o7r1ehm8157": {"project": "DEN", "user_id": "FP3XXQXgsueYPRTktCuoxuanTJsbiNjw", "agent": "den-agent"},
+            "u1opi2ouhqw9sotunoks4yvy": {"project": "ORCH", "user_id": "Tq3D24XnERkORX6qhAVbgyasIDVzN4jq", "agent": "orchestrator-agent"},
         },
     },
     # Chief registry + gateway (Ali, 9 Dec 2026 15:34 Dubai): chiefs onboard themselves; dispatch only to registered, healthy

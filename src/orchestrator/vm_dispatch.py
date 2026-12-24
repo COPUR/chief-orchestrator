@@ -245,12 +245,14 @@ def _record_kaneo(
     if not task_id:
         return False, "blocked-no-task-id"
     transport = kaneo_transport or _vm_kaneo_transport(vcfg.get("kaneo_base_url", "http://127.0.0.1:5173"), secret or "")
-    kaneo_cfg = cfg.get("kaneo")
-    if kaneo_cfg is None:
-        from . import config as _config
-        kaneo_cfg = {**_config.DEFAULTS["kaneo"], "writes_enabled": True}
+    from . import config as _config
+    base_kaneo = cfg.get("kaneo") or _config.DEFAULTS["kaneo"]
+    kaneo_cfg = {**base_kaneo, "writes_enabled": True}
     client = kaneo_assign.KaneoClient({"kaneo": kaneo_cfg}, transport=transport)
-    res = client.comment(task_id, comment_text, card=card_key)
+    try:
+        res = client.comment(task_id, comment_text, card=card_key)
+    except (kaneo_assign.ProjectRefused, kaneo_assign.OperationRefused) as exc:
+        return False, f"refused:{exc}"
     ok = res.get("result") == "commented"
     return ok, str(res.get("result", "failed"))
 
