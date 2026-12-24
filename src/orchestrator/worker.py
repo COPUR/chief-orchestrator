@@ -24,6 +24,25 @@ def build_workers(client, c, ex=None):
     return ws
 
 
+async def _intake_bridge_poller(client, c):
+    from .intake import bridge as IB
+    q = c["worker"]["queue"]
+    if not IB.should_colocate_intake(q, colocate_on=str(c["intake"].get("colocate_on") or "")):
+        return
+    loop = asyncio.get_running_loop()
+
+    def signaller(wf_id, sig_name, payload, _tq):
+        asyncio.run_coroutine_threadsafe(client.get_workflow_handle(wf_id).signal(sig_name, payload), loop).result(timeout=15)
+
+    interval = int((c["intake"].get("sources") or {}).get("kaneo", {}).get("poll_interval_s", 300))
+    while True:
+        try:
+            await asyncio.to_thread(IB.poll_once, c, signaller=signaller)
+        except Exception as exc:
+            logging.getLogger("orchestrator.worker").warning("intake bridge poll failed: %s", exc)
+        await asyncio.sleep(interval)
+
+
 async def main():
     rot = WB.boot()
     try:
@@ -31,7 +50,10 @@ async def main():
         c_ = config.load()
         c = await WB.connect_with_retry()
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-            await asyncio.gather(*(w.run() for w in build_workers(c, c_, ex)))
+            tasks = [w.run() for w in build_workers(c, c_, ex)]
+            if c_["intake"].get("colocate_on") == c_["worker"]["queue"]:
+                tasks.append(_intake_bridge_poller(c, c_))
+            await asyncio.gather(*tasks)
     finally:
         if rot:
             rot.stop()
