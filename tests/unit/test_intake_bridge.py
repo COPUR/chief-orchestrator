@@ -318,7 +318,7 @@ def test_amend02_invalid_draft_discarded_and_valid_appends_rules_and_pagination_
         order_path.write_text("bad draft missing ids\n", encoding="utf-8")
         return str(order_path)
 
-    r_bad = B.draft_order_for_card(card=card, family_spec=spec, mapping=mapping, orders_dir=tmp_path / "o1", agy_runner=bad_agy, active_agy_fn=lambda: 0)
+    r_bad = B.draft_order_for_card(card=card, family_spec=spec, mapping=mapping, orders_dir=tmp_path / "o1", failures_file=tmp_path / "f1.json", agy_runner=bad_agy, active_agy_fn=lambda: 0)
     assert r_bad["action"] == "invalid_draft_discarded"
     assert [p for p in (tmp_path / "o1").glob("plt-50-*.md") if not p.name.endswith(".card.md")] == []
 
@@ -328,7 +328,7 @@ def test_amend02_invalid_draft_discarded_and_valid_appends_rules_and_pagination_
         order_path.write_text("# PLT-50 UC-PLT-03 PLT-FS-03 PLT-F03\n", encoding="utf-8")
         return str(order_path)
 
-    r_ok = B.draft_order_for_card(card=card, family_spec=spec, mapping=mapping, orders_dir=tmp_path / "o2", agy_runner=good_agy, active_agy_fn=lambda: 0)
+    r_ok = B.draft_order_for_card(card=card, family_spec=spec, mapping=mapping, orders_dir=tmp_path / "o2", failures_file=tmp_path / "f2.json", agy_runner=good_agy, active_agy_fn=lambda: 0)
     assert r_ok["action"] == "drafted"
     assert B.FIXED_RULES_LINE in pathlib.Path(r_ok["order_path"]).read_text(encoding="utf-8")
 
