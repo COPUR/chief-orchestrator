@@ -38,6 +38,10 @@ DEFAULTS = {
         "io_budget": {"max_reads": 6, "max_writes": 0, "max_network_calls": 32, "max_latency_ms": 5000},
     },
     "worker": {"queue": None},
+    "gemini_intake": {
+        "enabled": False,
+        "orders_dir": "~/grok-handover/orders",
+    },
     "vm_dispatch": {
         "enabled": False,
         "script_path": "/opt/agent-host/bin/agy_dispatch.sh",

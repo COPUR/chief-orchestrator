@@ -1,0 +1,98 @@
+[
+  {
+    "family": "PLT",
+    "use_case_id": "UC-PLT-01",
+    "use_case_title": "Orchestrator Dispatches Chief Order to Portable Linux VM and Records Outcome",
+    "feature_set_id": "PLT-FS-01",
+    "feature_id": "PLT-F01",
+    "feature_title": "Portable Linux VM Chief Order Dispatch and Outcome Recording",
+    "gherkin_ref": "plt/01_vm_chief_dispatch.feature",
+    "workflow_id": "/plt/vm-chief-dispatch/dispatch-runtime/mvp-1/vm-order-dispatch/v01/dispatch-vm-chief-order",
+    "summary": "Dispatch a family chief order inside the Linux VM via agy_dispatch.sh and record the outcome in Kaneo and Temporal.",
+    "project_type": "platform-orchestrator"
+  },
+  {
+    "family": "PLT",
+    "use_case_id": "UC-PLT-02",
+    "use_case_title": "Orchestrator Regression Suite Meets Per-Module Coverage and Integrity Gate",
+    "feature_set_id": "PLT-FS-02",
+    "feature_id": "PLT-F02",
+    "feature_title": "Per-Module Coverage Floor and Cumulative Regression Integrity",
+    "gherkin_ref": "plt/02_per_module_coverage_gate.feature",
+    "workflow_id": "/plt/coverage-gate/quality-hardening/mvp-1/per-module-coverage/v01/verify-coverage-floor",
+    "summary": "Verify every Orchestrator module meets the 85% line coverage floor without deleting or weakening tests.",
+    "project_type": "platform-orchestrator"
+  },
+  {
+    "family": "PLT",
+    "use_case_id": "UC-PLT-03",
+    "use_case_title": "Gemini Task Intake, Deterministic Validation, EL Approval, and Orchestrator Hand-Off",
+    "feature_set_id": "PLT-FS-03",
+    "feature_id": "PLT-F03",
+    "feature_title": "VM Gemini Draft Generation, Locked Validation, EL Approval Gate, and Dispatch Hand-Off",
+    "gherkin_ref": "plt/03_gemini_task_intake.feature",
+    "workflow_id": "/plt/gemini-task-intake/intake-validation-pipeline/mvp-1/draft-validate-handoff/v01/draft-card-and-order",
+    "summary": "Draft a Kaneo card and short order file from an existing BA mapping entry inside the Linux VM and verify it deterministically.",
+    "project_type": "platform-orchestrator"
+  },
+  {
+    "family": "PLT",
+    "use_case_id": "UC-PLT-04",
+    "use_case_title": "Gemini-Drafted Colab ML Training Cycle with Locked Eval and Rollback Gate",
+    "feature_set_id": "PLT-FS-03",
+    "feature_id": "PLT-F04",
+    "feature_title": "Colab ML Training Cycle Drafting, Locked Eval, and Approval Gate",
+    "gherkin_ref": "plt/04_colab_ml_cycle_intake.feature",
+    "workflow_id": "/plt/colab-ml-cycle/intake-validation-pipeline/mvp-1/ml-cycle-draft/v01/draft-ml-cycle-order",
+    "summary": "Draft a Colab ML training cycle card and order with anonymization, locked eval, and rollback gates.",
+    "project_type": "platform-ml"
+  },
+  {
+    "family": "DEN",
+    "use_case_id": "UC-DEN-01",
+    "use_case_title": "Daily EV News Ingestion and Editorial Summarization",
+    "feature_set_id": "DEN-FS-01",
+    "feature_id": "DEN-F01",
+    "feature_title": "Automated EV Feed Fetch and Dry-Run Draft Generation",
+    "gherkin_ref": "den/01_ev_news_draft.feature",
+    "workflow_id": "/den/ev-news-ingestion/editorial-pipeline/mvp-1/feed-draft/v01/generate-ev-draft",
+    "summary": "Ingest daily EV news feeds and generate a dry-run editorial draft for review.",
+    "project_type": "content-pipeline"
+  },
+  {
+    "family": "LEND",
+    "use_case_id": "UC-LEND-01",
+    "use_case_title": "P2P Loan Origination and Credit Eligibility Check",
+    "feature_set_id": "LEND-FS-01",
+    "feature_id": "LEND-F01",
+    "feature_title": "Borrower Application Intake and Eligibility Evaluation",
+    "gherkin_ref": "lend/01_loan_origination.feature",
+    "workflow_id": "/lend/loan-origination/origination-core/mvp-1/eligibility-check/v01/evaluate-borrower",
+    "summary": "Evaluate borrower eligibility deterministically during P2P loan origination.",
+    "project_type": "fintech-lending"
+  },
+  {
+    "family": "OPF",
+    "use_case_id": "UC-OPF-01",
+    "use_case_title": "Open Finance Consent Authorization and Account Data Access",
+    "feature_set_id": "OPF-FS-01",
+    "feature_id": "OPF-F01",
+    "feature_title": "PSU Consent Creation and Token Validation",
+    "gherkin_ref": "opf/01_consent_auth.feature",
+    "workflow_id": "/opf/consent-auth/open-finance-core/mvp-1/consent-create/v01/create-psu-consent",
+    "summary": "Create and validate an Open Finance PSU consent with strict scope enforcement.",
+    "project_type": "open-finance"
+  },
+  {
+    "family": "CBDC",
+    "use_case_id": "UC-CBDC-01",
+    "use_case_title": "Digital Dirham Wholesale Settlement and Sweep-Back",
+    "feature_set_id": "CBDC-FS-01",
+    "feature_id": "CBDC-F01",
+    "feature_title": "Atomic Settlement Execution and Failure Sweep-Back",
+    "gherkin_ref": "cbdc/01_wholesale_settlement.feature",
+    "workflow_id": "/cbdc/wholesale-settlement/settlement-core/mvp-1/atomic-settle/v01/execute-settlement",
+    "summary": "Execute wholesale CBDC settlement with deterministic compensation sweep-back on failure.",
+    "project_type": "cbdc-settlement"
+  }
+]
