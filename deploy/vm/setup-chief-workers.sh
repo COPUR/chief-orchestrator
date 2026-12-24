@@ -1,61 +1,149 @@
 #!/usr/bin/env bash
-# Reproducible Linux VM setup for chief-orchestrator workers and single-poller intake (UC-PLT-03).
+# setup-chief-workers.sh - reproducible setup of the Chief Orchestrator family workers inside the Linux VM "agent-host".
+# Source: /opt/agent-host/bin/setup-chief-workers.sh + UC-PLT-03 single-poller intake block merged into orchestrator.vm.yaml.
 # Portable Linux VM configuration.
 set -euo pipefail
+CMD="${1:-install}"
+RUNTIME=${RUNTIME:-/opt/agent-host/chief-orch-runtime}
+CFGDIR=${CFGDIR:-/opt/agent-host/chief-orch-config}
+CFG=$CFGDIR/orchestrator.vm.yaml
+BUNDLE=${BUNDLE:-/home/alicopur.guest/agent-work/vm-bootstrap-20261224/chief-orchestrator.bundle}
+SHA=${SHA:-bc60152c337f0ccc7bbc5de563df9d16674f0b64}
+RUN_USER=${RUN_USER:-alicopur}
+FAMILIES=${FAMILIES:-"con opf msf lend cbdc plt"}
+LIVE_FAMILIES=${LIVE_FAMILIES-"con opf msf lend plt"}
+UNIT=/etc/systemd/system/chief-orch-worker@.service
+UI=${TEMPORAL_UI:-http://127.0.0.1:8233}
 
-CFG_DIR="${CHIEF_VM_CFG_DIR:-/opt/agent-host/chief-orch-config}"
-CFG_FILE="$CFG_DIR/orchestrator.vm.yaml"
-mkdir -p "$CFG_DIR"
+need_root() { [ "$(id -u)" = 0 ] || { echo "run as root (sudo) inside the VM" >&2; exit 2; }; }
 
-cat > "$CFG_FILE" <<'YAML'
-temporal:
-  target: "127.0.0.1:7233"
-  namespace: "agentops"
+deploy() {
+  need_root
+  id "$RUN_USER" >/dev/null
+  if [ ! -d "$RUNTIME/.git" ]; then
+    [ -f "$BUNDLE" ] || { echo "bundle not found: $BUNDLE" >&2; exit 3; }
+    install -d -o "$RUN_USER" -g "$RUN_USER" "$RUNTIME"
+    sudo -u "$RUN_USER" git clone -q "$BUNDLE" "$RUNTIME" 2>/dev/null || true
+    sudo -u "$RUN_USER" git -C "$RUNTIME" fetch -q "$BUNDLE" '+refs/*:refs/bundle/*'
+  fi
+  sudo -u "$RUN_USER" git -C "$RUNTIME" checkout -q --detach "$SHA"
+  echo "code: $(git -C "$RUNTIME" rev-parse HEAD)"
+  if [ ! -x "$RUNTIME/.venv/bin/python" ]; then sudo -u "$RUN_USER" python3.12 -m venv "$RUNTIME/.venv"; fi
+  sudo -u "$RUN_USER" timeout 300 "$RUNTIME/.venv/bin/pip" install -q --disable-pip-version-check -r "$RUNTIME/requirements.txt"
+  install -d -o "$RUN_USER" -g "$RUN_USER" "$RUNTIME/var"
+  sudo -u "$RUN_USER" "$RUNTIME/.venv/bin/python" -c 'import temporalio, yaml; print("venv ok")'
+}
 
-vm_dispatch:
-  enabled: true
-  script_path: "/opt/agent-host/bin/agy_dispatch.sh"
-  kaneo_secret_file: "/etc/agent-host/kaneo-orchestrator.env"
-  kaneo_base_url: "http://127.0.0.1:5173"
-  hold_dir: "~/grok-handover/locks"
-  families: [DEN, PLT, CON, MSF, OPF, CBDC, LEND, ELMS, AGAP, FBX, XBF]
+generate_vm_config() {
+  local src="$1" dst="$2" py="${3:-$RUNTIME/.venv/bin/python}"
+  "$py" - "$src" "$dst" "$LIVE_FAMILIES" $FAMILIES <<'PY'
+import sys, yaml
+src, dst, live, fams = sys.argv[1], sys.argv[2], set(sys.argv[3].split()), set(sys.argv[4:])
+doc = yaml.safe_load(open(src))
+doc["temporal"] = {"target": "127.0.0.1:7233", "namespace": "agentops"}
+done = []
+by_slug = {}
+for r in doc["repos"]:
+    by_slug[r["slug"]] = r
+    if r["slug"] in fams:
+        r["enabled"] = True
+        r["live"] = r["slug"] in live
+        if not r.get("test_command"):
+            r["test_runner"] = "manifest"
+        done.append(r["slug"])
+missing = fams - set(done)
+if missing:
+    sys.exit("families not in config: %s" % sorted(missing))
 
-intake:
-  queue: "intake"
-  colocate_on: chief-plt
-  handoff:
-    mode: "chief_enqueue"
-  families:
-    CON:
-      chief: "CON"
-      kaneo_project: "CON"
-      queue: "chief-con"
-      chief_workflow_id: "chief-CON"
-      repo: "COPUR/consent-management-service"
-    LEND:
-      chief: "LEND"
-      kaneo_project: "ELMS"
-      queue: "chief-lend"
-      chief_workflow_id: "chief-LEND"
-      repo: "COPUR/p2p-lending-platform"
-    PLT:
-      chief: "PLT"
-      kaneo_project: "PLT"
-      queue: "chief-plt"
-      chief_workflow_id: "chief-PLT"
-      repo: "COPUR/chief-orchestrator"
-    OPF:
-      chief: "OPF"
-      kaneo_project: "OPF"
-      queue: "chief-opf"
-      chief_workflow_id: "chief-OPF"
-      repo: "COPUR/open-finance-platform"
-    MSF:
-      chief: "MSF"
-      kaneo_project: "MSF"
-      queue: "chief-msf"
-      chief_workflow_id: "chief-MSF"
-      repo: "COPUR/merchant-settlement-fees"
-YAML
+# Merge UC-PLT-03 single-poller intake block (families derived from repos[]; DEN excluded)
+kaneo_proj = {"con": "CON", "lend": "ELMS", "plt": "PLT", "opf": "OPF", "msf": "MSF"}
+intake_families = {}
+for slug in ("con", "lend", "plt", "opf", "msf"):
+    r = by_slug.get(slug)
+    if r and r.get("repo"):
+        fam = slug.upper()
+        intake_families[fam] = {
+            "chief": fam,
+            "kaneo_project": kaneo_proj[slug],
+            "queue": f"chief-{slug}",
+            "chief_workflow_id": f"chief-{fam}",
+            "repo": r["repo"],
+        }
+intake = doc.setdefault("intake", {})
+intake["colocate_on"] = "chief-plt"
+intake.setdefault("handoff", {})["mode"] = "chief_enqueue"
+intake["families"] = intake_families
 
-echo "Wrote $CFG_FILE (single VM poller: colocate_on=chief-plt; families=CON,LEND/ELMS,PLT,OPF,MSF; DEN excluded)"
+doc["vm_dispatch"] = {
+    "enabled": True,
+    "timeout_s": 930,
+    "families": ["DEN", "PLT", "PLT-BA", "BDAT-BA", "CON", "MSF", "OPF", "CBDC", "LEND", "ELMS", "AGAP", "FBX", "XBF"],
+}
+hdr = ("# VM-local config for the agent-host family workers (generated by deploy/vm/setup-chief-workers.sh).\n"
+       "# Preserves repos, kaneo, temporal, vm_dispatch (timeout_s 930, PLT-BA/BDAT-BA), and single-poller intake.\n")
+with open(dst, "w") as f:
+    f.write(hdr)
+    yaml.safe_dump(doc, f, sort_keys=False, allow_unicode=True)
+PY
+}
+
+config() {
+  need_root
+  install -d -m 0755 "$CFGDIR"
+  generate_vm_config "$RUNTIME/config/orchestrator.yaml" "$CFG.new" "$RUNTIME/.venv/bin/python"
+  chmod 0644 "$CFG.new"
+  mv -f "$CFG.new" "$CFG"
+  echo "config: $CFG"
+}
+
+units() {
+  need_root
+  cat > "$UNIT" <<UNIT_EOF
+[Unit]
+Description=Chief Orchestrator worker for family %i (queue chief-%i), live flag and profile set by setup-chief-workers.sh
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=$RUN_USER
+WorkingDirectory=$RUNTIME
+Environment=PYTHONPATH=$RUNTIME/src
+Environment=CHIEF_CONFIG=$CFG
+Environment=CHIEF_PROFILE=none
+Environment=CHIEF_QUEUE=chief-%i
+Environment=PATH=/home/alicopur.guest/.local/bin:/opt/agent-host/bin:/usr/local/bin:/usr/bin:/bin
+Environment="SSH_CONNECTION=127.0.0.1 0 127.0.0.1 0"
+Environment=HOME=/home/alicopur.guest
+ExecStart=$RUNTIME/.venv/bin/python -u -m orchestrator.worker
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+MemoryMax=1G
+
+[Install]
+WantedBy=multi-user.target
+UNIT_EOF
+  chmod 0644 "$UNIT"
+  systemctl daemon-reload
+  for f in $FAMILIES; do
+    local dd=/etc/systemd/system/chief-orch-worker@$f.service.d
+    if [[ " $LIVE_FAMILIES " == *" $f "* ]]; then
+      install -d -m 0755 "$dd"
+      printf '[Service]\nEnvironment=CHIEF_PROFILE=live\n' > "$dd/live.conf"
+    else
+      rm -f "$dd/live.conf"
+    fi
+  done
+  systemctl daemon-reload
+  for f in $FAMILIES; do systemctl enable "chief-orch-worker@$f.service"; systemctl restart "chief-orch-worker@$f.service"; done
+}
+
+case "$CMD" in
+  install) deploy; config; units ;;
+  deploy) deploy ;;
+  config) config ;;
+  generate-config) generate_vm_config "${2:?src}" "${3:?dst}" "${4:-python3}" ;;
+  units) units ;;
+  *) echo "usage: $0 install|deploy|config|generate-config <src> <dst> [py]|units" >&2; exit 2 ;;
+esac

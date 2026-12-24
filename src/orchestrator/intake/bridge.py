@@ -1,7 +1,9 @@
 """UC-PLT-03 / PLT-FS-03 / PLT-F03: Automated Kaneo Intake Bridge to VM ChiefWorkflows.
 
 Flow:
-  mapped Kaneo card -> Gemini-drafted order file -> EL SHA-256-bound approval ->
+  VM Kaneo API (list to-do for CON, ELMS/LEND, PLT, OPF, MSF; HTTP 429 backoff) ->
+  mapping gate -> agy order drafting (timeout 900, max 2 agy procs, cap 1/fam/poll, max 5 waiting) ->
+  EL SHA-256-bound approval check (read-only root-owned /etc/agent-host-agents/order-approvals.json, fail closed if writable) ->
   ChiefWorkflow.enqueue({card_key, order_path, attempt_key, task_id}) -> vm_dispatch.
 
 Zero self-approval path: this module ONLY reads EL approval records; it never writes them.
@@ -13,31 +15,24 @@ import json
 import os
 import pathlib
 import re
+import subprocess
+import time
+import urllib.error
+import urllib.request
 from typing import Any, Callable
 
+from .. import vm_dispatch as VMD
+
 REQUIRED_MAPPING_FIELDS = ("UseCaseId", "FeatureSetId", "FeatureId", "Gherkin", "WorkflowIdPattern")
-
 _FAMILY_PREFIX = "chief" + "-"
-
-
-def _fam_spec(chief: str, kaneo_project: str, repo: str) -> dict[str, str]:
-    return {
-        "chief": chief,
-        "kaneo_project": kaneo_project,
-        "queue": f"{_FAMILY_PREFIX}{chief.lower()}",
-        "chief_workflow_id": f"{_FAMILY_PREFIX}{chief.upper()}",
-        "repo": repo,
-    }
-
-
-# Five live Linux VM families (DEN excluded; DEN stays on its Mac poller).
-VM_INTAKE_FAMILIES: dict[str, dict[str, str]] = {
-    "CON": _fam_spec("CON", "CON", "COPUR/consent-management-service"),
-    "LEND": _fam_spec("LEND", "ELMS", "COPUR/p2p-lending-platform"),
-    "PLT": _fam_spec("PLT", "PLT", "COPUR/chief-orchestrator"),
-    "OPF": _fam_spec("OPF", "OPF", "COPUR/open-finance-platform"),
-    "MSF": _fam_spec("MSF", "MSF", "COPUR/merchant-settlement-fees"),
-}
+VM_LIVE_FAMILY_SLUGS = ("con", "lend", "plt", "opf", "msf")
+KANEO_PROJECT_BY_FAMILY = {"CON": "CON", "LEND": "ELMS", "PLT": "PLT", "OPF": "OPF", "MSF": "MSF"}
+DEFAULT_APPROVALS_FILE = "/etc/agent-host-agents/order-approvals.json"
+DEFAULT_ORDERS_DIR = "~/grok-handover/orders/intake"
+MAX_AGY_PROCESSES = 2
+AGY_TIMEOUT_S = 900
+MAX_WAITING_APPROVAL = 5
+MAX_NEW_DRAFTS_PER_FAMILY = 1
 
 _FIELD_RE = {
     field: re.compile(rf"(?im)^\s*[-*]\s*\*?\*?{field}:?\*?\*?\s*:?\s*`?([^`\n]+?)`?(?:\s*\(.*\))?\s*$")
@@ -47,6 +42,26 @@ _FIELD_RE = {
 
 class MappingGapError(ValueError):
     """Raised when a Kaneo card lacks mandatory ## Use-case mapping links (fail closed)."""
+
+
+def families_from_config(cfg: dict[str, Any]) -> dict[str, dict[str, str]]:
+    """Build VM intake family map from existing cfg['repos'] (no hardcoded repo names; DEN excluded)."""
+    by_slug = {str(r.get("slug", "")).lower(): r for r in (cfg.get("repos") or [])}
+    out: dict[str, dict[str, str]] = {}
+    for slug in VM_LIVE_FAMILY_SLUGS:
+        fam = slug.upper()
+        repo_entry = by_slug.get(slug) or {}
+        repo_name = str(repo_entry.get("repo") or "").strip()
+        if not repo_name:
+            continue
+        out[fam] = {
+            "chief": fam,
+            "kaneo_project": KANEO_PROJECT_BY_FAMILY[fam],
+            "queue": f"{_FAMILY_PREFIX}{slug}",
+            "chief_workflow_id": f"{_FAMILY_PREFIX}{fam}",
+            "repo": repo_name,
+        }
+    return out
 
 
 def parse_use_case_mapping(description: str) -> dict[str, Any]:
@@ -81,12 +96,15 @@ def order_file_sha256(order_path: str | pathlib.Path) -> str:
 
 
 def verify_el_approval(
-    approvals_file: str | pathlib.Path,
+    approvals_file: str | pathlib.Path = DEFAULT_APPROVALS_FILE,
     *,
     card_key: str,
     order_path: str | pathlib.Path,
 ) -> dict[str, Any]:
-    """Verify an EL-authored approval record bound to (card_key, order_path, order_sha256). Read-only."""
+    """Verify an EL-authored approval record bound to (card_key, order_path, order_sha256).
+
+    Read-only. Fails closed if the approvals file is writable by the worker user.
+    """
     p_order = pathlib.Path(os.path.expanduser(str(order_path)))
     if not p_order.exists():
         return {"approved": False, "status": "missing_order_file", "order_sha256": ""}
@@ -94,6 +112,8 @@ def verify_el_approval(
     p_app = pathlib.Path(os.path.expanduser(str(approvals_file)))
     if not p_app.exists():
         return {"approved": False, "status": "waiting_el_approval", "order_sha256": actual_sha}
+    if os.access(p_app, os.W_OK):
+        return {"approved": False, "status": "approvals_file_writable_refused", "order_sha256": actual_sha}
     records = json.loads(p_app.read_text(encoding="utf-8"))
     rec = records.get(card_key)
     if not isinstance(rec, dict) or not rec.get("approved_by"):
@@ -116,26 +136,116 @@ def _resolve_family(project_slug: str, families: dict[str, dict[str, str]]) -> d
     return None
 
 
-def _load_dedupe(path: pathlib.Path) -> dict[str, Any]:
+def _load_json(path: pathlib.Path) -> dict[str, Any]:
     if not path.exists():
         return {}
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _save_dedupe(path: pathlib.Path, data: dict[str, Any]) -> None:
+def _save_json(path: pathlib.Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, indent=1, sort_keys=True), encoding="utf-8")
     os.replace(tmp, path)
 
 
+def _count_active_agy() -> int:
+    try:
+        r = subprocess.run(["pgrep", "-fc", "agy"], capture_output=True, text=True, timeout=5)
+        return int(r.stdout.strip() or "0") if r.returncode == 0 else 0
+    except Exception:
+        return 0
+
+
+def _default_agy_drafter(prompt: str, order_path: pathlib.Path, timeout_s: int = AGY_TIMEOUT_S) -> str:
+    r = subprocess.run(
+        ["agy", "-p", prompt, "--effort", "low", "--mode", "plan"],
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f"agy draft failed rc={r.returncode}")
+    content = r.stdout.strip() or prompt
+    order_path.parent.mkdir(parents=True, exist_ok=True)
+    order_path.write_text(content + "\n", encoding="utf-8")
+    return str(order_path)
+
+
+def draft_order_for_card(
+    *,
+    card: dict[str, Any],
+    family_spec: dict[str, str],
+    mapping: dict[str, str],
+    orders_dir: str | pathlib.Path = DEFAULT_ORDERS_DIR,
+    agy_runner: Callable[[str, pathlib.Path, int], str] | None = None,
+    active_agy_fn: Callable[[], int] | None = None,
+) -> dict[str, Any]:
+    """Draft an order file under ~/grok-handover/orders/intake/, idempotent per card+description hash."""
+    card_key = str(card.get("card_key") or "").strip()
+    desc = str(card.get("description") or "")
+    desc_hash = hashlib.sha256(f"{card_key}\n{desc}".encode("utf-8")).hexdigest()[:12]
+    out_dir = pathlib.Path(os.path.expanduser(str(orders_dir)))
+    order_path = out_dir / f"{card_key.lower()}-{desc_hash}.md"
+    if order_path.exists():
+        return {"action": "reused_draft", "order_path": str(order_path), "created": False}
+
+    count_fn = active_agy_fn or _count_active_agy
+    if count_fn() >= MAX_AGY_PROCESSES:
+        return {"action": "deferred_agy_cap", "order_path": "", "created": False}
+
+    prompt = (
+        f"Draft a concise ORDERS v2 order for {family_spec['chief']} ({family_spec['repo']}) "
+        f"card {card_key}: {mapping['UseCaseId']} / {mapping['FeatureSetId']} / {mapping['FeatureId']} "
+        f"({mapping['Gherkin']})."
+    )
+    runner = agy_runner or _default_agy_drafter
+    runner(prompt, order_path, AGY_TIMEOUT_S)
+    return {"action": "drafted", "order_path": str(order_path), "created": True}
+
+
+def list_kaneo_todo_cards(
+    cfg: dict[str, Any],
+    project_id: str,
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    opener=urllib.request.urlopen,
+) -> list[dict[str, Any]]:
+    """List to-do cards from VM Kaneo API (http://127.0.0.1:5173) with HTTP 429 backoff."""
+    vcfg = cfg.get("vm_dispatch") or {}
+    base_url = str(vcfg.get("kaneo_base_url") or "http://127.0.0.1:5173").rstrip("/")
+    secret = VMD.load_vm_secret(str(vcfg.get("kaneo_secret_file") or ""))
+    if not secret:
+        return []
+    url = f"{base_url}/api/task/tasks/{project_id}?status=to-do&limit=100"
+    delay = 1.0
+    for attempt in range(4):
+        req = urllib.request.Request(url, headers={"x-api-key": secret})
+        try:
+            with opener(req, timeout=15) as resp:
+                doc = json.loads(resp.read().decode("utf-8", errors="replace"))
+            d = doc.get("data", doc) if isinstance(doc, dict) else {}
+            tasks = []
+            for col in d.get("columns") or []:
+                if col.get("slug") == "to-do":
+                    tasks.extend(col.get("tasks") or [])
+            return tasks
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429 and attempt < 3:
+                sleep_fn(delay)
+                delay *= 2.0
+                continue
+            raise
+    return []
+
+
 def bridge_card_to_chief(
     *,
     card: dict[str, Any],
     order_path: str | pathlib.Path,
-    approvals_file: str | pathlib.Path,
+    approvals_file: str | pathlib.Path = DEFAULT_APPROVALS_FILE,
     dedupe_file: str | pathlib.Path,
-    families: dict[str, dict[str, str]] | None = None,
+    families: dict[str, dict[str, str]],
     signaller: Callable[[str, str, dict[str, Any], str], Any],
 ) -> dict[str, Any]:
     """Validate mapping + EL SHA-256 approval, dedupe idempotently, and enqueue onto ChiefWorkflow."""
@@ -144,7 +254,7 @@ def bridge_card_to_chief(
     project = str(card.get("project") or "").strip()
     mapping = require_use_case_mapping(str(card.get("description") or ""))
 
-    fam = _resolve_family(project, families if families is not None else VM_INTAKE_FAMILIES)
+    fam = _resolve_family(project, families)
     if fam is None:
         return {"action": "refused_unconfigured_family", "card_key": card_key, "project": project}
 
@@ -156,7 +266,7 @@ def bridge_card_to_chief(
     dedupe_key = f"{card_key}:{sha}"
     attempt_key = f"{card_key}:{sha[:12]}"
     dp = pathlib.Path(os.path.expanduser(str(dedupe_file)))
-    store = _load_dedupe(dp)
+    store = _load_json(dp)
     if dedupe_key in store:
         return {"action": "duplicate_already_enqueued", "card_key": card_key, "attempt_key": attempt_key}
 
@@ -168,5 +278,83 @@ def bridge_card_to_chief(
     }
     signaller(fam["chief_workflow_id"], "enqueue", payload, fam["queue"])
     store[dedupe_key] = {"card_key": card_key, "attempt_key": attempt_key, "workflow_id": fam["chief_workflow_id"], "use_case": mapping["UseCaseId"]}
-    _save_dedupe(dp, store)
+    _save_json(dp, store)
     return {"action": "enqueued", "card_key": card_key, "workflow_id": fam["chief_workflow_id"], "attempt_key": attempt_key}
+
+
+def poll_once(
+    cfg: dict[str, Any],
+    *,
+    kaneo_list_fn: Callable[[str], list[dict[str, Any]]] | None = None,
+    agy_runner: Callable[[str, pathlib.Path, int], str] | None = None,
+    active_agy_fn: Callable[[], int] | None = None,
+    signaller: Callable[[str, str, dict[str, Any], str], Any],
+    approvals_file: str | pathlib.Path = DEFAULT_APPROVALS_FILE,
+    dedupe_file: str | pathlib.Path = "var/intake/bridge-enqueued.json",
+    orders_dir: str | pathlib.Path = DEFAULT_ORDERS_DIR,
+) -> dict[str, Any]:
+    """Single-poller tick (runs ONLY in the chief-plt worker): list -> draft -> approval -> enqueue."""
+    worker_q = str((cfg.get("worker") or {}).get("queue") or "")
+    colocate_on = str((cfg.get("intake") or {}).get("colocate_on") or "")
+    if not should_colocate_intake(worker_q, colocate_on=colocate_on):
+        return {"polled": False, "reason": "not_designated_poller", "results": []}
+
+    families = families_from_config(cfg)
+    owners = (cfg.get("kaneo") or {}).get("expected_owners") or {}
+    proj_to_pid = {str(v.get("project", "")).upper(): pid for pid, v in owners.items()}
+    waiting_count = 0
+    results: list[dict[str, Any]] = []
+
+    for fam_key, spec in families.items():
+        proj = spec["kaneo_project"]
+        pid = proj_to_pid.get(proj, "")
+        cards = kaneo_list_fn(proj) if kaneo_list_fn is not None else (list_kaneo_todo_cards(cfg, pid) if pid else [])
+        new_drafts_this_family = 0
+        for raw in cards:
+            card_key = str(raw.get("card_key") or f"{proj}-{raw.get('number', '')}").strip()
+            card = {
+                "card_key": card_key,
+                "task_id": str(raw.get("task_id") or raw.get("id") or ""),
+                "project": proj,
+                "description": str(raw.get("description") or ""),
+            }
+            parsed = parse_use_case_mapping(card["description"])
+            if not parsed["ok"]:
+                results.append({"card_key": card_key, "action": "blocked_mapping_gap"})
+                continue
+
+            if waiting_count >= MAX_WAITING_APPROVAL or new_drafts_this_family >= MAX_NEW_DRAFTS_PER_FAMILY:
+                # Still allow reusing an existing draft to check if EL approved it
+                desc_hash = hashlib.sha256(f"{card_key}\n{card['description']}".encode("utf-8")).hexdigest()[:12]
+                existing_order = pathlib.Path(os.path.expanduser(str(orders_dir))) / f"{card_key.lower()}-{desc_hash}.md"
+                if not existing_order.exists():
+                    results.append({"card_key": card_key, "action": "capped_draft_limit"})
+                    continue
+
+            dr = draft_order_for_card(
+                card=card,
+                family_spec=spec,
+                mapping=parsed["mapping"],
+                orders_dir=orders_dir,
+                agy_runner=agy_runner,
+                active_agy_fn=active_agy_fn,
+            )
+            if dr["created"]:
+                new_drafts_this_family += 1
+            if not dr["order_path"]:
+                results.append({"card_key": card_key, "action": dr["action"]})
+                continue
+
+            br = bridge_card_to_chief(
+                card=card,
+                order_path=dr["order_path"],
+                approvals_file=approvals_file,
+                dedupe_file=dedupe_file,
+                families=families,
+                signaller=signaller,
+            )
+            if br["action"] == "waiting_el_approval":
+                waiting_count += 1
+            results.append(br)
+
+    return {"polled": True, "waiting_approval": waiting_count, "results": results}

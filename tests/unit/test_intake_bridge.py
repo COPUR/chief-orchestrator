@@ -1,14 +1,20 @@
-"""TDD unit tests for UC-PLT-03 / PLT-FS-03 / PLT-F03: Automated Kaneo Intake Bridge to VM ChiefWorkflows."""
+"""TDD unit + Temporal E2E tests for UC-PLT-03 / PLT-FS-03 / PLT-F03 (Amendment 01 findings 1-5)."""
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import hashlib
 import json
 import pathlib
+import subprocess
+import urllib.error
 
 import pytest
+import yaml
 
 from orchestrator import config as C
 from orchestrator.intake import bridge as B
+from orchestrator.workflows import ChiefWorkflow
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -20,6 +26,14 @@ MAPPED_DESC = """# Card
 - **Gherkin:** `plt/03_gemini_task_intake.feature`
 - **WorkflowIdPattern:** `/plt/gemini-task-intake/intake-validation-pipeline/mvp-1/draft-validate-handoff/v01/<activity>`
 """
+
+
+def _make_readonly_approvals(path: pathlib.Path, data: dict) -> pathlib.Path:
+    if path.exists():
+        path.chmod(0o644)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    path.chmod(0o444)
+    return path
 
 
 def test_unmapped_card_fails_closed_and_is_never_dispatched():
@@ -40,8 +54,8 @@ def test_mapped_card_parses_all_five_links():
     assert res["mapping"]["WorkflowIdPattern"].startswith("/plt/")
 
 
-def test_el_approval_bound_to_order_sha256_and_zero_self_approval_path(tmp_path):
-    # Zero drafter/intake self-approval function in bridge module
+def test_finding3_el_approval_readonly_and_writable_refused_and_zero_self_approval(tmp_path):
+    assert B.DEFAULT_APPROVALS_FILE == "/etc/agent-host-agents/order-approvals.json"
     for name in dir(B):
         assert not name.lower().startswith("approve")
         assert "record_el_approval" not in name.lower()
@@ -50,93 +64,241 @@ def test_el_approval_bound_to_order_sha256_and_zero_self_approval_path(tmp_path)
     order.write_text("# Draft order\n", encoding="utf-8")
     approvals = tmp_path / "el-approvals.json"
 
-    # Missing approval -> waiting_el_approval
+    # Missing -> waiting_el_approval
     chk0 = B.verify_el_approval(approvals, card_key="PLT-10", order_path=order)
-    assert chk0["approved"] is False
-    assert chk0["status"] == "waiting_el_approval"
+    assert chk0["approved"] is False and chk0["status"] == "waiting_el_approval"
 
-    # Matching sha256 -> approved
+    # Writable by worker user -> refused fail-closed!
     sha = hashlib.sha256(order.read_bytes()).hexdigest()
-    approvals.write_text(json.dumps({
-        "PLT-10": {"card_key": "PLT-10", "order_path": str(order), "order_sha256": sha, "approved_by": "EL"}
-    }), encoding="utf-8")
+    approvals.write_text(json.dumps({"PLT-10": {"order_sha256": sha, "approved_by": "EL"}}), encoding="utf-8")
+    approvals.chmod(0o644)
+    chk_w = B.verify_el_approval(approvals, card_key="PLT-10", order_path=order)
+    assert chk_w["approved"] is False and chk_w["status"] == "approvals_file_writable_refused"
+
+    # Read-only (0444) + matching sha -> approved
+    approvals.chmod(0o444)
     chk1 = B.verify_el_approval(approvals, card_key="PLT-10", order_path=order)
-    assert chk1["approved"] is True
-    assert chk1["order_sha256"] == sha
+    assert chk1["approved"] is True and chk1["order_sha256"] == sha
 
     # Edit order after approval -> hash mismatch blocks dispatch
     order.write_text("# Draft order EDITED\n", encoding="utf-8")
     chk2 = B.verify_el_approval(approvals, card_key="PLT-10", order_path=order)
-    assert chk2["approved"] is False
-    assert chk2["status"] == "approval_sha_mismatch"
+    assert chk2["approved"] is False and chk2["status"] == "approval_sha_mismatch"
 
 
-def test_happy_path_enqueues_chief_workflow_and_prevents_duplicates(tmp_path):
-    order = tmp_path / "plt-uc-plt-03-order.md"
-    order.write_text("# Approved order\n", encoding="utf-8")
-    sha = hashlib.sha256(order.read_bytes()).hexdigest()
-    approvals = tmp_path / "el-approvals.json"
-    approvals.write_text(json.dumps({
-        "PLT-10": {"card_key": "PLT-10", "order_path": str(order), "order_sha256": sha, "approved_by": "EL"}
-    }), encoding="utf-8")
-    dedupe_file = tmp_path / "enqueued.json"
-    signals = []
-
-    def fake_signaller(workflow_id, signal_name, payload, task_queue):
-        signals.append((workflow_id, signal_name, payload, task_queue))
-
-    card = {"card_key": "PLT-10", "task_id": "task-plt-10", "project": "PLT", "description": MAPPED_DESC}
-    r1 = B.bridge_card_to_chief(
-        card=card,
-        order_path=order,
-        approvals_file=approvals,
-        dedupe_file=dedupe_file,
-        families=B.VM_INTAKE_FAMILIES,
-        signaller=fake_signaller,
-    )
-    assert r1["action"] == "enqueued"
-    assert len(signals) == 1
-    wf_id, sig, payload, tq = signals[0]
-    assert wf_id == "chief-PLT"
-    assert sig == "enqueue"
-    assert tq == "chief-plt"
-    assert payload["card_key"] == "PLT-10"
-    assert payload["task_id"] == "task-plt-10"
-    assert payload["order_path"] == str(order)
-    assert sha[:12] in payload["attempt_key"]
-
-    # Duplicate poll -> never signals twice
-    r2 = B.bridge_card_to_chief(
-        card=card,
-        order_path=order,
-        approvals_file=approvals,
-        dedupe_file=dedupe_file,
-        families=B.VM_INTAKE_FAMILIES,
-        signaller=fake_signaller,
-    )
-    assert r2["action"] == "duplicate_already_enqueued"
-    assert len(signals) == 1
-
-
-def test_vm_intake_families_exclude_den_and_single_poller_colocated_on_chief_plt():
-    fams = B.VM_INTAKE_FAMILIES
-    assert set(fams.keys()) == {"CON", "LEND", "PLT", "OPF", "MSF"}
+def test_finding4_families_from_config_uses_repos_not_hardcoded():
+    cfg = C.load(path=ROOT / "config/orchestrator.yaml", env={})
+    fams = B.families_from_config(cfg)
     assert "DEN" not in fams
-    assert fams["LEND"]["kaneo_project"] == "ELMS"
-    assert fams["PLT"]["chief_workflow_id"] == "chief-PLT"
-
-    # Single poller check: only chief-plt runs intake worker
-    assert B.should_colocate_intake("chief-plt", colocate_on="chief-plt") is True
-    for q in ("chief-con", "chief-lend", "chief-opf", "chief-msf"):
-        assert B.should_colocate_intake(q, colocate_on="chief-plt") is False
+    expected_repos = {r["slug"].upper(): r["repo"] for r in cfg["repos"]}
+    for fam, spec in fams.items():
+        assert spec["repo"] == expected_repos[fam]
 
 
-def test_reproducible_setup_chief_workers_script_is_portable():
+def test_finding2_drafting_caps_and_idempotency_and_429_backoff(tmp_path):
+    cfg = C.load(path=ROOT / "config/orchestrator.yaml", env={})
+    cfg["worker"]["queue"] = "chief-plt"
+    cfg["intake"]["colocate_on"] = "chief-plt"
+    orders_dir = tmp_path / "orders"
+    dedupe_file = tmp_path / "dedupe.json"
+    approvals = tmp_path / "approvals.json"
+
+    drafts_called = []
+
+    def fake_agy(prompt, order_path, timeout_s):
+        assert timeout_s == 900
+        drafts_called.append(order_path.name)
+        order_path.parent.mkdir(parents=True, exist_ok=True)
+        order_path.write_text("# Drafted by fake agy\n", encoding="utf-8")
+        return str(order_path)
+
+    # 2 mapped cards in PLT -> cap 1 new draft per family per poll
+    cards_by_proj = {
+        "PLT": [
+            {"id": "t1", "number": 1, "description": MAPPED_DESC},
+            {"id": "t2", "number": 2, "description": MAPPED_DESC + "\nextra"},
+        ]
+    }
+    res = B.poll_once(
+        cfg,
+        kaneo_list_fn=lambda proj: cards_by_proj.get(proj, []),
+        agy_runner=fake_agy,
+        active_agy_fn=lambda: 0,
+        signaller=lambda *a: None,
+        approvals_file=approvals,
+        dedupe_file=dedupe_file,
+        orders_dir=orders_dir,
+    )
+    assert res["polled"] is True
+    assert len(drafts_called) == 1
+    assert any(r["action"] == "capped_draft_limit" for r in res["results"])
+
+    # Non-designated worker queue does not poll
+    cfg["worker"]["queue"] = "chief-con"
+    res_skip = B.poll_once(cfg, kaneo_list_fn=lambda p: [], signaller=lambda *a: None)
+    assert res_skip["polled"] is False
+
+    # HTTP 429 backoff test
+    secret_file = tmp_path / "k.env"
+    secret_file.write_text("KANEO_API_KEY=tok-429\n")
+    cfg["vm_dispatch"]["kaneo_secret_file"] = str(secret_file)
+    sleeps = []
+    attempts = {"n": 0}
+
+    class FakeResp:
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def read(self):
+            return json.dumps({"columns": [{"slug": "to-do", "tasks": [{"id": "t9"}]}]}).encode()
+
+    def fake_opener(req, timeout=15):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, None)
+        return FakeResp()
+
+    tasks = B.list_kaneo_todo_cards(cfg, "pid1", sleep_fn=sleeps.append, opener=fake_opener)
+    assert len(tasks) == 1 and sleeps == [1.0]
+
+
+def test_finding1_e2e_temporal_mapped_drafted_waiting_approved_enqueued(tmp_path, monkeypatch):
+    """End-to-end Temporal test: mapped card -> drafted -> waiting -> EL approval -> ChiefWorkflow enqueue."""
+    from temporalio.testing import WorkflowEnvironment
+    from temporalio.worker import Worker
+    from orchestrator import workflows as W, worker as WKR
+
+    monkeypatch.setattr(W.workflow, "upsert_search_attributes", lambda *a, **kw: None)
+
+    async def run_e2e():
+        cfg = C.load(path=ROOT / "config/orchestrator.yaml", env={})
+        cfg["worker"]["queue"] = "chief-plt"
+        cfg["intake"]["colocate_on"] = "chief-plt"
+        orders_dir = tmp_path / "orders"
+        dedupe_file = tmp_path / "dedupe.json"
+        approvals = tmp_path / "approvals.json"
+
+        def fake_agy(prompt, order_path, timeout_s):
+            order_path.parent.mkdir(parents=True, exist_ok=True)
+            order_path.write_text("# E2E Draft Order\n", encoding="utf-8")
+            return str(order_path)
+
+        cards = {"PLT": [{"id": "task-e2e-1", "number": 99, "description": MAPPED_DESC}]}
+
+        async with await WorkflowEnvironment.start_time_skipping() as env:
+            ex = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+            # Start ChiefWorkflow with wip=0 so enqueued card stays visible in board()["queued"]
+            async with Worker(env.client, task_queue="chief-plt", workflows=[ChiefWorkflow], activity_executor=ex):
+                handle = await env.client.start_workflow(
+                    ChiefWorkflow.run,
+                    {"chief": "PLT", "wip": 0, "queue": []},
+                    id="chief-PLT",
+                    task_queue="chief-plt",
+                )
+                loop = asyncio.get_running_loop()
+                signalled = []
+
+                def signaller(wf_id, sig_name, payload, tq):
+                    signalled.append((wf_id, sig_name, payload, tq))
+
+                # Poll 1: drafted + waiting_el_approval (not enqueued)
+                r1 = B.poll_once(
+                    cfg,
+                    kaneo_list_fn=lambda p: cards.get(p, []),
+                    agy_runner=fake_agy,
+                    active_agy_fn=lambda: 0,
+                    signaller=signaller,
+                    approvals_file=approvals,
+                    dedupe_file=dedupe_file,
+                    orders_dir=orders_dir,
+                )
+                assert r1["results"][0]["action"] == "waiting_el_approval"
+                assert len(signalled) == 0
+
+                # EL adds read-only approval bound to order_sha256
+                order_files = list(orders_dir.glob("plt-99-*.md"))
+                assert len(order_files) == 1
+                sha = B.order_file_sha256(order_files[0])
+                _make_readonly_approvals(approvals, {"PLT-99": {"order_sha256": sha, "approved_by": "EL"}})
+
+                # Poll 2: approved -> enqueued
+                r2 = B.poll_once(
+                    cfg,
+                    kaneo_list_fn=lambda p: cards.get(p, []),
+                    agy_runner=fake_agy,
+                    active_agy_fn=lambda: 0,
+                    signaller=signaller,
+                    approvals_file=approvals,
+                    dedupe_file=dedupe_file,
+                    orders_dir=orders_dir,
+                )
+                assert r2["results"][0]["action"] == "enqueued"
+                assert len(signalled) == 1
+                wf_id, sig_name, payload, _ = signalled[0]
+                await env.client.get_workflow_handle(wf_id).signal(sig_name, payload)
+                board = await handle.query(ChiefWorkflow.board)
+                assert "PLT-99" in board["queued"]
+
+                # Poll 3: duplicate -> never enqueued twice
+                r3 = B.poll_once(
+                    cfg,
+                    kaneo_list_fn=lambda p: cards.get(p, []),
+                    agy_runner=fake_agy,
+                    active_agy_fn=lambda: 0,
+                    signaller=signaller,
+                    approvals_file=approvals,
+                    dedupe_file=dedupe_file,
+                    orders_dir=orders_dir,
+                )
+                assert r3["results"][0]["action"] == "duplicate_already_enqueued"
+                assert len(signalled) == 1
+            ex.shutdown(wait=False)
+
+    asyncio.run(run_e2e())
+
+
+def test_finding5_setup_chief_workers_preserves_repos_kaneo_temporal_vmdispatch_and_intake(tmp_path):
     script = ROOT / "deploy" / "vm" / "setup-chief-workers.sh"
-    assert script.exists(), "deploy/vm/setup-chief-workers.sh must exist"
+    assert script.exists()
     text = script.read_text(encoding="utf-8")
-    assert "colocate_on: chief-plt" in text
-    for fam in ("CON", "LEND", "PLT", "OPF", "MSF"):
-        assert fam in text
     for forbidden in ("/Users/", "limactl", "keychain"):
         assert forbidden not in text
+
+    out_yaml = tmp_path / "orchestrator.vm.yaml"
+    r = subprocess.run(
+        ["bash", str(script), "generate-config", str(ROOT / "config/orchestrator.yaml"), str(out_yaml), str(ROOT / ".venv/bin/python")],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert r.returncode == 0, r.stderr
+    doc = yaml.safe_load(out_yaml.read_text(encoding="utf-8"))
+    assert doc["temporal"] == {"target": "127.0.0.1:7233", "namespace": "agentops"}
+    assert len(doc["repos"]) >= 6
+    assert doc["vm_dispatch"]["enabled"] is True
+    assert doc["vm_dispatch"]["timeout_s"] == 930
+    assert "PLT-BA" in doc["vm_dispatch"]["families"]
+    assert "BDAT-BA" in doc["vm_dispatch"]["families"]
+    assert doc["intake"]["colocate_on"] == "chief-plt"
+    assert "DEN" not in doc["intake"]["families"]
+    assert set(doc["intake"]["families"].keys()) == {"CON", "LEND", "PLT", "OPF", "MSF"}
+
+
+def test_worker_intake_bridge_poller_only_runs_on_designated_queue(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+    from orchestrator import worker as WKR
+
+    c = C.load(path=ROOT / "config/orchestrator.yaml", env={})
+    c["worker"]["queue"] = "chief-con"
+    c["intake"]["colocate_on"] = "chief-plt"
+    asyncio.run(WKR._intake_bridge_poller(MagicMock(), c))
+
+    # Designated queue runs one poll tick and exits on CancelledError
+    c["worker"]["queue"] = "chief-plt"
+    polled = []
+    monkeypatch.setattr(B, "poll_once", lambda cfg, signaller=None: polled.append(cfg["worker"]["queue"]))
+    monkeypatch.setattr(WKR.asyncio, "sleep", AsyncMock(side_effect=asyncio.CancelledError()))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(WKR._intake_bridge_poller(MagicMock(), c))
+    assert polled == ["chief-plt"]
