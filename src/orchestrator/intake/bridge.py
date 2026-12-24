@@ -33,6 +33,8 @@ MAX_AGY_PROCESSES = 2
 AGY_TIMEOUT_S = 900
 MAX_WAITING_APPROVAL = 5
 MAX_NEW_DRAFTS_PER_FAMILY = 1
+MAX_DRAFT_FAILURES = 2
+DEFAULT_FAILURES_FILE = "var/intake/bridge-draft-failures.json"
 
 _FIELD_RE = {
     field: re.compile(rf"(?im)^\s*[-*]\s*\*?\*?{field}:?\*?\*?\s*:?\s*`?([^`\n]+?)`?(?:\s*\(.*\))?\s*$")
@@ -195,6 +197,7 @@ def draft_order_for_card(
     family_spec: dict[str, str],
     mapping: dict[str, str],
     orders_dir: str | pathlib.Path = DEFAULT_ORDERS_DIR,
+    failures_file: str | pathlib.Path = DEFAULT_FAILURES_FILE,
     agy_runner: Callable[[str, pathlib.Path, int], str] | None = None,
     active_agy_fn: Callable[[], int] | None = None,
 ) -> dict[str, Any]:
@@ -205,11 +208,17 @@ def draft_order_for_card(
     out_dir = pathlib.Path(os.path.expanduser(str(orders_dir)))
     order_path = out_dir / f"{card_key.lower()}-{desc_hash}.md"
     if order_path.exists():
-        return {"action": "reused_draft", "order_path": str(order_path), "created": False}
+        return {"action": "reused_draft", "order_path": str(order_path), "created": False, "attempted": False}
+
+    fail_key = f"{card_key}:{desc_hash}"
+    fp = pathlib.Path(os.path.expanduser(str(failures_file)))
+    fails = _load_json(fp)
+    if int(fails.get(fail_key, 0)) >= MAX_DRAFT_FAILURES:
+        return {"action": "draft_failed", "order_path": "", "created": False, "attempted": False}
 
     count_fn = active_agy_fn or _count_active_agy
     if count_fn() >= MAX_AGY_PROCESSES:
-        return {"action": "deferred_agy_cap", "order_path": "", "created": False}
+        return {"action": "deferred_agy_cap", "order_path": "", "created": False, "attempted": False}
 
     card_ctx_path = order_path.with_suffix(".card.md")
     card_ctx_path.parent.mkdir(parents=True, exist_ok=True)
@@ -217,19 +226,28 @@ def draft_order_for_card(
     card_ctx_path.write_text(f"# {card_key}: {title}\n\n{desc}\n", encoding="utf-8")
 
     prompt = (
-        f"Read {card_ctx_path} and draft a concise ORDERS v2 order (<=1500 chars) for {family_spec['chief']} "
+        f"Read {card_ctx_path} and draft a concise ORDERS v2 order (<=1300 chars) for {family_spec['chief']} "
         f"({family_spec['repo']}) card {card_key}: {mapping['UseCaseId']} / {mapping['FeatureSetId']} / "
         f"{mapping['FeatureId']} ({mapping['Gherkin']})."
     )
     runner = agy_runner or _default_agy_drafter
-    runner(prompt, order_path, AGY_TIMEOUT_S)
+    try:
+        runner(prompt, order_path, AGY_TIMEOUT_S)
+    except Exception:
+        order_path.unlink(missing_ok=True)
+        fails[fail_key] = int(fails.get(fail_key, 0)) + 1
+        _save_json(fp, fails)
+        return {"action": "draft_failed", "order_path": "", "created": False, "attempted": True}
+
     draft_text = order_path.read_text(encoding="utf-8") if order_path.exists() else ""
     if not validate_draft_order(draft_text, card_key=card_key, mapping=mapping):
         order_path.unlink(missing_ok=True)
-        return {"action": "invalid_draft_discarded", "order_path": "", "created": False}
+        fails[fail_key] = int(fails.get(fail_key, 0)) + 1
+        _save_json(fp, fails)
+        return {"action": "invalid_draft_discarded", "order_path": "", "created": False, "attempted": True}
     if FIXED_RULES_LINE not in draft_text:
         order_path.write_text(draft_text.rstrip() + "\n" + FIXED_RULES_LINE + "\n", encoding="utf-8")
-    return {"action": "drafted", "order_path": str(order_path), "created": True}
+    return {"action": "drafted", "order_path": str(order_path), "created": True, "attempted": True}
 
 
 def _kaneo_get_json(url: str, secret: str, *, sleep_fn: Callable[[float], None], opener) -> dict:
@@ -341,6 +359,7 @@ def poll_once(
     signaller: Callable[[str, str, dict[str, Any], str], Any],
     approvals_file: str | pathlib.Path = DEFAULT_APPROVALS_FILE,
     dedupe_file: str | pathlib.Path = "var/intake/bridge-enqueued.json",
+    failures_file: str | pathlib.Path = DEFAULT_FAILURES_FILE,
     orders_dir: str | pathlib.Path = DEFAULT_ORDERS_DIR,
 ) -> dict[str, Any]:
     """Single-poller tick (runs ONLY in the chief-plt worker): list -> draft -> approval -> enqueue."""
@@ -386,10 +405,11 @@ def poll_once(
                 family_spec=spec,
                 mapping=parsed["mapping"],
                 orders_dir=orders_dir,
+                failures_file=failures_file,
                 agy_runner=agy_runner,
                 active_agy_fn=active_agy_fn,
             )
-            if dr["created"]:
+            if dr.get("attempted"):
                 new_drafts_this_family += 1
             if not dr["order_path"]:
                 results.append({"card_key": card_key, "action": dr["action"]})

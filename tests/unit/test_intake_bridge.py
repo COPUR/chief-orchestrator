@@ -395,3 +395,95 @@ def test_amend03_generated_vm_config_loads_and_builds_chief_plt_workers_and_keep
     monkeypatch.setattr(IW, "Worker", MagicMock(return_value=MagicMock()))
     ws = WKR.build_workers(MagicMock(), loaded)
     assert len(ws) == 2
+
+
+def test_amend04_attempt_cap_failure_memory_exception_isolation_and_1300_char_prompt(tmp_path):
+    cfg = C.load(path=ROOT / "config/orchestrator.yaml", env={})
+    cfg["worker"]["queue"] = "chief-plt"
+    cfg["intake"]["colocate_on"] = "chief-plt"
+    orders_dir = tmp_path / "orders"
+    dedupe_file = tmp_path / "dedupe.json"
+    failures_file = tmp_path / "failures.json"
+    approvals = tmp_path / "approvals.json"
+
+    prompts_seen = []
+
+    def flaky_agy(prompt, order_path, timeout_s):
+        prompts_seen.append(prompt)
+        if "PLT-1" in prompt:
+            raise TimeoutError("agy timed out on PLT-1")
+        order_path.parent.mkdir(parents=True, exist_ok=True)
+        order_path.write_text("# CON-1 UC-PLT-03 PLT-FS-03 PLT-F03\n", encoding="utf-8")
+        return str(order_path)
+
+    cards_by_proj = {
+        "PLT": [
+            {"id": "p1", "number": 1, "description": MAPPED_DESC},
+            {"id": "p2", "number": 2, "description": MAPPED_DESC + "\nsecond"},
+        ],
+        "CON": [
+            {"id": "c1", "number": 1, "description": MAPPED_DESC},
+        ],
+    }
+
+    # Poll 1: PLT-1 throws TimeoutError (counts toward PLT cap of 1 -> PLT-2 capped!), CON-1 still succeeds!
+    r1 = B.poll_once(
+        cfg,
+        kaneo_list_fn=lambda proj: cards_by_proj.get(proj, []),
+        agy_runner=flaky_agy,
+        active_agy_fn=lambda: 0,
+        signaller=lambda *a: None,
+        approvals_file=approvals,
+        dedupe_file=dedupe_file,
+        failures_file=failures_file,
+        orders_dir=orders_dir,
+    )
+    by_card = {r["card_key"]: r["action"] for r in r1["results"]}
+    assert by_card["PLT-1"] == "draft_failed"
+    assert by_card["PLT-2"] == "capped_draft_limit"
+    assert by_card["CON-1"] == "waiting_el_approval"
+    assert all("<=1300 chars" in p for p in prompts_seen)
+
+    # Poll 2: PLT-1 fails a 2nd time (hits MAX_DRAFT_FAILURES=2)
+    B.poll_once(
+        cfg,
+        kaneo_list_fn=lambda proj: [cards_by_proj["PLT"][0]] if proj == "PLT" else [],
+        agy_runner=flaky_agy,
+        active_agy_fn=lambda: 0,
+        signaller=lambda *a: None,
+        approvals_file=approvals,
+        dedupe_file=dedupe_file,
+        failures_file=failures_file,
+        orders_dir=orders_dir,
+    )
+    calls_before_p3 = len(prompts_seen)
+
+    # Poll 3: PLT-1 is skipped without calling agy (remembered >= 2 failures -> draft_failed)
+    r3 = B.poll_once(
+        cfg,
+        kaneo_list_fn=lambda proj: [cards_by_proj["PLT"][0]] if proj == "PLT" else [],
+        agy_runner=flaky_agy,
+        active_agy_fn=lambda: 0,
+        signaller=lambda *a: None,
+        approvals_file=approvals,
+        dedupe_file=dedupe_file,
+        failures_file=failures_file,
+        orders_dir=orders_dir,
+    )
+    assert r3["results"][0]["action"] == "draft_failed"
+    assert len(prompts_seen) == calls_before_p3
+
+    # Changed description resets failure count -> agy is called again!
+    changed_card = {"id": "p1", "number": 1, "description": MAPPED_DESC + "\nupdated desc"}
+    B.poll_once(
+        cfg,
+        kaneo_list_fn=lambda proj: [changed_card] if proj == "PLT" else [],
+        agy_runner=flaky_agy,
+        active_agy_fn=lambda: 0,
+        signaller=lambda *a: None,
+        approvals_file=approvals,
+        dedupe_file=dedupe_file,
+        failures_file=failures_file,
+        orders_dir=orders_dir,
+    )
+    assert len(prompts_seen) == calls_before_p3 + 1
