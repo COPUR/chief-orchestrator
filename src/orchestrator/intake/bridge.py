@@ -191,16 +191,28 @@ def _default_agy_drafter(prompt: str, order_path: pathlib.Path, timeout_s: int =
     return str(order_path)
 
 
-_REPO_LINE_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?\*?\*?Repository:?\*?\*?\s*:?\s*`?([^`\n]+?)`?\s*$")
+_REPO_LINE_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?\*?\*?(?:Repository|Hedef\s+repo):?\*?\*?\s*:?\s*(.+?)\s*$")
+_REPO_TOKEN_RE = re.compile(r"\b[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\b")
 
 
 def extract_target_repo(description: str, family_spec: dict[str, str]) -> str:
-    """Resolve target repo from card's Repository line; PLT must never default to COPUR/n8n-mcp."""
-    m = _REPO_LINE_RE.search(str(description or ""))
-    if m:
-        val = m.group(1).strip()
-        if val:
-            return val
+    """Resolve target repo from card's Repository or Hedef repo line; multiple repos -> UNCONFIRMED; PLT never defaults to COPUR/n8n-mcp."""
+    repos: list[str] = []
+    for m in _REPO_LINE_RE.finditer(str(description or "")):
+        raw = m.group(1).split("·", 1)[0].strip().strip("`")
+        tokens = _REPO_TOKEN_RE.findall(raw)
+        if tokens:
+            for tok in tokens:
+                if tok not in repos:
+                    repos.append(tok)
+        elif raw:
+            first = raw.split()[0].strip("`,;")
+            if first and first not in repos:
+                repos.append(first)
+    if len(repos) > 1:
+        return "UNCONFIRMED"
+    if len(repos) == 1:
+        return repos[0]
     default_repo = str(family_spec.get("repo") or "").strip()
     if str(family_spec.get("chief") or "").upper() == "PLT" and default_repo == "COPUR/n8n-mcp":
         return "UNCONFIRMED"

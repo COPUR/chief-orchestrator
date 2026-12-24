@@ -511,3 +511,18 @@ def test_plt161_live_fixes_profile_drop_prompt_repo_and_sha_env(tmp_path):
     plt_n8n = {"chief": "PLT", "repo": "COPUR/n8n-mcp"}
     assert B.extract_target_repo(MAPPED_DESC + "\n- **Repository:** COPUR/EV_PNC_infra\n", plt_n8n) == "COPUR/EV_PNC_infra"
     assert B.extract_target_repo(MAPPED_DESC, plt_n8n) == "UNCONFIRMED"
+
+
+def test_extract_target_repo_hedef_repo_trailing_meta_and_multiple_repos():
+    lend_spec = {"chief": "LEND", "repo": "COPUR/enhanced-loan-management"}
+    desc_hedef = MAPPED_DESC + "\n**Hedef repo:** COPUR/elms-core · branch main · owner LEND\n"
+    assert B.extract_target_repo(desc_hedef, lend_spec) == "COPUR/elms-core"
+
+    desc_hedef_bt = MAPPED_DESC + "\n- **Hedef repo:** `COPUR/consent-api`\n"
+    assert B.extract_target_repo(desc_hedef_bt, lend_spec) == "COPUR/consent-api"
+
+    desc_multi = MAPPED_DESC + "\n**Hedef repo:** COPUR/repo-a, COPUR/repo-b\n"
+    assert B.extract_target_repo(desc_multi, lend_spec) == "UNCONFIRMED"
+
+    desc_two_lines = MAPPED_DESC + "\nRepository: COPUR/repo-a\n**Hedef repo:** COPUR/repo-b\n"
+    assert B.extract_target_repo(desc_two_lines, lend_spec) == "UNCONFIRMED"
