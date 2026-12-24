@@ -38,6 +38,18 @@ DEFAULTS = {
         "io_budget": {"max_reads": 6, "max_writes": 0, "max_network_calls": 32, "max_latency_ms": 5000},
     },
     "worker": {"queue": None},
+    "vm_dispatch": {
+        "enabled": False,
+        "script_path": "/opt/agent-host/bin/agy_dispatch.sh",
+        "families": ["DEN", "PLT", "CON", "MSF", "OPF", "CBDC", "LEND", "ELMS", "AGAP", "FBX", "XBF"],
+        "timeout_s": 2700,
+        "result_dir": "~/grok-handover/var/agy-results",
+        "state_file": "var/vm_dispatch/idempotency.json",
+        "hold_dir": "~/grok-handover/locks",
+        "kaneo_secret_file": "/etc/agent-host/kaneo-orchestrator.env",
+        "kaneo_base_url": "http://127.0.0.1:5173",
+        "released_cards": [],
+    },
     "canary": {"build_id": "unversioned", "fail": False},
     # Acceptance runs (Phase 0) get their own queue chief-acceptance-<pid>; the live queues are served by the launchd
     # workers (com.copur.chief-orch.*) and must never be used or disturbed by a test.
@@ -144,6 +156,7 @@ DEFAULTS = {
             "z0hc9rp9wi8l08j5nlhab18k": {"project": "OPF", "user_id": "H0rkmIlSdepK4GKcW4nTAqAxOcSVFhOh", "agent": "opf-agent"},
             "fdgk0wqrvruqk4e4dwetv1qp": {"project": "MSF", "user_id": "82rJFuduuzJL29jg0tJ1R4uR2PrXBQfK", "agent": "msf-agent"},
             "rnfye6azt9632o7r1ehm8157": {"project": "DEN", "user_id": "FP3XXQXgsueYPRTktCuoxuanTJsbiNjw", "agent": "den-agent"},
+            "u1opi2ouhqw9sotunoks4yvy": {"project": "ORCH", "user_id": "Tq3D24XnERkORX6qhAVbgyasIDVzN4jq", "agent": "orchestrator-agent"},
         },
     },
     # Chief registry + gateway (Ali, 9 Dec 2026 15:34 Dubai): chiefs onboard themselves; dispatch only to registered, healthy
