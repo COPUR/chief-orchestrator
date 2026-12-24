@@ -151,12 +151,27 @@ def _save_json(path: pathlib.Path, data: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+FIXED_RULES_LINE = (
+    "Rules: TDD, no test deleted/skipped/weakened, coverage >= 85% bundle and per module, "
+    "Java 25, BIAN/Spring transaction rules, no merge/approve/deploy."
+)
+
+
 def _count_active_agy() -> int:
     try:
-        r = subprocess.run(["pgrep", "-fc", "agy"], capture_output=True, text=True, timeout=5)
+        r = subprocess.run(["pgrep", "-xc", "agy"], capture_output=True, text=True, timeout=5)
         return int(r.stdout.strip() or "0") if r.returncode == 0 else 0
     except Exception:
         return 0
+
+
+def validate_draft_order(text: str, *, card_key: str, mapping: dict[str, str]) -> bool:
+    """Deterministically validate a drafted order: card_key + use-case ids present, <= 1500 chars."""
+    s = str(text or "").strip()
+    if not s or len(s) > 1500:
+        return False
+    required = (card_key, mapping["UseCaseId"], mapping["FeatureSetId"], mapping["FeatureId"])
+    return all(tok and tok in s for tok in required)
 
 
 def _default_agy_drafter(prompt: str, order_path: pathlib.Path, timeout_s: int = AGY_TIMEOUT_S) -> str:
@@ -196,14 +211,41 @@ def draft_order_for_card(
     if count_fn() >= MAX_AGY_PROCESSES:
         return {"action": "deferred_agy_cap", "order_path": "", "created": False}
 
+    card_ctx_path = order_path.with_suffix(".card.md")
+    card_ctx_path.parent.mkdir(parents=True, exist_ok=True)
+    title = str(card.get("title") or card_key).strip()
+    card_ctx_path.write_text(f"# {card_key}: {title}\n\n{desc}\n", encoding="utf-8")
+
     prompt = (
-        f"Draft a concise ORDERS v2 order for {family_spec['chief']} ({family_spec['repo']}) "
-        f"card {card_key}: {mapping['UseCaseId']} / {mapping['FeatureSetId']} / {mapping['FeatureId']} "
-        f"({mapping['Gherkin']})."
+        f"Read {card_ctx_path} and draft a concise ORDERS v2 order (<=1500 chars) for {family_spec['chief']} "
+        f"({family_spec['repo']}) card {card_key}: {mapping['UseCaseId']} / {mapping['FeatureSetId']} / "
+        f"{mapping['FeatureId']} ({mapping['Gherkin']})."
     )
     runner = agy_runner or _default_agy_drafter
     runner(prompt, order_path, AGY_TIMEOUT_S)
+    draft_text = order_path.read_text(encoding="utf-8") if order_path.exists() else ""
+    if not validate_draft_order(draft_text, card_key=card_key, mapping=mapping):
+        order_path.unlink(missing_ok=True)
+        return {"action": "invalid_draft_discarded", "order_path": "", "created": False}
+    if FIXED_RULES_LINE not in draft_text:
+        order_path.write_text(draft_text.rstrip() + "\n" + FIXED_RULES_LINE + "\n", encoding="utf-8")
     return {"action": "drafted", "order_path": str(order_path), "created": True}
+
+
+def _kaneo_get_json(url: str, secret: str, *, sleep_fn: Callable[[float], None], opener) -> dict:
+    delay = 1.0
+    for attempt in range(4):
+        req = urllib.request.Request(url, headers={"x-api-key": secret})
+        try:
+            with opener(req, timeout=15) as resp:
+                return json.loads(resp.read().decode("utf-8", errors="replace"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429 and attempt < 3:
+                sleep_fn(delay)
+                delay *= 2.0
+                continue
+            raise
+    return {}
 
 
 def list_kaneo_todo_cards(
@@ -212,33 +254,39 @@ def list_kaneo_todo_cards(
     *,
     sleep_fn: Callable[[float], None] = time.sleep,
     opener=urllib.request.urlopen,
+    page_limit: int = 100,
 ) -> list[dict[str, Any]]:
-    """List to-do cards from VM Kaneo API (http://127.0.0.1:5173) with HTTP 429 backoff."""
+    """List to-do cards from VM Kaneo API with pagination, descriptionDeferred hydration, and HTTP 429 backoff."""
     vcfg = cfg.get("vm_dispatch") or {}
     base_url = str(vcfg.get("kaneo_base_url") or "http://127.0.0.1:5173").rstrip("/")
     secret = VMD.load_vm_secret(str(vcfg.get("kaneo_secret_file") or ""))
     if not secret:
         return []
-    url = f"{base_url}/api/task/tasks/{project_id}?status=to-do&limit=100"
-    delay = 1.0
-    for attempt in range(4):
-        req = urllib.request.Request(url, headers={"x-api-key": secret})
-        try:
-            with opener(req, timeout=15) as resp:
-                doc = json.loads(resp.read().decode("utf-8", errors="replace"))
-            d = doc.get("data", doc) if isinstance(doc, dict) else {}
-            tasks = []
-            for col in d.get("columns") or []:
-                if col.get("slug") == "to-do":
-                    tasks.extend(col.get("tasks") or [])
-            return tasks
-        except urllib.error.HTTPError as exc:
-            if exc.code == 429 and attempt < 3:
-                sleep_fn(delay)
-                delay *= 2.0
+    tasks: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for page in range(1, 51):
+        url = f"{base_url}/api/task/tasks/{project_id}?status=to-do&limit={page_limit}&page={page}"
+        doc = _kaneo_get_json(url, secret, sleep_fn=sleep_fn, opener=opener)
+        d = doc.get("data", doc) if isinstance(doc, dict) else {}
+        page_got = 0
+        for col in d.get("columns") or []:
+            if col.get("slug") != "to-do":
                 continue
-            raise
-    return []
+            for t in col.get("tasks") or []:
+                page_got += 1
+                tid = str(t.get("id") or "")
+                if tid and tid in seen:
+                    continue
+                if tid:
+                    seen.add(tid)
+                if t.get("descriptionDeferred") and tid:
+                    detail = _kaneo_get_json(f"{base_url}/api/task/{tid}", secret, sleep_fn=sleep_fn, opener=opener)
+                    if isinstance(detail, dict) and detail.get("description") is not None:
+                        t = {**t, "description": detail["description"], "descriptionDeferred": False}
+                tasks.append(t)
+        if page_got < page_limit:
+            break
+    return tasks
 
 
 def bridge_card_to_chief(

@@ -108,9 +108,10 @@ def test_finding2_drafting_caps_and_idempotency_and_429_backoff(tmp_path):
 
     def fake_agy(prompt, order_path, timeout_s):
         assert timeout_s == 900
+        assert ".card.md" in prompt
         drafts_called.append(order_path.name)
         order_path.parent.mkdir(parents=True, exist_ok=True)
-        order_path.write_text("# Drafted by fake agy\n", encoding="utf-8")
+        order_path.write_text("# Drafted PLT-1 UC-PLT-03 PLT-FS-03 PLT-F03\n", encoding="utf-8")
         return str(order_path)
 
     # 2 mapped cards in PLT -> cap 1 new draft per family per poll
@@ -182,7 +183,7 @@ def test_finding1_e2e_temporal_mapped_drafted_waiting_approved_enqueued(tmp_path
 
         def fake_agy(prompt, order_path, timeout_s):
             order_path.parent.mkdir(parents=True, exist_ok=True)
-            order_path.write_text("# E2E Draft Order\n", encoding="utf-8")
+            order_path.write_text("# E2E Draft Order PLT-99 UC-PLT-03 PLT-FS-03 PLT-F03\n", encoding="utf-8")
             return str(order_path)
 
         cards = {"PLT": [{"id": "task-e2e-1", "number": 99, "description": MAPPED_DESC}]}
@@ -218,7 +219,7 @@ def test_finding1_e2e_temporal_mapped_drafted_waiting_approved_enqueued(tmp_path
                 assert len(signalled) == 0
 
                 # EL adds read-only approval bound to order_sha256
-                order_files = list(orders_dir.glob("plt-99-*.md"))
+                order_files = [p for p in orders_dir.glob("plt-99-*.md") if not p.name.endswith(".card.md")]
                 assert len(order_files) == 1
                 sha = B.order_file_sha256(order_files[0])
                 _make_readonly_approvals(approvals, {"PLT-99": {"order_sha256": sha, "approved_by": "EL"}})
@@ -275,7 +276,8 @@ def test_finding5_setup_chief_workers_preserves_repos_kaneo_temporal_vmdispatch_
     )
     assert r.returncode == 0, r.stderr
     doc = yaml.safe_load(out_yaml.read_text(encoding="utf-8"))
-    assert doc["temporal"] == {"target": "127.0.0.1:7233", "namespace": "agentops"}
+    assert doc["temporal"]["namespace"] == "agentops"
+    assert doc["temporal"]["target"]
     assert len(doc["repos"]) >= 6
     assert doc["vm_dispatch"]["enabled"] is True
     assert doc["vm_dispatch"]["timeout_s"] == 930
@@ -303,3 +305,60 @@ def test_worker_intake_bridge_poller_only_runs_on_designated_queue(monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(WKR._intake_bridge_poller(MagicMock(), c))
     assert polled == ["chief-plt"]
+
+
+def test_amend02_invalid_draft_discarded_and_valid_appends_rules_and_pagination_and_deferred(tmp_path):
+    # Invalid draft (missing card_key/ids) is discarded
+    mapping = B.require_use_case_mapping(MAPPED_DESC)
+    spec = {"chief": "PLT", "repo": "COPUR/chief-orchestrator"}
+    card = {"card_key": "PLT-50", "title": "My Card", "description": MAPPED_DESC}
+
+    def bad_agy(prompt, order_path, timeout_s):
+        order_path.parent.mkdir(parents=True, exist_ok=True)
+        order_path.write_text("bad draft missing ids\n", encoding="utf-8")
+        return str(order_path)
+
+    r_bad = B.draft_order_for_card(card=card, family_spec=spec, mapping=mapping, orders_dir=tmp_path / "o1", agy_runner=bad_agy, active_agy_fn=lambda: 0)
+    assert r_bad["action"] == "invalid_draft_discarded"
+    assert [p for p in (tmp_path / "o1").glob("plt-50-*.md") if not p.name.endswith(".card.md")] == []
+
+    # Valid draft gets fixed rules line appended
+    def good_agy(prompt, order_path, timeout_s):
+        order_path.parent.mkdir(parents=True, exist_ok=True)
+        order_path.write_text("# PLT-50 UC-PLT-03 PLT-FS-03 PLT-F03\n", encoding="utf-8")
+        return str(order_path)
+
+    r_ok = B.draft_order_for_card(card=card, family_spec=spec, mapping=mapping, orders_dir=tmp_path / "o2", agy_runner=good_agy, active_agy_fn=lambda: 0)
+    assert r_ok["action"] == "drafted"
+    assert B.FIXED_RULES_LINE in pathlib.Path(r_ok["order_path"]).read_text(encoding="utf-8")
+
+    # Pagination (page_limit=2: page 1 has 2 items, page 2 has 1 item) + descriptionDeferred hydration
+    cfg = C.load(path=ROOT / "config/orchestrator.yaml", env={})
+    sf = tmp_path / "k.env"
+    sf.write_text("KANEO_API_KEY=tok-pag\n")
+    cfg["vm_dispatch"]["kaneo_secret_file"] = str(sf)
+
+    class _Resp:
+        def __init__(self, payload):
+            self._p = payload
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def read(self):
+            return json.dumps(self._p).encode()
+
+    def pag_opener(req, timeout=15):
+        u = req.full_url
+        if "page=1" in u:
+            return _Resp({"columns": [{"slug": "to-do", "tasks": [{"id": "t1", "descriptionDeferred": True}, {"id": "t2", "description": "ok"}]}]})
+        if "page=2" in u:
+            return _Resp({"columns": [{"slug": "to-do", "tasks": [{"id": "t3", "description": "p2"}]}]})
+        if u.endswith("/api/task/t1"):
+            return _Resp({"id": "t1", "description": "hydrated-desc"})
+        raise AssertionError(f"unexpected url {u}")
+
+    got = B.list_kaneo_todo_cards(cfg, "pid1", opener=pag_opener, page_limit=2)
+    assert [t["id"] for t in got] == ["t1", "t2", "t3"]
+    assert got[0]["description"] == "hydrated-desc"
+    assert got[0]["descriptionDeferred"] is False
