@@ -1,0 +1,316 @@
+"""ORCH-82: Portable Linux VM Chief Order Dispatch (UC-PLT-01 / PLT-FS-01 / PLT-F01).
+
+Runs fully inside the Linux VM via /opt/agent-host/bin/agy_dispatch.sh (argv list, no shell,
+no limactl, no Mac keychain, no Mac paths). Feature-flagged (default off), idempotent,
+hold/stop-aware, bounded timeout, and secret-safe.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import logging
+import os
+import pathlib
+import subprocess
+import urllib.request
+from typing import Any, Callable
+
+from temporalio import activity
+
+from .mask import mask
+
+LOG = logging.getLogger(__name__)
+TSI_TZ = dt.timezone(dt.timedelta(hours=3), name="TSİ")
+FORBIDDEN_PORTABILITY_TOKENS = ("limactl", "/Users/", "keychain", "osascript")
+REQUIRED_RESULT_FIELDS = ("family", "order", "exit_code", "conversation_id", "status", "result")
+
+
+class VmDispatchError(RuntimeError):
+    """Base error for VM dispatch failures, carrying structured Temporal outcome."""
+
+    def __init__(self, message: str, outcome: dict | None = None):
+        super().__init__(message)
+        self.outcome = outcome or {}
+
+
+class InvalidFamilyError(VmDispatchError):
+    """Raised when the requested family is not in the configured allowlist."""
+
+
+class HoldBlockedError(VmDispatchError):
+    """Raised when an active hold/stop marker blocks dispatch."""
+
+
+class PortabilityError(VmDispatchError):
+    """Raised when a Mac-only command or path is detected."""
+
+
+class MissingResultFileError(VmDispatchError):
+    """Raised when agy_dispatch.sh produces no readable result JSON file."""
+
+
+class DispatchTimeoutError(VmDispatchError):
+    """Raised when agy_dispatch.sh exceeds the configured bounded timeout."""
+
+
+class VmDispatchFailure(VmDispatchError):
+    """Raised when agy_dispatch.sh exits non-zero or reports status != ok."""
+
+
+def _now_tsi() -> str:
+    return dt.datetime.now(TSI_TZ).isoformat(timespec="seconds")
+
+
+def _assert_portable_str(value: str, label: str) -> None:
+    low = value.lower()
+    for token in FORBIDDEN_PORTABILITY_TOKENS:
+        if token.lower() in low:
+            raise PortabilityError(f"{label} violates VM portability rule: contains {token!r}")
+
+
+def _redact(value: Any, secret: str | None) -> Any:
+    if isinstance(value, str):
+        s = value.replace(secret, "[REDACTED]") if secret else value
+        return mask(s)
+    if isinstance(value, dict):
+        return {k: _redact(v, secret) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact(v, secret) for v in value]
+    return value
+
+
+def load_vm_secret(secret_file: str) -> str | None:
+    """Read a VM-local secret file (e.g. /etc/agent-host/...). Never touches Mac keychain."""
+    if not secret_file:
+        return None
+    _assert_portable_str(secret_file, "secret_file")
+    p = pathlib.Path(os.path.expanduser(secret_file))
+    if not p.exists():
+        return None
+    val = p.read_text(encoding="utf-8").strip()
+    return val or None
+
+
+def validate_family(family: str, allowed_families: list[str]) -> str:
+    allowed = {str(f).strip().upper() for f in (allowed_families or []) if str(f).strip()}
+    if not isinstance(family, str) or not family.strip():
+        raise InvalidFamilyError("family must be a non-empty string")
+    fam = family.strip()
+    if fam != fam.upper() or fam not in allowed:
+        raise InvalidFamilyError(f"unknown or unapproved family {family!r}")
+    return fam
+
+
+def check_hold_markers(hold_dir: str, family: str, card_key: str, released_cards: list[str] | None = None) -> None:
+    released = {str(c).strip() for c in (released_cards or []) if str(c).strip()}
+    if card_key and card_key in released:
+        return
+    base = pathlib.Path(os.path.expanduser(hold_dir))
+    if not base.exists():
+        return
+    candidates = (f"{family}.hold", f"{family}.stop", "GLOBAL.hold", "GLOBAL.stop", "halt", "stop")
+    for name in candidates:
+        marker = base / name
+        if marker.exists():
+            raise HoldBlockedError(f"dispatch blocked by active marker {marker.name}")
+
+
+def build_dispatch_command(
+    cfg: dict,
+    family: str,
+    order_path: str,
+    conversation_id: str | None = None,
+) -> list[str]:
+    vcfg = cfg["vm_dispatch"]
+    fam = validate_family(family, vcfg.get("families") or [])
+    script_path = str(vcfg.get("script_path") or "/opt/agent-host/bin/agy_dispatch.sh")
+    cmd = [script_path, fam, str(order_path)]
+    if conversation_id:
+        cmd.append(str(conversation_id))
+    for part in cmd:
+        _assert_portable_str(part, "dispatch_command")
+    return cmd
+
+
+def _default_runner(cmd: list[str], *, timeout: int) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, shell=False, text=True, capture_output=True, timeout=timeout)
+
+
+def _default_kaneo_poster(base_url: str, api_key: str, card_key: str, comment_text: str) -> dict:
+    url = f"{base_url.rstrip('/')}/api/comment/{card_key}"
+    body = json.dumps({"comment": comment_text}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={"x-api-key": api_key, "content-type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+    return {"ok": True, "status": resp.status, "body": raw[:500]}
+
+
+def _load_idempotency_store(state_file: pathlib.Path) -> dict:
+    if not state_file.exists():
+        return {}
+    return json.loads(state_file.read_text(encoding="utf-8"))
+
+
+def _save_idempotency_record(state_file: pathlib.Path, key: str, outcome: dict) -> None:
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    data = _load_idempotency_store(state_file)
+    data[key] = outcome
+    tmp = state_file.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=1, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, state_file)
+
+
+def _extract_result_path(stdout: str) -> pathlib.Path | None:
+    lines = [ln.strip() for ln in (stdout or "").splitlines() if ln.strip()]
+    if not lines:
+        return None
+    return pathlib.Path(os.path.expanduser(lines[-1]))
+
+
+def _parse_result_file(result_path: pathlib.Path | None) -> dict:
+    if result_path is None or not result_path.exists():
+        raise MissingResultFileError(
+            f"missing VM dispatch result JSON: {result_path}",
+            outcome={"status": "failed", "reason": "missing_result_file", "result_path": str(result_path or "")},
+        )
+    try:
+        data = json.loads(result_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise MissingResultFileError(
+            f"unreadable VM dispatch result JSON {result_path}: {exc}",
+            outcome={"status": "failed", "reason": "invalid_result_json", "result_path": str(result_path)},
+        ) from exc
+    if not isinstance(data, dict) or not all(k in data for k in REQUIRED_RESULT_FIELDS):
+        raise MissingResultFileError(
+            f"incomplete VM dispatch result JSON {result_path}",
+            outcome={"status": "failed", "reason": "incomplete_result_json", "result_path": str(result_path)},
+        )
+    return data
+
+
+def _format_kaneo_comment(family: str, order_path: str, status: str, result_path: str, ts_tsi: str) -> str:
+    return (
+        f"[VM-DISPATCH] family={family} order={order_path} status={status} "
+        f"result={result_path} at={ts_tsi} (TSİ)"
+    )
+
+
+def _record_kaneo(
+    vcfg: dict,
+    secret: str | None,
+    card_key: str,
+    comment_text: str,
+    kaneo_poster: Callable[..., dict] | None,
+) -> bool:
+    if not card_key or not secret:
+        return False
+    poster = kaneo_poster or _default_kaneo_poster
+    poster(vcfg.get("kaneo_base_url", "http://127.0.0.1:5173"), secret, card_key, comment_text)
+    return True
+
+
+@activity.defn
+def dispatch_vm_chief_order(
+    cfg: dict,
+    family: str,
+    order_path: str,
+    card_key: str = "",
+    attempt_key: str = "",
+    conversation_id: str | None = None,
+    runner: Callable[..., subprocess.CompletedProcess] | None = None,
+    kaneo_poster: Callable[..., dict] | None = None,
+    legacy_dispatch: Callable[[], dict] | None = None,
+) -> dict:
+    """Dispatch a family chief order inside the Linux VM and record outcome in Kaneo + Temporal."""
+    vcfg = cfg["vm_dispatch"]
+    if not vcfg.get("enabled", False):
+        if legacy_dispatch is not None:
+            res = dict(legacy_dispatch())
+        else:
+            res = {"orders": str(order_path), "action": "would_send", "gui_lock": "not_used"}
+        res["mode"] = "legacy_dry_run"
+        return res
+
+    fam = validate_family(family, vcfg.get("families") or [])
+    check_hold_markers(
+        vcfg.get("hold_dir", "~/grok-handover/locks"),
+        fam,
+        card_key,
+        vcfg.get("released_cards") or [],
+    )
+
+    idem_key = attempt_key or f"{card_key}:{order_path}:1"
+    state_file = pathlib.Path(os.path.expanduser(vcfg.get("state_file", "var/vm_dispatch/idempotency.json")))
+    existing = _load_idempotency_store(state_file).get(idem_key)
+    if existing is not None:
+        return {**existing, "idempotent_replay": True}
+
+    cmd = build_dispatch_command(cfg, fam, order_path, conversation_id=conversation_id)
+    timeout_s = int(vcfg.get("timeout_s", 2700))
+    secret = load_vm_secret(vcfg.get("kaneo_secret_file", ""))
+    exec_fn = runner or _default_runner
+    ts_tsi = _now_tsi()
+
+    try:
+        proc = exec_fn(cmd, timeout=timeout_s)
+    except subprocess.TimeoutExpired as exc:
+        outcome = _redact(
+            {
+                "mode": "vm_dispatch",
+                "family": fam,
+                "order": str(order_path),
+                "card_key": card_key,
+                "attempt_key": idem_key,
+                "exit_code": -1,
+                "conversation_id": conversation_id,
+                "status": "timeout",
+                "result_path": "",
+                "timestamp_tsi": ts_tsi,
+            },
+            secret,
+        )
+        _save_idempotency_record(state_file, idem_key, outcome)
+        comment = _redact(_format_kaneo_comment(fam, str(order_path), "timeout", "", ts_tsi), secret)
+        _record_kaneo(vcfg, secret, card_key, comment, kaneo_poster)
+        raise DispatchTimeoutError(f"VM dispatch timed out after {timeout_s}s", outcome=outcome) from exc
+
+    result_path = _extract_result_path(proc.stdout)
+    parsed = _parse_result_file(result_path)
+    exit_code = int(parsed["exit_code"])
+    status = str(parsed["status"])
+    ok = proc.returncode == 0 and exit_code == 0 and status == "ok"
+    final_status = "ok" if ok else "failed"
+
+    outcome = _redact(
+        {
+            "mode": "vm_dispatch",
+            "family": parsed["family"],
+            "order": parsed["order"],
+            "card_key": card_key,
+            "attempt_key": idem_key,
+            "exit_code": exit_code if exit_code != 0 else proc.returncode,
+            "conversation_id": parsed["conversation_id"],
+            "status": final_status,
+            "result": parsed["result"],
+            "result_path": str(result_path),
+            "timestamp_tsi": ts_tsi,
+            "idempotent_replay": False,
+        },
+        secret,
+    )
+    comment = _redact(_format_kaneo_comment(fam, str(order_path), final_status, str(result_path), ts_tsi), secret)
+    outcome["kaneo_recorded"] = _record_kaneo(vcfg, secret, card_key, comment, kaneo_poster)
+    _save_idempotency_record(state_file, idem_key, outcome)
+    LOG.info("vm_dispatch completed: family=%s card=%s status=%s", fam, card_key, final_status)
+
+    if not ok:
+        raise VmDispatchFailure(
+            f"VM dispatch failed: family={fam} rc={proc.returncode} exit_code={exit_code} status={status}",
+            outcome=outcome,
+        )
+    return outcome

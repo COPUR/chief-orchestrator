@@ -1,0 +1,349 @@
+"""TDD unit tests for ORCH-82: Portable Linux VM Chief Order Dispatch (UC-PLT-01 / PLT-FS-01 / PLT-F01)."""
+from __future__ import annotations
+
+import json
+import pathlib
+import subprocess
+from unittest.mock import MagicMock
+
+import pytest
+
+from orchestrator import vm_dispatch
+
+
+def _base_cfg(tmp_path: pathlib.Path, *, enabled: bool = True, families=None, released_cards=None, timeout_s: int = 30) -> dict:
+    secret_file = tmp_path / "etc" / "agent-host" / "kaneo-orchestrator.key"
+    secret_file.parent.mkdir(parents=True, exist_ok=True)
+    secret_file.write_text("kaneo-super-secret-token-99999\n", encoding="utf-8")
+    return {
+        "vm_dispatch": {
+            "enabled": enabled,
+            "script_path": "/opt/agent-host/bin/agy_dispatch.sh",
+            "families": families if families is not None else ["DEN", "PLT"],
+            "timeout_s": timeout_s,
+            "result_dir": str(tmp_path / "agy-results"),
+            "state_file": str(tmp_path / "state" / "idempotency.json"),
+            "hold_dir": str(tmp_path / "locks"),
+            "kaneo_secret_file": str(secret_file),
+            "kaneo_base_url": "http://127.0.0.1:5173",
+            "released_cards": released_cards if released_cards is not None else [],
+        }
+    }
+
+
+def _write_result(result_dir: pathlib.Path, name: str, payload: dict) -> pathlib.Path:
+    result_dir.mkdir(parents=True, exist_ok=True)
+    p = result_dir / name
+    p.write_text(json.dumps(payload), encoding="utf-8")
+    return p
+
+
+def test_happy_path_dispatches_inside_vm_and_records_ok_outcome(tmp_path):
+    cfg = _base_cfg(tmp_path, enabled=True)
+    result_file = _write_result(
+        tmp_path / "agy-results",
+        "DEN-20261224-083000.json",
+        {
+            "family": "DEN",
+            "order": "~/grok-handover/orders/den-sample-order.md",
+            "exit_code": 0,
+            "conversation_id": "conv-den-123",
+            "status": "ok",
+            "result": {"summary": "done"},
+        },
+    )
+    called_cmds = []
+
+    def fake_runner(cmd, *, timeout):
+        called_cmds.append((cmd, timeout))
+        return subprocess.CompletedProcess(cmd, 0, stdout=str(result_file) + "\n", stderr="")
+
+    kaneo_calls = []
+
+    def fake_kaneo_post(base_url, api_key, card_key, comment_text):
+        kaneo_calls.append({"base_url": base_url, "api_key": api_key, "card_key": card_key, "comment": comment_text})
+        return {"ok": True}
+
+    out = vm_dispatch.dispatch_vm_chief_order(
+        cfg=cfg,
+        family="DEN",
+        order_path="~/grok-handover/orders/den-sample-order.md",
+        card_key="ORCH-82",
+        attempt_key="ORCH-82:den-sample-order.md:1",
+        runner=fake_runner,
+        kaneo_poster=fake_kaneo_post,
+    )
+
+    assert len(called_cmds) == 1
+    cmd, timeout = called_cmds[0]
+    assert cmd == ["/opt/agent-host/bin/agy_dispatch.sh", "DEN", "~/grok-handover/orders/den-sample-order.md"]
+    assert timeout == 30
+    assert out["status"] == "ok"
+    assert out["family"] == "DEN"
+    assert out["exit_code"] == 0
+    assert out["conversation_id"] == "conv-den-123"
+    assert out["result_path"] == str(result_file)
+    assert out["card_key"] == "ORCH-82"
+    assert out["kaneo_recorded"] is True
+    assert len(kaneo_calls) == 1
+    comment = kaneo_calls[0]["comment"]
+    assert "DEN" in comment
+    assert "den-sample-order.md" in comment
+    assert "ok" in comment
+    assert str(result_file) in comment
+    assert "TSİ" in comment or "+03:00" in comment
+
+
+def test_unknown_family_fails_closed_without_invoking_dispatch(tmp_path):
+    cfg = _base_cfg(tmp_path, enabled=True)
+    runner = MagicMock()
+
+    with pytest.raises(vm_dispatch.InvalidFamilyError):
+        vm_dispatch.dispatch_vm_chief_order(
+            cfg=cfg,
+            family="UNKNOWN_FAM",
+            order_path="~/grok-handover/orders/bad.md",
+            card_key="ORCH-82",
+            attempt_key="ORCH-82:bad.md:1",
+            runner=runner,
+        )
+
+    runner.assert_not_called()
+
+
+def test_nonzero_exit_code_or_non_ok_status_recorded_as_failure(tmp_path):
+    cfg = _base_cfg(tmp_path, enabled=True)
+    result_file = _write_result(
+        tmp_path / "agy-results",
+        "DEN-20261224-083100.json",
+        {
+            "family": "DEN",
+            "order": "~/grok-handover/orders/den-fail.md",
+            "exit_code": 1,
+            "conversation_id": "conv-den-fail",
+            "status": "failed",
+            "result": {"error": "boom"},
+        },
+    )
+
+    def fake_runner(cmd, *, timeout):
+        return subprocess.CompletedProcess(cmd, 1, stdout=str(result_file) + "\n", stderr="err")
+
+    kaneo_calls = []
+
+    def fake_kaneo_post(base_url, api_key, card_key, comment_text):
+        kaneo_calls.append(comment_text)
+        return {"ok": True}
+
+    with pytest.raises(vm_dispatch.VmDispatchFailure) as exc_info:
+        vm_dispatch.dispatch_vm_chief_order(
+            cfg=cfg,
+            family="DEN",
+            order_path="~/grok-handover/orders/den-fail.md",
+            card_key="ORCH-82",
+            attempt_key="ORCH-82:den-fail.md:1",
+            runner=fake_runner,
+            kaneo_poster=fake_kaneo_post,
+        )
+
+    assert exc_info.value.outcome["status"] == "failed"
+    assert exc_info.value.outcome["exit_code"] == 1
+    assert len(kaneo_calls) == 1
+    assert "failed" in kaneo_calls[0]
+
+
+def test_missing_result_json_file_treated_as_failure(tmp_path):
+    cfg = _base_cfg(tmp_path, enabled=True)
+    missing_path = tmp_path / "agy-results" / "DEN-missing.json"
+
+    def fake_runner(cmd, *, timeout):
+        return subprocess.CompletedProcess(cmd, 0, stdout=str(missing_path) + "\n", stderr="")
+
+    with pytest.raises(vm_dispatch.MissingResultFileError) as exc_info:
+        vm_dispatch.dispatch_vm_chief_order(
+            cfg=cfg,
+            family="DEN",
+            order_path="~/grok-handover/orders/den-no-result.md",
+            card_key="ORCH-82",
+            attempt_key="ORCH-82:den-no-result.md:1",
+            runner=fake_runner,
+            kaneo_poster=lambda *a, **kw: {"ok": True},
+        )
+
+    assert exc_info.value.outcome["status"] == "failed"
+
+
+def test_bounded_timeout_terminates_process_and_fails(tmp_path):
+    cfg = _base_cfg(tmp_path, enabled=True, timeout_s=5)
+
+    def hanging_runner(cmd, *, timeout):
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+
+    with pytest.raises(vm_dispatch.DispatchTimeoutError) as exc_info:
+        vm_dispatch.dispatch_vm_chief_order(
+            cfg=cfg,
+            family="DEN",
+            order_path="~/grok-handover/orders/den-hang.md",
+            card_key="ORCH-82",
+            attempt_key="ORCH-82:den-hang.md:1",
+            runner=hanging_runner,
+            kaneo_poster=lambda *a, **kw: {"ok": True},
+        )
+
+    assert exc_info.value.outcome["status"] == "timeout"
+
+
+def test_feature_flag_off_preserves_legacy_dry_run_behaviour(tmp_path):
+    cfg = _base_cfg(tmp_path, enabled=False)
+    runner = MagicMock()
+    legacy_fn = MagicMock(return_value={"orders": "/tmp/o.md", "action": "would_send", "gui_lock": "acquired+released"})
+
+    out = vm_dispatch.dispatch_vm_chief_order(
+        cfg=cfg,
+        family="DEN",
+        order_path="~/grok-handover/orders/den-order.md",
+        card_key="ORCH-82",
+        attempt_key="ORCH-82:den-order.md:1",
+        runner=runner,
+        legacy_dispatch=legacy_fn,
+    )
+
+    runner.assert_not_called()
+    legacy_fn.assert_called_once()
+    assert out["action"] == "would_send"
+    assert out["mode"] == "legacy_dry_run"
+
+
+def test_idempotent_retry_same_key_does_not_dispatch_twice(tmp_path):
+    cfg = _base_cfg(tmp_path, enabled=True)
+    result_file = _write_result(
+        tmp_path / "agy-results",
+        "DEN-20261224-083200.json",
+        {
+            "family": "DEN",
+            "order": "~/grok-handover/orders/den-order.md",
+            "exit_code": 0,
+            "conversation_id": "conv-idem-1",
+            "status": "ok",
+            "result": {"ok": True},
+        },
+    )
+    runner = MagicMock(return_value=subprocess.CompletedProcess([], 0, stdout=str(result_file) + "\n", stderr=""))
+    kaneo_poster = MagicMock(return_value={"ok": True})
+
+    first = vm_dispatch.dispatch_vm_chief_order(
+        cfg=cfg,
+        family="DEN",
+        order_path="~/grok-handover/orders/den-order.md",
+        card_key="ORCH-82",
+        attempt_key="ORCH-82:den-order.md:attempt-1",
+        runner=runner,
+        kaneo_poster=kaneo_poster,
+    )
+    second = vm_dispatch.dispatch_vm_chief_order(
+        cfg=cfg,
+        family="DEN",
+        order_path="~/grok-handover/orders/den-order.md",
+        card_key="ORCH-82",
+        attempt_key="ORCH-82:den-order.md:attempt-1",
+        runner=runner,
+        kaneo_poster=kaneo_poster,
+    )
+
+    assert runner.call_count == 1
+    assert kaneo_poster.call_count == 1
+    assert second["idempotent_replay"] is True
+    assert second["conversation_id"] == first["conversation_id"]
+    assert second["status"] == "ok"
+
+
+def test_active_hold_or_stop_marker_blocks_dispatch_unless_released(tmp_path):
+    cfg = _base_cfg(tmp_path, enabled=True)
+    hold_dir = tmp_path / "locks"
+    hold_dir.mkdir(parents=True, exist_ok=True)
+    (hold_dir / "DEN.hold").write_text("held by Ali\n", encoding="utf-8")
+    runner = MagicMock()
+
+    with pytest.raises(vm_dispatch.HoldBlockedError):
+        vm_dispatch.dispatch_vm_chief_order(
+            cfg=cfg,
+            family="DEN",
+            order_path="~/grok-handover/orders/den-held.md",
+            card_key="ORCH-82",
+            attempt_key="ORCH-82:den-held.md:1",
+            runner=runner,
+        )
+    runner.assert_not_called()
+
+    # Explicitly released by Ali -> allowed
+    cfg_released = _base_cfg(tmp_path, enabled=True, released_cards=["ORCH-82"])
+    result_file = _write_result(
+        tmp_path / "agy-results",
+        "DEN-released.json",
+        {"family": "DEN", "order": "den-held.md", "exit_code": 0, "conversation_id": "c1", "status": "ok", "result": {}},
+    )
+    out = vm_dispatch.dispatch_vm_chief_order(
+        cfg=cfg_released,
+        family="DEN",
+        order_path="~/grok-handover/orders/den-held.md",
+        card_key="ORCH-82",
+        attempt_key="ORCH-82:den-held.md:2",
+        runner=lambda cmd, *, timeout: subprocess.CompletedProcess(cmd, 0, stdout=str(result_file) + "\n", stderr=""),
+        kaneo_poster=lambda *a, **kw: {"ok": True},
+    )
+    assert out["status"] == "ok"
+
+
+def test_kaneo_comment_and_temporal_record_without_secret_leak(tmp_path, caplog):
+    cfg = _base_cfg(tmp_path, enabled=True)
+    secret_val = "kaneo-super-secret-token-99999"
+    result_file = _write_result(
+        tmp_path / "agy-results",
+        "DEN-secret.json",
+        {"family": "DEN", "order": "den-order.md", "exit_code": 0, "conversation_id": "c2", "status": "ok", "result": {"note": f"key={secret_val}"}},
+    )
+    comments = []
+
+    def fake_kaneo_post(base_url, api_key, card_key, comment_text):
+        assert api_key == secret_val
+        comments.append(comment_text)
+        return {"ok": True}
+
+    with caplog.at_level("INFO"):
+        out = vm_dispatch.dispatch_vm_chief_order(
+            cfg=cfg,
+            family="DEN",
+            order_path="~/grok-handover/orders/den-order.md",
+            card_key="ORCH-82",
+            attempt_key="ORCH-82:den-order.md:secret-test",
+            runner=lambda cmd, *, timeout: subprocess.CompletedProcess(cmd, 0, stdout=str(result_file) + "\n", stderr=""),
+            kaneo_poster=fake_kaneo_post,
+        )
+
+    assert secret_val not in comments[0]
+    assert secret_val not in json.dumps(out)
+    assert secret_val not in caplog.text
+
+
+def test_vm_portability_no_limactl_no_mac_paths_no_keychain(tmp_path):
+    cfg = _base_cfg(tmp_path, enabled=True)
+    cmd = vm_dispatch.build_dispatch_command(
+        cfg=cfg,
+        family="DEN",
+        order_path="~/grok-handover/orders/den-order.md",
+        conversation_id="conv-1",
+    )
+    assert isinstance(cmd, list)
+    assert cmd[0] == "/opt/agent-host/bin/agy_dispatch.sh"
+    assert cmd == ["/opt/agent-host/bin/agy_dispatch.sh", "DEN", "~/grok-handover/orders/den-order.md", "conv-1"]
+    joined = " ".join(cmd)
+    assert "limactl" not in joined
+    assert "/Users/" not in joined
+    assert "keychain" not in joined.lower()
+    assert "security" not in joined.lower()
+
+    # Reject Mac-only secret paths fail-closed
+    bad_cfg = _base_cfg(tmp_path, enabled=True)
+    bad_cfg["vm_dispatch"]["kaneo_secret_file"] = "/Users/ali/secret.key"
+    with pytest.raises(vm_dispatch.PortabilityError):
+        vm_dispatch.load_vm_secret(bad_cfg["vm_dispatch"]["kaneo_secret_file"])
