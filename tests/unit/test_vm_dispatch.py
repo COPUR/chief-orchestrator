@@ -477,6 +477,7 @@ def test_finding1_chief_workflow_wires_vm_dispatch_behind_flag(monkeypatch):
     assert wf.board()["vm_dispatches"][0]["status"] == "ok"
 
     wf2 = W.ChiefWorkflow()
+    wf2._vm_cfg = {"vm_dispatch": {"enabled": False}}
     wf2.running = 1
     asyncio.run(wf2._run_card({"card_key": "ORCH-82", "repo": "r"}, "PLT"))
     assert len(child_calls) == 1
