@@ -1,7 +1,7 @@
 import asyncio, concurrent.futures, os, logging
 from temporalio.worker import Worker
 from .client import connect
-from . import activities as A, release_wf as RW, vm_dispatch as VMD
+from . import activities as A, release_wf as RW, vm_dispatch as VMD, workerboot as WB
 from .workflows import CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, PolicyProgram, SweepWorkflow, PrGateWorkflow
 
 ACTS = [A.mac_guard, A.kaneo_card, A.render_spec, A.dispatch, VMD.dispatch_vm_chief_order, A.pr_snapshot, A.evaluate_ci, A.evaluate_approvals,
@@ -44,15 +44,19 @@ async def _intake_bridge_poller(client, c):
 
 
 async def main():
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    from . import config
-    c = await connect()
-    cfg = config.load()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-        tasks = [w.run() for w in build_workers(c, cfg, ex)]
-        if cfg["intake"].get("colocate_on") == cfg["worker"]["queue"]:
-            tasks.append(_intake_bridge_poller(c, cfg))
-        await asyncio.gather(*tasks)
+    rot = WB.boot()
+    try:
+        from . import config
+        c_ = config.load()
+        c = await WB.connect_with_retry()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            tasks = [w.run() for w in build_workers(c, c_, ex)]
+            if c_["intake"].get("colocate_on") == c_["worker"]["queue"]:
+                tasks.append(_intake_bridge_poller(c, c_))
+            await asyncio.gather(*tasks)
+    finally:
+        if rot:
+            rot.stop()
 
 
 if __name__ == "__main__":

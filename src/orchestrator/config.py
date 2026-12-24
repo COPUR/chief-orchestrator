@@ -37,7 +37,16 @@ DEFAULTS = {
         "github_limit": 20,
         "io_budget": {"max_reads": 6, "max_writes": 0, "max_network_calls": 32, "max_latency_ms": 5000},
     },
-    "worker": {"queue": None},
+    "worker": {
+        "queue": None,
+        "connect": {"initial_s": 2, "factor": 2.0, "max_s": 60, "max_wait_s": 0},
+        "log": {"file": None, "max_bytes": 10 * 1024 * 1024, "keep": 3, "check_s": 30},
+    },
+    "vm_github": {
+        "token_helper": "/opt/agent-host/bin/gh-app-token.sh",
+        "app_name": "linux-agent-host-pilot",
+        "installation_id": "196848969",
+    },
     "vm_dispatch": {
         "enabled": False,
         "script_path": "/opt/agent-host/bin/agy_dispatch.sh",
@@ -444,8 +453,12 @@ def _apply_env(c, env):
     r = c["release"]
     r["store"] = env.get("CHIEF_RELEASE_STORE", r["store"]); r["file_dir"] = env.get("CHIEF_RELEASE_FILE_DIR", r["file_dir"])
     r["schema"] = env.get("CHIEF_RELEASE_SCHEMA", r["schema"]); r["var_dir"] = env.get("CHIEF_RELEASE_VAR_DIR", r["var_dir"])
+    if env.get("CHIEF_PG_CONTAINER"):
+        r["pg_container"] = env["CHIEF_PG_CONTAINER"]
     if env.get("CHIEF_QUEUE"):
         c["worker"]["queue"] = env["CHIEF_QUEUE"]
+    if env.get("CHIEF_LOG_FILE"):
+        c["worker"]["log"]["file"] = env["CHIEF_LOG_FILE"]
     if env.get("CHIEF_ACCEPTANCE_QUEUE"):
         c["acceptance"]["queue"] = env["CHIEF_ACCEPTANCE_QUEUE"]
     at = c["acceptance"]["temporal"]
@@ -510,6 +523,12 @@ def _validate(c):
         raise ConfigError("release.export_file must be a relative path inside the repo")
     if c["limiter"]["wait_s"] < 0 or c["limiter"]["poll_s"] < 1:
         raise ConfigError("limiter.wait_s must be >= 0 and limiter.poll_s >= 1")
+    wc = c["worker"]["connect"]
+    if wc["initial_s"] <= 0 or wc["factor"] < 1.0 or wc["max_s"] < wc["initial_s"] or wc["max_wait_s"] < 0:
+        raise ConfigError("worker.connect settings are unsafe")
+    wl = c["worker"]["log"]
+    if wl["max_bytes"] < 1024 or wl["keep"] < 0 or wl["check_s"] <= 0:
+        raise ConfigError("worker.log settings are unsafe")
     _validate_acceptance_temporal(c)
     _validate_intake(c)
     _validate_live(c)
