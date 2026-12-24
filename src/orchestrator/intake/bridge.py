@@ -112,7 +112,9 @@ def verify_el_approval(
     p_app = pathlib.Path(os.path.expanduser(str(approvals_file)))
     if not p_app.exists():
         return {"approved": False, "status": "waiting_el_approval", "order_sha256": actual_sha}
-    if os.access(p_app, os.W_OK):
+    mode = p_app.stat().st_mode
+    is_writable = bool(mode & 0o222) or (os.geteuid() != 0 and os.access(p_app, os.W_OK))
+    if is_writable:
         return {"approved": False, "status": "approvals_file_writable_refused", "order_sha256": actual_sha}
     records = json.loads(p_app.read_text(encoding="utf-8"))
     rec = records.get(card_key)
