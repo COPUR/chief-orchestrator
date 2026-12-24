@@ -191,6 +191,22 @@ def _default_agy_drafter(prompt: str, order_path: pathlib.Path, timeout_s: int =
     return str(order_path)
 
 
+_REPO_LINE_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?\*?\*?Repository:?\*?\*?\s*:?\s*`?([^`\n]+?)`?\s*$")
+
+
+def extract_target_repo(description: str, family_spec: dict[str, str]) -> str:
+    """Resolve target repo from card's Repository line; PLT must never default to COPUR/n8n-mcp."""
+    m = _REPO_LINE_RE.search(str(description or ""))
+    if m:
+        val = m.group(1).strip()
+        if val:
+            return val
+    default_repo = str(family_spec.get("repo") or "").strip()
+    if str(family_spec.get("chief") or "").upper() == "PLT" and default_repo == "COPUR/n8n-mcp":
+        return "UNCONFIRMED"
+    return default_repo or "UNCONFIRMED"
+
+
 def draft_order_for_card(
     *,
     card: dict[str, Any],
@@ -225,10 +241,16 @@ def draft_order_for_card(
     title = str(card.get("title") or card_key).strip()
     card_ctx_path.write_text(f"# {card_key}: {title}\n\n{desc}\n", encoding="utf-8")
 
+    target_repo = extract_target_repo(desc, family_spec)
     prompt = (
-        f"Read {card_ctx_path} and draft a concise ORDERS v2 order (<=1300 chars) for {family_spec['chief']} "
-        f"({family_spec['repo']}) card {card_key}: {mapping['UseCaseId']} / {mapping['FeatureSetId']} / "
-        f"{mapping['FeatureId']} ({mapping['Gherkin']})."
+        f"Read {card_ctx_path} and draft a concise ORDERS v2 order for {family_spec['chief']} "
+        f"(Repository: {target_repo}) card {card_key}: {mapping['UseCaseId']} / {mapping['FeatureSetId']} / "
+        f"{mapping['FeatureId']} ({mapping['Gherkin']}).\n"
+        "Reply with ONLY the order text as your final answer: no preamble, no plan or artifact file, "
+        "no questions, at most 1200 characters. Name the card key and the UseCaseId, FeatureSetId and "
+        "FeatureId verbatim. If the card has a Repository line, that repository (under COPUR/) is the "
+        "target; if unconfirmed, write 'Repository: UNCONFIRMED'. Require TDD, >= 85% coverage bundle "
+        "and per module, no deleted or weakened tests, a PR only (no merge)."
     )
     runner = agy_runner or _default_agy_drafter
     try:

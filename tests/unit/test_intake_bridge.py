@@ -442,7 +442,7 @@ def test_amend04_attempt_cap_failure_memory_exception_isolation_and_1300_char_pr
     assert by_card["PLT-1"] == "draft_failed"
     assert by_card["PLT-2"] == "capped_draft_limit"
     assert by_card["CON-1"] == "waiting_el_approval"
-    assert all("<=1300 chars" in p for p in prompts_seen)
+    assert all("at most 1200 characters" in p and "ONLY the order text" in p for p in prompts_seen)
 
     # Poll 2: PLT-1 fails a 2nd time (hits MAX_DRAFT_FAILURES=2)
     B.poll_once(
@@ -487,3 +487,27 @@ def test_amend04_attempt_cap_failure_memory_exception_isolation_and_1300_char_pr
         orders_dir=orders_dir,
     )
     assert len(prompts_seen) == calls_before_p3 + 1
+
+
+def test_plt161_live_fixes_profile_drop_prompt_repo_and_sha_env(tmp_path):
+    # 2a & 2d: profiles.live.intake dropped so CHIEF_PROFILE=live keeps colocate_on=chief-plt; SHA env var honoured
+    script = ROOT / "deploy" / "vm" / "setup-chief-workers.sh"
+    text = script.read_text(encoding="utf-8")
+    assert "SHA=${SHA:-" in text
+
+    out_yaml = tmp_path / "orchestrator.vm.yaml"
+    r = subprocess.run(
+        ["bash", str(script), "generate-config", str(ROOT / "config/orchestrator.yaml"), str(out_yaml), sys.executable],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert r.returncode == 0, r.stderr
+    loaded_live = C.load(path=out_yaml, env={"CHIEF_QUEUE": "chief-plt", "CHIEF_PROFILE": "live"})
+    assert loaded_live["intake"]["colocate_on"] == "chief-plt"
+    assert loaded_live["intake"]["handoff"]["mode"] == "chief_enqueue"
+
+    # 2c: Target repo comes from card Repository line; PLT never defaults to COPUR/n8n-mcp
+    plt_n8n = {"chief": "PLT", "repo": "COPUR/n8n-mcp"}
+    assert B.extract_target_repo(MAPPED_DESC + "\n- **Repository:** COPUR/EV_PNC_infra\n", plt_n8n) == "COPUR/EV_PNC_infra"
+    assert B.extract_target_repo(MAPPED_DESC, plt_n8n) == "UNCONFIRMED"
