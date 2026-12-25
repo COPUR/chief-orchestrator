@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import fcntl
 import json
+import logging
 import os
 import re
 import shutil
 import tempfile
+import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -16,6 +18,8 @@ from typing import Any, Callable, Protocol
 
 import yaml
 from temporalio import activity, workflow
+from temporalio.common import RetryPolicy
+from temporalio.exceptions import ApplicationError
 
 DEFAULT_APPROVALS_PATH = "/etc/agent-host-agents/order-approvals.json"
 DEFAULT_TELEGRAM_ENV_PATH = "/etc/agent-host/telegram.env"
@@ -500,14 +504,53 @@ def set_gate_a_runtime_hooks(
         _RUNTIME_HOOKS["approval_writer"] = approval_writer
 
 
+GATE_A_ACTIVITY_RETRY_POLICY = RetryPolicy(
+    maximum_attempts=3,
+    initial_interval=timedelta(seconds=2),
+    backoff_coefficient=2.0,
+    maximum_interval=timedelta(seconds=30),
+    non_retryable_error_types=["PermissionError", "KaneoAuthError", "ValueError", "KeyError"],
+)
+
+_GATE_A_LOGGER = logging.getLogger("orchestrator.gate_a_worker")
+
+
+def _record_terminal_failure_once(
+    inp: GateAChecklistInput,
+    err_type: str,
+    msg: str,
+    kaneo_comment: Callable[[str, str], None] | None,
+) -> None:
+    safe_msg = redact_secrets(msg)
+    _GATE_A_LOGGER.error("[Gate A] terminal failure card=%s type=%s detail=%s", inp.draft.card_key, err_type, safe_msg)
+    if kaneo_comment is not None:
+        try:
+            kaneo_comment(
+                inp.draft.card_key,
+                redact_secrets(f"[Gate A] status=FAILED type={err_type} order_sha256={inp.draft.order_sha256} detail={safe_msg}"),
+            )
+        except Exception:
+            pass
+
+
 @activity.defn
 async def run_gate_a_activity(inp: GateAChecklistInput) -> dict[str, Any]:
-    return await execute_gate_a(
-        inp,
-        registry=_RUNTIME_HOOKS.get("registry"),
-        kaneo_comment=_RUNTIME_HOOKS.get("kaneo_comment"),
-        approval_writer=_RUNTIME_HOOKS.get("approval_writer"),
-    )
+    kaneo_cb = _RUNTIME_HOOKS.get("kaneo_comment")
+    try:
+        return await execute_gate_a(
+            inp,
+            registry=_RUNTIME_HOOKS.get("registry"),
+            kaneo_comment=kaneo_cb,
+            approval_writer=_RUNTIME_HOOKS.get("approval_writer"),
+        )
+    except PermissionError as exc:
+        _record_terminal_failure_once(inp, "PermissionError", str(exc), kaneo_cb)
+        raise ApplicationError(redact_secrets(str(exc)), type="PermissionError", non_retryable=True) from exc
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            _record_terminal_failure_once(inp, "KaneoAuthError", f"HTTP {exc.code}", kaneo_cb)
+            raise ApplicationError(f"Kaneo auth error HTTP {exc.code}", type="KaneoAuthError", non_retryable=True) from exc
+        raise
 
 
 @workflow.defn
@@ -518,4 +561,5 @@ class GateAAutomationWorkflow:
             run_gate_a_activity,
             inp,
             start_to_close_timeout=timedelta(seconds=60),
+            retry_policy=GATE_A_ACTIVITY_RETRY_POLICY,
         )

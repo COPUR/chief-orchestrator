@@ -476,3 +476,88 @@ class TestSubprocessProviderAdapter(TestCase):
             with patch("sys.stderr", buf):
                 _redacting_excepthook(RuntimeError, RuntimeError("fail /opt/x/y"), None)
             self.assertNotIn("/opt/x/y", buf.getvalue())
+
+
+class TestGateARetryPolicyTemporal(IsolatedAsyncioTestCase):
+    async def test_transient_error_stops_at_max_attempts_and_permanent_errors_never_retry(self) -> None:
+        import tempfile
+        import urllib.error
+        from temporalio.client import WorkflowFailureError
+        from orchestrator.gate_a_automation import GATE_A_ACTIVITY_RETRY_POLICY, set_gate_a_runtime_hooks
+
+        self.assertEqual(GATE_A_ACTIVITY_RETRY_POLICY.maximum_attempts, 3)
+        self.assertIn("PermissionError", GATE_A_ACTIVITY_RETRY_POLICY.non_retryable_error_types or [])
+        self.assertIn("KaneoAuthError", GATE_A_ACTIVITY_RETRY_POLICY.non_retryable_error_types or [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / "ok.feature"
+            fp.write_text("Feature: OK\n", encoding="utf-8")
+            roles = RolesConfig(
+                drafter=RoleModelConfig("stub", "d1", "medium"),
+                gate_a_checker=RoleModelConfig("stub", "c1", "high"),
+                subagent_worker=RoleModelConfig("stub", "w1", "medium"),
+            )
+            draft = CardDraft("PLT-169", "PLT", "COPUR/chief-orchestrator", "a" * 64, str(fp), False, False, [], [], True)
+
+            async with await WorkflowEnvironment.start_time_skipping() as env:
+                async with Worker(
+                    env.client,
+                    task_queue="gate-a-retry-test",
+                    workflows=[GateAAutomationWorkflow],
+                    activities=[run_gate_a_activity],
+                ):
+                    # (a) Transient RuntimeError retries up to maximum_attempts (3) then fails workflow
+                    transient_attempts = 0
+                    def _transient_writer(*_a: object) -> None:
+                        nonlocal transient_attempts
+                        transient_attempts += 1
+                        raise RuntimeError("transient glitch")
+
+                    set_gate_a_runtime_hooks(approval_writer=_transient_writer)
+                    try:
+                        with self.assertRaises(WorkflowFailureError):
+                            await env.client.execute_workflow(
+                                GateAAutomationWorkflow.run,
+                                GateAChecklistInput(draft, roles, str(Path(tmp) / "a.json"), "", 1),
+                                id="wf-transient-retry",
+                                task_queue="gate-a-retry-test",
+                            )
+                        self.assertEqual(transient_attempts, 3)
+
+                        # (b) PermissionError is non-retryable (attempts == 1) and posts Kaneo comment once
+                        perm_attempts = 0
+                        comments: list[str] = []
+                        def _perm_writer(*_a: object) -> None:
+                            nonlocal perm_attempts
+                            perm_attempts += 1
+                            raise PermissionError("root-only file")
+
+                        set_gate_a_runtime_hooks(approval_writer=_perm_writer, kaneo_comment=lambda k, c: comments.append(c))
+                        with self.assertRaises(WorkflowFailureError):
+                            await env.client.execute_workflow(
+                                GateAAutomationWorkflow.run,
+                                GateAChecklistInput(draft, roles, str(Path(tmp) / "a.json"), "", 1),
+                                id="wf-perm-nonretry",
+                                task_queue="gate-a-retry-test",
+                            )
+                        self.assertEqual(perm_attempts, 1)
+                        self.assertEqual(len(comments), 1)
+
+                        # (c) Kaneo HTTP 401/403 is non-retryable (attempts == 1)
+                        auth_attempts = 0
+                        def _auth_writer(*_a: object) -> None:
+                            nonlocal auth_attempts
+                            auth_attempts += 1
+                            raise urllib.error.HTTPError("http://127.0.0.1", 401, "Unauthorized", {}, None)
+
+                        set_gate_a_runtime_hooks(approval_writer=_auth_writer)
+                        with self.assertRaises(WorkflowFailureError):
+                            await env.client.execute_workflow(
+                                GateAAutomationWorkflow.run,
+                                GateAChecklistInput(draft, roles, str(Path(tmp) / "a.json"), "", 1),
+                                id="wf-401-nonretry",
+                                task_queue="gate-a-retry-test",
+                            )
+                        self.assertEqual(auth_attempts, 1)
+                    finally:
+                        set_gate_a_runtime_hooks()
