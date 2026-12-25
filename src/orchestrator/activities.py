@@ -7,7 +7,7 @@ from __future__ import annotations
 import json, os, pathlib, shutil, subprocess, tempfile, time, datetime as dt
 import yaml
 from temporalio import activity
-from . import gates, releasegate, zerosec
+from . import architect_review as _architect_review, gates, releasegate, zerosec
 from .mask import mask
 
 from . import config as _config
@@ -65,6 +65,12 @@ def _gh(chief, args):
     if rc != 0:
         raise RuntimeError(f"gh {args[:3]} failed: {err[-300:]}")
     return out, ident
+
+
+@activity.defn
+def architect_review(chief: str, repo: str, pr: int, author_run: dict | None = None) -> dict:
+    """Run automated Gate B architect review for a PR head via GitHub App."""
+    return _architect_review.review_pull_request(repo, pr, config=_C, author_run=author_run)
 
 
 @activity.defn

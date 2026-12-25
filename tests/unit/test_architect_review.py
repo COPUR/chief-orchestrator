@@ -81,3 +81,63 @@ class TestArchitectReviewEdgeCases(TestCase):
         p = Path(__file__).resolve().parents[2] / "policy" / "plt.yaml"
         self.assertTrue(p.is_file())
         self.assertIn("85.0", p.read_text(encoding="utf-8"))
+
+
+def test_review_pull_request_uses_github_and_provider_runner(tmp_path, monkeypatch):
+    import json
+    import subprocess
+    from orchestrator import architect_review as ar
+
+    gp = tmp_path / "golden"
+    gp.mkdir()
+    (gp / "01-rules.md").write_text("RULE-TEST-01 BLOCKER test-rule-content\n", encoding="utf-8")
+
+    cfg = {
+        "gate_b": {
+            "golden_principles_dir": str(gp),
+            "roles": {
+                "author_chief": {"provider": "prov-a", "model": "author-m1"},
+                "architect_reviewer": {"provider": "prov-a", "model": "review-m2", "effort": "high"},
+            },
+            "providers": {
+                "prov-a": {"command": ["echo-prov", "--model", "{model}", "--effort", "{effort}"], "timeout_s": 10},
+            },
+        },
+        "vm_github": {"token_helper": str(tmp_path / "no-helper")},
+    }
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs.get("input")))
+        if cmd[0] == "echo-prov":
+            return subprocess.CompletedProcess(cmd, 0, stdout="VERDICT: APPROVE\nNo findings.\n", stderr="")
+        if cmd[:2] == ["gh", "api"] and "reviews" not in cmd[-1] and "-X" not in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"head": {"sha": "d" * 40}}), stderr="")
+        if cmd[:2] == ["gh", "pr"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="+hello\n", stderr="")
+        if cmd[:2] == ["gh", "api"] and "-X" not in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+        if cmd[:3] == ["gh", "api", "-X"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"id": 99}', stderr="")
+        raise AssertionError(f"unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    res = ar.review_pull_request("COPUR/example", 7, config=cfg)
+    assert res["gate_ok"] is True
+    assert res["verdict"] == "APPROVE"
+    assert any("test-rule-content" in (inp or "") for _, inp in calls)
+
+
+def test_build_model_runner_errors_on_unknown_provider_or_nonzero(monkeypatch):
+    import pytest
+    import subprocess
+    from orchestrator import architect_review as ar
+
+    runner = ar._build_model_runner({"providers": {"p1": {"command": ["bad-cmd"], "timeout_s": 5}}})
+    with pytest.raises(ValueError):
+        runner({"provider": "missing", "model": "m"}, "hi")
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a[0], 1, stdout="", stderr="boom"))
+    with pytest.raises(RuntimeError):
+        runner({"provider": "p1", "model": "m"}, "hi")

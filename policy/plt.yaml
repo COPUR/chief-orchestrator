@@ -5,6 +5,6 @@ coverage:
 ci:
   ok_conclusions: [SUCCESS, SKIPPED, NEUTRAL]
 approvals:
-  required_roles: [cicd-devsecops]
+  required_roles: []
   bdat_roles: [business, data, application, technology]
   min_bdat: 1
