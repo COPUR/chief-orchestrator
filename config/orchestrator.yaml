@@ -126,3 +126,15 @@ profiles:
       poll: {max_items: 500}     # the cap is per poll in card-number order; 50 hid new cards behind the Backlog
       sources:
         kaneo: {enabled: true, projects: [DEN], statuses: [to-do], via: api, poll_interval_s: 120}
+
+
+intake:
+  kaneo_http:
+    timeout_s: 15
+    max_retries: 3
+    base_delay_s: 1.0
+    max_backoff_s: 30.0
+    max_retry_after_s: 60.0
+    breaker_failure_threshold: 5
+    breaker_cooldown_s: 60.0
+    detail_rps: 2.0

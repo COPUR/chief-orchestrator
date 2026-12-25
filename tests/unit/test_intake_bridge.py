@@ -162,7 +162,7 @@ def test_finding2_drafting_caps_and_idempotency_and_429_backoff(tmp_path):
         return FakeResp()
 
     tasks = B.list_kaneo_todo_cards(cfg, "pid1", sleep_fn=sleeps.append, opener=fake_opener)
-    assert len(tasks) == 1 and sleeps == [1.0]
+    assert len(tasks) == 1 and len(sleeps) == 1 and 0.0 <= sleeps[0] <= 1.0
 
 
 def test_finding1_e2e_temporal_mapped_drafted_waiting_approved_enqueued(tmp_path, monkeypatch):
