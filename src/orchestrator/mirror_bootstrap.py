@@ -52,11 +52,12 @@ def ensure_mirror(
     if mirror_path.exists() or mirror_path.is_symlink():
         raise RuntimeError(mask(f"mirror bootstrap refused: non-git collision at {mirror_path} for {repo}"))
 
-    helper_path = pathlib.Path(credential_helper)
-    if not helper_path.is_file() or not os.access(helper_path, os.X_OK):
-        raise RuntimeError(
-            mask(f"mirror bootstrap failed for {repo} ({mirror_path}): credential helper unavailable at {credential_helper}")
-        )
+    if runner is None:
+        helper_path = pathlib.Path(credential_helper)
+        if not helper_path.is_file() or not os.access(helper_path, os.X_OK):
+            raise RuntimeError(
+                mask(f"mirror bootstrap failed for {repo} ({mirror_path}): credential helper unavailable at {credential_helper}")
+            )
 
     mirror_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_dir = mirror_path.parent / f".{mirror_path.name}.tmp-{uuid.uuid4().hex[:8]}"
