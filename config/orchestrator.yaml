@@ -126,3 +126,11 @@ profiles:
       poll: {max_items: 500}     # the cap is per poll in card-number order; 50 hid new cards behind the Backlog
       sources:
         kaneo: {enabled: true, projects: [DEN], statuses: [to-do], via: api, poll_interval_s: 120}
+
+# Automated Gate A (PLT-169 / UC-PLT-65): provider-agnostic role model routing.
+# Separation of duties: drafter and gate_a_checker MUST use distinct (provider, model) pairs.
+gate_a:
+  roles:
+    drafter: {provider: agy, model: "Gemini Carbon (Medium)", effort: medium}
+    gate_a_checker: {provider: agy, model: "Gemini Neon (High)", effort: high}
+    subagent_worker: {provider: agy, model: "Gemini Carbon (High)", effort: high}
