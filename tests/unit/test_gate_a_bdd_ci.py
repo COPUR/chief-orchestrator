@@ -24,3 +24,11 @@ test_locked_gate_a_journey_stub_provider = _JRN_MOD.test_locked_gate_a_journey_s
 test_locked_gate_a_journey_unknown_provider_fails_closed = _JRN_MOD.test_locked_gate_a_journey_unknown_provider_fails_closed
 test_locked_gate_a_stub_rejected_outside_tests = _JRN_MOD.test_locked_gate_a_stub_rejected_outside_tests
 test_locked_gate_a_unit_and_setup_wired = _JRN_MOD.test_locked_gate_a_unit_and_setup_wired
+
+_DEF_SPEC = importlib.util.spec_from_file_location("test_gate_a_defaults_locked_journey", _TESTS_DIR / "journey" / "test_gate_a_defaults_locked_journey.py")
+assert _DEF_SPEC is not None and _DEF_SPEC.loader is not None
+_DEF_MOD = importlib.util.module_from_spec(_DEF_SPEC)
+_DEF_SPEC.loader.exec_module(_DEF_MOD)
+
+test_locked_gate_a_defaults_entry_point = _DEF_MOD.test_locked_gate_a_defaults_entry_point
+test_locked_gate_a_defaults_privileged_writer_wired_in_setup = _DEF_MOD.test_locked_gate_a_defaults_privileged_writer_wired_in_setup

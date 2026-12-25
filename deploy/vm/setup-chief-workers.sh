@@ -227,12 +227,18 @@ install_gate_a_helper() {
 #!/usr/bin/env python3
 import pathlib, sys
 sys.path.insert(0, "/opt/agent-host/chief-orch-runtime/src")
-from orchestrator.gate_a_automation import DEFAULT_APPROVALS_PATH, write_approval_safe
-if len(sys.argv) != 3:
-    sys.exit("usage: gate-a-approve <card_key> <order_sha256>")
-write_approval_safe(pathlib.Path(DEFAULT_APPROVALS_PATH), sys.argv[1], sys.argv[2])
+from orchestrator.gate_a_automation import write_approval_safe
+if len(sys.argv) != 4:
+    sys.exit("usage: gate-a-approve <approvals_path> <card_key> <order_sha256>")
+write_approval_safe(pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3])
 EOF
+  chown root:root /opt/agent-host/bin/gate-a-approve
   chmod 0755 /opt/agent-host/bin/gate-a-approve
+  cat >/etc/sudoers.d/chief-orch-gate-a <<EOF
+$RUN_USER ALL=(root) NOPASSWD: /opt/agent-host/bin/gate-a-approve
+EOF
+  chmod 0440 /etc/sudoers.d/chief-orch-gate-a
+  visudo -cf /etc/sudoers.d/chief-orch-gate-a
   if [ -f "$RUNTIME/deploy/vm/chief-orch-worker@gate-a.service" ]; then
     install -m 0644 "$RUNTIME/deploy/vm/chief-orch-worker@gate-a.service" /etc/systemd/system/chief-orch-worker@gate-a.service
     systemctl daemon-reload 2>/dev/null || true

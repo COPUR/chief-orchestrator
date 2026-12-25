@@ -399,3 +399,43 @@ class TestSubprocessProviderAdapter(TestCase):
             started: list[str] = []
             scan_intake_folder_once(orders, approvals, starter=lambda wf_id, _: started.append(wf_id))
             self.assertEqual(len(started), 1)
+
+    def test_gate_a_worker_default_kaneo_helpers(self) -> None:
+        import io
+        import tempfile
+        from unittest.mock import patch
+        from orchestrator.gate_a_worker import _default_kaneo_comment, _load_kaneo_api_key
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env_f = Path(tmp) / "kaneo.env"
+            env_f.write_text("KANEO_API_KEY=from-file-key\n", encoding="utf-8")
+            self.assertEqual(_load_kaneo_api_key({"kaneo_env_file": str(env_f)}), "from-file-key")
+            self.assertEqual(_load_kaneo_api_key({"kaneo_api_key": "direct-key"}), "direct-key")
+            self.assertEqual(_load_kaneo_api_key({"kaneo_env_file": str(Path(tmp) / "none")}), "")
+
+            class _FakeResp:
+                def __init__(self, payload: bytes) -> None:
+                    self._buf = io.BytesIO(payload)
+                def read(self) -> bytes:
+                    return self._buf.read()
+                def __enter__(self) -> "_FakeResp":
+                    return self
+                def __exit__(self, *a: object) -> None:
+                    pass
+
+            calls: list[str] = []
+            def _fake_urlopen(req: object, timeout: int = 15) -> _FakeResp:
+                url = getattr(req, "full_url", "")
+                calls.append(url)
+                if "/tasks" in url:
+                    return _FakeResp(b'[{"id": "task-plt-900", "number": 900}]')
+                return _FakeResp(b'{"id": "c1"}')
+
+            with patch("orchestrator.config.gate_a_runtime_env", return_value={
+                "kaneo_api_url": "http://127.0.0.1:5173",
+                "kaneo_api_key": "k-1",
+                "kaneo_env_file": "",
+            }):
+                with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+                    _default_kaneo_comment("PLT-900", "Gate A approved")
+            self.assertEqual(len(calls), 2)
