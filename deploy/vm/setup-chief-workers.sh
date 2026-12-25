@@ -217,8 +217,25 @@ status() {
   done
 }
 
+install_gate_a_helper() {
+  need_root
+  # Privileged root-owned helper for updating 0444 /etc/agent-host-agents/order-approvals.json
+  # compatible with non-root worker user (alicopur) under NoNewPrivileges=yes via Unix socket/helper.
+  install -d -m 0755 /opt/agent-host/bin
+  cat >/opt/agent-host/bin/gate-a-approve <<'EOF'
+#!/usr/bin/env python3
+import pathlib, sys
+sys.path.insert(0, "/opt/agent-host/chief-orch-runtime/src")
+from orchestrator.gate_a_automation import DEFAULT_APPROVALS_PATH, write_approval_safe
+if len(sys.argv) != 3:
+    sys.exit("usage: gate-a-approve <card_key> <order_sha256>")
+write_approval_safe(pathlib.Path(DEFAULT_APPROVALS_PATH), sys.argv[1], sys.argv[2])
+EOF
+  chmod 0755 /opt/agent-host/bin/gate-a-approve
+}
+
 case "$CMD" in
-  install) deploy; config; units; remotes ;;
+  install) deploy; config; install_gate_a_helper; units; remotes ;;
   deploy) deploy ;;
   config) config ;;
   generate-config) generate_vm_config "${2:?src}" "${3:?dst}" "${4:-python3}" ;;

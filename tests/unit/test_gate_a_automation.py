@@ -11,6 +11,11 @@ from unittest import IsolatedAsyncioTestCase, TestCase
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 
+from orchestrator.gate_a_adapters import (
+    SubprocessProviderAdapter,
+    _default_subprocess_runner,
+    build_default_adapter_registry,
+)
 from orchestrator.gate_a_automation import (
     AdapterRegistry,
     CardDraft,
@@ -331,3 +336,42 @@ class TestGateAWorkflowTemporal(IsolatedAsyncioTestCase):
                     )
                     self.assertEqual(res_sod["status"], "REFUSED")
                     self.assertEqual(res_sod["reason"], "separation_of_duties_violation")
+
+
+class TestSubprocessProviderAdapter(TestCase):
+    def test_adapter_registry_and_subprocess_paths(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = Path(tmp) / "ok.feature"
+            fp.write_text("Feature: OK\n", encoding="utf-8")
+            draft = CardDraft("PLT-169", "PLT", "COPUR/chief-orchestrator", "a" * 64, str(fp), False, False, [], [], True)
+            role = RoleModelConfig("agy", "m1", "high")
+
+            reg = build_default_adapter_registry(runner=lambda cmd, prompt, t: (0, '{"gaps": ["extra_gap"]}', ""))
+            self.assertEqual(reg.resolve("agy").run_checklist(role, draft), ["extra_gap"])
+            with self.assertRaises(KeyError):
+                reg.resolve("unknown-prov")
+
+            timeout_ad = SubprocessProviderAdapter(runner=lambda c, p, t: (124, "", "timeout"))
+            self.assertIn("provider_timeout", timeout_ad.run_checklist(role, draft))
+
+            err_ad = SubprocessProviderAdapter(runner=lambda c, p, t: (2, "", "err"))
+            self.assertIn("provider_exit_2", err_ad.run_checklist(role, draft))
+
+            bad_shape = SubprocessProviderAdapter(runner=lambda c, p, t: (0, '{"gaps": "not-list"}', ""))
+            self.assertIn("provider_invalid_json", bad_shape.run_checklist(role, draft))
+
+            rem_ok = SubprocessProviderAdapter(runner=lambda c, p, t: (0, '{"fixed": true}', ""))
+            self.assertTrue(rem_ok.remediate_gap(role, draft, "missing_gherkin_feature"))
+            rem_fail = SubprocessProviderAdapter(runner=lambda c, p, t: (1, "", "err"))
+            self.assertFalse(rem_fail.remediate_gap(role, draft, "missing_gherkin_feature"))
+            rem_bad = SubprocessProviderAdapter(runner=lambda c, p, t: (0, "not-json", ""))
+            self.assertFalse(rem_bad.remediate_gap(role, draft, "missing_gherkin_feature"))
+
+            # Real subprocess runner with python3 -c (shell=False)
+            rc, out, _ = _default_subprocess_runner(["python3", "-c", "print('ok')"], "", 5)
+            self.assertEqual(rc, 0)
+            self.assertEqual(out.strip(), "ok")
+            rc_to, _, _ = _default_subprocess_runner(["python3", "-c", "import time; time.sleep(2)"], "", 1)
+            self.assertEqual(rc_to, 124)

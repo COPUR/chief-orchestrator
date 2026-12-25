@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
+import re
+import shutil
+import tempfile
+import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -14,6 +20,19 @@ from temporalio import activity, workflow
 DEFAULT_APPROVALS_PATH = "/etc/agent-host-agents/order-approvals.json"
 DEFAULT_TELEGRAM_ENV_PATH = "/etc/agent-host/telegram.env"
 APPROVED_BY_GATE_A = "orchestrator-gate-a"
+
+_SECRET_PATTERNS = (
+    re.compile(r"gh[pousr]_[A-Za-z0-9_]{12,}"),
+    re.compile(r"\b\d{8,12}:[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"(?i)(token|secret|password|api[_-]?key)\s*[:=]\s*\S+"),
+)
+
+
+def redact_secrets(text: str) -> str:
+    out = text
+    for pat in _SECRET_PATTERNS:
+        out = pat.sub("[REDACTED]", out)
+    return out
 
 
 def build_workflow_id(feature_short: str, activity_name: str) -> str:
@@ -90,6 +109,8 @@ class StubProviderAdapter:
 
 
 class AdapterRegistry:
+    """Fail-closed provider registry: unknown providers raise KeyError."""
+
     def __init__(self) -> None:
         self._adapters: dict[str, ProviderAdapter] = {"stub": StubProviderAdapter()}
 
@@ -98,7 +119,7 @@ class AdapterRegistry:
 
     def resolve(self, provider: str) -> ProviderAdapter:
         if provider not in self._adapters:
-            return StubProviderAdapter()
+            raise KeyError(f"unknown provider: {provider}")
         return self._adapters[provider]
 
 
@@ -107,7 +128,6 @@ def order_drafting_topological(
     done_keys: set[str],
 ) -> dict[str, Any]:
     """Return topological ready_order and deferred map; raise ValueError on cycle."""
-    # Cycle detection (3-color DFS)
     state: dict[str, int] = {}
 
     def dfs(node: str, stack: list[str]) -> None:
@@ -155,7 +175,7 @@ CANONICAL_REPO_MAP: dict[str, set[str]] = {
     "ELMS": {"COPUR/enhanced-loan-management"},
     "CBDC": {"COPUR/enterprise-loan-management-system"},
     "OPF": {"COPUR/OPF_Agentive_Platform_V4"},
-    "PLT": {"COPUR/chief-orchestrator"},
+    "PLT": {"COPUR/chief-orchestrator", "COPUR/EV_PNC_docs"},
 }
 
 
@@ -206,7 +226,9 @@ def reconcile_stale_card(
             "reason": "missing_verifiable_evidence",
         }
     reason = "already_on_main" if candidate.on_main else "source_closed"
-    comment = f"Stale-card reconcile ({reason}): closed with evidence {candidate.evidence_ref}"
+    comment = redact_secrets(
+        f"Stale-card reconcile ({reason}): closed with evidence {candidate.evidence_ref}"
+    )
     kaneo_comment(candidate.card_key, comment)
     return {
         "card_key": candidate.card_key,
@@ -233,19 +255,33 @@ def format_turkish_human_decision_message(items: list[HumanDecisionItem]) -> str
     return "\n".join(lines)
 
 
-def _load_telegram_env(env_path: Path) -> tuple[str, str]:
-    token = ""
-    chat_id = ""
+def _load_telegram_env(env_path: Path) -> dict[str, str]:
+    vals: dict[str, str] = {}
+    if not env_path.exists():
+        return vals
     for line in env_path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         k, v = line.split("=", 1)
-        if k.strip() == "TELEGRAM_BOT_TOKEN":
-            token = v.strip().strip('"').strip("'")
-        elif k.strip() == "TELEGRAM_CHAT_ID":
-            chat_id = v.strip().strip('"').strip("'")
-    return token, chat_id
+        vals[k.strip()] = v.strip().strip('"').strip("'")
+    return vals
+
+
+def _default_telegram_sender(
+    token: str,
+    chat_id: str,
+    message: str,
+    *,
+    opener: Callable[..., Any] = urllib.request.urlopen,
+) -> None:
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = json.dumps({"chat_id": chat_id, "text": message}).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+    with opener(req, timeout=15) as resp:
+        status = getattr(resp, "status", 200)
+        if int(status) >= 400:
+            raise RuntimeError(f"telegram_http_{status}")
 
 
 def send_daily_human_decision_telegram(
@@ -258,15 +294,20 @@ def send_daily_human_decision_telegram(
     msg = format_turkish_human_decision_message(items)
     if not msg:
         return {"sent": False, "reason": "no_human_decision_items"}
+    env_vals = _load_telegram_env(env_path)
+    token = env_vals.get("TELEGRAM_BOT_TOKEN", "")
+    chat_id = env_vals.get("TELEGRAM_ALLOWED_CHAT_ID") or env_vals.get("TELEGRAM_CHAT_ID", "")
+    if not token or not chat_id:
+        return {"sent": False, "reason": "missing_telegram_env"}
     if state_path.exists():
         state = json.loads(state_path.read_text(encoding="utf-8"))
         if state.get("last_sent_date") == today:
             return {"sent": False, "reason": "already_sent_today"}
-    token, chat_id = _load_telegram_env(env_path)
-    if not token or not chat_id:
-        return {"sent": False, "reason": "missing_telegram_env"}
-    if sender is not None:
-        sender(token, chat_id, msg)
+    send_fn = sender or _default_telegram_sender
+    try:
+        send_fn(token, chat_id, msg)
+    except Exception:
+        return {"sent": False, "reason": "delivery_error"}
     state_path.parent.mkdir(parents=True, exist_ok=True)
     state_path.write_text(json.dumps({"last_sent_date": today}), encoding="utf-8")
     return {"sent": True, "date": today, "count": len([i for i in items if i.requires_human_decision])}
@@ -304,23 +345,72 @@ def evaluate_checklist_gaps(draft: CardDraft, registry: RepoRegistry | None = No
     return gaps
 
 
-def _write_approval(approvals_path: Path, card_key: str, order_sha256: str) -> None:
-    data: dict[str, Any] = {}
-    if approvals_path.exists():
-        data = json.loads(approvals_path.read_text(encoding="utf-8"))
-    data[card_key] = {
-        "approved_by": APPROVED_BY_GATE_A,
-        "order_sha256": order_sha256,
-        "approved_at": datetime.now(timezone.utc).isoformat(),
-    }
+def write_approval_safe(
+    approvals_path: Path,
+    card_key: str,
+    order_sha256: str,
+    *,
+    writer: Callable[[Path, str, str], None] | None = None,
+) -> None:
+    """Safely append an orchestrator-gate-a approval, preserving existing entries/notes and mode 0444."""
+    if not card_key.strip() or not re.fullmatch(r"[0-9a-f]{64}", order_sha256.lower()):
+        raise ValueError("invalid card_key or order_sha256")
+    if writer is not None:
+        writer(approvals_path, card_key, order_sha256)
+        return
+
     approvals_path.parent.mkdir(parents=True, exist_ok=True)
-    approvals_path.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+    lock_path = approvals_path.parent / f".{approvals_path.name}.lock"
+    with lock_path.open("a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            data: dict[str, Any] = {}
+            if approvals_path.exists():
+                raw = approvals_path.read_text(encoding="utf-8")
+                try:
+                    loaded = json.loads(raw)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"corrupt approvals JSON: {exc}") from exc
+                if not isinstance(loaded, dict):
+                    raise ValueError("approvals JSON root must be an object")
+                data = loaded
+                shutil.copyfile(approvals_path, approvals_path.with_suffix(".json.bak"))
+
+            data[card_key] = {
+                "approved_by": APPROVED_BY_GATE_A,
+                "order_sha256": order_sha256,
+                "approved_at": datetime.now(timezone.utc).isoformat(),
+            }
+            fd, tmp_name = tempfile.mkstemp(dir=str(approvals_path.parent), prefix=".approvals-", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as tmp_fh:
+                    json.dump(data, tmp_fh, indent=2)
+                    tmp_fh.write("\n")
+                os.chmod(tmp_name, 0o444)
+                os.replace(tmp_name, approvals_path)
+            except Exception:
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+                raise
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
 def _append_report(report_path: Path, record: dict[str, Any]) -> None:
     report_path.parent.mkdir(parents=True, exist_ok=True)
     with report_path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, sort_keys=True) + "\n")
+
+
+def format_kaneo_decision_comment(result: dict[str, Any], roles: RolesConfig, order_sha256: str) -> str:
+    status = result.get("status", "UNKNOWN")
+    detail = result.get("reason") or (", ".join(result.get("gaps") or []) if result.get("gaps") else "ok")
+    text = (
+        f"[Gate A] status={status} role=gate_a_checker "
+        f"provider={roles.gate_a_checker.provider} model={roles.gate_a_checker.model} "
+        f"order_sha256={order_sha256} detail={detail}"
+    )
+    return redact_secrets(text)
 
 
 @dataclass
@@ -330,18 +420,26 @@ class GateAChecklistInput:
     approvals_path: str = DEFAULT_APPROVALS_PATH
     report_path: str = ""
     max_retries: int = 2
+    config_path: str = ""
 
 
-@activity.defn
-async def run_gate_a_activity(inp: GateAChecklistInput) -> dict[str, Any]:
+async def execute_gate_a(
+    inp: GateAChecklistInput,
+    *,
+    registry: AdapterRegistry | None = None,
+    kaneo_comment: Callable[[str, str], None] | None = None,
+    approval_writer: Callable[[Path, str, str], None] | None = None,
+) -> dict[str, Any]:
     sod_err = check_separation_of_duties(inp.roles)
     if sod_err:
         res = {"card_key": inp.draft.card_key, "status": "REFUSED", "reason": sod_err}
         if inp.report_path:
             _append_report(Path(inp.report_path), res)
+        if kaneo_comment is not None:
+            kaneo_comment(inp.draft.card_key, format_kaneo_decision_comment(res, inp.roles, inp.draft.order_sha256))
         return res
 
-    adapters = AdapterRegistry()
+    adapters = registry or AdapterRegistry()
     checker = adapters.resolve(inp.roles.gate_a_checker.provider)
     worker = adapters.resolve(inp.roles.subagent_worker.provider)
 
@@ -360,7 +458,7 @@ async def run_gate_a_activity(inp: GateAChecklistInput) -> dict[str, Any]:
             break
 
     if not gaps:
-        _write_approval(Path(inp.approvals_path), inp.draft.card_key, inp.draft.order_sha256)
+        write_approval_safe(Path(inp.approvals_path), inp.draft.card_key, inp.draft.order_sha256, writer=approval_writer)
         res = {
             "card_key": inp.draft.card_key,
             "status": "APPROVED",
@@ -377,7 +475,14 @@ async def run_gate_a_activity(inp: GateAChecklistInput) -> dict[str, Any]:
 
     if inp.report_path:
         _append_report(Path(inp.report_path), res)
+    if kaneo_comment is not None:
+        kaneo_comment(inp.draft.card_key, format_kaneo_decision_comment(res, inp.roles, inp.draft.order_sha256))
     return res
+
+
+@activity.defn
+async def run_gate_a_activity(inp: GateAChecklistInput) -> dict[str, Any]:
+    return await execute_gate_a(inp)
 
 
 @workflow.defn

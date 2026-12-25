@@ -1,0 +1,106 @@
+"""Isolated provider transport adapters for Gate A roles (shell=False, bounded timeout, fail-closed)."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from typing import Any, Callable
+
+from orchestrator.gate_a_automation import (
+    AdapterRegistry,
+    CardDraft,
+    RoleModelConfig,
+    StubProviderAdapter,
+    evaluate_checklist_gaps,
+)
+
+CommandRunner = Callable[[list[str], str, int], tuple[int, str, str]]
+
+
+def _default_subprocess_runner(cmd: list[str], prompt: str, timeout_s: int) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=prompt,
+            text=True,
+            capture_output=True,
+            timeout=timeout_s,
+            shell=False,
+            check=False,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout"
+
+
+class SubprocessProviderAdapter:
+    """Executes a configured provider CLI with shell=False and fail-closed JSON verdict parsing."""
+
+    def __init__(
+        self,
+        *,
+        command_template: list[str] | None = None,
+        timeout_s: int = 120,
+        runner: CommandRunner | None = None,
+    ) -> None:
+        self._cmd_template = command_template or ["agy", "--model", "{model}"]
+        self._timeout_s = timeout_s
+        self._runner = runner or _default_subprocess_runner
+
+    def _build_cmd(self, role_cfg: RoleModelConfig) -> list[str]:
+        return [
+            part.replace("{provider}", role_cfg.provider)
+            .replace("{model}", role_cfg.model)
+            .replace("{effort}", role_cfg.effort)
+            for part in self._cmd_template
+        ]
+
+    def run_checklist(self, role_cfg: RoleModelConfig, draft: CardDraft) -> list[str]:
+        gaps = evaluate_checklist_gaps(draft)
+        prompt = (
+            f"Role: gate_a_checker. Evaluate card {draft.card_key} ({draft.target_repo}). "
+            'Return strict JSON: {"gaps": ["..."]}.'
+        )
+        rc, stdout, _ = self._runner(self._build_cmd(role_cfg), prompt, self._timeout_s)
+        if rc == 124:
+            return gaps + ["provider_timeout"]
+        if rc != 0:
+            return gaps + [f"provider_exit_{rc}"]
+        try:
+            payload: Any = json.loads(stdout.strip())
+        except json.JSONDecodeError:
+            return gaps + ["provider_invalid_json"]
+        if not isinstance(payload, dict) or not isinstance(payload.get("gaps"), list):
+            return gaps + ["provider_invalid_json"]
+        combined = list(gaps)
+        for item in payload["gaps"]:
+            s = str(item).strip()
+            if s and s not in combined:
+                combined.append(s)
+        return combined
+
+    def remediate_gap(self, role_cfg: RoleModelConfig, draft: CardDraft, gap: str) -> bool:
+        prompt = (
+            f"Role: subagent_worker. Remediate gap '{gap}' for card {draft.card_key}. "
+            'Return strict JSON: {"fixed": true|false}.'
+        )
+        rc, stdout, _ = self._runner(self._build_cmd(role_cfg), prompt, self._timeout_s)
+        if rc != 0:
+            return False
+        try:
+            payload: Any = json.loads(stdout.strip())
+        except json.JSONDecodeError:
+            return False
+        return bool(isinstance(payload, dict) and payload.get("fixed") is True)
+
+
+def build_default_adapter_registry(
+    *,
+    production_providers: tuple[str, ...] = ("agy",),
+    runner: CommandRunner | None = None,
+) -> AdapterRegistry:
+    reg = AdapterRegistry()
+    reg.register("stub", StubProviderAdapter())
+    for prov in production_providers:
+        reg.register(prov, SubprocessProviderAdapter(runner=runner))
+    return reg
