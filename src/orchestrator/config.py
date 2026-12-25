@@ -44,6 +44,7 @@ DEFAULTS = {
     },
     "vm_github": {
         "token_helper": "/opt/agent-host/bin/gh-app-token.sh",
+        "credential_helper": "/opt/agent-host/bin/git-credential-ghapp",
         "app_name": "linux-agent-host-pilot",
         "installation_id": "196848969",
     },

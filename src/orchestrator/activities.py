@@ -9,6 +9,7 @@ import yaml
 from temporalio import activity
 from . import gates, releasegate, zerosec
 from .mask import mask
+from .mirror_bootstrap import DEFAULT_CREDENTIAL_HELPER, ensure_mirror, is_valid_git_mirror
 
 from . import config as _config
 _C = _config.cfg()   # the one config loader
@@ -212,6 +213,15 @@ def _mirror(repo, snap):
     m = MIRRORS[repo]
     if snap.get("local"):  # local fixture / dry-run replays: no remote fetch
         return str(m), snap["base"]
+    if not is_valid_git_mirror(m):
+        helper = str((_C.get("vm_github") or {}).get("credential_helper") or DEFAULT_CREDENTIAL_HELPER)
+        ensure_mirror(
+            repo,
+            m,
+            credential_helper=helper,
+            configured_repos=set(MIRRORS.keys()),
+            runner=lambda cmd, t: _run(cmd, timeout=t),
+        )
     rc, _, err = _run(["git", "-C", str(m), "fetch", "-q", "origin", f"+refs/pull/{snap['pr']}/head:refs/pr/{snap['pr']}"], timeout=300)
     if rc != 0:
         raise RuntimeError(f"mirror fetch failed: {err[-200:]}")

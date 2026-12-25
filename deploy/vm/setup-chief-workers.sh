@@ -217,14 +217,30 @@ status() {
   done
 }
 
+mirrors() {
+  need_root
+  [ -f "$CFG" ] || { echo "config not found: $CFG" >&2; exit 3; }
+  local helper=/opt/agent-host/bin/git-credential-ghapp
+  [ -x "$helper" ] || { echo "credential helper missing: $helper" >&2; exit 4; }
+  sudo -u "$RUN_USER" git config --global credential.https://github.com.helper "$helper"
+  sudo -u "$RUN_USER" PYTHONPATH="$RUNTIME/src" "$RUNTIME/.venv/bin/python" - "$CFG" <<'PY'
+import sys, yaml
+from orchestrator.mirror_bootstrap import bootstrap_all_mirrors
+cfg = yaml.safe_load(open(sys.argv[1]))
+for res in bootstrap_all_mirrors(cfg):
+    print(f"mirror {res['repo']}: {res['action']} ({res['path']})")
+PY
+}
+
 case "$CMD" in
-  install) deploy; config; units; remotes ;;
+  install) deploy; config; mirrors; units; remotes ;;
   deploy) deploy ;;
   config) config ;;
   generate-config) generate_vm_config "${2:?src}" "${3:?dst}" "${4:-python3}" ;;
+  mirrors) mirrors ;;
   units) units ;;
   remotes) remotes ;;
   status) status ;;
   chiefs) chiefs ;;
-  *) echo "usage: $0 install|deploy|config|generate-config <src> <dst> [py]|units|remotes|status|chiefs" >&2; exit 2 ;;
+  *) echo "usage: $0 install|deploy|config|generate-config <src> <dst> [py]|mirrors|units|remotes|status|chiefs" >&2; exit 2 ;;
 esac
