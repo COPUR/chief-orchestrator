@@ -219,15 +219,28 @@ status() {
 
 mirrors() {
   need_root
-  [ -f "$CFG" ] || { echo "config not found: $CFG" >&2; exit 3; }
+  local cfg_file="${CHIEF_CFG:-$CFG}"
+  local rt_dir="${CHIEF_RUNTIME:-$RUNTIME}"
+  local git_base="${MIRROR_GIT_BASE:-https://github.com}"
+  local script_dir
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  local py_bin="$rt_dir/.venv/bin/python"
+  [ -x "$py_bin" ] || py_bin="$RUNTIME/.venv/bin/python"
+  [ -x "$py_bin" ] || py_bin="python3"
+  local py_path="$script_dir/../../src:$rt_dir/src:$RUNTIME/src"
+  [ -f "$cfg_file" ] || { echo "config not found: $cfg_file" >&2; exit 3; }
   local helper=/opt/agent-host/bin/git-credential-ghapp
-  [ -x "$helper" ] || { echo "credential helper missing: $helper" >&2; exit 4; }
-  sudo -u "$RUN_USER" git config --global credential.https://github.com.helper "$helper"
-  sudo -u "$RUN_USER" PYTHONPATH="$RUNTIME/src" "$RUNTIME/.venv/bin/python" - "$CFG" <<'PY'
-import sys, yaml
+  if [[ "$git_base" == https://github.com* ]]; then
+    [ -x "$helper" ] || { echo "credential helper missing: $helper" >&2; exit 4; }
+    sudo -u "$RUN_USER" git config --global credential.https://github.com.helper "$helper"
+  fi
+  sudo -u "$RUN_USER" PYTHONPATH="$py_path" "$py_bin" - "$cfg_file" "$rt_dir" "$git_base" <<'PY'
+import pathlib, sys, yaml
 from orchestrator.mirror_bootstrap import bootstrap_all_mirrors
 cfg = yaml.safe_load(open(sys.argv[1]))
-for res in bootstrap_all_mirrors(cfg):
+rt = pathlib.Path(sys.argv[2])
+base = sys.argv[3]
+for res in bootstrap_all_mirrors(cfg, runtime_root=rt, git_base=base):
     print(f"mirror {res['repo']}: {res['action']} ({res['path']})")
 PY
 }

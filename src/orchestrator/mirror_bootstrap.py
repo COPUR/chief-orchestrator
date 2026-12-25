@@ -39,6 +39,7 @@ def ensure_mirror(
     *,
     credential_helper: str = DEFAULT_CREDENTIAL_HELPER,
     configured_repos: set[str] | None = None,
+    git_base: str = "https://github.com",
     runner: GitRunner | None = None,
     timeout_s: int = 300,
 ) -> dict[str, Any]:
@@ -52,7 +53,8 @@ def ensure_mirror(
     if mirror_path.exists() or mirror_path.is_symlink():
         raise RuntimeError(mask(f"mirror bootstrap refused: non-git collision at {mirror_path} for {repo}"))
 
-    if runner is None:
+    use_gh_helper = git_base.rstrip("/").startswith("https://github.com")
+    if runner is None and use_gh_helper:
         helper_path = pathlib.Path(credential_helper)
         if not helper_path.is_file() or not os.access(helper_path, os.X_OK):
             raise RuntimeError(
@@ -62,17 +64,11 @@ def ensure_mirror(
     mirror_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_dir = mirror_path.parent / f".{mirror_path.name}.tmp-{uuid.uuid4().hex[:8]}"
     git_run = runner or _default_git_runner
-    url = f"https://github.com/{repo}.git"
-    cmd = [
-        "git",
-        "-c",
-        f"credential.https://github.com.helper={credential_helper}",
-        "clone",
-        "--bare",
-        "-q",
-        url,
-        str(tmp_dir),
-    ]
+    url = f"{git_base.rstrip('/')}/{repo}.git"
+    cmd = ["git"]
+    if use_gh_helper:
+        cmd += ["-c", f"credential.https://github.com.helper={credential_helper}"]
+    cmd += ["clone", "--bare", "-q", url, str(tmp_dir)]
     try:
         rc, _, err = git_run(cmd, timeout_s)
         if rc != 0:
@@ -91,23 +87,34 @@ def ensure_mirror(
 def bootstrap_all_mirrors(
     cfg: dict[str, Any],
     *,
+    runtime_root: pathlib.Path | None = None,
+    git_base: str = "https://github.com",
     runner: GitRunner | None = None,
 ) -> list[dict[str, Any]]:
     helper = str((cfg.get("vm_github") or {}).get("credential_helper") or DEFAULT_CREDENTIAL_HELPER)
     repos = cfg.get("repos") or []
     configured = {str(r["repo"]) for r in repos if r.get("repo")}
+    root = runtime_root or pathlib.Path(str(cfg.get("root") or "."))
     results: list[dict[str, Any]] = []
     for r in repos:
         repo = str(r.get("repo") or "").strip()
-        mirror = str(r.get("mirror") or "").strip()
-        if not repo or not mirror:
+        if not repo:
             continue
+        mirror_raw = str(r.get("mirror") or "").strip()
+        if mirror_raw:
+            mpath = pathlib.Path(mirror_raw)
+            if not mpath.is_absolute():
+                mpath = root / mpath
+        else:
+            slug = str(r.get("slug") or repo.split("/")[-1]).strip()
+            mpath = root / "var" / "mirrors" / slug
         results.append(
             ensure_mirror(
                 repo,
-                pathlib.Path(mirror),
+                mpath,
                 credential_helper=helper,
                 configured_repos=configured,
+                git_base=git_base,
                 runner=runner,
             )
         )
