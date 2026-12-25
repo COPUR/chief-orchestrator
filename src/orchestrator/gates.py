@@ -134,7 +134,9 @@ def _test_names_in(repo, ref, path, kind_guess):
     return parse_tests(src, kind)[0], src
 
 
-def tdd_gate(repo, base, head, policy, kpis, ci_checks=None, coverage_summary=None):
+def tdd_gate(repo, base, head, policy, kpis, ci_checks=None, coverage_summary=None,
+             trusted_exceptions=None, trusted_exceptions_file=None):
+    from . import test_integrity as _ti
     V = []
     b_inv, b_man, _ = inventory(repo, base, policy)
     h_inv, h_man, h_files = inventory(repo, head, policy)
@@ -231,6 +233,20 @@ def tdd_gate(repo, base, head, policy, kpis, ci_checks=None, coverage_summary=No
     metrics["test_first"] = {"commit_order": order_ok, "ci_check": tf_ci}
     if not (order_ok or tf_ci):
         V.append({"code": "test_first", "detail": "implementation landed before tests and no Test-First Evidence check"})
+    ti_res = _ti.scan_git_diff(
+        repo,
+        base,
+        head,
+        trusted_exceptions=trusted_exceptions,
+        trusted_exceptions_file=trusted_exceptions_file,
+    )
+    metrics["test_integrity"] = ti_res
+    if not ti_res["ok"]:
+        for h in ti_res.get("unwaived_hits") or []:
+            V.append({"code": h["category"], "detail": f"{h['file']}:{h['line']} {h['detail']}"})
+        for reason in ti_res.get("reasons") or []:
+            if reason not in {v["code"] for v in V}:
+                V.append({"code": reason, "detail": reason})
     # KPIs
     pr_ratio = [m["pass_ratio"] for _, m in sorted(h_man.items()) if m["pass_ratio"] is not None]
     measured = {"coverage_lines": cov_h, "inherited_missing": len(missing),

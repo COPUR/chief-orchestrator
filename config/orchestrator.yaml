@@ -126,3 +126,7 @@ profiles:
       poll: {max_items: 500}     # the cap is per poll in card-number order; 50 hid new cards behind the Backlog
       sources:
         kaneo: {enabled: true, projects: [DEN], statuses: [to-do], via: api, poll_interval_s: 120}
+
+
+test_integrity:
+  trusted_exceptions_file: /etc/agent-host-agents/test-integrity-exceptions.json
