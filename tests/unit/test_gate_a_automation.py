@@ -452,6 +452,18 @@ class TestSubprocessProviderAdapter(TestCase):
 
             with patch("urllib.request.urlopen", side_effect=_fake_cols):
                 self.assertEqual(_resolve_kaneo_task_id("http://127.0.0.1:5173", "k", "PLT-900", str(cfg_f)), "tid-900")
+
+            # Multi-page lookup (found on page 4) and miss failure
+            def _fake_paginated(req: object, timeout: int = 15) -> _FakeResp:
+                url = getattr(req, "full_url", "")
+                if "page=4" in url:
+                    return _FakeResp(b'{"data": {"columns": [{"tasks": [{"id": "tid-169", "number": 169}]}]}, "pagination": {"page": 4, "totalPages": 4}}')
+                return _FakeResp(b'{"data": {"columns": [{"tasks": [{"id": "tid-1", "number": 1}]}]}, "pagination": {"page": 1, "totalPages": 4}}')
+
+            with patch("urllib.request.urlopen", side_effect=_fake_paginated):
+                self.assertEqual(_resolve_kaneo_task_id("http://127.0.0.1:5173", "k", "PLT-169", str(cfg_f)), "tid-169")
+                with self.assertRaises(RuntimeError):
+                    _resolve_kaneo_task_id("http://127.0.0.1:5173", "k", "PLT-9999", str(cfg_f))
             rec = logging.LogRecord("t", logging.INFO, "", 1, "err in /opt/a/b", (), None)
             self.assertTrue(_RedactingFilter().filter(rec))
             self.assertNotIn("/opt/a/b", rec.msg)

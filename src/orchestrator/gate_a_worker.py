@@ -110,14 +110,27 @@ def _resolve_kaneo_task_id(base_url: str, api_key: str, card_key: str, cfg_path:
     headers = {"x-api-key": api_key} if api_key else {}
     pid = _project_id_from_config(cfg_path, proj) if cfg_path else ""
     if pid:
-        req = urllib.request.Request(f"{base_url.rstrip('/')}/api/task/tasks/{pid}", headers=headers, method="GET")
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        cols = ((data.get("data") or {}).get("columns") or []) if isinstance(data, dict) else []
-        for col in cols:
-            for t in (col.get("tasks") or []) if isinstance(col, dict) else []:
-                if isinstance(t, dict) and str(t.get("number", "")) == num_str and t.get("id"):
-                    return str(t["id"])
+        page = 1
+        total_pages = 1
+        while page <= total_pages:
+            req = urllib.request.Request(
+                f"{base_url.rstrip('/')}/api/task/tasks/{pid}?page={page}",
+                headers=headers,
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            cols = ((data.get("data") or {}).get("columns") or []) if isinstance(data, dict) else []
+            for col in cols:
+                for t in (col.get("tasks") or []) if isinstance(col, dict) else []:
+                    if isinstance(t, dict) and str(t.get("number", "")) == num_str and t.get("id"):
+                        return str(t["id"])
+            pag = (data.get("pagination") or {}) if isinstance(data, dict) else {}
+            try:
+                total_pages = max(1, int(pag.get("totalPages") or 1))
+            except (TypeError, ValueError):
+                total_pages = 1
+            page += 1
         raise RuntimeError(f"kaneo task not found for {card_key} in project {pid}")
 
     req = urllib.request.Request(f"{base_url.rstrip('/')}/api/project/{proj}/tasks", headers=headers, method="GET")

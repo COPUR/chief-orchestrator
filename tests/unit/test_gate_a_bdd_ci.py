@@ -42,3 +42,12 @@ test_locked_gate_a_production_kaneo_and_writer = _PROD_MOD.test_locked_gate_a_pr
 test_locked_gate_a_sudoers_restricted_to_approvals_file = _PROD_MOD.test_locked_gate_a_sudoers_restricted_to_approvals_file
 test_locked_gate_a_helper_refuses_other_paths = _PROD_MOD.test_locked_gate_a_helper_refuses_other_paths
 test_locked_gate_a_log_redaction = _PROD_MOD.test_locked_gate_a_log_redaction
+
+_PAG_SPEC = importlib.util.spec_from_file_location("test_gate_a_pagination_locked_journey", _TESTS_DIR / "journey" / "test_gate_a_pagination_locked_journey.py")
+assert _PAG_SPEC is not None and _PAG_SPEC.loader is not None
+_PAG_MOD = importlib.util.module_from_spec(_PAG_SPEC)
+_PAG_SPEC.loader.exec_module(_PAG_MOD)
+
+for _k in dir(_PAG_MOD):
+    if _k.startswith("test_"):
+        globals()[_k] = getattr(_PAG_MOD, _k)
