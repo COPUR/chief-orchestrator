@@ -10,6 +10,7 @@ Group=alicopur
 WorkingDirectory=/opt/agent-host/chief-orch-runtime
 Environment=PYTHONPATH=/opt/agent-host/chief-orch-runtime/src
 Environment=CHIEF_CONFIG=/opt/agent-host/chief-orch-config/orchestrator.vm.yaml
+LoadCredential=kaneo_bot_env:/etc/agent-host/kaneo-linux-agent-bot.env
 ExecStart=/opt/agent-host/chief-orch-runtime/.venv/bin/python -m orchestrator.gate_a_worker
 Restart=always
 RestartSec=5

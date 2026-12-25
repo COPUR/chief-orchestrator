@@ -17,6 +17,7 @@ def gate_a_runtime_env() -> dict[str, str]:
         "kaneo_api_url": os.environ.get("KANEO_API_URL") or "http://127.0.0.1:5173",
         "kaneo_api_key": os.environ.get("KANEO_API_KEY") or "",
         "kaneo_env_file": os.environ.get("KANEO_ENV_FILE") or "/etc/agent-host/kaneo-linux-agent-bot.env",
+        "credentials_dir": os.environ.get("CREDENTIALS_DIRECTORY") or "",
     }
 
 

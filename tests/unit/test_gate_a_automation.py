@@ -435,7 +435,24 @@ class TestSubprocessProviderAdapter(TestCase):
                 "kaneo_api_url": "http://127.0.0.1:5173",
                 "kaneo_api_key": "k-1",
                 "kaneo_env_file": "",
+                "config_path": "",
             }):
                 with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
                     _default_kaneo_comment("PLT-900", "Gate A approved")
             self.assertEqual(len(calls), 2)
+
+            # Test real /api/task/tasks/<projectId> resolution via kaneo.expected_owners + redaction filter
+            import logging
+            from orchestrator.gate_a_worker import _RedactingFilter, _resolve_kaneo_task_id, redact_log_text
+            cfg_f = Path(tmp) / "cfg.yaml"
+            cfg_f.write_text("kaneo:\n  expected_owners:\n    pid-1:\n      project: PLT\n", encoding="utf-8")
+
+            def _fake_cols(req: object, timeout: int = 15) -> _FakeResp:
+                return _FakeResp(b'{"data": {"columns": [{"tasks": [{"id": "tid-900", "number": 900}]}]}}')
+
+            with patch("urllib.request.urlopen", side_effect=_fake_cols):
+                self.assertEqual(_resolve_kaneo_task_id("http://127.0.0.1:5173", "k", "PLT-900", str(cfg_f)), "tid-900")
+            rec = logging.LogRecord("t", logging.INFO, "", 1, "err in /opt/a/b", (), None)
+            self.assertTrue(_RedactingFilter().filter(rec))
+            self.assertNotIn("/opt/a/b", rec.msg)
+            self.assertNotIn("/etc/secret/path", redact_log_text("bad /etc/secret/path"))

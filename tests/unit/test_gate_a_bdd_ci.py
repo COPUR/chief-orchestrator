@@ -32,3 +32,13 @@ _DEF_SPEC.loader.exec_module(_DEF_MOD)
 
 test_locked_gate_a_defaults_entry_point = _DEF_MOD.test_locked_gate_a_defaults_entry_point
 test_locked_gate_a_defaults_privileged_writer_wired_in_setup = _DEF_MOD.test_locked_gate_a_defaults_privileged_writer_wired_in_setup
+
+_PROD_SPEC = importlib.util.spec_from_file_location("test_gate_a_production_locked_journey", _TESTS_DIR / "journey" / "test_gate_a_production_locked_journey.py")
+assert _PROD_SPEC is not None and _PROD_SPEC.loader is not None
+_PROD_MOD = importlib.util.module_from_spec(_PROD_SPEC)
+_PROD_SPEC.loader.exec_module(_PROD_MOD)
+
+test_locked_gate_a_production_kaneo_and_writer = _PROD_MOD.test_locked_gate_a_production_kaneo_and_writer
+test_locked_gate_a_sudoers_restricted_to_approvals_file = _PROD_MOD.test_locked_gate_a_sudoers_restricted_to_approvals_file
+test_locked_gate_a_helper_refuses_other_paths = _PROD_MOD.test_locked_gate_a_helper_refuses_other_paths
+test_locked_gate_a_log_redaction = _PROD_MOD.test_locked_gate_a_log_redaction

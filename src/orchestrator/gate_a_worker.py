@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
+import os
 import pathlib
 import re
 import signal
@@ -45,21 +47,79 @@ def build_gate_a_worker_spec() -> dict[str, Any]:
     }
 
 
+_LOG_REDACT_PATTERNS = (
+    re.compile(r"(?:/[A-Za-z0-9_.-]+){2,}"),
+    re.compile(r"~/[^\s'\",;:]+"),
+    re.compile(r"\b(?:ali|[c\u00e7]opur)\b", re.I),
+    re.compile(r"\b(?:istanbul|ankara|dubai|t[u\u00fc]rkiye|turkey)\b", re.I),
+)
+
+
+def redact_log_text(text: str) -> str:
+    """Redact home dirs, absolute paths, location names, and owner names from log text."""
+    out = str(text)
+    home = os.path.expanduser("~")
+    if home and home != "~":
+        out = out.replace(home, "[REDACTED_PATH]")
+    for pat in _LOG_REDACT_PATTERNS:
+        out = pat.sub("[REDACTED]", out)
+    return out
+
+
+class _RedactingFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.msg = redact_log_text(record.getMessage())
+        record.args = ()
+        return True
+
+
+_LOGGER = logging.getLogger("orchestrator.gate_a_worker")
+_LOGGER.addFilter(_RedactingFilter())
+
+
 def _load_kaneo_api_key(env: dict[str, str]) -> str:
     if env.get("kaneo_api_key"):
         return env["kaneo_api_key"]
-    p = pathlib.Path(env.get("kaneo_env_file") or "")
-    if p.is_file():
-        for line in p.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line.startswith("KANEO_API_KEY="):
-                return line.split("=", 1)[1].strip().strip('"').strip("'")
+    candidates = [pathlib.Path(env.get("kaneo_env_file") or "")]
+    cred_dir = env.get("credentials_dir") or ""
+    if cred_dir:
+        candidates.append(pathlib.Path(cred_dir) / "kaneo_bot_env")
+    for p in candidates:
+        if p.is_file():
+            for line in p.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line.startswith("KANEO_API_KEY="):
+                    return line.split("=", 1)[1].strip().strip('"').strip("'")
     return ""
 
 
-def _resolve_kaneo_task_id(base_url: str, api_key: str, card_key: str) -> str:
+def _project_id_from_config(cfg_path: str, family_slug: str) -> str:
+    p = pathlib.Path(cfg_path)
+    if not p.is_file():
+        return ""
+    data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+    owners = (data.get("kaneo") or {}).get("expected_owners") or {}
+    for pid, meta in owners.items():
+        if isinstance(meta, dict) and str(meta.get("project", "")).upper() == family_slug.upper():
+            return str(pid)
+    return ""
+
+
+def _resolve_kaneo_task_id(base_url: str, api_key: str, card_key: str, cfg_path: str = "") -> str:
     proj, _, num_str = card_key.partition("-")
     headers = {"x-api-key": api_key} if api_key else {}
+    pid = _project_id_from_config(cfg_path, proj) if cfg_path else ""
+    if pid:
+        req = urllib.request.Request(f"{base_url.rstrip('/')}/api/task/tasks/{pid}", headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        cols = ((data.get("data") or {}).get("columns") or []) if isinstance(data, dict) else []
+        for col in cols:
+            for t in (col.get("tasks") or []) if isinstance(col, dict) else []:
+                if isinstance(t, dict) and str(t.get("number", "")) == num_str and t.get("id"):
+                    return str(t["id"])
+        raise RuntimeError(f"kaneo task not found for {card_key} in project {pid}")
+
     req = urllib.request.Request(f"{base_url.rstrip('/')}/api/project/{proj}/tasks", headers=headers, method="GET")
     with urllib.request.urlopen(req, timeout=15) as resp:
         data = json.loads(resp.read().decode("utf-8"))
@@ -67,7 +127,7 @@ def _resolve_kaneo_task_id(base_url: str, api_key: str, card_key: str) -> str:
     for t in tasks:
         if isinstance(t, dict) and str(t.get("number", "")) == num_str and t.get("id"):
             return str(t["id"])
-    return card_key
+    raise RuntimeError(f"kaneo task not found for {card_key}")
 
 
 def _default_kaneo_comment(card_key: str, body: str) -> None:
@@ -75,8 +135,8 @@ def _default_kaneo_comment(card_key: str, body: str) -> None:
     env = _cfg_mod.gate_a_runtime_env()
     base_url = env["kaneo_api_url"].rstrip("/")
     api_key = _load_kaneo_api_key(env)
-    task_id = _resolve_kaneo_task_id(base_url, api_key, card_key)
-    payload = json.dumps({"taskId": task_id, "comment": body}).encode("utf-8")
+    task_id = _resolve_kaneo_task_id(base_url, api_key, card_key, cfg_path=env.get("config_path", ""))
+    payload = json.dumps({"taskId": task_id, "comment": redact_log_text(body)}).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["x-api-key"] = api_key
