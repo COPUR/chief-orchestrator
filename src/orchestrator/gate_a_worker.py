@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 import hashlib
 import json
 import logging
@@ -229,6 +230,7 @@ def build_gate_a_worker(client: Any, **overrides: Any) -> Worker:
         workflows=[GateAAutomationWorkflow],
         activities=[run_gate_a_activity],
         max_concurrent_activities=GATE_A_MAX_CONCURRENCY,
+        graceful_shutdown_timeout=timedelta(seconds=20),
     )
 
 
@@ -423,13 +425,21 @@ async def _run_main() -> None:  # pragma: no cover
         loop.add_signal_handler(sig, stop_event.set)
 
     async with worker:
-        await watch_intake(
-            client,
-            intake_dir=intake_dir,
-            approvals_path=approvals_path,
-            config_path=str(cfg_path),
-            stop_event=stop_event,
+        watch_task = asyncio.create_task(
+            watch_intake(
+                client,
+                intake_dir=intake_dir,
+                approvals_path=approvals_path,
+                config_path=str(cfg_path),
+                stop_event=stop_event,
+            )
         )
+        await stop_event.wait()
+        watch_task.cancel()
+        try:
+            await watch_task
+        except asyncio.CancelledError:
+            pass
 
 
 if __name__ == "__main__":  # pragma: no cover

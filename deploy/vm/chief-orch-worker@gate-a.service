@@ -14,6 +14,9 @@ LoadCredential=kaneo_bot_env:/etc/agent-host/kaneo-linux-agent-bot.env
 ExecStart=/opt/agent-host/chief-orch-runtime/.venv/bin/python -m orchestrator.gate_a_worker
 Restart=always
 RestartSec=5
+TimeoutStopSec=30s
+KillMode=mixed
+KillSignal=SIGTERM
 NoNewPrivileges=no
 
 [Install]

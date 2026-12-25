@@ -561,3 +561,53 @@ class TestGateARetryPolicyTemporal(IsolatedAsyncioTestCase):
                         self.assertEqual(auth_attempts, 1)
                     finally:
                         set_gate_a_runtime_hooks()
+
+
+class TestGateAGracefulShutdown(TestCase):
+    def test_systemd_unit_defines_stop_timeout_and_kill_mode(self) -> None:
+        unit = (REPO_ROOT / "deploy/vm/chief-orch-worker@gate-a.service").read_text(encoding="utf-8")
+        self.assertIn("TimeoutStopSec=", unit)
+        self.assertIn("KillMode=mixed", unit)
+        self.assertIn("KillSignal=SIGTERM", unit)
+
+    def test_worker_exits_zero_promptly_on_sigterm(self) -> None:
+        import os
+        import signal
+        import subprocess
+        import sys
+        import tempfile
+        import time
+        import yaml
+
+        loop = asyncio.new_event_loop()
+        env = loop.run_until_complete(WorkflowEnvironment.start_local(namespace="agentops"))
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                t = Path(tmp)
+                intake = t / "intake"
+                intake.mkdir()
+                cfg = t / "cfg.yaml"
+                cfg.write_text(
+                    yaml.safe_dump({
+                        "temporal": {"target": env.client.service_client.config.target_host, "namespace": "agentops"},
+                        "gate_a": {
+                            "allow_stub": True,
+                            "roles": {
+                                "drafter": {"provider": "stub", "model": "d1", "effort": "medium"},
+                                "gate_a_checker": {"provider": "stub", "model": "c1", "effort": "high"},
+                                "subagent_worker": {"provider": "stub", "model": "w1", "effort": "high"},
+                            },
+                        },
+                    }),
+                    encoding="utf-8",
+                )
+                envp = dict(os.environ, PYTHONPATH=str(REPO_ROOT / "src"), CHIEF_CONFIG=str(cfg), GATE_A_INTAKE_DIR=str(intake), GATE_A_APPROVALS_PATH=str(t / "a.json"))
+                proc = subprocess.Popen([sys.executable, "-m", "orchestrator.gate_a_worker"], cwd=str(REPO_ROOT), env=envp, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                time.sleep(2)
+                self.assertIsNone(proc.poll())
+                proc.send_signal(signal.SIGTERM)
+                rc = proc.wait(timeout=15)
+                self.assertEqual(rc, 0)
+        finally:
+            loop.run_until_complete(env.shutdown())
+            loop.close()
