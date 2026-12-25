@@ -141,3 +141,20 @@ def test_build_model_runner_errors_on_unknown_provider_or_nonzero(monkeypatch):
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a[0], 1, stdout="", stderr="boom"))
     with pytest.raises(RuntimeError):
         runner({"provider": "p1", "model": "m"}, "hi")
+
+
+def test_architect_review_activity_registered_and_callable(monkeypatch):
+    from orchestrator import activities as A, worker as W
+
+    assert A.architect_review in W.ACTS
+    assert A.architect_review in A.LIVE_ACTIVITIES
+    called = []
+
+    def fake_review(repo, pr, *, config=None, author_run=None):
+        called.append((repo, pr, author_run))
+        return {"gate_ok": True, "verdict": "APPROVE"}
+
+    monkeypatch.setattr(A._architect_review, "review_pull_request", fake_review)
+    res = A.architect_review("PLT", "COPUR/chief-orchestrator", 58, {"provider": "prov-a", "model": "author-m1"})
+    assert res["gate_ok"] is True
+    assert called == [("COPUR/chief-orchestrator", 58, {"provider": "prov-a", "model": "author-m1"})]

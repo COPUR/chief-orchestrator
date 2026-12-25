@@ -223,7 +223,7 @@ class CardWorkflow:
         ci = await act(A.evaluate_ci, snap, chief, minutes=1)
         self._step("ci_green", ok=ci["ok"], total=ci["total"], failing=ci["failing"])
         ap = await act(A.evaluate_approvals, snap, chief, minutes=1)
-        if not ap["ok"] and not inp.get("report_only") and not dry:
+        if not ap["ok"] and not inp.get("report_only"):
             await _run_architect_review_step(chief, repo, pr, inp.get("author_run"))
             snap = await act(A.pr_snapshot, chief, repo, pr, minutes=3)
             ap = await act(A.evaluate_approvals, snap, chief, minutes=1)

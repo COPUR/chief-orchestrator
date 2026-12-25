@@ -10,6 +10,7 @@ _JOURNEY_DIR = Path(__file__).resolve().parents[1] / "journey"
 for _fname in (
     "test_architect_review_locked_journey.py",
     "test_architect_review_wiring_locked_journey.py",
+    "test_architect_review_registration_locked_journey.py",
 ):
     _path = _JOURNEY_DIR / _fname
     _spec = importlib.util.spec_from_file_location(_path.stem, _path)

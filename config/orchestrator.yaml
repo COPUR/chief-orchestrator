@@ -126,3 +126,14 @@ profiles:
       poll: {max_items: 500}     # the cap is per poll in card-number order; 50 hid new cards behind the Backlog
       sources:
         kaneo: {enabled: true, projects: [DEN], statuses: [to-do], via: api, poll_interval_s: 120}
+
+
+gate_b:
+  architect_role_tag: technology-architect
+  roles:
+    author_chief: {provider: default-provider, model: author-model, effort: high}
+    architect_reviewer: {provider: default-provider, model: reviewer-model, effort: high}
+  providers:
+    default-provider:
+      command: ["review-runner", "--model", "{model}", "--effort", "{effort}"]
+      timeout_s: 120

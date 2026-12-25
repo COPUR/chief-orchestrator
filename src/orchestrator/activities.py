@@ -499,4 +499,4 @@ def kaneo_done_live(card: dict, chief: str) -> dict:
     return {"action": r["result"], "card": card["key"]}
 
 
-LIVE_ACTIVITIES = [chief_select, chief_health, dispatch_live, requeue, merge_execute, kaneo_done_live]
+LIVE_ACTIVITIES = [chief_select, chief_health, dispatch_live, requeue, merge_execute, kaneo_done_live, architect_review]
