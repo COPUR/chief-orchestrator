@@ -7,13 +7,22 @@ Source: Ali, 25 Dec 2026 11:52 TSİ "golden principles" for all orchestrator age
 
 Contract the implementation must satisfy (repo root = parents[2] of this file):
 1. policy/golden-principles/ contains:
-   sources/<same relative paths as the handover sources> for all 12 source files, SOURCES.sha256,
+   sources/<same relative paths as the handover sources> for all source files (the 12 earlier files and
+   v4.0-ali-1211/: Ali's .docx originals, .v4.txt extractions, reextracted/*.reextracted.md, t1175ua6.txt,
+   t1175ua7.txt, REEXTRACTION-NOTE.md), SOURCES.sha256,
    modules/00-core-governance.md, modules/10-db-jpa.md, modules/20-go-rust-async.md,
    modules/30-kafka-rabbitmq-redis.md, modules/40-security-oidc-k8s.md (neutral Markdown, YAML front matter),
    rules-index.yaml, DECISION-LOG.md, TRACEABILITY.md, traceability.csv.
    traceability.csv columns: file,line_start,line_end,excerpt_sha256_16,rule_id,severity,target,normative,status,note,canonical_ref
    (extra columns allowed). canonical_ref names the v4 master line or canonical module line that holds the content.
-   Canonical source of truth: v4 master + the 5 .mdc modules (Ali, 25 Dec 2026 12:05 TSİ: the consolidation is his own optimization). excerpt_sha256_16 = first 16 hex chars of sha256 of the verbatim source line (UTF-8, no newline).
+   Canonical source of truth: Ali's v4.0 files uploaded 25 Dec 2026 12:11-12:13 TSİ (DEC-12): the v4.0 master
+   v4.0-ali-1211/t1175ua6.txt and the v4.0 modules (reextracted/*.reextracted.md from the .docx; sync-ai-rules.v4.txt).
+   Earlier files are "superseded-by-author (v4.0 files 12:11)" and map through canonical_ref to a v4.0 line.
+   Ali, 25 Dec 2026 12:05 TSİ: the consolidation is his own optimization; his content is not re-merged or re-worded.
+   Owner decisions 25 Dec 2026 12:23 TSİ (DEC-13): the Expand & Contract zero-downtime migration rule is restored into
+   10-db-jpa as CRITICAL with new id RULE-DB-13; the earlier concurrent-update locking rule is not restored (covered by the
+   owner's banking locking rule, DEC-07). DEC-14: where a v4.0 module line and the master table differ in severity, the
+   stricter BLOCKER wins (RULE-KAFKA-01, RULE-KAFKA-02, RULE-KAFKA-04, RULE-SEC-04, RULE-REDIS-02). excerpt_sha256_16 = first 16 hex chars of sha256 of the verbatim source line (UTF-8, no newline).
 2. Package orchestrator.golden_principles with:
    ADAPTERS: iterable of adapter names containing exactly
        "agents-md", "gemini-md", "claude", "cursor", "orchestrator-skill".
@@ -33,8 +42,9 @@ Contract the implementation must satisfy (repo root = parents[2] of this file):
        Any open BLOCKER => status "red". findings_extra lets callers add findings (e.g. coverage gate).
    validate_traceability(policy_dir) -> list[str]   (empty list = valid)
        errors when a source line is missing, a normative line lacks rule_id/severity/target/status,
-       a mapped RULE-ID has no enforcement target, an excerpt hash mismatches, a consolidated-by-author (in v4) row does not
-       point at an existing file:line, or a corrected line does not name a DEC- id.
+       a mapped RULE-ID has no enforcement target, an excerpt hash mismatches, a normative row has no canonical_ref to an
+       existing file:line, a row is still "present in earlier version, absent in v4.0 (Ali to decide)" or still awaits a
+       decision, a restored row is not RULE-DB-13 CRITICAL, or a corrected line does not name a DEC- id.
    ROLES: iterable containing at least "chief", "business-architect", "drafter", "gate_a_checker",
        "gate_b_reviewer", "subagent_worker".
 """
@@ -63,12 +73,42 @@ SOURCE_FILES = [
     "mdc/30-kafka-rabbitmq-redis.mdc",
     "mdc/40-security-oidc-k8s.mdc",
     "mdc/sync-ai-rules.sh",
+    "v4.0-ali-1211/t1175ua6.txt",
+    "v4.0-ali-1211/t1175ua7.txt",
+    "v4.0-ali-1211/00-core-governance.v4.txt",
+    "v4.0-ali-1211/10-db-jpa.v4.txt",
+    "v4.0-ali-1211/20-go-rust-async.v4.txt",
+    "v4.0-ali-1211/30-kafka-rabbitmq-redis.v4.txt",
+    "v4.0-ali-1211/40-security-oidc-k8s.v4.txt",
+    "v4.0-ali-1211/sync-ai-rules.v4.txt",
+    "v4.0-ali-1211/reextracted/00-core-governance.reextracted.md",
+    "v4.0-ali-1211/reextracted/10-db-jpa.reextracted.md",
+    "v4.0-ali-1211/reextracted/20-go-rust-async.reextracted.md",
+    "v4.0-ali-1211/reextracted/30-kafka-rabbitmq-redis.reextracted.md",
+    "v4.0-ali-1211/reextracted/40-security-oidc-k8s.reextracted.md",
+    "v4.0-ali-1211/reextracted/sync-ai-rules.reextracted.md",
 ]
+DOCX_FILES = [
+    "v4.0-ali-1211/00-core-governance.docx",
+    "v4.0-ali-1211/10-db-jpa.docx",
+    "v4.0-ali-1211/20-go-rust-async.docx",
+    "v4.0-ali-1211/30-kafka-rabbitmq-redis.docx",
+    "v4.0-ali-1211/40-security-oidc-k8s.docx",
+    "v4.0-ali-1211/sync-ai-rules.docx",
+]
+CANONICAL_PREFIX = "v4.0-ali-1211/"
+SUPERSEDED = "superseded-by-author (v4.0 files 12:11)"
+ABSENT = "present in earlier version, absent in v4.0 (Ali to decide)"
 MODULES = ["10-db-jpa", "20-go-rust-async", "30-kafka-rabbitmq-redis", "40-security-oidc-k8s"]
 ADAPTERS = {"agents-md", "gemini-md", "claude", "cursor", "orchestrator-skill"}
 FINDING = re.compile(r"^\[(BLOCKER|CRITICAL|STANDARD)\]\[RULE-[A-Z0-9]+-[0-9]+\] [^:\s]+:\d+ .+")
 REQUIRED_ROLES = {"chief", "business-architect", "drafter", "gate_a_checker", "gate_b_reviewer", "subagent_worker"}
-STATUSES = {"implemented", "consolidated-by-author (in v4)", "corrected", "deliberately-excluded", "non-normative"}
+RESTORED = "restored (DEC-13)"
+EXCLUDED_LOCK = "excluded: covered by DEC-07 per owner 12:23"
+DECISIONS_PREFIX = "decisions/"
+STRICTER_BLOCKER = {"RULE-KAFKA-01", "RULE-KAFKA-02", "RULE-KAFKA-04", "RULE-SEC-04", "RULE-REDIS-02"}
+STATUSES = {"implemented", "extraction copy of canonical v4.0 .docx", SUPERSEDED, RESTORED, "corrected",
+            "deliberately-excluded", "non-normative"}
 
 
 def gp():
@@ -88,7 +128,7 @@ def _lines(path: Path) -> list[str]:
 def test_sources_present_and_unchanged():
     src = POLICY / "sources"
     sums = (POLICY / "SOURCES.sha256").read_text(encoding="utf-8")
-    for rel in SOURCE_FILES:
+    for rel in SOURCE_FILES + DOCX_FILES:
         p = src / rel
         assert p.is_file(), f"missing source {rel}"
         h = hashlib.sha256(p.read_bytes()).hexdigest()
@@ -111,8 +151,10 @@ def test_corrections_applied():
     db = (POLICY / "modules" / "10-db-jpa.md").read_text(encoding="utf-8")
     for needle in ("READ_COMMITTED", "PESSIMISTIC_WRITE", "REQUIRES_NEW", "readOnly", "rollbackFor", "XA", "Outbox", "Saga", "Initiated", "Booked", "Settled", "Reversed"):
         assert needle in db, f"banking/BIAN rule text missing in 10-db-jpa: {needle}"
+    assert re.search(r"\[CRITICAL\]\[RULE-DB-13\][^\n]*Expand & Contract", db), "DEC-13: RULE-DB-13 Expand & Contract missing as CRITICAL in 10-db-jpa"
+    assert not re.search(r"\[(BLOCKER|STANDARD)\]\[RULE-DB-13\]", db), "DEC-13: RULE-DB-13 must be CRITICAL"
     log = (POLICY / "DECISION-LOG.md").read_text(encoding="utf-8")
-    for dec in [f"DEC-{i:02d}" for i in range(1, 12)]:
+    for dec in [f"DEC-{i:02d}" for i in range(1, 15)]:
         assert dec in log, f"{dec} missing from decision log"
 
 
@@ -276,23 +318,77 @@ def test_ledger_covers_every_source_line():
         missing = [i for i in range(1, n + 1) if (rel, i) not in seen]
         assert not missing, f"{rel}: missing lines {missing[:10]}"
     assert (POLICY / "TRACEABILITY.md").is_file()
+    docx_rows = {r["file"] for r in rows}
+    for rel in DOCX_FILES:
+        assert rel in docx_rows, f"docx original not ledgered: {rel}"
+
+
+def _ref_exists(ref: str) -> bool:
+    m = re.search(r"(\S+?):(\d+)", ref)
+    if not m:
+        return False
+    p = POLICY / "sources" / m.group(1)
+    return p.is_file() and 1 <= int(m.group(2)) <= len(_lines(p))
+
+
+def test_canonical_source_is_v4_0_and_owner_decisions_are_applied():
+    rows = _ledger()
+    for r in rows:
+        if r["normative"].strip().lower() not in ("yes", "true", "1"):
+            continue
+        assert r["status"] != ABSENT, f"row still pending an owner decision {r['file']}:{r['line_start']}"
+        assert r.get("decision_for_ali", "").strip() == "", f"row still awaits a decision {r['file']}:{r['line_start']}"
+        refs = [x.strip() for x in r["canonical_ref"].split(";") if x.strip()]
+        assert refs, f"normative line without canonical_ref {r['file']}:{r['line_start']}"
+        assert all(_ref_exists(x) for x in refs), f"canonical_ref does not resolve {r['file']}:{r['line_start']}: {refs}"
+        if r["status"] in (RESTORED, "deliberately-excluded"):
+            assert any(x.startswith(DECISIONS_PREFIX) for x in refs), f"restored/excluded row must point at the decision record {r['file']}:{r['line_start']}"
+        else:
+            assert any(x.startswith(CANONICAL_PREFIX) for x in refs), f"canonical_ref not a v4.0 line {r['file']}:{r['line_start']}"
+        if not r["file"].startswith(CANONICAL_PREFIX):
+            assert r["status"] in (SUPERSEDED, "corrected", RESTORED, "deliberately-excluded"), r
+    assert not [r for r in rows if r["status"] == ABSENT], "no row may stay pending an owner decision (DEC-13)"
+    restored = [r for r in rows if r["status"] == RESTORED]
+    assert len(restored) == 5, f"expected 5 restored migration rows, got {len(restored)}"
+    for r in restored:
+        assert r["rule_id"] == "RULE-DB-13" and r["severity"] == "CRITICAL", r
+        assert "DEC-13" in r["note"], r
+    excluded = [r for r in rows if r["status"] == "deliberately-excluded"]
+    assert len(excluded) == 4, f"expected 4 excluded locking rows, got {len(excluded)}"
+    for r in excluded:
+        assert EXCLUDED_LOCK in r["note"], r
+
+
+def test_dec14_stricter_severity_wins():
+    rows = _ledger()
+    seen = set()
+    for r in rows:
+        if r["normative"].strip().lower() in ("yes", "true", "1") and r["rule_id"] in STRICTER_BLOCKER:
+            seen.add(r["rule_id"])
+            assert r["severity"] == "BLOCKER", f"DEC-14: {r['rule_id']} must be BLOCKER at {r['file']}:{r['line_start']}"
+    assert seen == STRICTER_BLOCKER, seen
 
 
 def test_ledger_rows_are_mapped_and_hashed():
     rows = _ledger()
     targets_by_rule: dict[str, set[str]] = {}
     for r in rows:
-        src = _lines(POLICY / "sources" / r["file"])
-        line = src[int(r["line_start"]) - 1]
-        assert hashlib.sha256(line.encode("utf-8")).hexdigest()[:16] == r["excerpt_sha256_16"], (r["file"], r["line_start"])
+        if r["file"] in DOCX_FILES:
+            # binary original: one row, hash of the file bytes; paragraph rows come from the re-extraction
+            assert hashlib.sha256((POLICY / "sources" / r["file"]).read_bytes()).hexdigest()[:16] == r["excerpt_sha256_16"], r["file"]
+        else:
+            src = _lines(POLICY / "sources" / r["file"])
+            line = src[int(r["line_start"]) - 1]
+            assert hashlib.sha256(line.encode("utf-8")).hexdigest()[:16] == r["excerpt_sha256_16"], (r["file"], r["line_start"])
         assert r["status"] in STATUSES, r
         if r["normative"].strip().lower() in ("yes", "true", "1"):
             for col in ("rule_id", "severity", "target", "status"):
                 assert r[col].strip(), f"unmapped normative line {r['file']}:{r['line_start']} ({col})"
             assert r["status"] != "non-normative"
+            assert r["status"] in STATUSES, r
             targets_by_rule.setdefault(r["rule_id"], set()).add(r["target"].strip())
-            if r["status"] == "consolidated-by-author (in v4)":
-                assert re.search(r"\S+:\d+", r["note"]), r
+            if r["status"] in (SUPERSEDED, "extraction copy of canonical v4.0 .docx"):
+                assert re.search(r"\S+:\d+", r["canonical_ref"]), r
             if r["status"] == "corrected":
                 assert "DEC-" in r["note"], r
             if r["status"] == "deliberately-excluded":

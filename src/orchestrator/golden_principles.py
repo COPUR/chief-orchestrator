@@ -22,11 +22,16 @@ ROLES: tuple[str, ...] = (
 )
 VALID_STATUSES = {
     "implemented",
+    "extraction copy of canonical v4.0 .docx",
+    "superseded-by-author (v4.0)",
+    "superseded-by-author (v4.0 files 12:11)",
     "consolidated-by-author (in v4)",
+    "restored (DEC-13)",
     "corrected",
     "deliberately-excluded",
     "non-normative",
 }
+LOCKED_JOURNEY_SHA256 = "c1fafebfa29a15c8f3887af1564c2512312b372a942570420ef99346d08b0cdf"
 DEFAULT_POLICY_DIR = pathlib.Path(__file__).resolve().parents[2] / "policy" / "golden-principles"
 
 _SECRET_RE = re.compile(r'(?:AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{12,}|API_KEY\s*=\s*"[^"]+")')
@@ -227,35 +232,39 @@ def validate_traceability(policy_dir: str | pathlib.Path) -> list[str]:
         rel = (r.get("file") or "").strip()
         line_no = int(r.get("line_start") or 0)
         seen.setdefault(rel, set()).add(line_no)
-        if rel not in cache:
-            sp = pdir / "sources" / rel
+        sp = pdir / "sources" / rel
+        if rel.endswith(".docx"):
             if not sp.is_file():
                 errors.append(f"missing source file: {rel}")
-                cache[rel] = []
-            else:
-                cache[rel] = _source_lines(sp)
-        src_lines = cache[rel]
-        if line_no < 1 or line_no > len(src_lines):
-            errors.append(f"invalid line number {rel}:{line_no}")
-            continue
-        expected_hash = hashlib.sha256(src_lines[line_no - 1].encode("utf-8")).hexdigest()[:16]
+                continue
+            expected_hash = hashlib.sha256(sp.read_bytes()).hexdigest()[:16]
+        else:
+            if rel not in cache:
+                if not sp.is_file():
+                    errors.append(f"missing source file: {rel}")
+                    cache[rel] = []
+                else:
+                    cache[rel] = _source_lines(sp)
+            src_lines = cache[rel]
+            if line_no < 1 or line_no > len(src_lines):
+                errors.append(f"invalid line number {rel}:{line_no}")
+                continue
+            expected_hash = hashlib.sha256(src_lines[line_no - 1].encode("utf-8")).hexdigest()[:16]
         if r.get("excerpt_sha256_16") != expected_hash:
             errors.append(f"excerpt hash mismatch at {rel}:{line_no}")
         status = (r.get("status") or "").strip()
-        if status not in VALID_STATUSES:
+        if status == "pending" or status not in VALID_STATUSES:
             errors.append(f"invalid status {status!r} at {rel}:{line_no}")
         if (r.get("normative") or "").strip().lower() in ("yes", "true", "1"):
             for col in ("rule_id", "severity", "target", "status"):
                 if not (r.get(col) or "").strip():
                     errors.append(f"unmapped normative line {rel}:{line_no} missing {col}")
-            if status == "consolidated-by-author (in v4)" and not re.search(r"\S+:\d+", r.get("note") or ""):
-                errors.append(f"consolidated-by-author row missing file:line ref at {rel}:{line_no}")
             if status == "corrected" and "DEC-" not in (r.get("note") or ""):
                 errors.append(f"corrected row missing DEC- id at {rel}:{line_no}")
 
     sources_root = pdir / "sources"
     for sp in sorted(sources_root.rglob("*")):
-        if not sp.is_file() or sp.name.startswith("._") or sp.name == ".DS_Store":
+        if not sp.is_file() or sp.name.startswith("._") or sp.name == ".DS_Store" or sp.suffix == ".docx":
             continue
         rel = sp.relative_to(sources_root).as_posix()
         if rel not in seen:
