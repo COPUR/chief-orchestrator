@@ -52,7 +52,7 @@ def test_happy_path_dispatches_inside_vm_and_records_ok_outcome(tmp_path):
             "exit_code": 0,
             "conversation_id": "conv-den-123",
             "status": "ok",
-            "result": {"summary": "done"},
+            "result": {"structured_output": {"status": "done", "pr_url": "https://github.com/COPUR/chief-orchestrator/pull/1", "summary": "done"}},
         },
     )
     called_cmds = []
@@ -81,7 +81,7 @@ def test_happy_path_dispatches_inside_vm_and_records_ok_outcome(tmp_path):
     cmd, timeout = called_cmds[0]
     assert cmd == ["/opt/agent-host/bin/agy_dispatch.sh", "DEN", "~/grok-handover/orders/den-sample-order.md"]
     assert timeout == 30
-    assert out["status"] == "ok"
+    assert out["status"] == "done"
     assert out["family"] == "DEN"
     assert out["exit_code"] == 0
     assert out["conversation_id"] == "conv-den-123"
@@ -92,8 +92,8 @@ def test_happy_path_dispatches_inside_vm_and_records_ok_outcome(tmp_path):
     comment = kaneo_calls[0]["comment"]
     assert "DEN" in comment
     assert "den-sample-order.md" in comment
-    assert "ok" in comment
-    assert str(result_file) in comment
+    assert "status=done" in comment
+    assert str(result_file) not in comment
     assert "TSİ" in comment or "+03:00" in comment
 
 
@@ -228,7 +228,7 @@ def test_idempotent_retry_same_key_does_not_dispatch_twice(tmp_path):
             "exit_code": 0,
             "conversation_id": "conv-idem-1",
             "status": "ok",
-            "result": {"ok": True},
+            "result": {"structured_output": {"status": "done", "pr_url": "https://github.com/COPUR/chief-orchestrator/pull/2", "summary": "done"}},
         },
     )
     runner = MagicMock(return_value=subprocess.CompletedProcess([], 0, stdout=str(result_file) + "\n", stderr=""))
@@ -257,7 +257,7 @@ def test_idempotent_retry_same_key_does_not_dispatch_twice(tmp_path):
     assert kaneo_poster.call_count == 1
     assert second["idempotent_replay"] is True
     assert second["conversation_id"] == first["conversation_id"]
-    assert second["status"] == "ok"
+    assert second["status"] == "done"
 
 
 def test_active_hold_or_stop_marker_blocks_dispatch_unless_released(tmp_path):
@@ -283,7 +283,8 @@ def test_active_hold_or_stop_marker_blocks_dispatch_unless_released(tmp_path):
     result_file = _write_result(
         tmp_path / "agy-results",
         "DEN-released.json",
-        {"family": "DEN", "order": "den-held.md", "exit_code": 0, "conversation_id": "c1", "status": "ok", "result": {}},
+        {"family": "DEN", "order": "den-held.md", "exit_code": 0, "conversation_id": "c1", "status": "ok",
+         "result": {"structured_output": {"status": "done", "pr_url": "https://github.com/COPUR/chief-orchestrator/pull/3"}}},
     )
     out = vm_dispatch.dispatch_vm_chief_order(
         cfg=cfg_released,
@@ -294,7 +295,7 @@ def test_active_hold_or_stop_marker_blocks_dispatch_unless_released(tmp_path):
         runner=lambda cmd, *, timeout: subprocess.CompletedProcess(cmd, 0, stdout=str(result_file) + "\n", stderr=""),
         kaneo_poster=lambda *a, **kw: {"ok": True},
     )
-    assert out["status"] == "ok"
+    assert out["status"] == "done"
 
 
 def test_kaneo_comment_and_temporal_record_without_secret_leak(tmp_path, caplog):
