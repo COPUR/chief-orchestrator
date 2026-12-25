@@ -223,9 +223,11 @@ status() {
 }
 
 mirrors() {
-  need_root
   local cfg_file="${CHIEF_CFG:-$CFG}"
   local rt_dir="${CHIEF_RUNTIME:-$RUNTIME}"
+  if [ "$rt_dir" = "$RUNTIME" ]; then
+    need_root
+  fi
   local git_base="${MIRROR_GIT_BASE:-https://github.com}"
   local script_dir
   script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
