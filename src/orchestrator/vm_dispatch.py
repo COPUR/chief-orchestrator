@@ -17,7 +17,7 @@ from typing import Any, Callable
 
 from temporalio import activity
 
-from . import kaneo_assign
+from . import dispatch_hold, kaneo_assign
 from .mask import mask
 
 LOG = logging.getLogger(__name__)
