@@ -196,6 +196,9 @@ def intake_mirror_status(item: dict, status: str, detail: dict) -> list:
 def intake_poll(source: str) -> dict:
     src = adapters()["sources"].get(source)
     if src is None:
+        src_cfg = (ctx().intake.get("sources") or {}).get(source)
+        if isinstance(src_cfg, dict) and not src_cfg.get("enabled", False):
+            return {"items": [], "cursor": None, "truncated": False, "skipped": True, "reason": f"source {source!r} disabled"}
         _fail(KeyError(f"source {source!r} is not enabled"))
     res = src.poll(ctx().store.cursor(source))
     cap = int(ctx().intake["poll"]["max_items"])

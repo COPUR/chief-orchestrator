@@ -93,6 +93,8 @@ class IntakePollWorkflow:
         src = a["source"]
         workflow.upsert_search_attributes([PROGRAM.value_set("intake-poll")])
         res = await act(IA.intake_poll, src, minutes=10)
+        if res.get("skipped"):
+            return {"source": src, "items": [], "truncated": False, "skipped": True, "reason": res.get("reason", "")}
         out = []
         for it in res["items"]:     # sequential: bounded load, one child per item, id = item id + content key
             wid = f"intake-{it['id']}-{it['idempotency_key'][:12]}"
