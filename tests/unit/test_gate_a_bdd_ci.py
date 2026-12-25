@@ -51,3 +51,12 @@ _PAG_SPEC.loader.exec_module(_PAG_MOD)
 for _k in dir(_PAG_MOD):
     if _k.startswith("test_"):
         globals()[_k] = getattr(_PAG_MOD, _k)
+
+_CRED_SPEC = importlib.util.spec_from_file_location("test_gate_a_credentials_locked_journey", _TESTS_DIR / "journey" / "test_gate_a_credentials_locked_journey.py")
+assert _CRED_SPEC is not None and _CRED_SPEC.loader is not None
+_CRED_MOD = importlib.util.module_from_spec(_CRED_SPEC)
+_CRED_SPEC.loader.exec_module(_CRED_MOD)
+
+for _k in dir(_CRED_MOD):
+    if _k.startswith("test_"):
+        globals()[_k] = getattr(_CRED_MOD, _k)

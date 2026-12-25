@@ -11,6 +11,9 @@ import pathlib
 import re
 import signal
 import subprocess
+import sys
+import threading
+import traceback
 import urllib.request
 from typing import Any, Callable
 
@@ -73,6 +76,26 @@ class _RedactingFilter(logging.Filter):
         return True
 
 
+class _RedactingFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_log_text(super().format(record))
+
+
+def _redacting_excepthook(exc_type: type[BaseException], exc_val: BaseException, exc_tb: Any) -> None:
+    formatted = "".join(traceback.format_exception(exc_type, exc_val, exc_tb))
+    sys.stderr.write(redact_log_text(formatted))
+    sys.stderr.flush()
+
+
+def _redacting_thread_excepthook(args: threading.ExceptHookArgs) -> None:
+    _redacting_excepthook(args.exc_type, args.exc_value or Exception("thread error"), args.exc_traceback)
+
+
+def install_redacting_hooks() -> None:
+    sys.excepthook = _redacting_excepthook
+    threading.excepthook = _redacting_thread_excepthook
+
+
 _LOGGER = logging.getLogger("orchestrator.gate_a_worker")
 _LOGGER.addFilter(_RedactingFilter())
 
@@ -85,11 +108,16 @@ def _load_kaneo_api_key(env: dict[str, str]) -> str:
     if cred_dir:
         candidates.append(pathlib.Path(cred_dir) / "kaneo_bot_env")
     for p in candidates:
-        if p.is_file():
-            for line in p.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if line.startswith("KANEO_API_KEY="):
-                    return line.split("=", 1)[1].strip().strip('"').strip("'")
+        if not p.is_file():
+            continue
+        try:
+            content = p.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for line in content.splitlines():
+            line = line.strip()
+            if line.startswith("KANEO_API_KEY="):
+                return line.split("=", 1)[1].strip().strip('"').strip("'")
     return ""
 
 
@@ -405,4 +433,5 @@ async def _run_main() -> None:  # pragma: no cover
 
 
 if __name__ == "__main__":  # pragma: no cover
+    install_redacting_hooks()
     asyncio.run(_run_main())

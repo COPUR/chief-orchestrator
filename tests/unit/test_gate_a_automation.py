@@ -468,3 +468,11 @@ class TestSubprocessProviderAdapter(TestCase):
             self.assertTrue(_RedactingFilter().filter(rec))
             self.assertNotIn("/opt/a/b", rec.msg)
             self.assertNotIn("/etc/secret/path", redact_log_text("bad /etc/secret/path"))
+
+            from orchestrator.gate_a_worker import _RedactingFormatter, _redacting_excepthook, _redacting_thread_excepthook
+            fmt = _RedactingFormatter("%(message)s")
+            self.assertNotIn("/opt/x/y", fmt.format(logging.LogRecord("t", logging.ERROR, "", 1, "boom /opt/x/y", (), None)))
+            buf = io.StringIO()
+            with patch("sys.stderr", buf):
+                _redacting_excepthook(RuntimeError, RuntimeError("fail /opt/x/y"), None)
+            self.assertNotIn("/opt/x/y", buf.getvalue())

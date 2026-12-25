@@ -13,6 +13,7 @@
 #   remotes   point chief working clones at GitHub (VM GitHub App credential helper)
 #   status    units + Temporal pollers per queue
 #   chiefs    start the idle ChiefWorkflow (wip 1) of each live family if it is not running
+#   tools     install pinned foxguard + 0security (security gate) into the run user's ~/.local/bin
 # Ali, 24 Dec 2026 08:13 TSİ: all families live. LIVE_FAMILIES get live: true and CHIEF_PROFILE=live.
 # CBDC stays dry run until its new repo and BA use-case mapping exist (Ali 24 Dec 2026 ~15:01 TSİ).
 # DEN has no unit here: its worker and Kaneo intake still run on the Mac (launchd com.copur.chief-orch.den).
@@ -45,6 +46,10 @@ deploy() {
   if [ ! -x "$RUNTIME/.venv/bin/python" ]; then sudo -u "$RUN_USER" python3.12 -m venv "$RUNTIME/.venv"; fi
   sudo -u "$RUN_USER" timeout 300 "$RUNTIME/.venv/bin/pip" install -q --disable-pip-version-check -r "$RUNTIME/requirements.txt"
   install -d -o "$RUN_USER" -g "$RUN_USER" "$RUNTIME/var"
+  if [ -f "$RUNTIME/deploy/vm/install-security-tools.sh" ]; then
+    install -d -m 0755 /opt/agent-host/bin
+    install -m 0755 "$RUNTIME/deploy/vm/install-security-tools.sh" /opt/agent-host/bin/install-security-tools.sh
+  fi
   sudo -u "$RUN_USER" "$RUNTIME/.venv/bin/python" -c 'import temporalio, yaml; print("venv ok")'
 }
 
@@ -250,14 +255,55 @@ EOF
   systemctl enable --now chief-orch-worker@gate-a 2>/dev/null || true
 }
 
+mirrors() {
+  local cfg_file="${CHIEF_CFG:-$CFG}"
+  local rt_dir="${CHIEF_RUNTIME:-$RUNTIME}"
+  if [ "$rt_dir" = "$RUNTIME" ]; then
+    need_root
+  fi
+  local git_base="${MIRROR_GIT_BASE:-https://github.com}"
+  local script_dir
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  local py_bin="$rt_dir/.venv/bin/python"
+  [ -x "$py_bin" ] || py_bin="$script_dir/../../.venv/bin/python"
+  [ -x "$py_bin" ] || py_bin="$RUNTIME/.venv/bin/python"
+  [ -x "$py_bin" ] || py_bin="python3"
+  local py_path="$script_dir/../../src:$rt_dir/src:$RUNTIME/src"
+  [ -f "$cfg_file" ] || { echo "config not found: $cfg_file" >&2; exit 3; }
+  local helper=/opt/agent-host/bin/git-credential-ghapp
+  if [[ "$git_base" == https://github.com* ]]; then
+    [ -x "$helper" ] || { echo "credential helper missing: $helper" >&2; exit 4; }
+    sudo -u "$RUN_USER" git config --global credential.https://github.com.helper "$helper"
+  fi
+  local target_user="$RUN_USER"
+  if [ "$rt_dir" != "$RUNTIME" ] && [ -d "$rt_dir" ]; then
+    target_user="$(stat -c '%U' "$rt_dir")"
+  fi
+  local run_prefix=()
+  if [ "$target_user" != "$(id -un)" ]; then
+    run_prefix=(sudo -u "$target_user")
+  fi
+  "${run_prefix[@]}" env PYTHONPATH="$py_path" "$py_bin" - "$cfg_file" "$rt_dir" "$git_base" <<'PY'
+import pathlib, sys, yaml
+from orchestrator.mirror_bootstrap import bootstrap_all_mirrors
+cfg = yaml.safe_load(open(sys.argv[1]))
+rt = pathlib.Path(sys.argv[2])
+base = sys.argv[3]
+for res in bootstrap_all_mirrors(cfg, runtime_root=rt, git_base=base):
+    print(f"mirror {res['repo']}: {res['action']} ({res['path']})")
+PY
+}
+
 case "$CMD" in
-  install) deploy; config; install_gate_a_helper; units; remotes ;;
+  install) deploy; config; mirrors; tools; install_gate_a_helper; units; remotes ;;
   deploy) deploy ;;
   config) config ;;
   generate-config) generate_vm_config "${2:?src}" "${3:?dst}" "${4:-python3}" ;;
+  mirrors) mirrors ;;
+  tools) sudo -u "$RUN_USER" -H /opt/agent-host/bin/install-security-tools.sh ;;   # foxguard + 0security (EL-140)
   units) units ;;
   remotes) remotes ;;
   status) status ;;
   chiefs) chiefs ;;
-  *) echo "usage: $0 install|deploy|config|generate-config <src> <dst> [py]|units|remotes|status|chiefs" >&2; exit 2 ;;
+  *) echo "usage: $0 install|deploy|config|generate-config <src> <dst> [py]|mirrors|tools|units|remotes|status|chiefs" >&2; exit 2 ;;
 esac
