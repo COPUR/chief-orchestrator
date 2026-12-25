@@ -230,6 +230,7 @@ mirrors() {
   local script_dir
   script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   local py_bin="$rt_dir/.venv/bin/python"
+  [ -x "$py_bin" ] || py_bin="$script_dir/../../.venv/bin/python"
   [ -x "$py_bin" ] || py_bin="$RUNTIME/.venv/bin/python"
   [ -x "$py_bin" ] || py_bin="python3"
   local py_path="$script_dir/../../src:$rt_dir/src:$RUNTIME/src"
