@@ -60,3 +60,12 @@ _CRED_SPEC.loader.exec_module(_CRED_MOD)
 for _k in dir(_CRED_MOD):
     if _k.startswith("test_"):
         globals()[_k] = getattr(_CRED_MOD, _k)
+
+_SHUT_SPEC = importlib.util.spec_from_file_location("test_gate_a_shutdown_locked_journey", _TESTS_DIR / "journey" / "test_gate_a_shutdown_locked_journey.py")
+assert _SHUT_SPEC is not None and _SHUT_SPEC.loader is not None
+_SHUT_MOD = importlib.util.module_from_spec(_SHUT_SPEC)
+_SHUT_SPEC.loader.exec_module(_SHUT_MOD)
+
+for _k in dir(_SHUT_MOD):
+    if _k.startswith("test_"):
+        globals()[_k] = getattr(_SHUT_MOD, _k)
