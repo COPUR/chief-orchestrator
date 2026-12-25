@@ -311,14 +311,38 @@ def list_kaneo_todo_cards(
     """List to-do cards from VM Kaneo API with pagination, descriptionDeferred hydration, and HTTP 429 backoff."""
     vcfg = cfg.get("vm_dispatch") or {}
     base_url = str(vcfg.get("kaneo_base_url") or "http://127.0.0.1:5173").rstrip("/")
-    secret = VMD.load_vm_secret(str(vcfg.get("kaneo_secret_file") or ""))
-    if not secret:
+    kc_cfg = cfg.get("kaneo_cache") or {}
+    use_cache = bool(kc_cfg.get("enabled"))
+    secret = "" if use_cache else VMD.load_vm_secret(str(vcfg.get("kaneo_secret_file") or ""))
+    if not use_cache and not secret:
         return []
+
+    cached_call = None
+    if use_cache:
+        from .. import kaneo_cache as _kc
+
+        def _send(method: str, path: str, body: Any, api_key: str) -> tuple[int, Any, dict]:
+            req = urllib.request.Request(f"{base_url}{path}", headers={"x-api-key": api_key}, method=method)
+            try:
+                with opener(req, timeout=15) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    hdrs = dict(getattr(resp, "headers", {}) or {})
+                    return int(getattr(resp, "status", 200)), json.loads(raw) if raw.strip() else {}, hdrs
+            except urllib.error.HTTPError as exc:
+                return exc.code, {}, dict(exc.headers.items()) if exc.headers else {}
+
+        cached_call = _kc.build_transport(kc_cfg, "intake", _send, sleep_fn=sleep_fn)
+
+    def _get(path: str) -> dict:
+        if cached_call is not None:
+            _st, parsed = cached_call("GET", path, None)
+            return parsed if isinstance(parsed, dict) else {}
+        return _kaneo_get_json(f"{base_url}{path}", secret, sleep_fn=sleep_fn, opener=opener)
+
     tasks: list[dict[str, Any]] = []
     seen: set[str] = set()
     for page in range(1, 51):
-        url = f"{base_url}/api/task/tasks/{project_id}?status=to-do&limit={page_limit}&page={page}"
-        doc = _kaneo_get_json(url, secret, sleep_fn=sleep_fn, opener=opener)
+        doc = _get(f"/api/task/tasks/{project_id}?status=to-do&limit={page_limit}&page={page}")
         d = doc.get("data", doc) if isinstance(doc, dict) else {}
         page_got = 0
         for col in d.get("columns") or []:
@@ -332,7 +356,7 @@ def list_kaneo_todo_cards(
                 if tid:
                     seen.add(tid)
                 if t.get("descriptionDeferred") and tid:
-                    detail = _kaneo_get_json(f"{base_url}/api/task/{tid}", secret, sleep_fn=sleep_fn, opener=opener)
+                    detail = _get(f"/api/task/{tid}")
                     if isinstance(detail, dict) and detail.get("description") is not None:
                         t = {**t, "description": detail["description"], "descriptionDeferred": False}
                 tasks.append(t)
