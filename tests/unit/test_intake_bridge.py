@@ -283,7 +283,7 @@ def test_finding5_setup_chief_workers_preserves_repos_kaneo_temporal_vmdispatch_
     assert doc["vm_dispatch"]["timeout_s"] == 930
     assert "PLT-BA" in doc["vm_dispatch"]["families"]
     assert "BDAT-BA" in doc["vm_dispatch"]["families"]
-    assert doc["intake"]["colocate_on"] == "chief-plt"
+    assert doc["intake"]["colocate_on"] == "chief-den"
     assert "DEN" not in doc["intake"]["families"]
     assert set(doc["intake"]["families"].keys()) == {"CON", "LEND", "PLT", "OPF", "MSF"}
 
@@ -384,8 +384,8 @@ def test_amend03_generated_vm_config_loads_and_builds_chief_plt_workers_and_keep
     assert r.returncode == 0, r.stderr
 
     # Load generated config through the real single config loader!
-    loaded = C.load(path=out_yaml, env={"CHIEF_QUEUE": "chief-plt"})
-    assert loaded["intake"]["colocate_on"] == "chief-plt"
+    loaded = C.load(path=out_yaml, env={"CHIEF_QUEUE": "chief-den"})
+    assert loaded["intake"]["colocate_on"] == "chief-den"
     assert loaded["intake"]["handoff"]["mode"] == "chief_enqueue"
     assert loaded["vm_dispatch"]["enabled"] is True
     assert loaded["vm_dispatch"]["timeout_s"] == 930
@@ -504,7 +504,7 @@ def test_plt161_live_fixes_profile_drop_prompt_repo_and_sha_env(tmp_path):
     )
     assert r.returncode == 0, r.stderr
     loaded_live = C.load(path=out_yaml, env={"CHIEF_QUEUE": "chief-plt", "CHIEF_PROFILE": "live"})
-    assert loaded_live["intake"]["colocate_on"] == "chief-plt"
+    assert loaded_live["intake"]["colocate_on"] == "chief-den"
     assert loaded_live["intake"]["handoff"]["mode"] == "chief_enqueue"
 
     # 2c: Target repo comes from card Repository line; PLT never defaults to COPUR/n8n-mcp
