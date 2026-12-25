@@ -234,7 +234,11 @@ mirrors() {
     [ -x "$helper" ] || { echo "credential helper missing: $helper" >&2; exit 4; }
     sudo -u "$RUN_USER" git config --global credential.https://github.com.helper "$helper"
   fi
-  sudo -u "$RUN_USER" PYTHONPATH="$py_path" "$py_bin" - "$cfg_file" "$rt_dir" "$git_base" <<'PY'
+  local target_user="$RUN_USER"
+  if [ "$rt_dir" != "$RUNTIME" ] && [ -d "$rt_dir" ]; then
+    target_user="$(stat -c '%U' "$rt_dir")"
+  fi
+  sudo -u "$target_user" env PYTHONPATH="$py_path" "$py_bin" - "$cfg_file" "$rt_dir" "$git_base" <<'PY'
 import pathlib, sys, yaml
 from orchestrator.mirror_bootstrap import bootstrap_all_mirrors
 cfg = yaml.safe_load(open(sys.argv[1]))
