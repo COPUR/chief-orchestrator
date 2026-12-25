@@ -13,6 +13,7 @@
 #   remotes   point chief working clones at GitHub (VM GitHub App credential helper)
 #   status    units + Temporal pollers per queue
 #   chiefs    start the idle ChiefWorkflow (wip 1) of each live family if it is not running
+#   tools     install pinned foxguard + 0security (security gate) into the run user's ~/.local/bin
 # Ali, 24 Dec 2026 08:13 TSİ: all families live. LIVE_FAMILIES get live: true and CHIEF_PROFILE=live.
 # CBDC stays dry run until its new repo and BA use-case mapping exist (Ali 24 Dec 2026 ~15:01 TSİ).
 # DEN has no unit here: its worker and Kaneo intake still run on the Mac (launchd com.copur.chief-orch.den).
@@ -45,6 +46,10 @@ deploy() {
   if [ ! -x "$RUNTIME/.venv/bin/python" ]; then sudo -u "$RUN_USER" python3.12 -m venv "$RUNTIME/.venv"; fi
   sudo -u "$RUN_USER" timeout 300 "$RUNTIME/.venv/bin/pip" install -q --disable-pip-version-check -r "$RUNTIME/requirements.txt"
   install -d -o "$RUN_USER" -g "$RUN_USER" "$RUNTIME/var"
+  if [ -f "$RUNTIME/deploy/vm/install-security-tools.sh" ]; then
+    install -d -m 0755 /opt/agent-host/bin
+    install -m 0755 "$RUNTIME/deploy/vm/install-security-tools.sh" /opt/agent-host/bin/install-security-tools.sh
+  fi
   sudo -u "$RUN_USER" "$RUNTIME/.venv/bin/python" -c 'import temporalio, yaml; print("venv ok")'
 }
 
@@ -238,7 +243,11 @@ mirrors() {
   if [ "$rt_dir" != "$RUNTIME" ] && [ -d "$rt_dir" ]; then
     target_user="$(stat -c '%U' "$rt_dir")"
   fi
-  sudo -u "$target_user" env PYTHONPATH="$py_path" "$py_bin" - "$cfg_file" "$rt_dir" "$git_base" <<'PY'
+  local run_prefix=()
+  if [ "$target_user" != "$(id -un)" ]; then
+    run_prefix=(sudo -u "$target_user")
+  fi
+  "${run_prefix[@]}" env PYTHONPATH="$py_path" "$py_bin" - "$cfg_file" "$rt_dir" "$git_base" <<'PY'
 import pathlib, sys, yaml
 from orchestrator.mirror_bootstrap import bootstrap_all_mirrors
 cfg = yaml.safe_load(open(sys.argv[1]))
@@ -250,14 +259,15 @@ PY
 }
 
 case "$CMD" in
-  install) deploy; config; mirrors; units; remotes ;;
+  install) deploy; config; mirrors; tools; units; remotes ;;
   deploy) deploy ;;
   config) config ;;
   generate-config) generate_vm_config "${2:?src}" "${3:?dst}" "${4:-python3}" ;;
   mirrors) mirrors ;;
+  tools) sudo -u "$RUN_USER" -H /opt/agent-host/bin/install-security-tools.sh ;;   # foxguard + 0security (EL-140)
   units) units ;;
   remotes) remotes ;;
   status) status ;;
   chiefs) chiefs ;;
-  *) echo "usage: $0 install|deploy|config|generate-config <src> <dst> [py]|mirrors|units|remotes|status|chiefs" >&2; exit 2 ;;
+  *) echo "usage: $0 install|deploy|config|generate-config <src> <dst> [py]|mirrors|tools|units|remotes|status|chiefs" >&2; exit 2 ;;
 esac

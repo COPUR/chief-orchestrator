@@ -174,3 +174,24 @@ class TestMirrorBootstrap(TestCase):
         self.assertIn("git-credential-ghapp", script)
         self.assertIn("mirrors)", script)
         self.assertRegex(script, r"install\).*mirrors")
+
+    def test_setup_script_has_tools_step_and_pinned_security_installer(self) -> None:
+        script = (REPO_ROOT / "deploy/vm/setup-chief-workers.sh").read_text(encoding="utf-8")
+        self.assertIn("install pinned foxguard + 0security", script)
+        self.assertIn('tools) sudo -u "$RUN_USER" -H /opt/agent-host/bin/install-security-tools.sh ;;', script)
+        self.assertIn("|tools|", script)
+        self.assertRegex(script, r"install\).*mirrors.*tools")
+
+        installer = REPO_ROOT / "deploy/vm/install-security-tools.sh"
+        self.assertTrue(installer.is_file(), "deploy/vm/install-security-tools.sh missing")
+        text = installer.read_text(encoding="utf-8")
+        for tok in (
+            "0.14.3",
+            "0.49.0",
+            "v0.49.0",
+            "151ccca370a4c720deafa483132048c2f09e635889473a39aa6913b62ae1f5a2",
+            "dd73f8050991e8e503c0b5a2301b0b0a605f0ae28a7a3ae8a740063ff7e40752",
+            "bd494f66708be513cc68ba66ac0a7a512d1e4dd073f3e6a307f2949162612eca",
+            "33f07561b90ea56dbb7afe983fae28617bbd38cf5ff64da4fdcfeb6de212383c",
+        ):
+            self.assertIn(tok, text)
