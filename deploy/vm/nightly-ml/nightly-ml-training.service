@@ -1,0 +1,12 @@
+[Unit]
+Description=Nightly ML Training Pipeline (PLT-165 / UC-PLT-62)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=alicopur
+Environment=NIGHTLY_ML_UNIT_BUDGET=10
+Environment=NIGHTLY_ML_DRY_RUN_DRIVE=1
+ExecStart=/opt/agent-host/chief-orch-runtime/deploy/vm/nightly-ml/nightly.sh
+NoNewPrivileges=yes
