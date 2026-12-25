@@ -1,0 +1,23 @@
+services:
+  redis:
+    image: redis:8.12.2-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+    container_name: ${REDIS_PROJECT:-orch-redis}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis-data:/data
+      - ${REDIS_SECRET_DIR:-/etc/agent-host-redis}/redis-password:/run/secrets/redis-password:ro
+    command:
+      - sh
+      - -c
+      - 'exec redis-server --appendonly yes --appendfsync everysec --dir /data --requirepass "$$(cat /run/secrets/redis-password)"'
+    healthcheck:
+      test: ["CMD-SHELL", 'redis-cli -a "$$(cat /run/secrets/redis-password)" --no-auth-warning ping | grep -q PONG']
+      interval: 2s
+      timeout: 2s
+      retries: 20
+      start_period: 2s
+
+volumes:
+  redis-data:
