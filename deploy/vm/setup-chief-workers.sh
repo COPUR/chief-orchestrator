@@ -219,8 +219,9 @@ status() {
 
 install_gate_a_helper() {
   need_root
-  # Privileged root-owned helper for updating 0444 /etc/agent-host-agents/order-approvals.json
-  # compatible with non-root worker user (alicopur) under NoNewPrivileges=yes via Unix socket/helper.
+  # Dedicated control-plane unit chief-orch-worker@gate-a (task queue gate-a, concurrency <= 2,
+  # intake watcher + 30m sweep) is the SOLE writer of 0444 /etc/agent-host-agents/order-approvals.json;
+  # family chief workers have no write access.
   install -d -m 0755 /opt/agent-host/bin
   cat >/opt/agent-host/bin/gate-a-approve <<'EOF'
 #!/usr/bin/env python3
@@ -232,6 +233,7 @@ if len(sys.argv) != 3:
 write_approval_safe(pathlib.Path(DEFAULT_APPROVALS_PATH), sys.argv[1], sys.argv[2])
 EOF
   chmod 0755 /opt/agent-host/bin/gate-a-approve
+  systemctl enable --now chief-orch-worker@gate-a 2>/dev/null || true
 }
 
 case "$CMD" in

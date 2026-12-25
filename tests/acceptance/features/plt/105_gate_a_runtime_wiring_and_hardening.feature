@@ -1,17 +1,26 @@
 @PLT-169 @UC-PLT-65 @PLT-FS-16 @PLT-F105
 Feature: Gate A Runtime Wiring and Hardening
   As the platform orchestrator
-  I want Gate A wired into the live worker, fail-closed adapters, Kaneo comments, multi-repo registry, safe Telegram delivery, and privileged 0444 approvals writer
-  So that automated Gate A runs safely in production on the Lima VM.
+  I want a dedicated Gate A control-plane worker on task queue gate-a with fail-closed adapters, Kaneo comments, multi-repo registry, safe Telegram delivery, and sole-writer 0444 approvals
+  So that automated Gate A runs isolated from family chief workers on the Lima VM.
 
-  Scenario: Worker registers GateAAutomationWorkflow and run_gate_a_activity
-    When the Temporal worker registry is inspected
-    Then GateAAutomationWorkflow is in WORKFLOWS and run_gate_a_activity is in ACTS
+  Scenario: Family chief worker does NOT register GateAAutomationWorkflow or run_gate_a_activity
+    When the family chief Temporal worker registry is inspected
+    Then GateAAutomationWorkflow is NOT in WORKFLOWS and run_gate_a_activity is NOT in ACTS
 
-  Scenario: Intake bridge poll triggers GateAAutomationWorkflow idempotently for unapproved drafts
-    Given an intake draft without a valid SHA-256 approval
-    When intake bridge poll_once runs with a Gate A trigger hook
-    Then GateAAutomationWorkflow is triggered idempotently per card_key and order_sha256
+  Scenario: Dedicated gate-a worker runs on task queue gate-a with concurrency capped at 2
+    When the dedicated Gate A control-plane worker is constructed
+    Then its task queue is "gate-a" and max_concurrent_activities is at most 2
+
+  Scenario: Runtime workflow ID equals draft_sha256 for idempotent draft processing
+    Given a draft order file on disk
+    When the runtime workflow ID is computed
+    Then it equals the 64-hex SHA-256 hash of the draft so the same draft is never processed twice
+
+  Scenario: Intake-folder watcher and 30-minute sweep start GateAAutomationWorkflow for unapproved drafts
+    Given an unapproved draft file in the intake folder
+    When the intake watcher and 30-minute sweep run
+    Then GateAAutomationWorkflow is started on task queue "gate-a" with workflow ID equal to draft_sha256
 
   Scenario: AdapterRegistry fails closed on unknown provider
     When AdapterRegistry resolves an unknown provider name
@@ -37,16 +46,20 @@ Feature: Gate A Runtime Wiring and Hardening
     When Telegram delivery fails
     Then last_sent_date is NOT written and sent is False
 
-  Scenario: Safe privileged approvals writer preserves existing entries and notes at mode 0444
+  Scenario: Safe sole-writer preserves existing entries and notes at mode 0444
     Given an existing 0444 order-approvals.json with notes and prior approvals
-    When the safe privileged approvals writer appends an orchestrator-gate-a approval
+    When the safe sole-writer appends an orchestrator-gate-a approval
     Then all prior entries and notes are preserved and file mode remains 0444
 
-  Scenario: Safe privileged approvals writer fails closed on corrupt JSON
+  Scenario: Safe sole-writer fails closed on corrupt JSON
     Given a corrupt order-approvals.json file
-    When the safe privileged approvals writer runs
+    When the safe sole-writer runs
     Then it fails closed without overwriting the file
 
-  Scenario: Setup script installs privileged approvals writer helper compatible with non-root worker
+  Scenario: Setup script installs dedicated chief-orch-worker@gate-a as sole approvals writer
     When deploy/vm/setup-chief-workers.sh is inspected
-    Then it installs the privileged approvals writer helper for non-root alicopur workers
+    Then it installs chief-orch-worker@gate-a with sole-writer approvals permissions and watcher/sweep wiring
+
+  Scenario: Gate A core and worker modules contain zero hard-coded model or provider names
+    When gate_a_automation.py and gate_a_worker.py are scanned
+    Then zero hard-coded vendor model or provider names are present

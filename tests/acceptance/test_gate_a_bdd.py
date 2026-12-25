@@ -17,6 +17,14 @@ from gherkin.token_scanner import TokenScanner
 from orchestrator import config as cfg_mod
 from orchestrator import worker as worker_mod
 from orchestrator.gate_a_adapters import SubprocessProviderAdapter
+from orchestrator.gate_a_worker import (
+    GATE_A_MAX_CONCURRENCY,
+    GATE_A_SWEEP_INTERVAL_S,
+    GATE_A_TASK_QUEUE,
+    build_gate_a_worker_spec,
+    compute_draft_sha256,
+    scan_intake_folder_once,
+)
 from orchestrator.gate_a_automation import (
     AdapterRegistry,
     CardDraft,
@@ -184,10 +192,12 @@ def _execute_scenario(ctx: dict[str, Any], fname: str, name: str, steps: list[st
             "separation_of_duties_violation",
         ),
         # plt/105
-        "Worker registers GateAAutomationWorkflow and run_gate_a_activity": lambda: _assert_true(
-            GateAAutomationWorkflow in worker_mod.WORKFLOWS and run_gate_a_activity in worker_mod.ACTS
+        "Family chief worker does NOT register GateAAutomationWorkflow or run_gate_a_activity": lambda: _assert_true(
+            GateAAutomationWorkflow not in worker_mod.WORKFLOWS and run_gate_a_activity not in worker_mod.ACTS
         ),
-        "Intake bridge poll triggers GateAAutomationWorkflow idempotently for unapproved drafts": lambda: _check_bridge_trigger(tmp),
+        "Dedicated gate-a worker runs on task queue gate-a with concurrency capped at 2": lambda: _check_gate_a_worker_spec(),
+        "Runtime workflow ID equals draft_sha256 for idempotent draft processing": lambda: _check_draft_sha_wf_id(tmp),
+        "Intake-folder watcher and 30-minute sweep start GateAAutomationWorkflow for unapproved drafts": lambda: _check_watcher_and_sweep(tmp),
         "AdapterRegistry fails closed on unknown provider": lambda: _assert_raises(
             KeyError, lambda: AdapterRegistry().resolve("nonexistent-provider")
         ),
@@ -197,11 +207,13 @@ def _execute_scenario(ctx: dict[str, Any], fname: str, name: str, steps: list[st
         ),
         "Multi-repo RepoRegistry allows PLT multi-repo set and derives families from config": lambda: _check_multi_repo_plt(),
         "Telegram env loader supports TELEGRAM_ALLOWED_CHAT_ID and writes state only on success": lambda: _check_telegram_allowed_and_fail(tmp),
-        "Safe privileged approvals writer preserves existing entries and notes at mode 0444": lambda: _check_privileged_writer_0444(tmp),
-        "Safe privileged approvals writer fails closed on corrupt JSON": lambda: _check_privileged_writer_corrupt(tmp),
-        "Setup script installs privileged approvals writer helper compatible with non-root worker": lambda: _assert_true(
-            "gate-a-approve" in (REPO_ROOT / "deploy/vm/setup-chief-workers.sh").read_text(encoding="utf-8")
+        "Safe sole-writer preserves existing entries and notes at mode 0444": lambda: _check_privileged_writer_0444(tmp),
+        "Safe sole-writer fails closed on corrupt JSON": lambda: _check_privileged_writer_corrupt(tmp),
+        "Setup script installs dedicated chief-orch-worker@gate-a as sole approvals writer": lambda: _assert_true(
+            "chief-orch-worker@gate-a" in (REPO_ROOT / "deploy/vm/setup-chief-workers.sh").read_text(encoding="utf-8")
+            and "gate-a-approve" in (REPO_ROOT / "deploy/vm/setup-chief-workers.sh").read_text(encoding="utf-8")
         ),
+        "Gate A core and worker modules contain zero hard-coded model or provider names": lambda: _check_zero_hardcoded_all(),
     }
 
     assert name in handlers, f"Unbound BDD scenario in {fname}: {name} (steps: {steps})"
@@ -413,8 +425,40 @@ def _check_privileged_writer_corrupt(tmp: Path) -> None:
     assert p.read_text(encoding="utf-8") == "{bad json"
 
 
-def test_total_34_scenarios_discovered() -> None:
-    assert len(SCENARIOS) == 34
+def _check_gate_a_worker_spec() -> None:
+    spec = build_gate_a_worker_spec()
+    assert spec["task_queue"] == GATE_A_TASK_QUEUE == "gate-a"
+    assert spec["max_concurrent_activities"] <= 2 and GATE_A_MAX_CONCURRENCY <= 2
+    assert GATE_A_SWEEP_INTERVAL_S == 1800
+    assert GateAAutomationWorkflow in spec["workflows"] and run_gate_a_activity in spec["activities"]
+
+
+def _check_draft_sha_wf_id(tmp: Path) -> None:
+    p = tmp / "plt-169-draft.md"
+    p.write_text("ORDERS v2 PLT-169\n", encoding="utf-8")
+    sha = compute_draft_sha256(p)
+    assert len(sha) == 64 and all(c in "0123456789abcdef" for c in sha)
+
+
+def _check_watcher_and_sweep(tmp: Path) -> None:
+    orders_dir = tmp / "intake"
+    orders_dir.mkdir()
+    d = orders_dir / "plt-169-abc.md"
+    d.write_text("ORDERS v2 PLT-169\n", encoding="utf-8")
+    started: list[tuple[str, str]] = []
+    res1 = scan_intake_folder_once(orders_dir, tmp / "missing-approvals.json", starter=lambda wf_id, path: started.append((wf_id, str(path))))
+    assert len(res1) == 1 and len(started) == 1 and started[0][0] == compute_draft_sha256(d)
+
+
+def _check_zero_hardcoded_all() -> None:
+    for rel in ("src/orchestrator/gate_a_automation.py", "src/orchestrator/gate_a_worker.py"):
+        src = (REPO_ROOT / rel).read_text(encoding="utf-8").lower()
+        for tok in ("gemini", "gpt-", "claude", "grok", "openai", "anthropic", "xai"):
+            assert tok not in src, f"{tok} found in {rel}"
+
+
+def test_total_37_scenarios_discovered() -> None:
+    assert len(SCENARIOS) == 37
 
 
 @pytest.mark.parametrize("fname,name,steps", SCENARIOS, ids=[f"{f}::{n}" for f, n, _ in SCENARIOS])

@@ -375,3 +375,24 @@ class TestSubprocessProviderAdapter(TestCase):
             self.assertEqual(out.strip(), "ok")
             rc_to, _, _ = _default_subprocess_runner(["python3", "-c", "import time; time.sleep(2)"], "", 1)
             self.assertEqual(rc_to, 124)
+
+    def test_gate_a_worker_scan_edge_cases(self) -> None:
+        import tempfile
+        from orchestrator.gate_a_worker import compute_draft_sha256, scan_intake_folder_once
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            self.assertEqual(scan_intake_folder_once(t / "missing", t / "a.json", starter=lambda *_: None), [])
+            orders = t / "orders"
+            orders.mkdir()
+            (orders / "plt-1.card.md").write_text("card", encoding="utf-8")
+            (orders / "._mac.md").write_text("mac", encoding="utf-8")
+            d1 = orders / "plt-1.md"
+            d1.write_text("order 1", encoding="utf-8")
+            approvals = t / "approvals.json"
+            approvals.write_text(json.dumps({"PLT-1": {"order_sha256": compute_draft_sha256(d1)}}), encoding="utf-8")
+            self.assertEqual(scan_intake_folder_once(orders, approvals, starter=lambda *_: None), [])
+            approvals.write_text("{corrupt", encoding="utf-8")
+            started: list[str] = []
+            scan_intake_folder_once(orders, approvals, starter=lambda wf_id, _: started.append(wf_id))
+            self.assertEqual(len(started), 1)

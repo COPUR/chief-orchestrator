@@ -11,5 +11,5 @@ assert _SPEC is not None and _SPEC.loader is not None
 _MOD = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_MOD)
 
-test_total_34_scenarios_discovered = _MOD.test_total_34_scenarios_discovered
+test_total_37_scenarios_discovered = _MOD.test_total_37_scenarios_discovered
 test_gate_a_bdd_scenario = _MOD.test_gate_a_bdd_scenario
