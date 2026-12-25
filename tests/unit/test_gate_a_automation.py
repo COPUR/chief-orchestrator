@@ -14,7 +14,7 @@ from temporalio.worker import Worker
 from orchestrator.gate_a_adapters import (
     SubprocessProviderAdapter,
     _default_subprocess_runner,
-    build_default_adapter_registry,
+    build_adapter_registry_from_config,
 )
 from orchestrator.gate_a_automation import (
     AdapterRegistry,
@@ -348,25 +348,28 @@ class TestSubprocessProviderAdapter(TestCase):
             draft = CardDraft("PLT-169", "PLT", "COPUR/chief-orchestrator", "a" * 64, str(fp), False, False, [], [], True)
             role = RoleModelConfig("agy", "m1", "high")
 
-            reg = build_default_adapter_registry(runner=lambda cmd, prompt, t: (0, '{"gaps": ["extra_gap"]}', ""))
+            reg = build_adapter_registry_from_config(
+                {"gate_a": {"allow_stub": True, "providers": {"agy": {"command": ["agy", "--model", "{model}"]}}}},
+                runner=lambda cmd, prompt, t: (0, '{"gaps": ["extra_gap"]}', ""),
+            )
             self.assertEqual(reg.resolve("agy").run_checklist(role, draft), ["extra_gap"])
             with self.assertRaises(KeyError):
                 reg.resolve("unknown-prov")
 
-            timeout_ad = SubprocessProviderAdapter(runner=lambda c, p, t: (124, "", "timeout"))
+            timeout_ad = SubprocessProviderAdapter(command_template=["cli", "{model}"], runner=lambda c, p, t: (124, "", "timeout"))
             self.assertIn("provider_timeout", timeout_ad.run_checklist(role, draft))
 
-            err_ad = SubprocessProviderAdapter(runner=lambda c, p, t: (2, "", "err"))
+            err_ad = SubprocessProviderAdapter(command_template=["cli", "{model}"], runner=lambda c, p, t: (2, "", "err"))
             self.assertIn("provider_exit_2", err_ad.run_checklist(role, draft))
 
-            bad_shape = SubprocessProviderAdapter(runner=lambda c, p, t: (0, '{"gaps": "not-list"}', ""))
+            bad_shape = SubprocessProviderAdapter(command_template=["cli", "{model}"], runner=lambda c, p, t: (0, '{"gaps": "not-list"}', ""))
             self.assertIn("provider_invalid_json", bad_shape.run_checklist(role, draft))
 
-            rem_ok = SubprocessProviderAdapter(runner=lambda c, p, t: (0, '{"fixed": true}', ""))
+            rem_ok = SubprocessProviderAdapter(command_template=["cli", "{model}"], runner=lambda c, p, t: (0, '{"fixed": true}', ""))
             self.assertTrue(rem_ok.remediate_gap(role, draft, "missing_gherkin_feature"))
-            rem_fail = SubprocessProviderAdapter(runner=lambda c, p, t: (1, "", "err"))
+            rem_fail = SubprocessProviderAdapter(command_template=["cli", "{model}"], runner=lambda c, p, t: (1, "", "err"))
             self.assertFalse(rem_fail.remediate_gap(role, draft, "missing_gherkin_feature"))
-            rem_bad = SubprocessProviderAdapter(runner=lambda c, p, t: (0, "not-json", ""))
+            rem_bad = SubprocessProviderAdapter(command_template=["cli", "{model}"], runner=lambda c, p, t: (0, "not-json", ""))
             self.assertFalse(rem_bad.remediate_gap(role, draft, "missing_gherkin_feature"))
 
             # Real subprocess runner with python3 -c (shell=False)

@@ -109,10 +109,12 @@ class StubProviderAdapter:
 
 
 class AdapterRegistry:
-    """Fail-closed provider registry: unknown providers raise KeyError."""
+    """Fail-closed provider registry: unknown providers raise KeyError; stub allowed only when allow_stub=True."""
 
-    def __init__(self) -> None:
-        self._adapters: dict[str, ProviderAdapter] = {"stub": StubProviderAdapter()}
+    def __init__(self, *, allow_stub: bool = True) -> None:
+        self._adapters: dict[str, ProviderAdapter] = {}
+        if allow_stub:
+            self._adapters["stub"] = StubProviderAdapter()
 
     def register(self, provider: str, adapter: ProviderAdapter) -> None:
         self._adapters[provider] = adapter
@@ -480,9 +482,32 @@ async def execute_gate_a(
     return res
 
 
+_RUNTIME_HOOKS: dict[str, Any] = {}
+
+
+def set_gate_a_runtime_hooks(
+    *,
+    registry: AdapterRegistry | None = None,
+    kaneo_comment: Callable[[str, str], None] | None = None,
+    approval_writer: Callable[[Path, str, str], None] | None = None,
+) -> None:
+    _RUNTIME_HOOKS.clear()
+    if registry is not None:
+        _RUNTIME_HOOKS["registry"] = registry
+    if kaneo_comment is not None:
+        _RUNTIME_HOOKS["kaneo_comment"] = kaneo_comment
+    if approval_writer is not None:
+        _RUNTIME_HOOKS["approval_writer"] = approval_writer
+
+
 @activity.defn
 async def run_gate_a_activity(inp: GateAChecklistInput) -> dict[str, Any]:
-    return await execute_gate_a(inp)
+    return await execute_gate_a(
+        inp,
+        registry=_RUNTIME_HOOKS.get("registry"),
+        kaneo_comment=_RUNTIME_HOOKS.get("kaneo_comment"),
+        approval_writer=_RUNTIME_HOOKS.get("approval_writer"),
+    )
 
 
 @workflow.defn

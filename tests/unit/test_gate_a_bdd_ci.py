@@ -1,15 +1,26 @@
-"""Runs all 34 PLT-169 / UC-PLT-65 executable BDD scenarios in the CI unit+BDD gate."""
+"""Runs all 37 PLT-169 BDD scenarios and all 4 locked Gate A journey tests in CI."""
 
 from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
 
-_BDD_PATH = Path(__file__).resolve().parents[1] / "acceptance" / "test_gate_a_bdd.py"
-_SPEC = importlib.util.spec_from_file_location("test_gate_a_bdd", _BDD_PATH)
-assert _SPEC is not None and _SPEC.loader is not None
-_MOD = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(_MOD)
+_TESTS_DIR = Path(__file__).resolve().parents[1]
 
-test_total_37_scenarios_discovered = _MOD.test_total_37_scenarios_discovered
-test_gate_a_bdd_scenario = _MOD.test_gate_a_bdd_scenario
+_BDD_SPEC = importlib.util.spec_from_file_location("test_gate_a_bdd", _TESTS_DIR / "acceptance" / "test_gate_a_bdd.py")
+assert _BDD_SPEC is not None and _BDD_SPEC.loader is not None
+_BDD_MOD = importlib.util.module_from_spec(_BDD_SPEC)
+_BDD_SPEC.loader.exec_module(_BDD_MOD)
+
+test_total_37_scenarios_discovered = _BDD_MOD.test_total_37_scenarios_discovered
+test_gate_a_bdd_scenario = _BDD_MOD.test_gate_a_bdd_scenario
+
+_JRN_SPEC = importlib.util.spec_from_file_location("test_gate_a_locked_journey", _TESTS_DIR / "journey" / "test_gate_a_locked_journey.py")
+assert _JRN_SPEC is not None and _JRN_SPEC.loader is not None
+_JRN_MOD = importlib.util.module_from_spec(_JRN_SPEC)
+_JRN_SPEC.loader.exec_module(_JRN_MOD)
+
+test_locked_gate_a_journey_stub_provider = _JRN_MOD.test_locked_gate_a_journey_stub_provider
+test_locked_gate_a_journey_unknown_provider_fails_closed = _JRN_MOD.test_locked_gate_a_journey_unknown_provider_fails_closed
+test_locked_gate_a_stub_rejected_outside_tests = _JRN_MOD.test_locked_gate_a_stub_rejected_outside_tests
+test_locked_gate_a_unit_and_setup_wired = _JRN_MOD.test_locked_gate_a_unit_and_setup_wired

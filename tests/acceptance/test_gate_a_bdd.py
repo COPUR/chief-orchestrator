@@ -368,8 +368,8 @@ def _check_bridge_trigger(tmp: Path) -> None:
 
 
 def _check_subprocess_adapter(feature_path: Path) -> None:
-    ok_adapter = SubprocessProviderAdapter(runner=lambda cmd, prompt, timeout: (0, '{"gaps": []}', ""))
-    bad_adapter = SubprocessProviderAdapter(runner=lambda cmd, prompt, timeout: (0, "not-json", ""))
+    ok_adapter = SubprocessProviderAdapter(command_template=["cli", "{model}"], runner=lambda cmd, prompt, timeout: (0, '{"gaps": []}', ""))
+    bad_adapter = SubprocessProviderAdapter(command_template=["cli", "{model}"], runner=lambda cmd, prompt, timeout: (0, "not-json", ""))
     draft = CardDraft("PLT-169", "PLT", "COPUR/chief-orchestrator", "a" * 64, str(feature_path), False, False, [], [], True)
     role = RoleModelConfig("agy", "m1", "high")
     assert ok_adapter.run_checklist(role, draft) == []

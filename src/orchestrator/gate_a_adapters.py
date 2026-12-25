@@ -39,11 +39,13 @@ class SubprocessProviderAdapter:
     def __init__(
         self,
         *,
-        command_template: list[str] | None = None,
+        command_template: list[str],
         timeout_s: int = 120,
         runner: CommandRunner | None = None,
     ) -> None:
-        self._cmd_template = command_template or ["agy", "--model", "{model}"]
+        if not command_template:
+            raise ValueError("command_template must be configured")
+        self._cmd_template = list(command_template)
         self._timeout_s = timeout_s
         self._runner = runner or _default_subprocess_runner
 
@@ -94,13 +96,21 @@ class SubprocessProviderAdapter:
         return bool(isinstance(payload, dict) and payload.get("fixed") is True)
 
 
-def build_default_adapter_registry(
+def build_adapter_registry_from_config(
+    cfg_data: dict[str, Any],
     *,
-    production_providers: tuple[str, ...] = ("agy",),
     runner: CommandRunner | None = None,
 ) -> AdapterRegistry:
-    reg = AdapterRegistry()
-    reg.register("stub", StubProviderAdapter())
-    for prov in production_providers:
-        reg.register(prov, SubprocessProviderAdapter(runner=runner))
+    """Build AdapterRegistry strictly from gate_a config; allow 'stub' ONLY when allow_stub is True."""
+    gate_a = cfg_data.get("gate_a") or {}
+    allow_stub = bool(gate_a.get("allow_stub", False))
+    reg = AdapterRegistry(allow_stub=allow_stub)
+    providers_cfg = gate_a.get("providers") or {}
+    for name, pcfg in providers_cfg.items():
+        if not isinstance(pcfg, dict):
+            continue
+        cmd = pcfg.get("command")
+        if isinstance(cmd, list) and cmd:
+            timeout_s = int(pcfg.get("timeout_s", 120))
+            reg.register(str(name), SubprocessProviderAdapter(command_template=[str(x) for x in cmd], timeout_s=timeout_s, runner=runner))
     return reg

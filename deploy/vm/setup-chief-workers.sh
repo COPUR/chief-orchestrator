@@ -233,6 +233,10 @@ if len(sys.argv) != 3:
 write_approval_safe(pathlib.Path(DEFAULT_APPROVALS_PATH), sys.argv[1], sys.argv[2])
 EOF
   chmod 0755 /opt/agent-host/bin/gate-a-approve
+  if [ -f "$RUNTIME/deploy/vm/chief-orch-worker@gate-a.service" ]; then
+    install -m 0644 "$RUNTIME/deploy/vm/chief-orch-worker@gate-a.service" /etc/systemd/system/chief-orch-worker@gate-a.service
+    systemctl daemon-reload 2>/dev/null || true
+  fi
   systemctl enable --now chief-orch-worker@gate-a 2>/dev/null || true
 }
 
