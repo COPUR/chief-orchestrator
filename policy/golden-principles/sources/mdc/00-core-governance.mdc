@@ -1,0 +1,18 @@
+---
+description: Global engineering severity policy, framework security integrity, PII/secret red lines, and Spec-to-PR human-in-the-loop governance.
+globs:
+alwaysApply: true
+---
+
+# Core Production Governance & Review Policy (v3.1)
+
+## 1. Öncelik ve Etiketleme Politikası (Severity Policy)
+Kod üretirken veya Pull Request incelerken her mimari bulguyu `[SEVİYE][RULE-ID]` formatıyla sınıflandır:
+- **`[BLOCKER]`**: Güvenlik zafiyeti, veri kaybı/kirlenmesi, yakalanamayan çöküş (`fatal error`), bağlantı sızıntısı veya race condition. Çözülmeden birleştirilemez.
+- **`[CRITICAL]`**: Yatay ölçeklenme engeli, yüksek gecikme/CPU dar boğazı, rebalance/retry fırtınası veya dağıtık tutarlılık riski. Yazılı **ADR (Architecture Decision Record)** olmadan istisna tanınamaz.
+- **`[STANDARD]`**: Kod ergonomisi, bakım kolaylığı, sözleşme temizliği ve operasyonel standartlaşma.
+
+## 2. Evrensel Kırmızı Çizgiler
+- **`[BLOCKER][RULE-GOV-01]` Framework Güvenliğini Atlamama (Anti-Vibe-Coding):** Spring Security filter zinciri, Axum/Tower auth katmanı, ORM parametreleştirmesi veya yerleşik CSRF/Session mekanizmalarını atlayıp özel (*custom*) ve kırılgan güvenlik/oturum mantığı yazma.
+- **`[BLOCKER][RULE-GOV-03]` Spec -> Plan -> PR ve İnsan Onayı (HITL):** Belirsiz taleplerde doğrudan kod üretmek yerine önce kısa teknik spec/plan doğrula. Korumalı `main` dalına veya canlı ortama doğrudan commit/deploy yapma; değişiklikleri izole dalda **Pull Request** olarak sun, CI kapılarını (test, `-race`, linter, SAST, secret scan) çalıştır ve insan onayına bırak.
+- **`[BLOCKER][RULE-SEC-01]` Sıfır Hardcoded Secret & PII Log Yasağı:** Kaynak koda, yapılandırma dosyalarına veya container imajlarına API anahtarı, DB şifresi ve `Client Secret` gömme. Kredi kartı (PAN/CVV), şifre sıfırlama bağlantısı/token'ı, `Authorization` header'ı ve ham request gövdelerini loglama.
