@@ -35,6 +35,17 @@ MAX_WAITING_APPROVAL = 5
 MAX_NEW_DRAFTS_PER_FAMILY = 1
 MAX_DRAFT_FAILURES = 2
 DEFAULT_FAILURES_FILE = "var/intake/bridge-draft-failures.json"
+VALID_EFFORTS = frozenset({"low", "medium", "high"})
+
+
+def validate_effort(effort: str | None) -> str:
+    """Validate per-order effort setting; default safely to 'low' when unset, fail closed otherwise."""
+    if effort is None or str(effort).strip() == "":
+        return "low"
+    val = str(effort).strip().lower()
+    if val not in VALID_EFFORTS:
+        raise ValueError(f"invalid agy effort {effort!r}; must be one of {sorted(VALID_EFFORTS)}")
+    return val
 
 _FIELD_RE = {
     field: re.compile(rf"(?im)^\s*[-*]\s*\*?\*?{field}:?\*?\*?\s*:?\s*`?([^`\n]+?)`?(?:\s*\(.*\))?\s*$")
@@ -176,9 +187,20 @@ def validate_draft_order(text: str, *, card_key: str, mapping: dict[str, str]) -
     return all(tok and tok in s for tok in required)
 
 
-def _default_agy_drafter(prompt: str, order_path: pathlib.Path, timeout_s: int = AGY_TIMEOUT_S) -> str:
+def _default_agy_drafter(
+    prompt: str,
+    order_path: pathlib.Path,
+    timeout_s: int = AGY_TIMEOUT_S,
+    *,
+    model: str | None = None,
+    effort: str | None = None,
+) -> str:
+    eff = validate_effort(effort)
+    cmd = ["agy", "-p", prompt, "--effort", eff, "--mode", "plan"]
+    if model and str(model).strip():
+        cmd.extend(["--model", str(model).strip()])
     r = subprocess.run(
-        ["agy", "-p", prompt, "--effort", "low", "--mode", "plan"],
+        cmd,
         capture_output=True,
         text=True,
         timeout=timeout_s,
