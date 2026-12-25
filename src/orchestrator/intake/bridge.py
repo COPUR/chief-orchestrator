@@ -10,10 +10,13 @@ Zero self-approval path: this module ONLY reads EL approval records; it never wr
 """
 from __future__ import annotations
 
+import email.utils
 import hashlib
 import json
+import logging
 import os
 import pathlib
+import random
 import re
 import subprocess
 import time
@@ -284,18 +287,115 @@ def draft_order_for_card(
     return {"action": "drafted", "order_path": str(order_path), "created": True, "attempted": True}
 
 
-def _kaneo_get_json(url: str, secret: str, *, sleep_fn: Callable[[float], None], opener) -> dict:
-    delay = 1.0
-    for attempt in range(4):
+_LOG = logging.getLogger("orchestrator.intake.bridge")
+
+
+class KaneoCircuitOpenError(RuntimeError):
+    """Raised when the Kaneo HTTP circuit breaker is open (fail fast)."""
+
+
+_BREAKER_STATE: dict[str, Any] = {"failures": 0, "opened_at": None}
+_TICK_DETAIL_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def reset_kaneo_client_state() -> None:
+    """Reset module-level Kaneo circuit breaker and per-tick detail cache."""
+    _BREAKER_STATE["failures"] = 0
+    _BREAKER_STATE["opened_at"] = None
+    _TICK_DETAIL_CACHE.clear()
+
+
+reset_intake_http_state = reset_kaneo_client_state
+
+
+def _kaneo_http_cfg(cfg: dict[str, Any] | None = None) -> dict[str, float | int]:
+    raw = ((cfg or {}).get("intake") or {}).get("kaneo_http") or {}
+    timeout_s = float(raw.get("timeout_s", 15.0))
+    if timeout_s <= 0:
+        timeout_s = 15.0
+    return {
+        "timeout_s": timeout_s,
+        "max_retries": max(0, min(5, int(raw.get("max_retries", 3)))),
+        "base_delay_s": max(0.05, float(raw.get("base_delay_s", 1.0))),
+        "max_backoff_s": max(1.0, float(raw.get("max_backoff_s", 30.0))),
+        "max_retry_after_s": max(1.0, float(raw.get("max_retry_after_s", 60.0))),
+        "breaker_failure_threshold": max(1, int(raw.get("breaker_failure_threshold", 5))),
+        "breaker_cooldown_s": max(1.0, float(raw.get("breaker_cooldown_s", 60.0))),
+        "detail_rps": max(0.1, float(raw.get("detail_rps", 2.0))),
+    }
+
+
+def _parse_retry_after(headers: Any, *, max_wait_s: float) -> float | None:
+    if not headers:
+        return None
+    raw = headers.get("Retry-After")
+    if raw is None:
+        return None
+    val = str(raw).strip()
+    if not val:
+        return None
+    try:
+        secs = float(val)
+        return max(0.0, min(max_wait_s, secs))
+    except ValueError:
+        pass
+    try:
+        dt_val = email.utils.parsedate_to_datetime(val)
+        if dt_val is not None:
+            secs = dt_val.timestamp() - time.time()
+            return max(0.0, min(max_wait_s, secs))
+    except Exception:
+        pass
+    return None
+
+
+def _kaneo_get_json(
+    url: str,
+    secret: str,
+    *,
+    sleep_fn: Callable[[float], None],
+    opener,
+    http_cfg: dict[str, float | int] | None = None,
+) -> dict:
+    hc = http_cfg or _kaneo_http_cfg()
+    timeout_s = float(hc["timeout_s"])
+    max_retries = int(hc["max_retries"])
+    base_delay_s = float(hc["base_delay_s"])
+    max_backoff_s = float(hc["max_backoff_s"])
+    max_retry_after_s = float(hc["max_retry_after_s"])
+    threshold = int(hc["breaker_failure_threshold"])
+    cooldown_s = float(hc["breaker_cooldown_s"])
+
+    opened_at = _BREAKER_STATE["opened_at"]
+    if opened_at is not None and (time.monotonic() - opened_at) < cooldown_s:
+        raise KaneoCircuitOpenError("kaneo circuit breaker is open")
+
+    for attempt in range(max_retries + 1):
         req = urllib.request.Request(url, headers={"x-api-key": secret})
         try:
-            with opener(req, timeout=15) as resp:
-                return json.loads(resp.read().decode("utf-8", errors="replace"))
+            with opener(req, timeout=timeout_s) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            _BREAKER_STATE["failures"] = 0
+            _BREAKER_STATE["opened_at"] = None
+            return data
         except urllib.error.HTTPError as exc:
-            if exc.code == 429 and attempt < 3:
-                sleep_fn(delay)
-                delay *= 2.0
+            if exc.code == 429 and attempt < max_retries:
+                ra = _parse_retry_after(getattr(exc, "headers", None), max_wait_s=max_retry_after_s)
+                if ra is not None:
+                    wait_s = ra
+                else:
+                    cap = min(max_backoff_s, base_delay_s * (2.0 ** attempt))
+                    wait_s = random.uniform(0.0, cap)
+                sleep_fn(wait_s)
                 continue
+            _BREAKER_STATE["failures"] += 1
+            if _BREAKER_STATE["failures"] >= threshold or opened_at is not None:
+                _BREAKER_STATE["opened_at"] = time.monotonic()
+            raise
+        except Exception:
+            _BREAKER_STATE["failures"] += 1
+            if _BREAKER_STATE["failures"] >= threshold or opened_at is not None:
+                _BREAKER_STATE["opened_at"] = time.monotonic()
             raise
     return {}
 
@@ -307,18 +407,23 @@ def list_kaneo_todo_cards(
     sleep_fn: Callable[[float], None] = time.sleep,
     opener=urllib.request.urlopen,
     page_limit: int = 100,
+    detail_cache: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """List to-do cards from VM Kaneo API with pagination, descriptionDeferred hydration, and HTTP 429 backoff."""
+    """List to-do cards from VM Kaneo API with pagination, throttled/cached hydration, and 429 resilience."""
     vcfg = cfg.get("vm_dispatch") or {}
     base_url = str(vcfg.get("kaneo_base_url") or "http://127.0.0.1:5173").rstrip("/")
     secret = VMD.load_vm_secret(str(vcfg.get("kaneo_secret_file") or ""))
     if not secret:
         return []
+    hc = _kaneo_http_cfg(cfg)
+    cache = detail_cache if detail_cache is not None else _TICK_DETAIL_CACHE
+    min_gap = 1.0 / float(hc["detail_rps"])
+    last_detail_at: float | None = None
     tasks: list[dict[str, Any]] = []
     seen: set[str] = set()
     for page in range(1, 51):
         url = f"{base_url}/api/task/tasks/{project_id}?status=to-do&limit={page_limit}&page={page}"
-        doc = _kaneo_get_json(url, secret, sleep_fn=sleep_fn, opener=opener)
+        doc = _kaneo_get_json(url, secret, sleep_fn=sleep_fn, opener=opener, http_cfg=hc)
         d = doc.get("data", doc) if isinstance(doc, dict) else {}
         page_got = 0
         for col in d.get("columns") or []:
@@ -332,7 +437,29 @@ def list_kaneo_todo_cards(
                 if tid:
                     seen.add(tid)
                 if t.get("descriptionDeferred") and tid:
-                    detail = _kaneo_get_json(f"{base_url}/api/task/{tid}", secret, sleep_fn=sleep_fn, opener=opener)
+                    if tid in cache:
+                        detail = cache[tid]
+                    else:
+                        now_m = time.monotonic()
+                        if last_detail_at is not None:
+                            elapsed = now_m - last_detail_at
+                            if elapsed < min_gap:
+                                sleep_fn(min_gap - elapsed)
+                        try:
+                            detail = _kaneo_get_json(
+                                f"{base_url}/api/task/{tid}",
+                                secret,
+                                sleep_fn=sleep_fn,
+                                opener=opener,
+                                http_cfg=hc,
+                            )
+                            last_detail_at = time.monotonic()
+                            if isinstance(detail, dict):
+                                cache[tid] = detail
+                        except Exception as exc:
+                            last_detail_at = time.monotonic()
+                            _LOG.warning("kaneo detail fetch skipped task_id=%s err=%s", tid, type(exc).__name__)
+                            continue
                     if isinstance(detail, dict) and detail.get("description") is not None:
                         t = {**t, "description": detail["description"], "descriptionDeferred": False}
                 tasks.append(t)
@@ -405,13 +532,19 @@ def poll_once(
     families = families_from_config(cfg)
     owners = (cfg.get("kaneo") or {}).get("expected_owners") or {}
     proj_to_pid = {str(v.get("project", "")).upper(): pid for pid, v in owners.items()}
+    _TICK_DETAIL_CACHE.clear()
     waiting_count = 0
     results: list[dict[str, Any]] = []
 
     for fam_key, spec in families.items():
         proj = spec["kaneo_project"]
         pid = proj_to_pid.get(proj, "")
-        cards = kaneo_list_fn(proj) if kaneo_list_fn is not None else (list_kaneo_todo_cards(cfg, pid) if pid else [])
+        try:
+            cards = kaneo_list_fn(proj) if kaneo_list_fn is not None else (list_kaneo_todo_cards(cfg, pid) if pid else [])
+        except Exception as exc:
+            _LOG.warning("kaneo family poll skipped family=%s err=%s", fam_key, type(exc).__name__)
+            results.append({"family": fam_key, "project": proj, "action": "family_poll_skipped"})
+            continue
         new_drafts_this_family = 0
         for raw in cards:
             card_key = str(raw.get("card_key") or f"{proj}-{raw.get('number', '')}").strip()
