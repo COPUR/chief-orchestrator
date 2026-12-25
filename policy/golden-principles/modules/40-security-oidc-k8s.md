@@ -34,7 +34,18 @@ roles:
 - gate_a_checker
 - gate_b_reviewer
 - subagent_worker
-severity: BLOCKER
+severity:
+  default: BLOCKER
+  RULE-AUTH-01: BLOCKER
+  RULE-SEC-01: BLOCKER
+  RULE-SEC-02..04: BLOCKER
+  RULE-SEC-05: BLOCKER
+  RULE-SEC-06: BLOCKER
+  RULE-SEC-07: CRITICAL
+  RULE-SEC-10: CRITICAL
+  RULE-SEC-11: BLOCKER
+  RULE-K8S-01: BLOCKER
+  RULE-OBS-01: CRITICAL
 ---
 
 description: v4.0 Keycloak/JWKS, OAuth2 BFF (RFC 9700), anti-enumeration password reset, BFLA/webhook signatures, lazy decryption, Vault/ESO, JRE-only K8s images, OpenTelemetry, and gVisor AI sandboxes. globs:
@@ -56,3 +67,7 @@ description: v4.0 Keycloak/JWKS, OAuth2 BFF (RFC 9700), anti-enumeration passwor
 - [BLOCKER][RULE-SEC-06] Açık Admin Yetkisi (BFLA) & Webhook İmzası: Admin ve CSV/rapor export uçlarında global config varsayımına güvenme, metot seviyesinde açık rol kontrolü (@PreAuthorize / middleware) koy. Harici webhook uçlarında HMAC imza ve timestamp replay kontrolü uygula.
 - [CRITICAL][RULE-SEC-07] Lazy Decryption, API Key Ömrü & Altyapı İzolasyonu: Listeleme ekranlarında (ör. 50 satır) şifreli alanları topluca çözme; yalnızca tekil "Göster" aksiyonunda lazy decryption uygula. 15–30 dk access_token, ~90 gün rotasyonlu/iptal edilebilir API key, parametreli SQL, private network DB, DAST ve container image signing uygula.
 - [BLOCKER][RULE-K8S-01 & OBS-01] JRE-Only / Distroless İmaj, Probes, Sandbox & OTel: Production imajında javac/JDK ve shell bulundurma (JRE/distroless, SHA digest, runAsNonRoot, drop: ["ALL"]). livenessProbe içine harici DB/Redis kontrolü koyma; preStop + graceful shutdown tanımla. Dış/kullanıcı kodu veya otonom AI ajan runner çalıştıran pod'ları gVisor / Firecracker microVM + mTLS + kısa ömürlü setup token + merkezi MCP Gateway ile izole et. JSON loglarda ve mesaj başlıklarında OpenTelemetry trace_id taşı.
+
+## Additions (owner file, 25 Dec 2026 19:03 TSI)
+- `[CRITICAL][RULE-SEC-10]` Compliance Audit Trail: Enable PostgreSQL `pgAudit` extension or ORM audit hooks to trace unauthorized access and data changes for GDPR, HIPAA, and SOC 2 compliance.
+- `[BLOCKER][RULE-SEC-11]` Fail-Closed Tenant Resolution: Resolve tenant identity from the signed IAM `tenant_id` claim when present; otherwise accept `X-Tenant-Id` only after verifying active membership of `(provider, subject_id)` in that tenant; reject malformed tenant ids and non-members with `403`; keep request tenant context fail-closed when absent and always clear it in `finally` after the request to prevent thread-pool leaks.

@@ -37,6 +37,12 @@ DEFAULT_POLICY_DIR = pathlib.Path(__file__).resolve().parents[2] / "policy" / "g
 _SECRET_RE = re.compile(r'(?:AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{12,}|API_KEY\s*=\s*"[^"]+")')
 _LOG_SENSITIVE_RE = re.compile(r"log\.(?:info|debug|warn|error)\([^)]*(?:authorization|password|token|secret|resetUrl)", re.I)
 _EXT_CALL_RE = re.compile(r"\b\w*Client\.\w+\(")
+_SET_LOCAL_TENANT_RE = re.compile(r"\bSET\s+LOCAL\s+app\.current_tenant\b", re.I)
+_UNSAFE_ROLE_RE = re.compile(r"\b(?:SUPERUSER|BYPASSRLS)\b")
+_TENANT_HEADER_RE = re.compile(r'getHeader\(\s*"X-Tenant-Id"\s*\)')
+_TENANT_SET_RE = re.compile(r"\bTenantContext\.set\(")
+_TENANT_CLEAR_RE = re.compile(r"\bTenantContext\.clear\(")
+_MEMBERSHIP_CHECK_RE = re.compile(r"\b(?:isActiveMember|membership|verifyMembership|checkMembership)\b", re.I)
 
 
 def _parse_module(path: pathlib.Path) -> tuple[dict[str, Any], str]:
@@ -50,9 +56,9 @@ def _parse_module(path: pathlib.Path) -> tuple[dict[str, Any], str]:
 
 
 def _matches_any_glob(rel_path: str, globs: Iterable[str]) -> bool:
-    norm = rel_path.replace("\\", "/").lstrip("./")
+    norm = rel_path.replace("\\", "/").lstrip("./").lower()
     for g in globs:
-        pat = str(g).strip()
+        pat = str(g).strip().lower()
         if not pat:
             continue
         if fnmatch.fnmatch(norm, pat):
@@ -202,6 +208,24 @@ def evaluate_gate(
             if _LOG_SENSITIVE_RE.search(line):
                 findings.append(
                     f"[BLOCKER][RULE-SEC-01] {path}:{idx} sensitive auth/token/resetUrl logged"
+                )
+            if _SET_LOCAL_TENANT_RE.search(line):
+                findings.append(
+                    f"[BLOCKER][RULE-DB-14] {path}:{idx} string-built SET LOCAL app.current_tenant; use parameterized set_config"
+                )
+            if _UNSAFE_ROLE_RE.search(line):
+                findings.append(
+                    f"[BLOCKER][RULE-DB-14] {path}:{idx} runtime role must use NOSUPERUSER and NOBYPASSRLS"
+                )
+        if _TENANT_SET_RE.search(content):
+            set_line = next((i for i, l in enumerate(lines, start=1) if _TENANT_SET_RE.search(l)), 1)
+            if _TENANT_HEADER_RE.search(content) and not _MEMBERSHIP_CHECK_RE.search(content):
+                findings.append(
+                    f"[BLOCKER][RULE-SEC-11] {path}:{set_line} unverified X-Tenant-Id assigned to TenantContext without membership check"
+                )
+            if not (_TENANT_CLEAR_RE.search(content) and "finally" in content):
+                findings.append(
+                    f"[BLOCKER][RULE-SEC-11] {path}:{set_line} TenantContext.clear() must be called in finally block"
                 )
 
     has_blocker = any(f.startswith("[BLOCKER]") for f in findings)
