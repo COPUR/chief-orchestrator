@@ -126,3 +126,19 @@ profiles:
       poll: {max_items: 500}     # the cap is per poll in card-number order; 50 hid new cards behind the Backlog
       sources:
         kaneo: {enabled: true, projects: [DEN], statuses: [to-do], via: api, poll_interval_s: 120}
+
+
+verification_gate:
+  signing_key_file: /run/credentials/orchestrator-worker.service/verification-signing.key
+  min_coverage_pct: 85.0
+  kaneo_max_rps: 1.0
+  timeout_s: 900
+  image: python:3.12-slim
+  repos:
+    COPUR/chief-orchestrator:
+      image: python:3.12-slim
+      timeout_s: 900
+      commands:
+        full: ["pytest", "tests/unit", "tests/functional", "-q"]
+        regression: ["pytest", "--manifest", "regression/chief-orch.manifest", "-q"]
+        bdd: ["pytest", "tests/acceptance", "tests/journey", "-q"]

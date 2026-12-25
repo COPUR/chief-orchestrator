@@ -87,13 +87,32 @@ def tdd(cov=90.0, violations=(), **m):
             "metrics": {"coverage_lines": cov, "ignore_pragmas_added": 0, "inherited_missing": 0, **m}}
 
 
-GOOD = dict(ci={"ok": True}, ap={"ok": True}, sec={"ok": True}, pol={"ok": True})
+GOOD_VERIF = {
+    "ok": True,
+    "status": "GREEN",
+    "signature_valid": True,
+    "ci_agreed": True,
+    "bundle_coverage_pct": 92.0,
+    "min_module_coverage_pct": 90.0,
+    "blocker_findings": [],
+    "failed_suites": [],
+    "reasons": [],
+    "head_sha": "a" * 40,
+    "evidence": {
+        "authority": "independent_container",
+        "algorithm": "hmac-sha256",
+        "signature": "0" * 64,
+        "head_sha": "a" * 40,
+    },
+}
+GOOD = dict(ci={"ok": True}, ap={"ok": True}, sec={"ok": True}, pol={"ok": True}, verification=GOOD_VERIF)
 
 
 def test_all_gates_green_allows_merge():
     g = MG.merge_gates(tdd=tdd(), **GOOD)
     assert g == {"ci_green": True, "coverage_gt_85_no_exclusions": True, "cumulative_manifest_pass": True,
-                 "architect_approval_on_head": True, "tdd": True, "security": True, "policy": True}
+                 "architect_approval_on_head": True, "tdd": True, "security": True, "policy": True,
+                 "independent_verification": True}
     assert MG.blocking(g) == []
 
 
@@ -119,7 +138,7 @@ def test_manifest_gate_blocks_on_metric_even_without_violation():
 
 
 def test_ci_and_architect_approval_gates():
-    assert MG.blocking(MG.merge_gates(tdd=tdd(), **{**GOOD, "ci": {"ok": False}})) == ["ci_green"]
+    assert MG.blocking(MG.merge_gates(tdd=tdd(), **{**GOOD, "ci": {"ok": False}})) == ["ci_green", "independent_verification"]
     assert MG.blocking(MG.merge_gates(tdd=tdd(), **{**GOOD, "ap": {"ok": False}})) == ["architect_approval_on_head"]
     assert "security" in MG.blocking(MG.merge_gates(tdd=tdd(), **{**GOOD, "sec": {"ok": False}}))
 

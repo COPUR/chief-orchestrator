@@ -7,7 +7,7 @@ from __future__ import annotations
 import json, os, pathlib, shutil, subprocess, tempfile, time, datetime as dt
 import yaml
 from temporalio import activity
-from . import gates, releasegate, zerosec
+from . import gates, releasegate, verification_gate as _vg, zerosec
 from .mask import mask
 
 from . import config as _config
@@ -493,4 +493,10 @@ def kaneo_done_live(card: dict, chief: str) -> dict:
     return {"action": r["result"], "card": card["key"]}
 
 
-LIVE_ACTIVITIES = [chief_select, chief_health, dispatch_live, requeue, merge_execute, kaneo_done_live]
+@activity.defn
+def independent_verification(repo: str, pr: int, head_sha: str, card_id: str | None = None, ci_status: dict | None = None) -> dict:
+    """Run independent clean-container verification for a PR head and return signed verdict."""
+    return _vg.run_independent_verification(_C, repo=repo, pr_number=pr, head_sha=head_sha, card_id=card_id, ci_status=ci_status)
+
+
+LIVE_ACTIVITIES = [chief_select, chief_health, dispatch_live, requeue, merge_execute, kaneo_done_live, independent_verification]
