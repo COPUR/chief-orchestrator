@@ -10,6 +10,7 @@ from temporalio.exceptions import ApplicationError
 
 with workflow.unsafe.imports_passed_through():
     from . import activities as A
+    from . import architect_review as AR
     from . import config as _config
     from . import mergegates as MG
     from . import vm_dispatch as VMD
