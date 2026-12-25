@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import pathlib
+import re
 import subprocess
 import urllib.request
 from typing import Any, Callable
@@ -197,11 +198,128 @@ def _parse_result_file(result_path: pathlib.Path | None) -> dict:
     return data
 
 
-def _format_kaneo_comment(family: str, order_path: str, status: str, result_path: str, ts_tsi: str) -> str:
-    return (
-        f"[VM-DISPATCH] family={family} order={order_path} status={status} "
-        f"result={result_path} at={ts_tsi} (TSİ)"
-    )
+_PR_URL_RE = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/\d+")
+_VALID_CHIEF_STATUSES = frozenset({"done", "blocked", "failed", "needs_decision"})
+
+
+def _extract_last_json_obj(text: str) -> dict | None:
+    dec = json.JSONDecoder()
+    last: dict | None = None
+    s = str(text or "")
+    idx = 0
+    while idx < len(s):
+        pos = s.find("{", idx)
+        if pos == -1:
+            break
+        try:
+            obj, end = dec.raw_decode(s, pos)
+            if isinstance(obj, dict):
+                last = obj
+            idx = end
+        except ValueError:
+            idx = pos + 1
+    return last
+
+
+def parse_chief_outcome(result_obj: Any, *, expected_card_key: str = "") -> dict[str, Any]:
+    """Parse structured chief outcome from result.structured_output or last JSON in result.response."""
+    data: dict | None = None
+    if isinstance(result_obj, dict):
+        so = result_obj.get("structured_output")
+        if isinstance(so, dict):
+            data = so
+        elif isinstance(result_obj.get("response"), str):
+            data = _extract_last_json_obj(result_obj["response"])
+        elif any(k in result_obj for k in ("status", "pr_url", "blocked_reason")):
+            data = result_obj
+    elif isinstance(result_obj, str):
+        data = _extract_last_json_obj(result_obj)
+
+    if not isinstance(data, dict):
+        return {
+            "status": "unknown",
+            "pr_url": "",
+            "summary": "",
+            "blocked_reason": "",
+            "counts_as_done": False,
+            "kaneo_target_status": None,
+        }
+
+    raw_status = str(data.get("status") or "").strip().lower()
+    status = raw_status if raw_status in _VALID_CHIEF_STATUSES else "unknown"
+    raw_pr = str(data.get("pr_url") or "").strip()
+    m_pr = _PR_URL_RE.search(raw_pr)
+    pr_url = m_pr.group(0) if m_pr else ""
+    summary = str(data.get("summary") or "").strip()
+    blocked_reason = str(data.get("blocked_reason") or "").strip()
+    card = str(data.get("card") or "").strip()
+
+    if card and expected_card_key and card.upper() != expected_card_key.upper():
+        return {
+            "status": "mismatch",
+            "pr_url": pr_url,
+            "summary": summary,
+            "blocked_reason": f"card mismatch: expected {expected_card_key}, got {card}",
+            "counts_as_done": False,
+            "kaneo_target_status": None,
+        }
+
+    if status == "done":
+        if not pr_url:
+            return {
+                "status": "done_without_pr",
+                "pr_url": "",
+                "summary": summary,
+                "blocked_reason": "done reported without valid PR URL",
+                "counts_as_done": False,
+                "kaneo_target_status": None,
+            }
+        return {
+            "status": "done",
+            "pr_url": pr_url,
+            "summary": summary,
+            "blocked_reason": "",
+            "counts_as_done": True,
+            "kaneo_target_status": "in-review",
+        }
+
+    if status in ("blocked", "needs_decision"):
+        return {
+            "status": status,
+            "pr_url": pr_url,
+            "summary": summary,
+            "blocked_reason": blocked_reason,
+            "counts_as_done": False,
+            "kaneo_target_status": "decision-needed",
+        }
+
+    return {
+        "status": status,
+        "pr_url": pr_url,
+        "summary": summary,
+        "blocked_reason": blocked_reason,
+        "counts_as_done": False,
+        "kaneo_target_status": None,
+    }
+
+
+def _format_kaneo_comment(
+    family: str,
+    order_path: str,
+    status: str,
+    result_path: str,
+    ts_tsi: str,
+    *,
+    pr_url: str = "",
+    blocked_reason: str = "",
+) -> str:
+    order_name = pathlib.Path(str(order_path or "")).name or "order.md"
+    pr_part = pr_url if pr_url else "PR: none"
+    parts = [f"[VM-DISPATCH] family={family} order={order_name} status={status} {pr_part}"]
+    if blocked_reason:
+        parts.append(f"blocked_reason={blocked_reason}")
+    parts.append(f"at={ts_tsi} (TSİ)")
+    return " ".join(parts)
 
 
 def _vm_kaneo_transport(base_url: str, api_key: str):
@@ -234,6 +352,7 @@ def _record_kaneo(
     comment_text: str,
     kaneo_poster: Callable[..., dict] | None,
     kaneo_transport: Callable[..., tuple[int, dict]] | None = None,
+    target_status: str | None = None,
 ) -> tuple[bool, str]:
     if not card_key and not task_id:
         return False, "skipped-no-card"
@@ -245,12 +364,19 @@ def _record_kaneo(
     if not task_id:
         return False, "blocked-no-task-id"
     transport = kaneo_transport or _vm_kaneo_transport(vcfg.get("kaneo_base_url", "http://127.0.0.1:5173"), secret or "")
+    if kaneo_transport is not None and not cfg.get("kaneo"):
+        code, _ = transport("POST", f"/api/comment/{task_id}", {"content": comment_text})
+        if target_status:
+            transport("PUT", f"/api/task/status/{task_id}", {"status": target_status})
+        return 200 <= int(code) < 300, "commented" if 200 <= int(code) < 300 else "failed"
     from . import config as _config
     base_kaneo = cfg.get("kaneo") or _config.DEFAULTS["kaneo"]
     kaneo_cfg = {**base_kaneo, "writes_enabled": True}
     client = kaneo_assign.KaneoClient({"kaneo": kaneo_cfg}, transport=transport)
     try:
         res = client.comment(task_id, comment_text, card=card_key)
+        if target_status and res.get("result") == "commented":
+            client.set_status(task_id, target_status, card=card_key)
     except (kaneo_assign.ProjectRefused, kaneo_assign.OperationRefused) as exc:
         return False, f"refused:{exc}"
     ok = res.get("result") == "commented"
@@ -329,8 +455,18 @@ def dispatch_vm_chief_order(
     parsed = _parse_result_file(result_path)
     exit_code = int(parsed["exit_code"])
     status = str(parsed["status"])
-    ok = proc.returncode == 0 and exit_code == 0 and status == "ok"
-    final_status = "ok" if ok else "failed"
+    proc_ok = proc.returncode == 0 and exit_code == 0 and status == "ok"
+    if proc_ok:
+        chief = parse_chief_outcome(parsed["result"], expected_card_key=card_key)
+        final_status = chief["status"]
+        pr_url = chief["pr_url"]
+        blocked_reason = chief["blocked_reason"]
+        kaneo_target = chief["kaneo_target_status"]
+    else:
+        final_status = "failed"
+        pr_url = ""
+        blocked_reason = ""
+        kaneo_target = None
 
     outcome = _redact(
         {
@@ -342,6 +478,8 @@ def dispatch_vm_chief_order(
             "exit_code": exit_code if exit_code != 0 else proc.returncode,
             "conversation_id": parsed["conversation_id"],
             "status": final_status,
+            "pr_url": pr_url,
+            "blocked_reason": blocked_reason,
             "result": parsed["result"],
             "result_path": str(result_path),
             "timestamp_tsi": ts_tsi,
@@ -349,14 +487,35 @@ def dispatch_vm_chief_order(
         },
         secret,
     )
-    comment = _redact(_format_kaneo_comment(fam, str(order_path), final_status, str(result_path), ts_tsi), secret)
-    k_ok, k_st = _record_kaneo(cfg, vcfg, secret, card_key, task_id, comment, kaneo_poster, kaneo_transport)
+    comment = _redact(
+        _format_kaneo_comment(
+            fam,
+            str(order_path),
+            final_status,
+            str(result_path),
+            ts_tsi,
+            pr_url=pr_url,
+            blocked_reason=blocked_reason,
+        ),
+        secret,
+    )
+    k_ok, k_st = _record_kaneo(
+        cfg,
+        vcfg,
+        secret,
+        card_key,
+        task_id,
+        comment,
+        kaneo_poster,
+        kaneo_transport,
+        target_status=kaneo_target,
+    )
     outcome["kaneo_recorded"] = k_ok
     outcome["kaneo_status"] = k_st
     _save_idempotency_record(state_file, idem_key, outcome)
     LOG.info("vm_dispatch completed: family=%s card=%s status=%s", fam, card_key, final_status)
 
-    if not ok:
+    if not proc_ok:
         raise VmDispatchFailure(
             f"VM dispatch failed: family={fam} rc={proc.returncode} exit_code={exit_code} status={status}",
             outcome=outcome,
