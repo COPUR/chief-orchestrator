@@ -15,6 +15,8 @@ from typing import Any, Callable
 from . import mergegates as MG
 from .mask import mask
 
+gate_b_automerge_gates = MG.gate_b_automerge_gates
+
 SCHEDULE_ID = "gate-b-automerge-sweep"
 WORKFLOW_ID_PATTERN = "/plt/gate-b-automerge/orchestrator-gate-b-reporting/mvp-1/auto-gate-merge-and-report/v01/{activity}"
 TSI_TZ = dt.timezone(dt.timedelta(hours=3), name="TSİ")
