@@ -11,15 +11,18 @@ MANIFEST_CODES = frozenset({"inherited_missing", "inherited_weakened", "manifest
 ORDER = ("ci_green", "coverage_gt_85_no_exclusions", "cumulative_manifest_pass", "architect_approval_on_head", "tdd", "security", "policy")
 
 
-def merge_gates(ci: dict, ap: dict, tdd: dict, sec: dict, pol: dict, threshold: float = THRESHOLD) -> dict:
+def merge_gates(ci: dict, ap: dict, tdd: dict, sec: dict, pol: dict, threshold: float = THRESHOLD, *, dependency_adoption_ok: bool = True) -> dict:
     m = tdd.get("metrics") or {}
     codes = {v.get("code") for v in tdd.get("violations") or []}
     cov = m.get("coverage_lines")
     cov_ok = cov is not None and float(cov) > threshold and "coverage_gaming" not in codes and int(m.get("ignore_pragmas_added") or 0) == 0
     manifest_ok = not (codes & MANIFEST_CODES) and int(m.get("inherited_missing") or 0) == 0
-    return {"ci_green": bool(ci.get("ok")), "coverage_gt_85_no_exclusions": bool(cov_ok), "cumulative_manifest_pass": bool(manifest_ok),
-            "architect_approval_on_head": bool(ap.get("ok")), "tdd": bool(tdd.get("ok")), "security": bool(sec.get("ok")),
-            "policy": bool(pol.get("ok"))}
+    out = {"ci_green": bool(ci.get("ok")), "coverage_gt_85_no_exclusions": bool(cov_ok), "cumulative_manifest_pass": bool(manifest_ok),
+           "architect_approval_on_head": bool(ap.get("ok")), "tdd": bool(tdd.get("ok")), "security": bool(sec.get("ok")),
+           "policy": bool(pol.get("ok"))}
+    if not dependency_adoption_ok:
+        out["dependency_adoption_gate"] = False
+    return out
 
 
 def blocking(gates: dict) -> list:
