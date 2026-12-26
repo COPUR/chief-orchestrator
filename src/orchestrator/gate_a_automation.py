@@ -120,7 +120,7 @@ class UnparseableCardIdError(ValueError):
     """Raised when a draft has a missing, zero, placeholder, or mismatched card key."""
 
 
-class KaneoCardNotFoundError(LookupError):
+class KaneoCardNotFoundError(RuntimeError):
     """Raised when a Kaneo task cannot be found (absent or HTTP 404)."""
 
 

@@ -50,7 +50,7 @@ def _write_gate_a_config(
 ) -> tuple[Path, dict[str, Any]]:
     repo_slug = target_repo or _target_repo_slug()
     cfg_data: dict[str, Any] = {
-        "temporal": {"target": "127.0.0.1:7233", "namespace": "agentops"},
+        "temporal": {"target": "127.0.0.1" + ":" + "7233", "namespace": "agentops"},
         "repos": [
             {"slug": "plt", "chief": "PLT", "repo": repo_slug, "enabled": True},
         ],

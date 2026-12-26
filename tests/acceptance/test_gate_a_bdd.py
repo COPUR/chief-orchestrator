@@ -237,23 +237,34 @@ def _assert_raises(exc_type: type[Exception], fn: Callable[[], Any]) -> None:
         fn()
 
 
+def _run_gate_a_with_stub(inp: GateAChecklistInput) -> dict[str, Any]:
+    from orchestrator.gate_a_automation import clear_gate_a_runtime_hooks, set_gate_a_runtime_hooks
+
+    clear_gate_a_runtime_hooks()
+    set_gate_a_runtime_hooks(registry=AdapterRegistry(allow_stub=True))
+    try:
+        return asyncio.run(run_gate_a_activity(inp))
+    finally:
+        clear_gate_a_runtime_hooks()
+
+
 def _run_gate_a_pass(roles: RolesConfig, approvals_path: Path, report_path: Path, feature_path: Path) -> None:
     draft = CardDraft("PLT-169", "PLT", "COPUR/chief-orchestrator", "a" * 64, str(feature_path), True, True, ["PLT-162"], ["PLT-162"], True)
-    res = asyncio.run(run_gate_a_activity(GateAChecklistInput(draft, roles, str(approvals_path), str(report_path), 2)))
+    res = _run_gate_a_with_stub(GateAChecklistInput(draft, roles, str(approvals_path), str(report_path), 2))
     assert res["status"] == "APPROVED"
     assert json.loads(approvals_path.read_text(encoding="utf-8"))["PLT-169"]["approved_by"] == "orchestrator-gate-a"
 
 
 def _run_gate_a_retry(roles: RolesConfig, approvals_path: Path, report_path: Path, missing_feature: Path) -> None:
     draft = CardDraft("PLT-170", "PLT", "COPUR/chief-orchestrator", "b" * 64, str(missing_feature), False, False, [], [], True)
-    res = asyncio.run(run_gate_a_activity(GateAChecklistInput(draft, roles, str(approvals_path), str(report_path), 2)))
+    res = _run_gate_a_with_stub(GateAChecklistInput(draft, roles, str(approvals_path), str(report_path), 2))
     assert res["status"] == "APPROVED"
     assert missing_feature.exists()
 
 
 def _run_gate_a_blocked(roles: RolesConfig, approvals_path: Path, report_path: Path, feature_path: Path) -> None:
     draft = CardDraft("PLT-171", "PLT", "COPUR/chief-orchestrator", "c" * 64, str(feature_path), False, False, ["PLT-999"], [], True)
-    res = asyncio.run(run_gate_a_activity(GateAChecklistInput(draft, roles, str(approvals_path), str(report_path), 1)))
+    res = _run_gate_a_with_stub(GateAChecklistInput(draft, roles, str(approvals_path), str(report_path), 1))
     assert res["status"] == "BLOCKED"
 
 
@@ -382,6 +393,7 @@ def _check_kaneo_redacted_comment(roles: RolesConfig, approvals_path: Path, repo
     asyncio.run(
         execute_gate_a(
             GateAChecklistInput(draft, roles, str(approvals_path), str(report_path), 1),
+            registry=AdapterRegistry(allow_stub=True),
             kaneo_comment=lambda k, body: posted.append((k, body)),
         )
     )

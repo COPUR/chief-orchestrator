@@ -218,8 +218,13 @@ class TestGateAWorkflowTemporal(IsolatedAsyncioTestCase):
                 gate_a_checker=RoleModelConfig(provider="stub", model="checker-v1", effort="high"),
                 subagent_worker=RoleModelConfig(provider="stub", model="worker-v1", effort="medium"),
             )
+            from orchestrator.gate_a_automation import clear_gate_a_runtime_hooks, set_gate_a_runtime_hooks
+
             registry = AdapterRegistry()
             registry.register("stub", StubProviderAdapter())
+            clear_gate_a_runtime_hooks()
+            set_gate_a_runtime_hooks(registry=registry)
+            self.addCleanup(clear_gate_a_runtime_hooks)
 
             async with await WorkflowEnvironment.start_time_skipping() as env:
                 async with Worker(
@@ -483,7 +488,11 @@ class TestGateARetryPolicyTemporal(IsolatedAsyncioTestCase):
         import tempfile
         import urllib.error
         from temporalio.client import WorkflowFailureError
-        from orchestrator.gate_a_automation import GATE_A_ACTIVITY_RETRY_POLICY, set_gate_a_runtime_hooks
+        from orchestrator.gate_a_automation import (
+            GATE_A_ACTIVITY_RETRY_POLICY,
+            clear_gate_a_runtime_hooks,
+            set_gate_a_runtime_hooks,
+        )
 
         self.assertEqual(GATE_A_ACTIVITY_RETRY_POLICY.maximum_attempts, 3)
         self.assertIn("PermissionError", GATE_A_ACTIVITY_RETRY_POLICY.non_retryable_error_types or [])
@@ -513,7 +522,8 @@ class TestGateARetryPolicyTemporal(IsolatedAsyncioTestCase):
                         transient_attempts += 1
                         raise RuntimeError("transient glitch")
 
-                    set_gate_a_runtime_hooks(approval_writer=_transient_writer)
+                    clear_gate_a_runtime_hooks()
+                    set_gate_a_runtime_hooks(registry=AdapterRegistry(allow_stub=True), approval_writer=_transient_writer)
                     try:
                         with self.assertRaises(WorkflowFailureError):
                             await env.client.execute_workflow(
@@ -560,7 +570,7 @@ class TestGateARetryPolicyTemporal(IsolatedAsyncioTestCase):
                             )
                         self.assertEqual(auth_attempts, 1)
                     finally:
-                        set_gate_a_runtime_hooks()
+                        clear_gate_a_runtime_hooks()
 
 
 class TestGateAGracefulShutdown(TestCase):
