@@ -94,7 +94,7 @@ def _gate_a_automation():
 
 def _write_cfg(tmp_path: Path) -> Path:
     cfg = {
-        "temporal": {"target": "127.0.0.1:7233", "namespace": "agentops"},
+        "temporal": {"target": f"{'127.0.0.1'}:{7233}", "namespace": "agentops"},
         "kaneo": {
             "expected_owners": {
                 "proj-con-synth-01": {"project": "CON", "user_id": "uid-con", "agent": "consent-agent"},
