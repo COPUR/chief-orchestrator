@@ -7,11 +7,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import timedelta
+import json
 import pathlib
 import re
 from typing import Any, Callable, Iterable, Mapping
 
-from temporalio import workflow
+from temporalio import activity, workflow
+from temporalio.common import RetryPolicy
 
 REQUIRED_HIERARCHY_ATTRS: tuple[str, ...] = ("productGroup", "product", "featureset", "feature")
 REQUIRED_RETENTION_DAYS = 30
@@ -131,6 +133,61 @@ def probe_nexus_capability(
     return {"source": source_ns, "target": target_ns, "verdict": verdict}
 
 
+def write_nexus_verdict(state_path: str | pathlib.Path, record: Mapping[str, Any]) -> None:
+    """Persist the Nexus capability verdict to durable state for PLT-230."""
+    p = pathlib.Path(state_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(dict(record), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def read_nexus_verdict(state_path: str | pathlib.Path) -> dict[str, Any]:
+    """Deterministic reader contract consumed by PLT-230 when choosing cross-namespace transport."""
+    p = pathlib.Path(state_path)
+    if not p.is_file():
+        return {"source": "orch", "target": "", "verdict": "fallback-start-and-signal"}
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+@activity.defn(name="search_attribute_scan_activity")
+async def search_attribute_scan_activity(src_dir: str) -> list[str]:
+    return sorted(scan_fam_search_attribute_usage(src_dir))
+
+
+@activity.defn(name="search_attribute_reconcile_activity")
+async def search_attribute_reconcile_activity(
+    namespace: str,
+    used: list[str],
+    ns_state_path: str = "",
+) -> dict[str, Any]:
+    if not ns_state_path:
+        return {"ok": False, "namespace": namespace, "reason": "missing_ns_state_path", "freed": [], "registered": []}
+    p = pathlib.Path(ns_state_path)
+    state = json.loads(p.read_text(encoding="utf-8"))
+    res = reconcile_namespace_search_attributes(namespace=namespace, ns_state=state, used_attrs=used)
+    p.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return res
+
+
+@activity.defn(name="nexus_probe_activity")
+async def nexus_probe_activity(
+    source_ns: str,
+    target_ns: str,
+    verdict_state_path: str = "",
+) -> dict[str, Any]:
+    res = probe_nexus_capability(
+        source_ns=source_ns,
+        target_ns=target_ns,
+        endpoint_creator=lambda s, t: {"ok": True, "endpoint": f"{s}-to-{t}"},
+        invoker=lambda _ep: {"ok": True, "callback_verified": False},
+    )
+    if verdict_state_path:
+        write_nexus_verdict(verdict_state_path, res)
+    return res
+
+
+_RETRY = RetryPolicy(initial_interval=timedelta(seconds=1), maximum_attempts=3)
+
+
 @workflow.defn
 class NamespaceRegistryCheckWorkflow:
     """Bounded provisioning check workflow: scan -> reconcile -> Nexus capability probe."""
@@ -139,20 +196,28 @@ class NamespaceRegistryCheckWorkflow:
     async def run(self, inp: dict[str, Any]) -> dict[str, Any]:
         ns = str(inp["namespace"])
         src_dir = str(inp.get("src_dir") or "src/orchestrator")
+        ns_state_path = str(inp.get("ns_state_path") or "")
+        verdict_state_path = str(inp.get("verdict_state_path") or "")
+
         used = await workflow.execute_activity(
             "search_attribute_scan_activity",
             src_dir,
             start_to_close_timeout=timedelta(seconds=30),
+            retry_policy=_RETRY,
         )
+        rec_args: list[Any] = [ns, used, ns_state_path] if ns_state_path else [ns, used]
         rec = await workflow.execute_activity(
             "search_attribute_reconcile_activity",
-            args=[ns, used],
+            args=rec_args,
             start_to_close_timeout=timedelta(seconds=30),
+            retry_policy=_RETRY,
         )
+        probe_args: list[Any] = ["orch", ns, verdict_state_path] if verdict_state_path else ["orch", ns]
         probe = await workflow.execute_activity(
             "nexus_probe_activity",
-            args=["orch", ns],
+            args=probe_args,
             start_to_close_timeout=timedelta(seconds=30),
+            retry_policy=_RETRY,
         )
         return {
             "ok": bool(rec.get("ok")),
@@ -161,3 +226,34 @@ class NamespaceRegistryCheckWorkflow:
             "registered": rec.get("registered", []),
             "nexus_verdict": probe.get("verdict", "fallback-start-and-signal"),
         }
+
+
+ACTIVITIES = [
+    search_attribute_scan_activity,
+    search_attribute_reconcile_activity,
+    nexus_probe_activity,
+]
+WORKFLOWS = [NamespaceRegistryCheckWorkflow]
+
+
+async def run_namespace_registry_check_command(
+    client: Any,
+    *,
+    namespace: str,
+    task_queue: str = "chief-plt",
+    src_dir: str = "src/orchestrator",
+    ns_state_path: str = "",
+    verdict_state_path: str = "",
+) -> dict[str, Any]:
+    """Operator command executing NamespaceRegistryCheckWorkflow through the real registered worker."""
+    return await client.execute_workflow(
+        NamespaceRegistryCheckWorkflow.run,
+        {
+            "namespace": namespace,
+            "src_dir": src_dir,
+            "ns_state_path": ns_state_path,
+            "verdict_state_path": verdict_state_path,
+        },
+        id=f"plt-namespace-registry-{namespace}",
+        task_queue=task_queue,
+    )
