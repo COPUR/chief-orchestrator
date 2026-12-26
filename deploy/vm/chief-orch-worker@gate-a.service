@@ -1,0 +1,16 @@
+[Unit]
+Description=Chief Orchestrator Gate A Worker
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=mixed
+ExecStart=/usr/bin/python3 -m orchestrator.gate_a_worker
+
+[Install]
+WantedBy=multi-user.target
