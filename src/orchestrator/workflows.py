@@ -147,6 +147,9 @@ class CardWorkflow:
         chief, key = inp["chief"], inp["card_key"]
         check, wait = timedelta(seconds=int(inp.get("health_check_s", 120))), timedelta(seconds=int(inp.get("requeue_wait_s", 300)))
         wid, escalated = workflow.info().workflow_id, False
+        bounded_wait = workflow.patched("plt-226-bounded-chief-wait-v1")
+        max_wait_s = int(inp.get("max_chief_wait_s", 1800))
+        elapsed_wait_s, next_wait_s = 0, min(60, max_wait_s)
         while not self.aborted:
             sel = await act(A.chief_select, chief, minutes=1)
             if not sel.get("chief_id"):
@@ -154,10 +157,17 @@ class CardWorkflow:
                     await act(A.escalate, chief, key, "no registered healthy chief for this family; card queued", minutes=1)
                     escalated = True
                 self._set("queued")
+                if bounded_wait and elapsed_wait_s >= max_wait_s:
+                    await act(A.escalate, chief, key, f"no healthy chief after {max_wait_s}s; ending wait cleanly", minutes=1)
+                    self._set("no_healthy_chief")
+                    return False
+                step_wait = timedelta(seconds=min(next_wait_s, max_wait_s - elapsed_wait_s)) if bounded_wait else wait
                 try:
-                    await workflow.wait_condition(lambda: self.aborted, timeout=wait)
+                    await workflow.wait_condition(lambda: self.aborted, timeout=step_wait)
                 except asyncio.TimeoutError:
-                    pass
+                    if bounded_wait:
+                        elapsed_wait_s += int(step_wait.total_seconds())
+                        next_wait_s = min(next_wait_s * 2, max_wait_s)
                 continue
             self._set("dispatched")
             d = await act(A.dispatch_live, chief, card, spec, sel, wid, minutes=5)
