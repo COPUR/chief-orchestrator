@@ -1,0 +1,23 @@
+[Unit]
+Description=Chief Orchestrator Dedicated Gate A Control-Plane Worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=alicopur
+Group=alicopur
+WorkingDirectory=/opt/agent-host/chief-orch-runtime
+Environment=PYTHONPATH=/opt/agent-host/chief-orch-runtime/src
+Environment=CHIEF_CONFIG=/opt/agent-host/chief-orch-config/orchestrator.vm.yaml
+LoadCredential=kaneo_bot_env:/etc/agent-host/kaneo-linux-agent-bot.env
+ExecStart=/opt/agent-host/chief-orch-runtime/.venv/bin/python -m orchestrator.gate_a_worker
+Restart=always
+RestartSec=5
+TimeoutStopSec=30s
+KillMode=mixed
+KillSignal=SIGTERM
+NoNewPrivileges=no
+
+[Install]
+WantedBy=multi-user.target

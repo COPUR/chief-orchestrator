@@ -413,6 +413,7 @@ def poll_once(
     agy_runner: Callable[[str, pathlib.Path, int], str] | None = None,
     active_agy_fn: Callable[[], int] | None = None,
     signaller: Callable[[str, str, dict[str, Any], str], Any],
+    gate_a_trigger: Callable[[str, str, str], Any] | None = None,
     approvals_file: str | pathlib.Path = DEFAULT_APPROVALS_FILE,
     dedupe_file: str | pathlib.Path = "var/intake/bridge-enqueued.json",
     failures_file: str | pathlib.Path = DEFAULT_FAILURES_FILE,
@@ -481,6 +482,16 @@ def poll_once(
             )
             if br["action"] == "waiting_el_approval":
                 waiting_count += 1
+            if (
+                gate_a_trigger is not None
+                and dr.get("order_path")
+                and br.get("order_sha256")
+                and br["action"] not in ("enqueued", "duplicate_already_enqueued", "refused_unconfigured_family")
+            ):
+                order_sha = str(br["order_sha256"])
+                from ..gate_a_automation import build_workflow_id
+                wf_id = build_workflow_id("gate-a-checklist-automation", f"{card_key.lower()}-{order_sha[:12]}")
+                gate_a_trigger(wf_id, card_key, order_sha)
             results.append(br)
 
     return {"polled": True, "waiting_approval": waiting_count, "results": results}

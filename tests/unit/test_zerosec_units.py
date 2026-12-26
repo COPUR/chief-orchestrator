@@ -75,6 +75,7 @@ def test_evaluate_disabled_fails_closed_when_required():
 
 
 def test_tool_path_resolution(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setattr(zerosec, "BIN_DIRS", [tmp_path])
     assert zerosec.tool_path("foxguard") is None
     p = tmp_path / "foxguard-darwin-arm64"; p.write_text("#!/bin/sh\n"); p.chmod(0o755)

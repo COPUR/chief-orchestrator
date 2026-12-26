@@ -8,6 +8,19 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 DEFAULT_FILE = ROOT / "config/orchestrator.yaml"
 
 
+def gate_a_runtime_env() -> dict[str, str]:
+    """Single-loader access to Gate A runtime environment paths and Kaneo API settings."""
+    return {
+        "config_path": os.environ.get("CHIEF_CONFIG") or str(DEFAULT_FILE),
+        "intake_dir": os.environ.get("GATE_A_INTAKE_DIR") or str(pathlib.Path("~/grok-handover/orders/intake").expanduser()),
+        "approvals_path": os.environ.get("GATE_A_APPROVALS_PATH") or "/etc/agent-host-agents/order-approvals.json",
+        "kaneo_api_url": os.environ.get("KANEO_API_URL") or "http://127.0.0.1:5173",
+        "kaneo_api_key": os.environ.get("KANEO_API_KEY") or "",
+        "kaneo_env_file": os.environ.get("KANEO_ENV_FILE") or "/etc/agent-host/kaneo-linux-agent-bot.env",
+        "credentials_dir": os.environ.get("CREDENTIALS_DIRECTORY") or "",
+    }
+
+
 class ConfigError(ValueError):
     pass
 
@@ -44,6 +57,7 @@ DEFAULTS = {
     },
     "vm_github": {
         "token_helper": "/opt/agent-host/bin/gh-app-token.sh",
+        "credential_helper": "/opt/agent-host/bin/git-credential-ghapp",
         "app_name": "linux-agent-host-pilot",
         "installation_id": "196848969",
     },
