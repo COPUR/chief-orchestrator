@@ -112,10 +112,32 @@ class StubProviderAdapter:
         return False
 
 
+class MissingRegistryError(RuntimeError):
+    """Raised when Gate A executes without an installed provider AdapterRegistry."""
+
+
+class UnparseableCardIdError(ValueError):
+    """Raised when a draft has a missing, zero, placeholder, or mismatched card key."""
+
+
+class KaneoCardNotFoundError(LookupError):
+    """Raised when a Kaneo task cannot be found (absent or HTTP 404)."""
+
+
+_VALID_CARD_KEY_RE = re.compile(r"^[A-Z][A-Z0-9]*-[1-9][0-9]*$")
+
+
+def validate_card_key(card_key: str) -> str:
+    key = (card_key or "").strip().upper()
+    if not _VALID_CARD_KEY_RE.fullmatch(key):
+        raise UnparseableCardIdError(f"invalid card key: {card_key!r}")
+    return key
+
+
 class AdapterRegistry:
     """Fail-closed provider registry: unknown providers raise KeyError; stub allowed only when allow_stub=True."""
 
-    def __init__(self, *, allow_stub: bool = True) -> None:
+    def __init__(self, *, allow_stub: bool = False) -> None:
         self._adapters: dict[str, ProviderAdapter] = {}
         if allow_stub:
             self._adapters["stub"] = StubProviderAdapter()
@@ -427,6 +449,7 @@ class GateAChecklistInput:
     report_path: str = ""
     max_retries: int = 2
     config_path: str = ""
+    activity_timeout_s: int = 300
 
 
 async def execute_gate_a(
@@ -436,6 +459,14 @@ async def execute_gate_a(
     kaneo_comment: Callable[[str, str], None] | None = None,
     approval_writer: Callable[[Path, str, str], None] | None = None,
 ) -> dict[str, Any]:
+    try:
+        validate_card_key(inp.draft.card_key)
+    except UnparseableCardIdError as exc:
+        res = {"card_key": inp.draft.card_key, "status": "needs_refinement", "reason": str(exc)}
+        if inp.report_path:
+            _append_report(Path(inp.report_path), res)
+        return res
+
     sod_err = check_separation_of_duties(inp.roles)
     if sod_err:
         res = {"card_key": inp.draft.card_key, "status": "REFUSED", "reason": sod_err}
@@ -445,7 +476,9 @@ async def execute_gate_a(
             kaneo_comment(inp.draft.card_key, format_kaneo_decision_comment(res, inp.roles, inp.draft.order_sha256))
         return res
 
-    adapters = registry or AdapterRegistry()
+    if registry is None:
+        raise MissingRegistryError("Gate A runtime provider registry is not installed")
+    adapters = registry
     checker = adapters.resolve(inp.roles.gate_a_checker.provider)
     worker = adapters.resolve(inp.roles.subagent_worker.provider)
 
@@ -495,7 +528,6 @@ def set_gate_a_runtime_hooks(
     kaneo_comment: Callable[[str, str], None] | None = None,
     approval_writer: Callable[[Path, str, str], None] | None = None,
 ) -> None:
-    _RUNTIME_HOOKS.clear()
     if registry is not None:
         _RUNTIME_HOOKS["registry"] = registry
     if kaneo_comment is not None:
@@ -504,12 +536,28 @@ def set_gate_a_runtime_hooks(
         _RUNTIME_HOOKS["approval_writer"] = approval_writer
 
 
+def get_gate_a_runtime_hooks() -> dict[str, Any]:
+    return dict(_RUNTIME_HOOKS)
+
+
+def clear_gate_a_runtime_hooks() -> None:
+    _RUNTIME_HOOKS.clear()
+
+
 GATE_A_ACTIVITY_RETRY_POLICY = RetryPolicy(
     maximum_attempts=3,
     initial_interval=timedelta(seconds=2),
     backoff_coefficient=2.0,
     maximum_interval=timedelta(seconds=30),
-    non_retryable_error_types=["PermissionError", "KaneoAuthError", "ValueError", "KeyError"],
+    non_retryable_error_types=[
+        "PermissionError",
+        "KaneoAuthError",
+        "KaneoCardNotFoundError",
+        "MissingRegistryError",
+        "UnparseableCardIdError",
+        "ValueError",
+        "KeyError",
+    ],
 )
 
 _GATE_A_LOGGER = logging.getLogger("orchestrator.gate_a_worker")
@@ -543,6 +591,10 @@ async def run_gate_a_activity(inp: GateAChecklistInput) -> dict[str, Any]:
             kaneo_comment=kaneo_cb,
             approval_writer=_RUNTIME_HOOKS.get("approval_writer"),
         )
+    except MissingRegistryError as exc:
+        raise ApplicationError(redact_secrets(str(exc)), type="MissingRegistryError", non_retryable=True) from exc
+    except KaneoCardNotFoundError as exc:
+        raise ApplicationError(redact_secrets(str(exc)), type="KaneoCardNotFoundError", non_retryable=True) from exc
     except PermissionError as exc:
         _record_terminal_failure_once(inp, "PermissionError", str(exc), kaneo_cb)
         raise ApplicationError(redact_secrets(str(exc)), type="PermissionError", non_retryable=True) from exc
@@ -557,9 +609,10 @@ async def run_gate_a_activity(inp: GateAChecklistInput) -> dict[str, Any]:
 class GateAAutomationWorkflow:
     @workflow.run
     async def run(self, inp: GateAChecklistInput) -> dict[str, Any]:
+        timeout_s = max(60, int(getattr(inp, "activity_timeout_s", 300) or 300))
         return await workflow.execute_activity(
             run_gate_a_activity,
             inp,
-            start_to_close_timeout=timedelta(seconds=60),
+            start_to_close_timeout=timedelta(seconds=timeout_s),
             retry_policy=GATE_A_ACTIVITY_RETRY_POLICY,
         )
