@@ -1,0 +1,121 @@
+{
+  "version": 1,
+  "workflows": [
+    {
+      "name": "CanaryProbeWorkflow",
+      "module": "canary.py",
+      "task_queue": "per-family-registry",
+      "active_patches": [],
+      "deprecated_patches": [],
+      "command_fingerprint": "18d0c9a5bf811fce"
+    },
+    {
+      "name": "GuiOrchestratorWorkflow",
+      "module": "gui_delivery/orchestrator_wf.py",
+      "task_queue": "per-family-registry",
+      "active_patches": [],
+      "deprecated_patches": [],
+      "command_fingerprint": "b530519783e220db"
+    },
+    {
+      "name": "IntakePollWorkflow",
+      "module": "intake/workflows.py",
+      "task_queue": "per-family-registry",
+      "active_patches": [],
+      "deprecated_patches": [],
+      "command_fingerprint": "4f33e4a04d534dbb"
+    },
+    {
+      "name": "IntakeWorkflow",
+      "module": "intake/workflows.py",
+      "task_queue": "per-family-registry",
+      "active_patches": [],
+      "deprecated_patches": [],
+      "command_fingerprint": "ff0f91c68158a1eb"
+    },
+    {
+      "name": "ReportWorkflow",
+      "module": "intake/workflows.py",
+      "task_queue": "per-family-registry",
+      "active_patches": [],
+      "deprecated_patches": [],
+      "command_fingerprint": "455ffd43e9ea94b9"
+    },
+    {
+      "name": "BuildPackage",
+      "module": "release_wf.py",
+      "task_queue": "per-family-registry",
+      "active_patches": [],
+      "deprecated_patches": [],
+      "command_fingerprint": "ca227b405325df7f"
+    },
+    {
+      "name": "RepoLane",
+      "module": "release_wf.py",
+      "task_queue": "per-family-registry",
+      "active_patches": [],
+      "deprecated_patches": [],
+      "command_fingerprint": "ef58da5bb882af56"
+    },
+    {
+      "name": "CardWorkflow",
+      "module": "workflows.py",
+      "task_queue": "per-family-registry",
+      "active_patches": [
+        "human-approval-optional-v1",
+        "live-dispatch-v1",
+        "release-replay-v1"
+      ],
+      "deprecated_patches": [],
+      "command_fingerprint": "211b2f0fc80cd095"
+    },
+    {
+      "name": "ChiefWorkflow",
+      "module": "workflows.py",
+      "task_queue": "per-family-registry",
+      "active_patches": [],
+      "deprecated_patches": [],
+      "command_fingerprint": "e155d6056d66cd19"
+    },
+    {
+      "name": "PolicyProgram",
+      "module": "workflows.py",
+      "task_queue": "per-family-registry",
+      "active_patches": [],
+      "deprecated_patches": [],
+      "command_fingerprint": "e3b0c44298fc1c14"
+    },
+    {
+      "name": "PrGateWorkflow",
+      "module": "workflows.py",
+      "task_queue": "per-family-registry",
+      "active_patches": [],
+      "deprecated_patches": [],
+      "command_fingerprint": "3070ec9fd96c989d"
+    },
+    {
+      "name": "SecurityProgram",
+      "module": "workflows.py",
+      "task_queue": "per-family-registry",
+      "active_patches": [],
+      "deprecated_patches": [],
+      "command_fingerprint": "7dcd375ea4f9a015"
+    },
+    {
+      "name": "SweepWorkflow",
+      "module": "workflows.py",
+      "task_queue": "per-family-registry",
+      "active_patches": [],
+      "deprecated_patches": [],
+      "command_fingerprint": "53694f042ce9f5e1"
+    },
+    {
+      "name": "TddGateProgram",
+      "module": "workflows.py",
+      "task_queue": "per-family-registry",
+      "active_patches": [],
+      "deprecated_patches": [],
+      "command_fingerprint": "e3b0c44298fc1c14"
+    }
+  ]
+}
