@@ -1,0 +1,10 @@
+# PLT gate policy (automated Gate B architect review + TDD/coverage gates).
+repo: COPUR/chief-orchestrator
+coverage:
+  threshold_lines: 85.0
+ci:
+  ok_conclusions: [SUCCESS, SKIPPED, NEUTRAL]
+approvals:
+  required_roles: []
+  bdat_roles: [business, data, application, technology]
+  min_bdat: 1

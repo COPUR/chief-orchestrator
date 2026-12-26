@@ -10,6 +10,7 @@ from temporalio.exceptions import ApplicationError
 
 with workflow.unsafe.imports_passed_through():
     from . import activities as A
+    from . import architect_review as AR
     from . import config as _config
     from . import mergegates as MG
     from . import vm_dispatch as VMD
@@ -77,6 +78,10 @@ class PolicyProgram:
     @workflow.run
     async def run(self, a: dict) -> dict:
         return await _program("policy", A.policy_gate, [a["chief"], a["repo"], a["snap"]])
+
+
+async def _run_architect_review_step(chief: str, repo: str, pr: int, author_run: dict | None = None) -> dict:
+    return await act(A.architect_review, chief, repo, pr, author_run, minutes=5)
 
 
 @workflow.defn
@@ -218,6 +223,10 @@ class CardWorkflow:
         ci = await act(A.evaluate_ci, snap, chief, minutes=1)
         self._step("ci_green", ok=ci["ok"], total=ci["total"], failing=ci["failing"])
         ap = await act(A.evaluate_approvals, snap, chief, minutes=1)
+        if not ap["ok"] and not inp.get("report_only"):
+            await _run_architect_review_step(chief, repo, pr, inp.get("author_run"))
+            snap = await act(A.pr_snapshot, chief, repo, pr, minutes=3)
+            ap = await act(A.evaluate_approvals, snap, chief, minutes=1)
         self._step("architect_approvals", ok=ap["ok"], roles=ap["approved_roles"])
         self._set("gating")
         if workflow.patched("release-replay-v1") and inp.get("mode") == "replay":
@@ -337,6 +346,10 @@ class PrGateWorkflow:
         snap = await act(A.pr_snapshot, chief, repo, pr, minutes=3)
         ci = await act(A.evaluate_ci, snap, chief, minutes=1)
         ap = await act(A.evaluate_approvals, snap, chief, minutes=1)
+        if not ap["ok"] and not a.get("report_only"):
+            await _run_architect_review_step(chief, repo, pr, a.get("author_run"))
+            snap = await act(A.pr_snapshot, chief, repo, pr, minutes=3)
+            ap = await act(A.evaluate_approvals, snap, chief, minutes=1)
         g = {"chief": chief, "repo": repo, "snap": snap, "intention": a.get("intention", "den-mvp2")}
         wid = workflow.info().workflow_id
         tdd, sec, pol = await asyncio.gather(
