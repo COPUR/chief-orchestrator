@@ -277,20 +277,54 @@ class ChiefWorkflow:
     """Long-lived per-chief loop: WIP-capped child CardWorkflows; continue-as-new keeps history small."""
     def __init__(self):
         self.queue, self.running, self.done, self.vm_dispatches = [], 0, 0, []
+        self.running_cards, self.audit_records, self._attempts = set(), [], {}
         self._vm_cfg = None
 
     @workflow.signal
     def enqueue(self, card: dict) -> None:
+        card_key = card.get("card_key")
+        if card_key and card_key in self.running_cards:
+            return
+        if card_key:
+            for idx, existing in enumerate(self.queue):
+                if existing.get("card_key") == card_key:
+                    if existing.get("order_sha") == card.get("order_sha"):
+                        return
+                    self.queue[idx] = {**existing, **card, "attempt": existing.get("attempt", 1)}
+                    return
+            attempt = self._attempts.get(card_key, 0) + 1
+            self._attempts[card_key] = attempt
+            card = {**card, "attempt": attempt}
         self.queue.append(card)
+
+    @workflow.update
+    async def cancel_and_dequeue(self, card_key: str, reason: str = "operator_cancel") -> dict:
+        for idx, existing in enumerate(self.queue):
+            if existing.get("card_key") == card_key:
+                removed = self.queue.pop(idx)
+                attempt = int(removed.get("attempt", 1))
+                rec = {"card_key": card_key, "attempt": attempt, "status": "cancelled", "reason": reason}
+                self.audit_records.append(rec)
+                return {"action": "cancelled", "card_key": card_key, "attempt": attempt}
+        return {"action": "not_queued", "card_key": card_key}
 
     @workflow.query
     def board(self) -> dict:
         return {"queued": [c["card_key"] for c in self.queue], "running": self.running, "done": self.done,
-                "vm_dispatches": list(self.vm_dispatches)}
+                "vm_dispatches": list(self.vm_dispatches), "audit_records": list(self.audit_records)}
 
     async def _run_card(self, c, chief):
         # self.running is incremented by the caller BEFORE this task is scheduled, so the WIP cap cannot race.
+        card_key = c.get("card_key", "")
         try:
+            if workflow.patched("plt-189-queue-control-v1") and c.get("check_kaneo_status"):
+                card_info = await act(A.kaneo_card, card_key, minutes=2)
+                observed = str(card_info.get("status") or "").strip().lower()
+                if observed != "to-do":
+                    self.audit_records.append(
+                        {"card_key": card_key, "attempt": int(c.get("attempt", 1)), "status": "skipped_not_todo", "observed_status": observed}
+                    )
+                    return
             vm_cfg = self._vm_cfg if self._vm_cfg is not None else _config.cfg()
             if bool((vm_cfg.get("vm_dispatch") or {}).get("enabled")):
                 outcome = await act(
@@ -298,7 +332,7 @@ class ChiefWorkflow:
                     vm_cfg,
                     chief,
                     c["order_path"],
-                    c.get("card_key", ""),
+                    card_key,
                     c.get("attempt_key", ""),
                     c.get("conversation_id"),
                     c.get("task_id", ""),
@@ -306,8 +340,9 @@ class ChiefWorkflow:
                 )
                 self.vm_dispatches.append(outcome)
             else:
-                await workflow.execute_child_workflow(CardWorkflow.run, {**c, "chief": chief}, id=f"card-{c['card_key']}-{workflow.uuid4().hex[:6]}")
+                await workflow.execute_child_workflow(CardWorkflow.run, {**c, "chief": chief}, id=f"card-{card_key}-{workflow.uuid4().hex[:6]}")
         finally:
+            self.running_cards.discard(card_key)
             self.running -= 1; self.done += 1
 
     @workflow.run
@@ -321,6 +356,8 @@ class ChiefWorkflow:
         while not workflow.info().is_continue_as_new_suggested():
             await workflow.wait_condition(lambda: bool(self.queue) and self.running < wip)
             c = self.queue.pop(0)
+            if c.get("card_key"):
+                self.running_cards.add(c["card_key"])
             self.running += 1
             asyncio.ensure_future(self._run_card(c, chief))
         await workflow.wait_condition(lambda: self.running == 0)
