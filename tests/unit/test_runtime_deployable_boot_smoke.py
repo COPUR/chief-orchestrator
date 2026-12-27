@@ -187,6 +187,55 @@ def test_telegram_bridge_systemd_unit_encodes_interpreter_path_and_readwritepath
     assert ".config/colab-cli" in readme
 
 
+def test_telegram_bridge_install_renders_service_user_home_without_percent_h_and_passes_systemd_verify(tmp_path):
+    installer = BRIDGE_UNIT.parent / "install-telegram-bridge.sh"
+    assert installer.is_file(), f"missing repo install/render script: {installer}"
+    out_unit = tmp_path / "telegram-bridge.service"
+    svc_home = str(tmp_path / "svc-home")
+    proc = subprocess.run(
+        [
+            "bash",
+            str(installer),
+            "--render-only",
+            "--user",
+            "svcuser",
+            "--group",
+            "svcgroup",
+            "--home",
+            svc_home,
+            "--output",
+            str(out_unit),
+        ],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"render failed: {proc.stderr}\n{proc.stdout}"
+    rendered = out_unit.read_text(encoding="utf-8")
+    assert "%h" not in rendered, "rendered system unit must not contain %h (expands to /root in system units)"
+    lines = [l.strip() for l in rendered.splitlines() if l.strip() and not l.strip().startswith("#")]
+    assert "User=svcuser" in lines
+    assert "Group=svcgroup" in lines
+    assert f"Environment=HOME={svc_home}" in lines
+    assert f"Environment=PATH={svc_home}/.local/bin:/usr/local/bin:/usr/bin:/bin" in lines
+    assert f"Environment=AGENT_STATUS_DIR={svc_home}/.local/state/agent-bridge/chiefs" in lines
+    rw_tokens = []
+    for l in lines:
+        if l.startswith("ReadWritePaths="):
+            rw_tokens.extend(l.split("=", 1)[1].split())
+    assert f"{svc_home}/.local/state" in rw_tokens
+    assert f"{svc_home}/.config/colab-cli" in rw_tokens
+
+    verify = subprocess.run(
+        ["systemd-analyze", "verify", str(out_unit)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert verify.returncode == 0, f"systemd-analyze verify failed:\n{verify.stdout}\n{verify.stderr}"
+
+
 def test_static_entrypoint_orchestrator_symbols_exist():
     """Verify every attribute referenced on orchestrator._cfg_mod / orchestrator.config exists on the real module."""
     targets = [
