@@ -5,6 +5,10 @@ Trace: UC-PLT-136 / PLT-FS-87 / PLT-F186 (PLT-253).
 
 from __future__ import annotations
 
+import json
+import math
+import os
+import pathlib
 import re
 import secrets
 import time
@@ -32,6 +36,9 @@ except ImportError:  # standalone beside telegram_bridge.py: load sibling mask.p
 TEMPORAL_NAMESPACE = "agentops"
 DAILY_UNIT_CAP = 6.0
 IDLE_TIMEOUT_S = 900.0
+L4_503_MAX_WAIT_S = 900.0
+DEFAULT_COLD_START_MIN = 5
+DEFAULT_DRIVE_CACHE_DIR = "/content/drive/MyDrive/colab-llm-cache"
 MAX_TELEGRAM_LLM_CHARS = 4096
 DEFAULT_LLAMA_TIMEOUT_S = 420
 DEFAULT_SAMPLING_PARAMS: dict[str, Any] = {
@@ -68,8 +75,9 @@ def build_llama_server_launch_script(
     *,
     auth_header: str,
     profile: Mapping[str, Any] | None = None,
+    drive_cache_dir: str = DEFAULT_DRIVE_CACHE_DIR,
 ) -> str:
-    """Build detached remote Colab launch script with exact L4 flags, random auth header, and failure trap."""
+    """Build detached remote Colab launch script with Drive cache reuse, download fallback, L4 flags, and trap."""
     p = {**DEFAULT_LAUNCH_PROFILE, **(dict(profile) if profile else {})}
     return (
         "#!/usr/bin/env bash\n"
@@ -78,14 +86,73 @@ def build_llama_server_launch_script(
         "cleanup() { pkill -f llama-server || true; unset LLM_AUTH_HEADER || true; python3 -c 'from google.colab import runtime; runtime.unassign()' 2>/dev/null || true; }\n"
         "trap cleanup EXIT INT TERM ERR\n"
         f"# Model: {p['model_repo']} ({p['gguf_provider']} {p['gguf_quant']})\n"
-        f"huggingface-cli download {p['gguf_provider']}/{p['model_repo'].split('/')[-1]}-GGUF "
+        f"CACHE_DIR={drive_cache_dir!r}\n"
+        "mkdir -p /content/models\n"
+        "if [ -x \"$CACHE_DIR/llama-server\" ]; then cp \"$CACHE_DIR/llama-server\" /usr/local/bin/llama-server; fi\n"
+        f"if [ -f \"$CACHE_DIR/{p['gguf_file']}\" ]; then\n"
+        f"  cp \"$CACHE_DIR/{p['gguf_file']}\" \"/content/models/{p['gguf_file']}\"\n"
+        "else\n"
+        f"  huggingface-cli download {p['gguf_provider']}/{p['model_repo'].split('/')[-1]}-GGUF "
         f"--include '*{p['gguf_quant']}*.gguf' --local-dir /content/models\n"
+        "fi\n"
         f"nohup llama-server -m /content/models/{p['gguf_file']} -ngl {int(p['n_gpu_layers'])} "
         f"-c {int(p['ctx_size'])} -np {int(p['np'])} --cache-type-k {p['cache_type_k']} "
         f"--cache-type-v {p['cache_type_v']} --flash-attn {p['flash_attn']} "
         f"--host {p['host']} --port {int(p['port'])} --api-key \"$LLM_AUTH_HEADER\" >/content/llama.log 2>&1 &\n"
         "trap - EXIT\n"
     )
+
+
+class DurablePromptQueue:
+    """On-VM durable FIFO prompt queue with atomic write + fsync + mode 0600 and post-delivery purge."""
+
+    def __init__(self, path: str | pathlib.Path) -> None:
+        self.path = pathlib.Path(path)
+        self._entries: list[dict[str, Any]] = []
+        self._next_seq = 1
+        self._load()
+
+    def _load(self) -> None:
+        if not self.path.is_file():
+            return
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if isinstance(data, dict):
+            self._entries = [e for e in (data.get("entries") or []) if isinstance(e, dict)]
+            self._next_seq = max(
+                int(data.get("next_seq") or 1),
+                max((int(e.get("seq") or 0) for e in self._entries), default=0) + 1,
+            )
+
+    def _save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        payload = json.dumps({"next_seq": self._next_seq, "entries": self._entries}, ensure_ascii=False)
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, payload.encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(str(tmp), 0o600)
+        os.replace(str(tmp), str(self.path))
+        os.chmod(str(self.path), 0o600)
+
+    def enqueue(self, prompt: str, *, ts: float | None = None) -> dict[str, Any]:
+        entry = {"seq": self._next_seq, "state": "queued", "ts": float(ts if ts is not None else time.time()), "prompt": prompt}
+        self._next_seq += 1
+        self._entries.append(entry)
+        self._save()
+        return dict(entry)
+
+    def pending(self) -> list[dict[str, Any]]:
+        return [dict(e) for e in sorted(self._entries, key=lambda x: int(x.get("seq", 0))) if e.get("state") == "queued"]
+
+    def mark_delivered(self, seq: int) -> None:
+        self._entries = [e for e in self._entries if int(e.get("seq", -1)) != int(seq)]
+        self._save()
 
 
 def scan_prompt_for_leaks(prompt: str) -> str | None:
@@ -133,37 +200,149 @@ class TelegramColabLLMController:
     def __init__(
         self,
         *,
-        owner_chat_id: str,
+        owner_chat_id: str | int,
         colab: Any,
         sender: Callable[[str, str], Any],
-        llm_querier: Callable[[str, str], str],
+        llm_querier: Callable[[str, str], str] | None = None,
         daily_units_used: float = 0.0,
         daily_unit_cap: float = DAILY_UNIT_CAP,
         idle_timeout_s: float = IDLE_TIMEOUT_S,
         clock: Callable[[], float] | None = None,
+        sleep_fn: Callable[[float], None] | None = None,
         launch_profile: Mapping[str, Any] | None = None,
         workflow_bridge: Any = None,
         require_workflow_bridge: bool = False,
         daily_ledger: Any = None,
+        prompt_queue: DurablePromptQueue | None = None,
+        l4_503_max_wait_s: float = L4_503_MAX_WAIT_S,
     ) -> None:
         self._owner = str(owner_chat_id)
         self._colab = colab
         self._sender = sender
-        self._querier = llm_querier
+        self._querier = llm_querier or (lambda _p, _a: "")
         self._wf = workflow_bridge
         self._require_wf = bool(require_workflow_bridge)
         self._ledger = daily_ledger
+        self.prompt_queue = prompt_queue
         self.daily_units_used = float(daily_ledger.daily_used if daily_ledger is not None else daily_units_used)
         self.daily_unit_cap = float(daily_unit_cap)
         self.idle_timeout_s = float(idle_timeout_s)
+        self._l4_503_max_wait_s = float(l4_503_max_wait_s)
         self._clock = clock or time.monotonic
+        self._sleep = sleep_fn or time.sleep
         self._profile = dict(launch_profile or DEFAULT_LAUNCH_PROFILE)
 
         self.active_session: str | None = None
         self.active_auth_header: str = ""
         self.show_think: bool = False
         self.last_activity_ts: float = 0.0
+        self.waking: bool = False
+        self.last_cold_start_s: float | None = None
         self.metadata_events: list[dict[str, Any]] = []
+
+    def estimated_wake_minutes(self) -> int:
+        if self.last_cold_start_s is None:
+            return DEFAULT_COLD_START_MIN
+        return max(1, math.ceil(self.last_cold_start_s / 60.0))
+
+    @staticmethod
+    def _is_503_error(exc: BaseException) -> bool:
+        msg = str(exc).lower()
+        return "503" in msg or "unavailable" in msg or "allocation" in msg
+
+    def _start_session_with_503_backoff(self) -> tuple[bool, str]:
+        if self._require_wf and self._wf is None:
+            self._sender(self._owner, "Session manager unavailable; refusing unguarded runtime.")
+            self._record_meta("start_refused", code="session_manager_unavailable")
+            return False, "session_manager_unavailable"
+        usage = self._colab.usage()
+        included = float(usage.get("included_pro_plus", 0.0)) if isinstance(usage, Mapping) else float(usage)
+        if self._ledger is not None:
+            self.daily_units_used = self._ledger.observe_balance(included)
+        elif isinstance(usage, Mapping) and "daily_used" in usage:
+            self.daily_units_used = max(self.daily_units_used, float(usage["daily_used"]))
+        if self.daily_units_used >= self.daily_unit_cap or included <= 0.0:
+            self._sender(self._owner, f"Refused: daily cap {self.daily_unit_cap:.1f} included Pro+ units reached.")
+            self._record_meta("start_refused", code="daily_cap_reached")
+            return False, "daily_cap_reached"
+
+        start_ts = self._clock()
+        sid = f"llm-l4-{secrets.token_hex(4)}"
+        auth_header = secrets.token_hex(24)
+        script = build_llama_server_launch_script(auth_header=auth_header, profile=self._profile)
+
+        delay = 15.0
+        while True:
+            try:
+                self._colab.new(sid, gpu=self._profile.get("gpu", "L4"))
+                break
+            except Exception as exc:
+                if not self._is_503_error(exc):
+                    self._sender(self._owner, f"LLM startup failed: {mask(str(exc))}")
+                    return False, "startup_failed"
+                elapsed = self._clock() - start_ts
+                if elapsed >= self._l4_503_max_wait_s:
+                    self._sender(self._owner, "L4 runtime unavailable (503) after 15m retries; queued prompts kept.")
+                    self._record_meta("l4_503_exhausted")
+                    return False, "l4_503_unavailable"
+                wait_s = min(delay, max(1.0, self._l4_503_max_wait_s - elapsed))
+                self._sleep(wait_s)
+                delay = min(delay * 2.0, 120.0)
+
+        self.active_session = sid
+        self.active_auth_header = auth_header
+        try:
+            if hasattr(self._colab, "exec_launch"):
+                self._colab.exec_launch(sid, script)
+            elif hasattr(self._colab, "exec_script"):
+                self._colab.exec_script(sid, script)
+        except Exception as exc:
+            self._teardown("startup_failed")
+            self._sender(self._owner, f"LLM startup failed: {mask(str(exc))}")
+            return False, "startup_failed"
+
+        self.last_cold_start_s = max(0.1, self._clock() - start_ts)
+        self.last_activity_ts = self._clock()
+        if self._wf is not None:
+            self._wf.start(sid, self.daily_units_used)
+        self._record_meta("session_started", session_id=sid, namespace=TEMPORAL_NAMESPACE)
+        return True, sid
+
+    def _serve_single_prompt(self, prompt: str) -> dict[str, Any]:
+        leak_cat = scan_prompt_for_leaks(prompt)
+        if leak_cat is not None:
+            self._sender(self._owner, f"Blocked locally on VM: prompt matched {leak_cat} leak rule.")
+            self._record_meta("prompt_blocked", category=leak_cat)
+            return {"ok": False, "code": "vm_leak_blocked", "category": leak_cat}
+
+        self.last_activity_ts = self._clock()
+        if self._wf is not None and self.active_session:
+            self._wf.touch(self.active_session)
+        raw_reply = self._querier(prompt, self.active_auth_header)
+        chunks = format_llm_reply_chunks(raw_reply, show_think=self.show_think, auth_header=self.active_auth_header)
+        for chunk in chunks:
+            self._sender(self._owner, chunk)
+        self._record_meta("prompt_served", chunks=len(chunks))
+        return {"ok": True, "chunks": len(chunks)}
+
+    def _drain_pending_queue(self) -> int:
+        if self.prompt_queue is None or not self.active_session:
+            return 0
+        served = 0
+        for entry in self.prompt_queue.pending():
+            self._serve_single_prompt(str(entry.get("prompt") or ""))
+            self.prompt_queue.mark_delivered(int(entry["seq"]))
+            served += 1
+        return served
+
+    def resume_pending_queue(self) -> dict[str, Any]:
+        if self.prompt_queue is None or not self.prompt_queue.pending():
+            return {"resumed": False, "served": 0}
+        if not self.active_session:
+            ok, code = self._start_session_with_503_backoff()
+            if not ok:
+                return {"resumed": False, "code": code, "served": 0}
+        return {"resumed": True, "served": self._drain_pending_queue()}
 
     def _record_meta(self, event: str, **fields: Any) -> None:
         self.metadata_events.append({"event": event, "ts": self._clock(), **fields})
@@ -223,61 +402,54 @@ class TelegramColabLLMController:
             return {"ok": True, "active": False}
 
         if cmd == "/llm_on":
-            if self._require_wf and self._wf is None:
-                self._sender(self._owner, "Session manager unavailable; refusing unguarded runtime.")
-                self._record_meta("start_refused", code="session_manager_unavailable")
-                return {"ok": False, "code": "session_manager_unavailable"}
-            usage = self._colab.usage()
-            included = float(usage.get("included_pro_plus", 0.0))
-            if self._ledger is not None:
-                self.daily_units_used = self._ledger.observe_balance(included)
-            elif "daily_used" in usage:
-                self.daily_units_used = max(self.daily_units_used, float(usage["daily_used"]))
-            if self.daily_units_used >= self.daily_unit_cap or included <= 0.0:
-                self._sender(self._owner, f"Refused: daily cap {self.daily_unit_cap:.1f} included Pro+ units reached.")
-                self._record_meta("start_refused", code="daily_cap_reached")
-                return {"ok": False, "code": "daily_cap_reached"}
-
-            sid = f"llm-l4-{secrets.token_hex(4)}"
-            auth_header = secrets.token_hex(24)
-            script = build_llama_server_launch_script(auth_header=auth_header, profile=self._profile)
-            self._colab.new(sid, gpu=self._profile.get("gpu", "L4"))
-            self.active_session = sid
-            self.active_auth_header = auth_header
-            try:
-                self._colab.exec_launch(sid, script)
-            except Exception as exc:
-                self._teardown("startup_failed")
-                self._sender(self._owner, f"LLM startup failed: {mask(str(exc))}")
-                return {"ok": False, "code": "startup_failed"}
-
-            self.last_activity_ts = self._clock()
-            if self._wf is not None:
-                self._wf.start(sid, self.daily_units_used)
-            self._record_meta("session_started", session_id=sid, namespace=TEMPORAL_NAMESPACE)
+            ok, result = self._start_session_with_503_backoff()
+            if not ok:
+                return {"ok": False, "code": result}
             self._sender(self._owner, f"LLM session active ({self._profile['gpu']}).")
-            return {"ok": True, "session_id": sid}
+            return {"ok": True, "session_id": result}
 
-        if cmd == "/llm":
-            if not self.active_session:
-                self._sender(self._owner, "No active LLM session. Send /llm_on first.")
-                return {"ok": False, "code": "no_active_session"}
-            prompt = rest.strip()
+        is_plain_prompt = bool(text) and not text.startswith("/")
+        if cmd == "/llm" or is_plain_prompt:
+            prompt = rest.strip() if cmd == "/llm" else text
             leak_cat = scan_prompt_for_leaks(prompt)
             if leak_cat is not None:
                 self._sender(self._owner, f"Blocked locally on VM: prompt matched {leak_cat} leak rule.")
                 self._record_meta("prompt_blocked", category=leak_cat)
                 return {"ok": False, "code": "vm_leak_blocked", "category": leak_cat}
 
-            self.last_activity_ts = self._clock()
-            if self._wf is not None:
-                self._wf.touch(self.active_session)
-            raw_reply = self._querier(prompt, self.active_auth_header)
-            chunks = format_llm_reply_chunks(raw_reply, show_think=self.show_think, auth_header=self.active_auth_header)
-            for chunk in chunks:
-                self._sender(self._owner, chunk)
-            self._record_meta("prompt_served", chunks=len(chunks))
-            return {"ok": True, "chunks": len(chunks)}
+            if self.active_session and not self.waking:
+                return self._serve_single_prompt(prompt)
+
+            if self.prompt_queue is None:
+                self._sender(self._owner, "No active LLM session. Send /llm_on first.")
+                return {"ok": False, "code": "no_active_session"}
+
+            self.prompt_queue.enqueue(prompt, ts=self._clock())
+            if self.waking:
+                return {"ok": True, "queued": True, "waking": True}
+
+            usage = self._colab.usage()
+            included = float(usage.get("included_pro_plus", 0.0)) if isinstance(usage, Mapping) else float(usage)
+            if self._ledger is not None:
+                self.daily_units_used = self._ledger.observe_balance(included)
+            elif isinstance(usage, Mapping) and "daily_used" in usage:
+                self.daily_units_used = max(self.daily_units_used, float(usage["daily_used"]))
+            if self.daily_units_used >= self.daily_unit_cap or included <= 0.0:
+                self._sender(self._owner, f"Refused: daily cap {self.daily_unit_cap:.1f} included Pro+ units reached.")
+                self._record_meta("start_refused", code="daily_cap_reached")
+                return {"ok": False, "code": "daily_cap_reached", "queued": True}
+
+            self.waking = True
+            try:
+                est = self.estimated_wake_minutes()
+                self._sender(self._owner, f"Model uyanıyor, ~{est} dk")
+                ok, result = self._start_session_with_503_backoff()
+                if not ok:
+                    return {"ok": False, "code": result, "queued": True}
+                served = self._drain_pending_queue()
+                return {"ok": True, "session_id": result, "served": served}
+            finally:
+                self.waking = False
 
         return {"ok": False, "code": "unknown_command"}
 

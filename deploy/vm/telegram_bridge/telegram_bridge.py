@@ -268,6 +268,8 @@ def handle_update(tg: Telegram, upd: dict, llm_controller=None) -> None:
         tg.send(status_text())
     elif text.split("@")[0] in ("/start", "/help"):
         tg.send("Commands: /status, /llm_on, /llm, /llm_off, /llm_status, /think. Approvals arrive with Onayla / Reddet buttons. Gates A/B stay in the Grok chat.")
+    elif text and not text.startswith("/") and llm_controller is not None:
+        llm_controller.handle_command(str(chat), text)
 
 
 def _connect_temporal_client():
@@ -311,6 +313,7 @@ def build_default_llm_controller(tg: Telegram, temporal_client=None):
         workflow_bridge=wf_bridge,
         require_workflow_bridge=True,
         daily_ledger=ledger,
+        prompt_queue=mod.DurablePromptQueue(state_dir() / "llm_queue.json"),
     )
     holder["ctrl"] = ctrl
     return ctrl
@@ -319,6 +322,8 @@ def build_default_llm_controller(tg: Telegram, temporal_client=None):
 def run() -> None:
     tg = Telegram()
     llm_ctrl = build_default_llm_controller(tg)
+    if llm_ctrl is not None and not tg.dry_run:
+        llm_ctrl.resume_pending_queue()
     offset_file = state_dir() / "offset"
     offset = int(offset_file.read_text().strip() or 0) if offset_file.exists() else 0
     poll = int(os.environ.get("BRIDGE_POLL_TIMEOUT_SEC", "50"))

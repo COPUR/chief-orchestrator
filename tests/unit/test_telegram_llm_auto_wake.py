@@ -84,7 +84,7 @@ def test_plain_message_and_llm_auto_wake_reply_estimate_and_fifo_drain(tmp_path)
     )
 
     # Plain owner text while off triggers auto-wake with default ~5 dk
-    assert ctrl.handle_command(OWNER_ID, "hello plain") is True
+    assert ctrl.handle_command(OWNER_ID, "hello plain")["ok"] is True
     assert any("Model uyanıyor, ~5 dk" in m for _, m in sent)
     assert served == ["hello plain"]
     assert any("ans:hello plain" in m for _, m in sent)
@@ -93,10 +93,10 @@ def test_plain_message_and_llm_auto_wake_reply_estimate_and_fifo_drain(tmp_path)
 
     # After 15m idle shutdown, /llm <prompt> wakes again instead of failing
     now_t[0] += M.IDLE_TIMEOUT_S + 10.0
-    assert ctrl.check_idle_timeout() is True
+    assert ctrl.check_idle_timeout()["stopped"] is True
     sent.clear()
     served.clear()
-    assert ctrl.handle_command(OWNER_ID, "/llm second question") is True
+    assert ctrl.handle_command(OWNER_ID, "/llm second question")["ok"] is True
     assert not any("No active LLM session" in m for _, m in sent)
     assert any("Model uyanıyor, ~1 dk" in m for _, m in sent)
     assert served == ["second question"]
@@ -149,7 +149,7 @@ def test_daily_cap_non_owner_and_pre_queue_leak_scan_guards(tmp_path):
         sender=lambda cid, txt: sent.append((cid, txt)),
         prompt_queue=M.DurablePromptQueue(q_path),
     )
-    assert ctrl.handle_command(999999, "plain from stranger") is False
+    assert ctrl.handle_command(999999, "plain from stranger")["dropped"] is True
     assert sent == [] and colab.new_calls == 0 and M.DurablePromptQueue(q_path).pending() == []
 
     # Leak scan blocks email before queueing and never echoes it
