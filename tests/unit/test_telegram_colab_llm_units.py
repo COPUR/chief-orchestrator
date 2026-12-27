@@ -592,3 +592,86 @@ def test_run_auto_connects_temporal_and_fails_closed_when_unavailable(monkeypatc
                 assert stopped == ["llm-auto-idle"]
 
     asyncio.run(_run())
+
+
+def test_workflow_signals_cap_bridge_methods_and_cli_error_coverage(monkeypatch):
+    import subprocess
+    from temporalio import activity
+    from temporalio.testing import WorkflowEnvironment
+    from temporalio.worker import Worker
+
+    # 1. RealColabLLMCli non-zero exit raises masked RuntimeError
+    syn_err = "err token=" + "ghp_" + "1234567890abcdefghij1234567890"
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: MagicMock(returncode=1, stdout="", stderr=syn_err))
+    cli = TLLM.RealColabLLMCli(cli_bin="colab")
+    with pytest.raises(RuntimeError):
+        cli.usage()
+    monkeypatch.undo()
+
+    # 2. Exercise ColabLLMSessionWorkflow refused_daily_cap, touch_activity, record_units_delta, get_state, stop_session
+    stopped: list[str] = []
+
+    @activity.defn(name="start_colab_llm_session")
+    async def _start(session_id: str) -> dict[str, Any]:
+        return {"session_id": session_id, "included_pro_plus": 40.0}
+
+    @activity.defn(name="stop_colab_llm_session")
+    async def _stop(session_id: str) -> dict[str, Any]:
+        stopped.append(session_id)
+        return {"stopped": True, "remaining_sessions": 0}
+
+    async def _run():
+        async with await WorkflowEnvironment.start_time_skipping() as env:
+            async with Worker(
+                env.client,
+                task_queue="chief-plt",
+                workflows=[TLLM.ColabLLMSessionWorkflow],
+                activities=[_start, _stop],
+            ):
+                # Refused at daily cap
+                r_cap = await env.client.execute_workflow(
+                    TLLM.ColabLLMSessionWorkflow.run,
+                    {"session_id": "llm-cap", "idle_timeout_s": 900, "daily_cap": 6.0, "daily_used": 6.0},
+                    id="plt-253-cap",
+                    task_queue="chief-plt",
+                )
+                assert r_cap["status"] == "refused_daily_cap"
+
+                # Start, touch, query, record_units_delta -> daily_cap_reached
+                h = await env.client.start_workflow(
+                    TLLM.ColabLLMSessionWorkflow.run,
+                    {"session_id": "llm-sig", "idle_timeout_s": 900, "daily_cap": 6.0, "daily_used": 2.0},
+                    id="plt-253-sig",
+                    task_queue="chief-plt",
+                )
+                await h.signal(TLLM.ColabLLMSessionWorkflow.touch_activity)
+                st = await h.query(TLLM.ColabLLMSessionWorkflow.get_state)
+                assert st["session_id"] == "llm-sig"
+                await h.signal(TLLM.ColabLLMSessionWorkflow.record_units_delta, 4.5)
+                res_sig = await h.result()
+                assert res_sig["status"] == "stopped_daily_cap_reached"
+                assert "llm-sig" in stopped
+
+                # Exercise build_colab_llm_worker
+                w = TLLM.build_colab_llm_worker(env.client, task_queue="chief-plt-worker-test")
+                assert w is not None
+
+    asyncio.run(_run())
+
+    # 3. Exercise TemporalColabLLMBridge start/touch/query/stop
+    fake_handle = MagicMock()
+
+    async def _noop(*a, **kw):
+        return {"active": False}
+
+    fake_handle.signal = MagicMock(side_effect=_noop)
+    fake_handle.query = MagicMock(side_effect=_noop)
+    fake_client = MagicMock()
+    fake_client.start_workflow = MagicMock(side_effect=_noop)
+    fake_client.get_workflow_handle.return_value = fake_handle
+
+    tb = TLLM.TemporalColabLLMBridge(fake_client, task_queue="chief-plt")
+    tb.start("llm-x", 1.0)
+    tb.touch("llm-x")
+    assert tb.query("llm-x") == {"active": False}
+    tb.stop("llm-x", "owner_off")
