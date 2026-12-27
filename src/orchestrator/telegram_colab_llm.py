@@ -43,7 +43,7 @@ def build_llama_server_launch_script(
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
         f"export LLM_AUTH_HEADER={auth_header!r}\n"
-        "cleanup() { pkill -f llama-server || true; unset LLM_AUTH_HEADER || true; }\n"
+        "cleanup() { pkill -f llama-server || true; unset LLM_AUTH_HEADER || true; python3 -c 'from google.colab import runtime; runtime.unassign()' 2>/dev/null || true; }\n"
         "trap cleanup EXIT INT TERM ERR\n"
         f"# Model: {p['model_repo']} ({p['gguf_provider']} {p['gguf_quant']})\n"
         f"huggingface-cli download {p['gguf_provider']}/{p['model_repo'].split('/')[-1]}-GGUF "
@@ -174,6 +174,8 @@ class TelegramColabLLMController:
         if cmd == "/llm_on":
             usage = self._colab.usage()
             included = float(usage.get("included_pro_plus", 0.0))
+            if "daily_used" in usage:
+                self.daily_units_used = max(self.daily_units_used, float(usage["daily_used"]))
             if self.daily_units_used >= self.daily_unit_cap or included <= 0.0:
                 self._sender(self._owner, f"Refused: daily cap {self.daily_unit_cap:.1f} included Pro+ units reached.")
                 self._record_meta("start_refused", code="daily_cap_reached")
@@ -247,6 +249,21 @@ class RealColabLLMCli:
 
     def exec_file(self, session_name: str, script_path: str) -> str:
         return self._run("exec", "--session", session_name, "--file", script_path, "--timeout", "0")
+
+    def exec_launch(self, session_name: str, script: str) -> dict[str, Any]:
+        import tempfile
+
+        with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False, encoding="utf-8") as tf:
+            tf.write(script)
+            tmp_path = tf.name
+        try:
+            self.upload(session_name, tmp_path, "/content/launch_llm.sh")
+            out = self.exec_file(session_name, "/content/launch_llm.sh")
+            return {"ok": True, "output": mask(out)}
+        finally:
+            import pathlib as _pl
+
+            _pl.Path(tmp_path).unlink(missing_ok=True)
 
     def sessions(self) -> list[str]:
         out = self._run("sessions")
@@ -340,5 +357,34 @@ try:
                 )
 
             return {"status": f"stopped_{self._stop_reason}", "session_id": self._session_id}
+except ImportError:  # pragma: no cover
+    pass
+
+
+try:
+    from temporalio import activity as _act
+    from temporalio.worker import Worker as _Worker
+
+    @_act.defn(name="start_colab_llm_session")
+    async def start_colab_llm_session(session_id: str) -> dict[str, Any]:
+        cli = RealColabLLMCli()
+        usage = cli.usage()
+        cli.new(session_id, gpu="L4")
+        return {"session_id": session_id, **usage}
+
+    @_act.defn(name="stop_colab_llm_session")
+    async def stop_colab_llm_session(session_id: str) -> dict[str, Any]:
+        cli = RealColabLLMCli()
+        cli.stop(session_id)
+        remaining = len(cli.sessions())
+        return {"stopped": True, "remaining_sessions": remaining}
+
+    def build_colab_llm_worker(client: Any, *, task_queue: str = "chief-plt") -> Any:
+        return _Worker(
+            client,
+            task_queue=task_queue,
+            workflows=[ColabLLMSessionWorkflow],
+            activities=[start_colab_llm_session, stop_colab_llm_session],
+        )
 except ImportError:  # pragma: no cover
     pass

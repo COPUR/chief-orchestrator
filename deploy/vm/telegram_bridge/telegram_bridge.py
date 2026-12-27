@@ -112,10 +112,15 @@ class Telegram:
             p["reply_markup"] = {"inline_keyboard": [buttons]}
         return self.call("sendMessage", p)
 
-    def send_llm(self, text: str) -> dict:
-        """Dedicated 4,096-char LLM reply sender (preserves code blocks; separate from 600-char sanitize())."""
-        clean = str(text or "")[:4096]
-        return self.call("sendMessage", {"chat_id": allowed_chat_id(), "text": clean, "disable_web_page_preview": "true"})
+    def send_llm(self, text: str, *, show_think: bool = False, auth_header: str = "") -> list[dict]:
+        """Dedicated 4,096-char LLM reply sender: redacts secrets/auth header and sends all chunks."""
+        from orchestrator.telegram_colab_llm import format_llm_reply_chunks
+
+        chunks = format_llm_reply_chunks(text, show_think=show_think, auth_header=auth_header)
+        return [
+            self.call("sendMessage", {"chat_id": allowed_chat_id(), "text": ch, "disable_web_page_preview": "true"})
+            for ch in chunks
+        ]
 
 
 def _atomic_write(path: Path, obj: dict) -> None:
@@ -241,8 +246,21 @@ def handle_update(tg: Telegram, upd: dict, llm_controller=None) -> None:
         tg.send("Commands: /status, /llm_on, /llm, /llm_off, /llm_status, /think. Approvals arrive with Onayla / Reddet buttons. Gates A/B stay in the Grok chat.")
 
 
+def build_default_llm_controller(tg: Telegram):
+    """Build default owner-only Colab LLM controller wired to RealColabLLMCli and tg.send_llm."""
+    from orchestrator.telegram_colab_llm import RealColabLLMCli, TelegramColabLLMController
+
+    return TelegramColabLLMController(
+        owner_chat_id=allowed_chat_id(),
+        colab=RealColabLLMCli(),
+        sender=lambda _cid, txt: tg.send_llm(txt),
+        llm_querier=lambda _p, _a: "advisory: tunnel not connected",
+    )
+
+
 def run() -> None:
     tg = Telegram()
+    llm_ctrl = build_default_llm_controller(tg)
     offset_file = state_dir() / "offset"
     offset = int(offset_file.read_text().strip() or 0) if offset_file.exists() else 0
     poll = int(os.environ.get("BRIDGE_POLL_TIMEOUT_SEC", "50"))
@@ -258,7 +276,7 @@ def run() -> None:
         for upd in res.get("result", []):
             offset = max(offset, int(upd["update_id"]) + 1)
             try:
-                handle_update(tg, upd)
+                handle_update(tg, upd, llm_controller=llm_ctrl)
             except Exception as e:  # keep the daemon alive; no payload in logs
                 print(f"update error: {type(e).__name__}", file=sys.stderr)
         offset_file.write_text(str(offset))
