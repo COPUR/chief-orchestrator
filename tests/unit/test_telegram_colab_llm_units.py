@@ -149,3 +149,82 @@ def test_controller_edge_cases_and_redaction_coverage():
     syn_tok = "ghp_" + "1234567890abcdefghij1234567890abcdef"
     chunks = TLLM.format_llm_reply_chunks(f"key={syn_tok}", show_think=False, auth_header="hdr-" + "99999999")
     assert syn_tok not in chunks[0] and "[redacted]" in chunks[0]
+
+
+def test_send_llm_chunks_and_redacts_and_run_loop_wires_default_controller(monkeypatch, tmp_path):
+    bridge = _load_bridge()
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_ID", "100000001")
+    monkeypatch.setenv("BRIDGE_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("BRIDGE_DRY_RUN", "1")
+
+    tg = bridge.Telegram()
+    sent_payloads: list[dict[str, Any]] = []
+    monkeypatch.setattr(tg, "call", lambda method, params: (sent_payloads.append(params) or {"ok": True}))
+
+    syn_tok = "ghp_" + "9876543210zyxwvutsrq9876543210zyxwvu"
+    big = ("X" * 4050) + f"\nsecret={syn_tok}\n" + ("Y" * 4050)
+    tg.send_llm(big, show_think=False, auth_header="hdr-" + "abcdef123456")
+    assert len(sent_payloads) >= 2
+    joined = "".join(p["text"] for p in sent_payloads)
+    assert syn_tok not in joined and "[redacted]" in joined
+    assert all(len(p["text"]) <= 4096 for p in sent_payloads)
+
+    # Verify build_default_llm_controller exists and run() passes llm_controller to handle_update
+    ctrl = bridge.build_default_llm_controller(tg)
+    assert ctrl is not None
+    src_text = (ROOT / "deploy" / "vm" / "telegram_bridge" / "telegram_bridge.py").read_text(encoding="utf-8")
+    assert "llm_controller=" in src_text
+
+
+def test_real_colab_cli_exec_launch_and_temporal_worker_registration(monkeypatch):
+    import subprocess
+
+    seen: list[list[str]] = []
+
+    def _fake_run(cmd, **kw):
+        seen.append(list(cmd))
+        m = MagicMock(returncode=0, stdout="No active sessions\n", stderr="")
+        if cmd[1] == "usage":
+            m.stdout = "42.5\n"
+        return m
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    cli = TLLM.RealColabLLMCli(cli_bin="colab")
+    res = cli.exec_launch("llm-s2", "#!/usr/bin/env bash\necho ok\n")
+    assert res["ok"] is True
+    assert any(c[:3] == ["colab", "upload", "--session"] for c in seen)
+    assert any(c[:3] == ["colab", "exec", "--session"] and "--file" in c for c in seen)
+
+    # Real activities & worker builder exist
+    assert callable(TLLM.start_colab_llm_session)
+    assert callable(TLLM.stop_colab_llm_session)
+    assert callable(TLLM.build_colab_llm_worker)
+
+    # Launch script releases Colab runtime in trap
+    script = TLLM.build_llama_server_launch_script(auth_header="tok-" + "11223344")
+    assert "unassign" in script
+
+
+def test_controller_full_lifecycle_in_unit_suite_for_ci_coverage():
+    sent: list[tuple[str, str]] = []
+    colab = MagicMock()
+    colab.usage.return_value = {"included_pro_plus": 30.0, "daily_used": 1.5, "payg": 0.0}
+    colab.sessions.return_value = []
+    now = [100.0]
+    ctrl = TLLM.TelegramColabLLMController(
+        owner_chat_id="100000001",
+        colab=colab,
+        sender=lambda cid, txt: sent.append((cid, txt)),
+        llm_querier=lambda _p, _a: "<think>reason</think>advisory answer",
+        clock=lambda: now[0],
+    )
+    assert ctrl.handle_command("999999999", "/llm_on")["dropped"] is True
+    assert ctrl.handle_command("100000001", "/llm_on")["ok"] is True
+    assert ctrl.handle_command("100000001", "/think")["show_think"] is True
+    assert ctrl.handle_command("100000001", "/llm explain raft")["ok"] is True
+    assert ctrl.handle_command("100000001", "/llm email bob@example.com")["code"] == "vm_leak_blocked"
+    assert ctrl.handle_command("100000001", "/llm iban TR330006100519786457841326")["code"] == "vm_leak_blocked"
+    assert ctrl.handle_command("100000001", "/llm_status")["active"] is True
+    now[0] += 905.0
+    assert ctrl.check_idle_timeout()["stopped"] is True
+    assert ctrl.handle_command("100000001", "/llm_off")["active"] is False
