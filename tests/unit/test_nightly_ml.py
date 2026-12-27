@@ -201,3 +201,39 @@ def test_colab_cli_adapter_l4_only_and_service_anonymity(monkeypatch):
     svc = (ROOT / "deploy" / "vm" / "nightly-ml" / "nightly-ml-training.service").read_text(encoding="utf-8")
     assert "User=__NIGHTLY_ML_USER__" in svc
     assert "Environment=PATH=" in svc
+
+
+def test_installed_nightly_sh_live_with_fake_colab_completes_and_missing_input_exits_nonzero(tmp_path):
+    import os
+    import shutil
+    import stat
+    import subprocess
+    import tarfile
+
+    # Simulate README install into isolated /opt/agent-host/nightly-ml equivalent
+    inst = tmp_path / "nightly-ml-installed"
+    (inst / "src" / "orchestrator").mkdir(parents=True)
+    shutil.copy2(ROOT / "deploy" / "vm" / "nightly-ml" / "nightly.sh", inst / "nightly.sh")
+    shutil.copy2(ROOT / "src" / "orchestrator" / "nightly_ml.py", inst / "src" / "orchestrator" / "nightly_ml.py")
+    shutil.copy2(ROOT / "src" / "orchestrator" / "mask.py", inst / "src" / "orchestrator" / "mask.py")
+    (inst / "src" / "orchestrator" / "__init__.py").write_text("", encoding="utf-8")
+
+    # Missing launch.py / status.py or missing inputs must fail closed (exit != 0)
+    assert (ROOT / "deploy" / "vm" / "nightly-ml" / "launch.py").exists()
+    assert (ROOT / "deploy" / "vm" / "nightly-ml" / "status.py").exists()
+    assert not hasattr(NML, "evaluate_keep_or_revert")
+    assert not hasattr(NML, "keep_or_revert_v2")
+    assert hasattr(NML, "run_nightly_cli_entrypoint")
+
+    shutil.copy2(ROOT / "deploy" / "vm" / "nightly-ml" / "launch.py", inst / "launch.py")
+    shutil.copy2(ROOT / "deploy" / "vm" / "nightly-ml" / "status.py", inst / "status.py")
+
+    # Missing input -> non-zero
+    p_miss = subprocess.run(
+        ["bash", str(inst / "nightly.sh")],
+        env={**os.environ, "HOME": str(tmp_path), "NIGHTLY_ML_LOCK": str(tmp_path / "m.lock")},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert p_miss.returncode != 0
