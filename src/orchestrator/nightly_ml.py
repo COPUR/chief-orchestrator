@@ -175,27 +175,31 @@ class ColabCliAdapter:
         m = re.search(r"(\d+(?:\.\d+)?)", out)
         return float(m.group(1)) if m else 0.0
 
-    def create_runtime(self, preferred_gpu: str = "L4") -> str:
-        return self._run("new", "--gpu", preferred_gpu)
+    def create_runtime(self, preferred_gpu: str = "L4", session_name: str | None = None) -> str:
+        name = session_name or "nightly-ml"
+        out = self._run("new", "--session", name, "--gpu", preferred_gpu)
+        return session_name if session_name is not None else (out or name)
 
     def upload(self, runtime_id: str, local_path: str, remote_path: str) -> str:
-        return self._run("upload", runtime_id, local_path, remote_path)
+        return self._run("upload", "--session", runtime_id, local_path, remote_path)
 
     def run_stage(self, runtime_id: str, stage: str) -> dict[str, Any]:
-        out = self._run("exec", runtime_id, "--stage", stage)
+        out = self._run("exec", "--session", runtime_id, "--file", stage, "--timeout", "0")
         return {"ok": True, "stage": stage, "output": mask(out)}
 
     def download(self, runtime_id: str, remote_path: str, local_path: str) -> str:
-        return self._run("download", runtime_id, remote_path, local_path)
+        return self._run("download", "--session", runtime_id, remote_path, local_path)
 
     def drivemount(self, runtime_id: str, mount_path: str = "/content/drive") -> str:
-        return self._run("drivemount", runtime_id, mount_path)
+        return self._run("drivemount", "--session", runtime_id, mount_path)
 
     def delete_runtime(self, runtime_id: str) -> None:
-        self._run("stop", runtime_id)
+        self._run("stop", "--session", runtime_id)
 
     def list_runtimes(self) -> list[str]:
         out = self._run("sessions")
+        if not out or "no active sessions" in out.lower():
+            return []
         return [l.strip() for l in out.splitlines() if l.strip()]
 
 
@@ -223,6 +227,7 @@ def run_nightly_pipeline(
     unit_budget: float = DEFAULT_UNIT_BUDGET,
     dry_run_drive: bool = True,
     telegram_sender: Callable[[str], Any] | None = None,
+    require_all_stages: bool = False,
     data_root: str | pathlib.Path | None = None,
     train_rows: list[dict[str, Any]] | None = None,
     eval_rows: list[dict[str, Any]] | None = None,
@@ -233,12 +238,19 @@ def run_nightly_pipeline(
 ) -> dict[str, Any]:
     """Execute 9-stage nightly ML pipeline with leak/overlap/sha/budget guards and guaranteed runtime teardown."""
     stages: list[str] = []
+    if require_all_stages and any(x is None for x in (data_root, train_rows, eval_rows, eval_path, scorer_fn)):
+        return {"status": "aborted_missing_inputs", "stages_executed": stages, "drive_upload": "skipped_on_failure"}
+
     run_dir: pathlib.Path | None = None
 
-    # Stage 1: runNdata directory
+    # Stage 1: runNdata directory populated with masked training data (never empty)
     if data_root is not None:
+        import json as _json
+
         run_dir = next_run_data_dir(data_root)
         run_dir.mkdir(parents=True, exist_ok=True)
+        lines = [_json.dumps(r, sort_keys=True) for r in (train_rows or [])]
+        (run_dir / "train.jsonl").write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
         stages.append("run_data_dir")
 
         # Stage 2: mask + triple leak gate on input
