@@ -1076,3 +1076,16 @@ def gate_a_runtime_env(env: dict[str, str] | None = None) -> dict[str, str]:
         "kaneo_env_file": source.get("KANEO_ENV_FILE", "").strip() or "/etc/agent-host/kaneo-linux-agent-bot.env",
         "credentials_dir": source.get("CREDENTIALS_DIRECTORY", "").strip(),
     }
+
+
+def guard_preflight_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor guard script and runtime-revision drift settings via single config loader."""
+    source = os.environ if env is None else env
+    return {
+        "guard_script_path": source.get("GUARD_SCRIPT_PATH", "").strip(),
+        "policy_mode": (source.get("GUARD_POLICY_MODE", "").strip().lower() or "fallback"),
+        "timeout_s": int(source.get("GUARD_TIMEOUT_S", "").strip() or "60"),
+        "worker_revision": source.get("WORKER_REVISION", "").strip(),
+        "runtime_revision": source.get("RUNTIME_REVISION", "").strip(),
+        "drift_enforce": source.get("RUNTIME_DRIFT_ENFORCE", "").strip().lower() in ("1", "true", "yes"),
+    }
