@@ -578,3 +578,201 @@ def test_safetensors_binary_sha_verified_not_text_scanned(tmp_path, monkeypatch)
         gitleaks_bin=str(fake_gl),
     )
     assert g_bad["ok"] is False
+
+
+def test_e2e_run_nightly_cli_entrypoint_real_prep_v2m_leak_abort_and_clean_complete(tmp_path, monkeypatch):
+    """Real E2E via run_nightly_cli_entrypoint: REAL nightly_prep.py subprocess, stub masker, fake colab, v2m."""
+    import os
+    import shutil
+    import sqlite3
+    import stat
+    import subprocess
+    import tarfile
+
+    def _jl(path: pathlib.Path, rows: list[dict]) -> None:
+        path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    def _git(d: pathlib.Path, *args: str) -> str:
+        r = subprocess.run(
+            ["git", "-C", str(d), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return r.stdout.strip()
+
+    def _commit(d: pathlib.Path, name: str, msg: str) -> None:
+        (d / name).write_text(name + msg, encoding="utf-8")
+        _git(d, "add", "-A")
+        _git(d, "commit", "-qm", msg)
+
+    w_dir = tmp_path / "agent-work"
+    c_dir = w_dir / "colab-data"
+    eval_path = c_dir / "eval_v2m" / "final" / "eval_locked_v2m.jsonl"
+    eval_path.parent.mkdir(parents=True)
+    shutil.copy2(ROOT / "tests" / "unit" / "nightly_ml" / "fixtures" / "eval_fixture.jsonl", eval_path)
+
+    base_dir = c_dir / "run5data-v1"
+    base_dir.mkdir(parents=True)
+    _jl(
+        base_dir / "train_sft.jsonl",
+        [
+            {"id": f"b{i}", "area": "data", "label": "APPROVE" if i % 2 else "CHANGES", "messages": [{"content": "s"}, {"content": f"base prompt {i}"}, {"content": "a"}]}
+            for i in range(10)
+        ],
+    )
+    _jl(
+        base_dir / "dpo.jsonl",
+        [{"id": "bd", "area": "data", "basis": "x", "prompt": [{"content": "base dpo"}], "chosen": [{"content": "c"}], "rejected": [{"content": "r"}]}],
+    )
+
+    masker_dir = w_dir / "colab-pipeline" / "orch17-pipeline"
+    shutil.copytree(ROOT / "tests" / "unit" / "nightly_ml" / "stubs", masker_dir)
+
+    (c_dir / "private").mkdir(parents=True)
+    (c_dir / "private" / "name_rules.json").write_text(json.dumps([["N", "(?i)zed", "<OWNER>"]]), encoding="utf-8")
+    (c_dir / "private" / "repos.txt").write_text("OtherSecretRepo\n", encoding="utf-8")
+    (c_dir / "rules").mkdir(parents=True)
+    (c_dir / "rules" / "keep_or_revert_v2.json").write_text("{}\n", encoding="utf-8")
+    (c_dir / "run4sft").mkdir(parents=True)
+
+    # Create all 15 REPO_FAMILIES roots + git repo under PLT
+    for fam in NML.REPO_FAMILIES:
+        (w_dir / fam).mkdir(parents=True, exist_ok=True)
+    repo = w_dir / "PLT" / "widgetrepo"
+    repo.mkdir(parents=True)
+    _git(repo, "init", "-qb", "main")
+    _git(repo, "remote", "add", "origin", "https://example.invalid/acme/widgetrepo.git")
+    for i in range(3):
+        _commit(repo, f"a{i}.py", f"feat: merged change {i}")
+    _git(repo, "checkout", "-qb", "side")
+    _commit(repo, "b.py", "feat: needs follow-up")
+    _commit(repo, "b.py", "fix: follow-up")
+    _commit(repo, "c.py", "feat: reverted thing")
+    first = _git(repo, "rev-parse", "HEAD")
+    _commit(repo, "c.py", "Revert thing\n\nThis reverts commit " + first)
+
+    # Brain + conversation_summaries.db
+    brain = tmp_path / ".gemini" / "antigravity-cli" / "brain"
+    db = tmp_path / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(db)
+    con.execute("create table conversation_summaries(conversation_id,agent_name,status,killed)")
+    d = brain / "aaaaaaaa1" / ".system_generated" / "logs"
+    d.mkdir(parents=True)
+    ts = "2026-12-26T00:00:00Z"
+    _jl(
+        d / "transcript_full.jsonl",
+        [
+            {"kind": "review", "prompt": f"review approve {i}", "response": f"ok {i}", "verdict": "APPROVE", "prs": [], "ts": ts}
+            for i in range(25)
+        ]
+        + [
+            {"kind": "review", "prompt": f"review change {i}", "response": f"fix {i}", "verdict": "REQUEST_CHANGES", "prs": [], "ts": ts}
+            for i in range(25)
+        ],
+    )
+    con.execute("insert into conversation_summaries values('aaaaaaaa1','data-architect','CASCADE_RUN_STATUS_IDLE',0)")
+    con.commit()
+    con.close()
+    _jl(c_dir / "merge-decisions.jsonl", [{"pr": 2, "repo": "a/widgetrepo", "head": "h", "reason": "all green"}])
+
+    # Fake gitleaks + fake colab in tmp PATH (0 real runtimes / 0 real units)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    gl = bin_dir / "gitleaks"
+    gl.write_text('#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = "--report-path" ] && echo "[]" > "$2"; shift; done\n', encoding="utf-8")
+    gl.chmod(gl.stat().st_mode | stat.S_IXUSR)
+
+    colab_log = tmp_path / "colab_calls.log"
+    fake_colab = bin_dir / "colab"
+    fake_colab.write_text(
+        f"""#!/usr/bin/env python3
+import hashlib, json, pathlib, sys
+log = pathlib.Path({str(colab_log)!r})
+args = sys.argv[1:]
+with log.open("a", encoding="utf-8") as f:
+    f.write(" ".join(args) + "\\n")
+sub = args[0] if args else ""
+if sub == "usage":
+    print("Remaining compute units: 42.0")
+elif sub == "new":
+    print("Created session")
+elif sub == "upload":
+    print("Uploaded")
+elif sub == "exec":
+    print("EXIT_CODE=0\\nPROC_COUNT=0")
+elif sub == "download":
+    remote, local = args[3], pathlib.Path(args[4])
+    local.parent.mkdir(parents=True, exist_ok=True)
+    if remote.endswith("results.json"):
+        local.write_text(json.dumps({{"status": "completed"}}), encoding="utf-8")
+    elif remote.endswith("SHA256SUMS"):
+        part_data = b"eval-out-bytes"
+        h = hashlib.sha256(part_data).hexdigest()
+        local.write_text(f"{{h}}  eval_out.tgz.part000\\n", encoding="utf-8")
+    elif remote.endswith(".part000"):
+        local.write_bytes(b"eval-out-bytes")
+    else:
+        local.write_text("ok\\n", encoding="utf-8")
+elif sub == "sessions":
+    print("No active sessions")
+elif sub == "stop":
+    print("Stopped")
+""",
+        encoding="utf-8",
+    )
+    fake_colab.chmod(fake_colab.stat().st_mode | stat.S_IXUSR)
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+    monkeypatch.setattr(NML, "LOCKED_EVAL_V2_SHA256", hashlib.sha256(eval_path.read_bytes()).hexdigest())
+    monkeypatch.setattr(NML, "BASE_TRAIN_SHA256", hashlib.sha256((base_dir / "train_sft.jsonl").read_bytes()).hexdigest())
+    monkeypatch.setattr(NML, "BASE_DPO_SHA256", hashlib.sha256((base_dir / "dpo.jsonl").read_bytes()).hexdigest())
+
+    # (a) Repo-name hit in champion text -> aborted_upload_leak, no colab new, Telegram summary sent
+    champ_bad_src = tmp_path / "champ_bad_src"
+    (champ_bad_src / "adapter_sft").mkdir(parents=True)
+    (champ_bad_src / "adapter_sft" / "README.md").write_text("Contains OtherSecretRepo name\n", encoding="utf-8")
+    champ_tgz = c_dir / "run4sft" / "adapter_sft.tgz"
+    with tarfile.open(champ_tgz, "w:gz") as tf:
+        tf.add(champ_bad_src / "adapter_sft", arcname="adapter_sft")
+    monkeypatch.setattr(NML, "CHAMPION_TGZ_SHA256", hashlib.sha256(champ_tgz.read_bytes()).hexdigest())
+
+    tg_a: list[str] = []
+    monkeypatch.setattr(NML, "_send_telegram_via_bridge", tg_a.append)
+    res_a = NML.run_nightly_cli_entrypoint(
+        scripts_dir=ROOT / "deploy" / "vm" / "nightly-ml",
+        eval_path=eval_path,
+        session_name="nightly-e2e-a",
+    )
+    assert res_a["status"] == "aborted_upload_leak"
+    assert not colab_log.exists() or "new " not in colab_log.read_text(encoding="utf-8")
+    assert len(tg_a) == 1 and "aborted_upload_leak" in tg_a[0]
+
+    # (b) Clean champion (binary weights verified by sha, not text-scanned) -> completed + state.json copied
+    champ_ok_src = tmp_path / "champ_ok_src"
+    (champ_ok_src / "adapter_sft").mkdir(parents=True)
+    raw_weights = b"\x00\x0134 ABC 1234\xff\xfe"
+    (champ_ok_src / "adapter_sft" / "adapter_model.safetensors").write_bytes(raw_weights)
+    (champ_ok_src / "adapter_sft" / "README.md").write_text("Clean adapter readme\n", encoding="utf-8")
+    with tarfile.open(champ_tgz, "w:gz") as tf:
+        tf.add(champ_ok_src / "adapter_sft", arcname="adapter_sft")
+    monkeypatch.setattr(NML, "CHAMPION_TGZ_SHA256", hashlib.sha256(champ_tgz.read_bytes()).hexdigest())
+    monkeypatch.setattr(NML, "CHAMPION_SAFETENSORS_SHA256", hashlib.sha256(raw_weights).hexdigest())
+
+    tg_b: list[str] = []
+    monkeypatch.setattr(NML, "_send_telegram_via_bridge", tg_b.append)
+    res_b = NML.run_nightly_cli_entrypoint(
+        scripts_dir=ROOT / "deploy" / "vm" / "nightly-ml",
+        eval_path=eval_path,
+        session_name="nightly-e2e-b",
+    )
+    assert res_b["status"] == "completed"
+    assert res_b["state_updated"] is True
+    assert (c_dir / "nightly-runs" / "state.json").exists()
+    assert res_b["remaining_runtimes"] == 0
+    calls = colab_log.read_text(encoding="utf-8")
+    assert "new --session nightly-e2e-b" in calls
+    assert "stop --session nightly-e2e-b" in calls
+    assert len(tg_b) == 1 and "completed" in tg_b[0]
