@@ -276,6 +276,38 @@ def _verify_sha256sums(base_dir: pathlib.Path, sha_file: pathlib.Path) -> bool:
     return True
 
 
+def run_ds_masker_gate(
+    target_dir: str | pathlib.Path,
+    *,
+    scripts_dir: pathlib.Path,
+    masker_dir: pathlib.Path,
+    name_rules_path: pathlib.Path,
+    repos_list_path: pathlib.Path,
+    gitleaks_bin: str = "gitleaks",
+) -> dict[str, Any]:
+    """Run DS nightly_prep.Masker(masker_dir, name_rules, repos.txt | REMOTE_NAMES - {'mock'}).gate()."""
+    if not repos_list_path.exists() or not name_rules_path.exists():
+        return {"ok": False, "pass": False, "error": "missing_repos_or_name_rules"}
+    prep_p = scripts_dir / "nightly_prep.py"
+    spec = importlib.util.spec_from_file_location("nightly_prep_gate_mod", prep_p)
+    if not (spec and spec.loader):
+        return {"ok": False, "pass": False, "error": "nightly_prep_load_failed"}
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    repo_names = {l.strip() for l in repos_list_path.read_text(encoding="utf-8").splitlines() if l.strip()}
+    repo_names |= set(getattr(mod, "REMOTE_NAMES", set()))
+    masker = mod.Masker(str(masker_dir), str(name_rules_path), repo_names - {"mock"})
+    dirs = [pathlib.Path(target_dir)] + [p for p in sorted(pathlib.Path(target_dir).rglob("*")) if p.is_dir()]
+    all_ok = True
+    results: dict[str, Any] = {}
+    for d in dirs:
+        g = masker.gate(str(d), gitleaks_bin)
+        results[d.name] = g
+        if not g.get("pass"):
+            all_ok = False
+    return {"ok": all_ok, "pass": all_ok, "dirs": results}
+
+
 def build_upload_bundle(
     *,
     bundle_dir: pathlib.Path,
@@ -287,6 +319,10 @@ def build_upload_bundle(
     expected_champion_sha: str | None = None,
     gitleaks_fn: Callable[[pathlib.Path], int] | None = None,
     name_rules_patterns: Sequence[str] = (),
+    masker_dir: pathlib.Path | None = None,
+    name_rules_path: pathlib.Path | None = None,
+    repos_list_path: pathlib.Path | None = None,
+    gitleaks_bin: str = "gitleaks",
 ) -> dict[str, Any]:
     """INTERFACE step 2: stage bundle, verify champion sha, run leak gate + name rules BEFORE colab new."""
     if not eval_path.exists() or not rule_v2_path.exists():
@@ -309,7 +345,17 @@ def build_upload_bundle(
         shutil.rmtree(nightly_dir / "data")
     shutil.copytree(data_dir, nightly_dir / "data")
 
-    leak = run_triple_leak_gate(nightly_dir, gitleaks_fn=gitleaks_fn, name_rules_patterns=name_rules_patterns)
+    if masker_dir is not None and name_rules_path is not None and repos_list_path is not None:
+        leak = run_ds_masker_gate(
+            nightly_dir,
+            scripts_dir=scripts_dir,
+            masker_dir=masker_dir,
+            name_rules_path=name_rules_path,
+            repos_list_path=repos_list_path,
+            gitleaks_bin=gitleaks_bin,
+        )
+    else:
+        leak = run_triple_leak_gate(nightly_dir, gitleaks_fn=gitleaks_fn, name_rules_patterns=name_rules_patterns)
     if not leak["ok"]:
         return {"ok": False, "code": "aborted_upload_leak", "leak": leak}
 
@@ -356,20 +402,28 @@ def run_interface_nightly(
     dry_run_drive: bool = True,
     gitleaks_fn: Callable[[pathlib.Path], int] | None = None,
     name_rules_patterns: Sequence[str] = (),
+    masker_dir: pathlib.Path | None = None,
+    name_rules_path: pathlib.Path | None = None,
+    repos_list_path: pathlib.Path | None = None,
+    gitleaks_bin: str = "gitleaks",
     telegram_sender: Callable[[str], Any] | None = None,
     clock: Callable[[], float] | None = None,
 ) -> dict[str, Any]:
     """Execute INTERFACE 1-3 end-to-end with zero stubs and fail-closed gates."""
     now = clock or time.monotonic
 
+    def _notify_and_return(res: dict[str, Any]) -> dict[str, Any]:
+        if telegram_sender:
+            telegram_sender(format_turkish_telegram_summary(res))
+        return res
+
     prep_rc = int(prep_runner())
     if prep_rc == PREP_EXIT_SKIP:
-        out = {"status": "skipped_night", "units_before": 0.0, "units_after": 0.0, "remaining_runtimes": 0, "drive_upload": "skipped"}
-        if telegram_sender:
-            telegram_sender(format_turkish_telegram_summary(out))
-        return out
+        return _notify_and_return(
+            {"status": "skipped_night", "units_before": 0.0, "units_after": 0.0, "remaining_runtimes": 0, "drive_upload": "skipped"}
+        )
     if prep_rc != 0:
-        return {"status": "failed_prep", "exit_code": prep_rc}
+        return _notify_and_return({"status": "failed_prep", "exit_code": prep_rc})
 
     data_dir = run_dir / "data"
     bundle = build_upload_bundle(
@@ -382,13 +436,17 @@ def run_interface_nightly(
         expected_champion_sha=expected_champion_sha,
         gitleaks_fn=gitleaks_fn,
         name_rules_patterns=name_rules_patterns,
+        masker_dir=masker_dir,
+        name_rules_path=name_rules_path,
+        repos_list_path=repos_list_path,
+        gitleaks_bin=gitleaks_bin,
     )
     if not bundle["ok"]:
-        return {"status": bundle["code"], "leak": bundle.get("leak")}
+        return _notify_and_return({"status": bundle["code"], "leak": bundle.get("leak")})
 
     units_before = float(adapter.get_units())
     if units_before < float(unit_budget):
-        return {"status": "aborted_unit_budget", "units_before": units_before, "unit_budget": unit_budget}
+        return _notify_and_return({"status": "aborted_unit_budget", "units_before": units_before, "unit_budget": unit_budget})
 
     runtime_id: str | None = None
     status = "failed"
@@ -504,12 +562,16 @@ def run_nightly_cli_entrypoint(
     run_dir.mkdir(parents=True, exist_ok=True)
 
     name_rules_p = c_dir / "private" / "name_rules.json"
+    repos_list_p = c_dir / "private" / "repos.txt"
+    masker_dir = home / "agent-work" / "colab-pipeline" / "orch17-pipeline"
     rule_v2_p = c_dir / "rules" / "keep_or_revert_v2.json"
     champion_tgz = c_dir / "run4sft" / "adapter_sft.tgz"
     state_p = c_dir / "nightly-runs" / "state.json"
 
-    if not name_rules_p.exists() or not rule_v2_p.exists() or not champion_tgz.exists():
-        return {"status": "aborted_missing_private_inputs"}
+    if not name_rules_p.exists() or not repos_list_p.exists() or not rule_v2_p.exists() or not champion_tgz.exists():
+        out = {"status": "aborted_missing_private_inputs"}
+        _send_telegram_via_bridge(format_turkish_telegram_summary(out))
+        return out
 
     try:
         patterns = load_name_rules_patterns(name_rules_p)
@@ -536,5 +598,8 @@ def run_nightly_cli_entrypoint(
         unit_budget=unit_budget,
         dry_run_drive=dry_run_drive,
         name_rules_patterns=patterns,
+        masker_dir=masker_dir,
+        name_rules_path=name_rules_p,
+        repos_list_path=repos_list_p,
         telegram_sender=_send_telegram_via_bridge,
     )

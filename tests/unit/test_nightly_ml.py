@@ -300,6 +300,7 @@ def test_cli_entrypoint_missing_inputs_and_sft_ckpt_and_out_parts_reassembly(tmp
     (c_dir / "rules").mkdir(parents=True)
     (c_dir / "run4sft").mkdir(parents=True)
     (c_dir / "private" / "name_rules.json").write_text('[["org","secret-org","<ORG>"]]', encoding="utf-8")
+    (c_dir / "private" / "repos.txt").write_text("DummyRepo\n", encoding="utf-8")
     (c_dir / "rules" / "keep_or_revert_v2.json").write_text("{}", encoding="utf-8")
     (c_dir / "run4sft" / "adapter_sft.tgz").write_bytes(b"tgz")
     monkeypatch.setattr("subprocess.run", lambda *a, **kw: MagicMock(returncode=10, stdout="", stderr=""))
