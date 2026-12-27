@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly ML Training Timer at 01:00 Europe/Istanbul (PLT-165 / UC-PLT-62)
+
+[Timer]
+OnCalendar=*-*-* 01:00:00 Europe/Istanbul
+Persistent=false
+Unit=nightly-ml-training.service
+
+[Install]
+WantedBy=timers.target
