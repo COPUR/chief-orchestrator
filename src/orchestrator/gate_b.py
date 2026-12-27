@@ -172,3 +172,10 @@ def evaluate_repo_ratchet_gate(
         retire_ratchet_on_terminal_merge(store, slug=slug, card_key=card_key, ratchet=ratchet, actor="gate-b")
         ratchet_disabled = True
     return {**verdict, "ratchet_disabled": ratchet_disabled}
+
+
+def guard_kaneo_io(source: str, op_name: str, fn):
+    """Block any Kaneo I/O when repository source is github (PLT-252)."""
+    from orchestrator.intake.github_writeback import guard_zero_kaneo
+
+    return guard_zero_kaneo(source, op_name, fn)
