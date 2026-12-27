@@ -237,6 +237,7 @@ def test_standalone_bridge_import_without_pythonpath():
     bridge_p = ROOT / "deploy" / "vm" / "telegram_bridge" / "telegram_bridge.py"
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     env["TELEGRAM_ALLOWED_CHAT_ID"] = "100000001"
+    env["BRIDGE_DRY_RUN"] = "1"
     p = subprocess.run(
         [
             sys.executable,

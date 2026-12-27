@@ -37,6 +37,12 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+from pathlib import Path
+
+_ORCH_SRC = Path(os.environ.get("ORCHESTRATOR_SRC_DIR") or (Path(__file__).resolve().parents[3] / "src"))
+if _ORCH_SRC.is_dir() and str(_ORCH_SRC) not in sys.path:
+    sys.path.insert(0, str(_ORCH_SRC))
 from pathlib import Path
 
 API = "https://api.telegram.org"
@@ -247,14 +253,22 @@ def handle_update(tg: Telegram, upd: dict, llm_controller=None) -> None:
 
 
 def build_default_llm_controller(tg: Telegram):
-    """Build default owner-only Colab LLM controller wired to RealColabLLMCli and tg.send_llm."""
-    from orchestrator.telegram_colab_llm import RealColabLLMCli, TelegramColabLLMController
+    """Build default owner-only Colab LLM controller wired to RealColabLLMCli, DailyUnitLedger, and query_llama_server."""
+    from orchestrator.telegram_colab_llm import (
+        DailyUnitLedger,
+        RealColabLLMCli,
+        TelegramColabLLMController,
+        query_llama_server,
+    )
 
+    base_url = os.environ.get("LLAMA_SERVER_URL", "http://127.0.0.1:8080")
+    ledger = DailyUnitLedger(state_dir() / "daily_units.json")
     return TelegramColabLLMController(
         owner_chat_id=allowed_chat_id(),
         colab=RealColabLLMCli(),
         sender=lambda _cid, txt: tg.send_llm(txt),
-        llm_querier=lambda _p, _a: "advisory: tunnel not connected",
+        llm_querier=lambda prompt, auth: query_llama_server(prompt, auth, base_url=base_url),
+        daily_ledger=ledger,
     )
 
 

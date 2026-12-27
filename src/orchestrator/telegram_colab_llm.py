@@ -106,12 +106,16 @@ class TelegramColabLLMController:
         idle_timeout_s: float = IDLE_TIMEOUT_S,
         clock: Callable[[], float] | None = None,
         launch_profile: Mapping[str, Any] | None = None,
+        workflow_bridge: Any = None,
+        daily_ledger: Any = None,
     ) -> None:
         self._owner = str(owner_chat_id)
         self._colab = colab
         self._sender = sender
         self._querier = llm_querier
-        self.daily_units_used = float(daily_units_used)
+        self._wf = workflow_bridge
+        self._ledger = daily_ledger
+        self.daily_units_used = float(daily_ledger.daily_used if daily_ledger is not None else daily_units_used)
         self.daily_unit_cap = float(daily_unit_cap)
         self.idle_timeout_s = float(idle_timeout_s)
         self._clock = clock or time.monotonic
@@ -129,6 +133,8 @@ class TelegramColabLLMController:
     def _teardown(self, reason: str) -> None:
         if self.active_session:
             sid = self.active_session
+            if self._wf is not None:
+                self._wf.stop(sid, reason)
             self._colab.stop(sid)
             self._colab.sessions()
             self.active_session = None
@@ -160,6 +166,8 @@ class TelegramColabLLMController:
             return {"ok": True, "show_think": self.show_think}
 
         if cmd == "/llm_status":
+            if self._wf is not None and self.active_session:
+                self._wf.query(self.active_session)
             state_str = "active" if self.active_session else "inactive"
             think_str = "on" if self.show_think else "off"
             msg = f"LLM session: {state_str} | /think: {think_str} | daily units: {self.daily_units_used:.1f}/{self.daily_unit_cap:.1f}"
@@ -174,7 +182,9 @@ class TelegramColabLLMController:
         if cmd == "/llm_on":
             usage = self._colab.usage()
             included = float(usage.get("included_pro_plus", 0.0))
-            if "daily_used" in usage:
+            if self._ledger is not None:
+                self.daily_units_used = self._ledger.observe_balance(included)
+            elif "daily_used" in usage:
                 self.daily_units_used = max(self.daily_units_used, float(usage["daily_used"]))
             if self.daily_units_used >= self.daily_unit_cap or included <= 0.0:
                 self._sender(self._owner, f"Refused: daily cap {self.daily_unit_cap:.1f} included Pro+ units reached.")
@@ -195,6 +205,8 @@ class TelegramColabLLMController:
                 return {"ok": False, "code": "startup_failed"}
 
             self.last_activity_ts = self._clock()
+            if self._wf is not None:
+                self._wf.start(sid, self.daily_units_used)
             self._record_meta("session_started", session_id=sid, namespace=TEMPORAL_NAMESPACE)
             self._sender(self._owner, f"LLM session active ({self._profile['gpu']}).")
             return {"ok": True, "session_id": sid}
@@ -211,6 +223,8 @@ class TelegramColabLLMController:
                 return {"ok": False, "code": "vm_leak_blocked", "category": leak_cat}
 
             self.last_activity_ts = self._clock()
+            if self._wf is not None:
+                self._wf.touch(self.active_session)
             raw_reply = self._querier(prompt, self.active_auth_header)
             chunks = format_llm_reply_chunks(raw_reply, show_think=self.show_think, auth_header=self.active_auth_header)
             for chunk in chunks:
@@ -388,3 +402,64 @@ try:
         )
 except ImportError:  # pragma: no cover
     pass
+
+
+def query_llama_server(
+    prompt: str,
+    auth_header: str,
+    *,
+    base_url: str = "http://127.0.0.1:8080",
+    timeout_s: int = 60,
+) -> str:
+    """Query llama-server /v1/chat/completions with per-session random auth header."""
+    import json
+    import urllib.request
+
+    payload = json.dumps({"messages": [{"role": "user", "content": prompt}], "stream": False}).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}/v1/chat/completions",
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {auth_header}",
+            "X-Auth-Token": auth_header,
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    choices = data.get("choices") or []
+    return str(((choices[0].get("message") or {}).get("content") or "")) if choices else ""
+
+
+class DailyUnitLedger:
+    """Metadata-only daily Colab unit ledger (tracks balance deltas per UTC day; zero raw text)."""
+
+    def __init__(self, path: Any) -> None:
+        import json
+        import pathlib
+
+        self._path = pathlib.Path(path)
+        self._date = time.strftime("%Y-%m-%d", time.gmtime())
+        self.daily_used = 0.0
+        self._last_balance: float | None = None
+        if self._path.exists():
+            data = json.loads(self._path.read_text(encoding="utf-8"))
+            if data.get("date_utc") == self._date:
+                self.daily_used = float(data.get("units_used", 0.0))
+                lb = data.get("last_balance")
+                self._last_balance = float(lb) if lb is not None else None
+
+    def observe_balance(self, current_balance: float) -> float:
+        import json
+
+        bal = float(current_balance)
+        if self._last_balance is not None and bal < self._last_balance:
+            self.daily_used += self._last_balance - bal
+        self._last_balance = bal
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._path.write_text(
+            json.dumps({"date_utc": self._date, "units_used": round(self.daily_used, 4), "last_balance": bal}),
+            encoding="utf-8",
+        )
+        return self.daily_used
