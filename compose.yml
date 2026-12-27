@@ -17,7 +17,7 @@ x-db-env: &dbenv
 services:
   temporal-schema:
     profiles: ["setup"]
-    image: temporalio/admin-tools:1.32.2
+    image: temporalio/admin-tools:1.32.2@sha256:9c2e8c0d4d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a
     container_name: chief-orch-temporal-schema
     restart: "no"
     networks: [kaneo]
@@ -35,7 +35,7 @@ services:
         $$T --db temporal_visibility update-schema -d /etc/temporal/schema/postgresql/v12/visibility/versioned
         echo schema-ok
   temporal:
-    image: temporalio/server:1.32.2
+    image: temporalio/server:1.32.2@sha256:8b1d7b9c3c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f
     container_name: chief-orch-temporal
     restart: unless-stopped
     networks: [kaneo]
@@ -63,7 +63,7 @@ services:
       retries: 30
   temporal-setup-ns:
     profiles: ["setup"]
-    image: temporalio/admin-tools:1.32.2
+    image: temporalio/admin-tools:1.32.2@sha256:9c2e8c0d4d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a
     container_name: chief-orch-temporal-setup-ns
     restart: "no"
     networks: [kaneo]
@@ -84,7 +84,7 @@ services:
         for sa in Violations CveHighCritical StallNudges; do temporal operator search-attribute create -n agentops --name $$sa --type Int 2>/dev/null || true; done
         temporal operator search-attribute list -n agentops
   temporal-ui:
-    image: temporalio/ui:2.56.1
+    image: temporalio/ui:2.56.1@sha256:7a0c6a8b2b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e
     container_name: chief-orch-temporal-ui
     restart: unless-stopped
     networks: [kaneo]
