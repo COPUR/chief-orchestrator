@@ -74,7 +74,12 @@ def mac_guard() -> dict:
 
     env_cfg = _cfg.guard_preflight_env()
     target = pathlib.Path(env_cfg["guard_script_path"]) if env_cfg["guard_script_path"] else GUARD
-    return run_resource_guard(guard_path=target, policy_mode=env_cfg["policy_mode"], timeout_s=env_cfg["timeout_s"])
+    return run_resource_guard(
+        guard_path=target,
+        policy_mode=env_cfg["policy_mode"],
+        timeout_s=env_cfg["timeout_s"],
+        runner=_run,
+    )
 
 
 @activity.defn

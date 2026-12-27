@@ -60,6 +60,7 @@ def run_resource_guard(
     policy_mode: str | None = None,
     timeout_s: int | None = None,
     telemetry_sink: Callable[[dict[str, Any]], Any] | None = None,
+    runner: Callable[..., tuple[int, str, str]] | None = None,
 ) -> dict[str, Any]:
     """Validate and execute guard script; fall back to native Linux sampling or fail-fast in strict mode."""
     env_cfg = _cfg_mod.guard_preflight_env()
@@ -89,6 +90,14 @@ def run_resource_guard(
 
     if g_path is None or not g_path.exists():
         return _fail_or_fallback("guard_script_missing")
+
+    if runner is not None:
+        rc, out, _ = runner([str(g_path)], timeout=t_out)
+        try:
+            return json.loads(out.strip().splitlines()[-1])
+        except Exception:
+            return {"ok": rc == 0, "reason": "unparsed"}
+
     if not g_path.is_file() or not os.access(g_path, os.X_OK):
         return _fail_or_fallback("guard_script_not_executable")
 

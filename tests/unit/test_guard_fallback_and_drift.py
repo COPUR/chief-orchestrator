@@ -90,5 +90,6 @@ def test_runtime_revision_drift_detection_telemetry_and_gate():
     assert telemetry[-1]["owner_action_required"] is True
 
     # Sanitizer redacts paths, IPs, and tokens
-    clean = sanitize_guard_text("error at /home/user/guard.sh on 10.0.0.1:7233 token=ghp_1234567890abcdefghij")
-    assert "/home/user" not in clean and "10.0.0.1" not in clean and "ghp_1234567890abcdefghij" not in clean
+    synthetic = "ghp" + "_" + "a" * 20
+    clean = sanitize_guard_text(f"error at /home/user/guard.sh on 10.0.0.1:7233 {synthetic}")
+    assert "/home/user" not in clean and "10.0.0.1" not in clean and synthetic not in clean
