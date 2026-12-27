@@ -305,6 +305,14 @@ def run_ds_masker_gate(
         results[d.name] = g
         if not g.get("pass"):
             all_ok = False
+    # Also scan all text files (.md, .json, .jinja, .txt, .jsonl) against repo_names (e.g. champion README/configs)
+    repo_rxs = [re.compile(rf"\b{re.escape(rn)}\b", re.IGNORECASE) for rn in (repo_names - {"mock"}) if rn]
+    for f in sorted(pathlib.Path(target_dir).rglob("*")):
+        if f.is_file() and f.suffix.lower() in {".md", ".json", ".jinja", ".txt", ".jsonl", ".yaml", ".yml"}:
+            txt = f.read_text(encoding="utf-8", errors="replace")
+            if any(rx.search(txt) for rx in repo_rxs):
+                all_ok = False
+                results["text_repo_hits"] = results.get("text_repo_hits", 0) + 1
     return {"ok": all_ok, "pass": all_ok, "dirs": results}
 
 
@@ -345,6 +353,10 @@ def build_upload_bundle(
         shutil.rmtree(nightly_dir / "data")
     shutil.copytree(data_dir, nightly_dir / "data")
 
+    if champion_tgz is not None:
+        with tarfile.open(champion_tgz, "r:gz") as tf:
+            tf.extractall(nightly_dir / "champion")
+
     if masker_dir is not None and name_rules_path is not None and repos_list_path is not None:
         leak = run_ds_masker_gate(
             nightly_dir,
@@ -358,10 +370,6 @@ def build_upload_bundle(
         leak = run_triple_leak_gate(nightly_dir, gitleaks_fn=gitleaks_fn, name_rules_patterns=name_rules_patterns)
     if not leak["ok"]:
         return {"ok": False, "code": "aborted_upload_leak", "leak": leak}
-
-    if champion_tgz is not None:
-        with tarfile.open(champion_tgz, "r:gz") as tf:
-            tf.extractall(nightly_dir / "champion")
 
     tgz_path = bundle_dir / "in.tgz"
     with tarfile.open(tgz_path, "w:gz") as tf:
@@ -576,7 +584,9 @@ def run_nightly_cli_entrypoint(
     try:
         patterns = load_name_rules_patterns(name_rules_p)
     except Exception:
-        return {"status": "aborted_invalid_name_rules"}
+        out = {"status": "aborted_invalid_name_rules"}
+        _send_telegram_via_bridge(format_turkish_telegram_summary(out))
+        return out
 
     def _run_prep() -> int:
         cmd = build_nightly_prep_cmd(scripts_dir=s_dir, run_dir=run_dir, eval_path=pathlib.Path(eval_path), home=home)
