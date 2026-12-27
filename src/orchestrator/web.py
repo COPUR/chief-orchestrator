@@ -86,9 +86,10 @@ def reconcile_lanes(raw_lanes, stale_after_s=14400, now_ts=None):
 
 
 class App:
-    def __init__(self, c, users, store, lanes, intake=None, arena_snapshot=None):
+    def __init__(self, c, users, store, lanes, intake=None, arena_snapshot=None, intake_config_store=None):
         self.c, self.users, self.s, self.lanes = c, users, store, lanes
         self._intake, self._ilock = intake, threading.Lock()
+        self._intake_config_store = intake_config_store
         self._arena_fn, self._alock = arena_snapshot, threading.Lock()
         self._arena_cache = None
         self.sessions = A.Sessions(c["web"]["session_ttl_s"])
@@ -276,6 +277,12 @@ class App:
         except ValidationError as e:
             return 422, {"error": str(e)}
 
+    def intake_config_api(self):
+        from .intake import config_store as CS
+        if self._intake_config_store is None:
+            self._intake_config_store = CS.InMemoryIntakeConfigStore()
+        return CS.IntakeConfigAPI(self._intake_config_store)
+
     def v_intake_items(self, q):
         svc, _ = self.intake()
         return {"items": svc.list(limit=int((q.get("limit") or ["20"])[0]))}
@@ -358,6 +365,11 @@ def handler(app):
             if not sess:
                 return self._send(401, {"error": "login required"})
             ident = {"user": sess["user"], "role": sess["role"], "via": "gui"}
+            if u.path.startswith("/api/intake/config/") or u.path == "/api/intake/credentials":
+                if not D.decide(ident, "intake.config.read", u.path):
+                    return self._send(403, {"error": "forbidden"})
+                code, obj = app.intake_config_api().handle("GET", u.path, actor=sess["user"], role=sess["role"])
+                return self._send(code, obj)
             if not D.decide(ident, GET_ACTION.get(u.path, "read"), u.path):
                 return self._send(403, {"error": "forbidden"})
             if u.path == "/api/me":
@@ -397,14 +409,33 @@ def handler(app):
                     return self._send(403, {"error": "intake.submit role required"})
                 code, obj = (app.intake_chat if u.path.endswith("chat") else app.intake_confirm)(sess, body or {})
                 return self._send(code, obj)
+            if u.path.startswith("/api/intake/config/repos/") and u.path.endswith("/state"):
+                if not D.decide({"user": sess["user"], "role": sess["role"], "via": "gui"}, "intake.config.write", u.path):
+                    return self._send(403, {"error": "owner role required"})
+                code, obj = app.intake_config_api().handle("POST", u.path, actor=sess["user"], role=sess["role"], csrf_valid=True, payload=body or {})
+                return self._send(code, obj)
+            return self._send(404, {"error": "not found"})
+
+        def do_PUT(self):
+            u = urllib.parse.urlparse(self.path); body = self._body()
+            sess, _ = self._sess()
+            if not sess:
+                return self._send(401, {"error": "login required"})
+            if not secrets.compare_digest(self.headers.get("X-CSRF-Token", ""), sess["csrf"]):
+                return self._send(403, {"error": "csrf"})
+            if u.path.startswith("/api/intake/config/repos/"):
+                if not D.decide({"user": sess["user"], "role": sess["role"], "via": "gui"}, "intake.config.write", u.path):
+                    return self._send(403, {"error": "owner role required"})
+                code, obj = app.intake_config_api().handle("PUT", u.path, actor=sess["user"], role=sess["role"], csrf_valid=True, payload=body or {})
+                return self._send(code, obj)
             return self._send(404, {"error": "not found"})
     return H
 
 
-def make_server(c, users=None, store=None, lanes=None, port=None, intake=None, arena_snapshot=None):
+def make_server(c, users=None, store=None, lanes=None, port=None, intake=None, arena_snapshot=None, intake_config_store=None):
     if users is None:
         users = A.Users(A.load_users(c["auth"]["keychain_service"]))
-    app = App(c, users, store if store is not None else E.store(c), lanes or temporal_lanes, intake=intake, arena_snapshot=arena_snapshot)
+    app = App(c, users, store if store is not None else E.store(c), lanes or temporal_lanes, intake=intake, arena_snapshot=arena_snapshot, intake_config_store=intake_config_store)
     srv = ThreadingHTTPServer((c["web"]["host"], c["web"]["port"] if port is None else port), handler(app))
     srv.daemon_threads = True
     return srv
