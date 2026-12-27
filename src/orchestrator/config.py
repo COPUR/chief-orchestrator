@@ -1062,3 +1062,17 @@ def gate_a_quarantine_path(env: dict[str, str] | None = None) -> pathlib.Path:
         return pathlib.Path(explicit)
     state_dir = source.get("ORCHESTRATOR_STATE_DIR", "").strip() or "var/gate-a"
     return pathlib.Path(state_dir) / "gate-a-quarantine.json"
+
+
+def gate_a_runtime_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Return Twelve-Factor Gate A worker runtime configuration from env with portable defaults."""
+    source = os.environ if env is None else env
+    return {
+        "config_path": source.get("CHIEF_CONFIG", "").strip() or str(ROOT / "config" / "orchestrator.yaml"),
+        "intake_dir": source.get("GATE_A_INTAKE_DIR", "").strip() or str(ROOT / "var" / "intake" / "orders"),
+        "approvals_path": source.get("GATE_A_APPROVALS_PATH", "").strip() or str(ROOT / "var" / "intake" / "order-approvals.json"),
+        "kaneo_api_url": source.get("KANEO_API_URL", "").strip() or "http://127.0.0.1:5173",
+        "kaneo_api_key": source.get("KANEO_API_KEY", "").strip(),
+        "kaneo_env_file": source.get("KANEO_ENV_FILE", "").strip() or str(ROOT / "var" / "intake" / "kaneo_bot.env"),
+        "credentials_dir": source.get("CREDENTIALS_DIRECTORY", "").strip(),
+    }

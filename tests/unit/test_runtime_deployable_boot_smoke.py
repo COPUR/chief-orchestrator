@@ -102,12 +102,12 @@ def test_telegram_bridge_subprocess_dry_run_boot_smoke(tmp_path):
         os.environ,
         BRIDGE_DRY_RUN="1",
         TELEGRAM_BOT_TOKEN="000000:dry-run-synthetic",
-        TELEGRAM_OWNER_CHAT_ID="123456",
+        TELEGRAM_ALLOWED_CHAT_ID="123456",
         BRIDGE_STATE_DIR=str(state_dir),
         XDG_CONFIG_HOME=str(colab_cfg),
     )
     proc = subprocess.run(
-        [sys.executable, str(BRIDGE_SCRIPT)],
+        [sys.executable, str(BRIDGE_SCRIPT), "run"],
         cwd=str(ROOT),
         env=env,
         capture_output=True,

@@ -1,0 +1,21 @@
+[Unit]
+Description=Telegram Bridge Service (owner approvals and Colab LLM advisory commands)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/agent-host/telegram_bridge
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=BRIDGE_STATE_DIR=/var/lib/telegram_bridge
+EnvironmentFile=-/etc/agent-host/telegram-bridge.env
+ExecStart=/opt/agent-host/venv/bin/python3 /opt/agent-host/telegram_bridge/telegram_bridge.py run
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/telegram_bridge %h/.config/colab
+
+[Install]
+WantedBy=multi-user.target
