@@ -163,11 +163,19 @@ def test_nightly_sh_pinned_sha_start_end_no_env_override_and_dry_run(tmp_path):
     # Must verify sha256 at both start and end
     assert text.count("verify_eval_sha") >= 2
 
-    # Running with --dry-run and a tampered/missing pinned eval file must exit != 0 (fail-closed)
-    env = {**os.environ, "NIGHTLY_ML_LOCK": str(tmp_path / "test.lock"), "LOCKED_EVAL_V2": str(tmp_path / "fake.jsonl")}
+    # Setting LOCKED_EVAL_V2 to a fake file is ignored (no env override)
+    env_override = {**os.environ, "NIGHTLY_ML_LOCK": str(tmp_path / "test.lock"), "LOCKED_EVAL_V2": str(tmp_path / "fake.jsonl")}
     (tmp_path / "fake.jsonl").write_text("fake\n", encoding="utf-8")
-    p = subprocess.run(["bash", str(script), "--dry-run"], env=env, capture_output=True, text=True, timeout=15)
-    assert p.returncode != 0
+    p_ok = subprocess.run(["bash", str(script), "--dry-run"], env=env_override, capture_output=True, text=True, timeout=15)
+    assert p_ok.returncode == 0 and "0 Colab calls, 0 units spent" in p_ok.stdout
+
+    # Isolated HOME with tampered eval_locked_v2.jsonl fails closed (exit != 0)
+    bad_eval = tmp_path / "agent-work" / "colab-data" / "locked-eval" / "eval_locked_v2.jsonl"
+    bad_eval.parent.mkdir(parents=True)
+    bad_eval.write_text("tampered\n", encoding="utf-8")
+    env_bad = {**os.environ, "HOME": str(tmp_path), "NIGHTLY_ML_LOCK": str(tmp_path / "test2.lock")}
+    p_bad = subprocess.run(["bash", str(script), "--dry-run"], env=env_bad, capture_output=True, text=True, timeout=15)
+    assert p_bad.returncode != 0 and "sha256 mismatch" in p_bad.stderr
 
 
 def test_colab_cli_adapter_real_methods_and_9_stage_pipeline(tmp_path, monkeypatch):

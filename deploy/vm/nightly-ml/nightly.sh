@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # Nightly ML training pipeline (PLT-165 / UC-PLT-62 / PLT-FS-13 / PLT-F95).
 # Portable Linux VM script using Colab CLI 0.8.1 adapter with overlap lock, unit budget guard,
-# triple leak gate, locked eval v2 integrity check, and guaranteed runtime teardown trap.
+# triple leak gate, pinned locked eval v2 integrity check (start & end), and guaranteed runtime teardown trap.
 set -euo pipefail
+
+DRY_RUN=0
+if [[ "${1:-}" == "--dry-run" ]]; then
+  DRY_RUN=1
+fi
 
 LOCK_FILE="${NIGHTLY_ML_LOCK:-/tmp/nightly-ml-training.lock}"
 exec 9>"$LOCK_FILE"
@@ -10,9 +15,23 @@ flock -n 9 || { echo "nightly-ml-training already running; skipping overlap"; ex
 
 UNIT_BUDGET="${NIGHTLY_ML_UNIT_BUDGET:-10}"
 DRY_RUN_DRIVE="${NIGHTLY_ML_DRY_RUN_DRIVE:-1}"
-EVAL_V2="${LOCKED_EVAL_V2:-$HOME/agent-work/colab-data/locked-eval/eval_locked_v2.jsonl}"
-EVAL_SHA="af738183476df6cbfb1ad8fd22395697a9134e0006aaacd40b09b0c72bb9f78a"
+readonly EVAL_V2="$HOME/agent-work/colab-data/locked-eval/eval_locked_v2.jsonl"
+readonly EVAL_SHA="af738183476df6cbfb1ad8fd22395697a9134e0006aaacd40b09b0c72bb9f78a"
 RUNTIME_ID=""
+
+verify_eval_sha() {
+  local phase="$1"
+  if [[ ! -f "$EVAL_V2" ]]; then
+    echo "[nightly-ml] ERROR: locked eval v2 missing at $phase" >&2
+    exit 2
+  fi
+  local actual
+  actual="$(sha256sum "$EVAL_V2" | awk '{print $1}')"
+  if [[ "$actual" != "$EVAL_SHA" ]]; then
+    echo "[nightly-ml] ERROR: locked eval v2 sha256 mismatch at $phase (no promote/upload)" >&2
+    exit 3
+  fi
+}
 
 cleanup() {
   if [[ -n "$RUNTIME_ID" ]]; then
@@ -21,4 +40,15 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "[nightly-ml] unit_budget=$UNIT_BUDGET dry_run_drive=$DRY_RUN_DRIVE eval_sha=$EVAL_SHA"
+verify_eval_sha "start"
+echo "[nightly-ml] dry_run=$DRY_RUN unit_budget=$UNIT_BUDGET dry_run_drive=$DRY_RUN_DRIVE champion=run4_sft"
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  echo "[nightly-ml] dry-run mode: 0 Colab calls, 0 units spent"
+  verify_eval_sha "end"
+  exit 0
+fi
+
+# Live 9-stage execution delegated to orchestrator.nightly_ml with ColabCliAdapter
+PYTHONPATH=src python3 -c "from orchestrator.nightly_ml import ColabCliAdapter, run_nightly_pipeline; print(run_nightly_pipeline(adapter=ColabCliAdapter(), unit_budget=float('$UNIT_BUDGET'), dry_run_drive=('$DRY_RUN_DRIVE' == '1')))"
+verify_eval_sha "end"

@@ -16,6 +16,7 @@ from typing import Any, Callable
 from .mask import mask
 
 LOCKED_EVAL_V2_SHA256 = "af738183476df6cbfb1ad8fd22395697a9134e0006aaacd40b09b0c72bb9f78a"
+CHAMPION_MODEL = "run4_sft"
 DEFAULT_UNIT_BUDGET = 10.0
 MAX_TELEGRAM_SUMMARY_CHARS = 600
 EXTENDED_SECRET_RE = re.compile(r"sk-[A-Za-z0-9_-]{20,}")
@@ -116,11 +117,75 @@ def evaluate_keep_or_revert(candidate: dict[str, Any], kept: dict[str, Any]) -> 
     return {"decision": decision, "advisory_only": True, "beats_global": beats_global, "regressed_areas": sorted(regressed)}
 
 
+def keep_or_revert_v2(candidate: dict[str, Any], kept: dict[str, Any]) -> dict[str, Any]:
+    """Advisory KEEP/REVERT v2 against champion run4_sft.
+
+    Overall must beat balanced_accuracy (BA), macro_f1, and change_request_recall (CRR).
+    Areas n>=30: BA no drop. Areas 5<=n<30: BA drop<=0.05 and CRR no drop. Areas n<5: ungated/advisory.
+    """
+    beats_global = (
+        float(candidate["balanced_accuracy"]) > float(kept["balanced_accuracy"])
+        and float(candidate["macro_f1"]) > float(kept["macro_f1"])
+        and float(candidate["change_request_recall"]) > float(kept["change_request_recall"])
+    )
+    regressed: list[str] = []
+    kept_areas = kept.get("areas") or {}
+    cand_areas = candidate.get("areas") or {}
+    for area, kmeta in kept_areas.items():
+        n = int(kmeta.get("n", 0))
+        if n < 5:
+            continue
+        cmeta = cand_areas.get(area) or {}
+        k_ba = float(kmeta.get("balanced_accuracy", kmeta.get("score", 0.0)))
+        c_ba = float(cmeta.get("balanced_accuracy", cmeta.get("score", -1.0)))
+        if n >= 30:
+            if c_ba < k_ba:
+                regressed.append(area)
+        else:
+            k_crr = float(kmeta.get("change_request_recall", 0.0))
+            c_crr = float(cmeta.get("change_request_recall", -1.0))
+            if (k_ba - c_ba) > 0.05 + 1e-9 or c_crr < k_crr:
+                regressed.append(area)
+    decision = "KEEP" if (beats_global and not regressed) else "REVERT"
+    return {
+        "decision": decision,
+        "advisory_only": True,
+        "champion": CHAMPION_MODEL,
+        "beats_global": beats_global,
+        "regressed_areas": sorted(regressed),
+    }
+
+
 class ColabCliAdapter:
     """Primary Colab CLI 0.8.1 adapter for Linux VM nightly runs."""
 
     def __init__(self, cli_bin: str = "colab"):
         self.cli_bin = cli_bin
+
+    def _run(self, *args: str, timeout: int = 300) -> str:
+        p = subprocess.run([self.cli_bin, *args], capture_output=True, text=True, timeout=timeout)
+        if p.returncode != 0:
+            raise RuntimeError(mask(p.stderr.strip()[-300:] or f"colab exited {p.returncode}"))
+        return p.stdout.strip()
+
+    def get_units(self) -> float:
+        out = self._run("units", "balance")
+        m = re.search(r"(\d+(?:\.\d+)?)", out)
+        return float(m.group(1)) if m else 0.0
+
+    def create_runtime(self, preferred_gpu: str = "L4") -> str:
+        return self._run("runtime", "create", "--gpu", preferred_gpu)
+
+    def run_stage(self, runtime_id: str, stage: str) -> dict[str, Any]:
+        out = self._run("runtime", "exec", runtime_id, "--stage", stage)
+        return {"ok": True, "stage": stage, "output": mask(out)}
+
+    def delete_runtime(self, runtime_id: str) -> None:
+        self._run("runtime", "delete", runtime_id)
+
+    def list_runtimes(self) -> list[str]:
+        out = self._run("runtime", "list")
+        return [l.strip() for l in out.splitlines() if l.strip()]
 
 
 class ColabMcpAdapter:
