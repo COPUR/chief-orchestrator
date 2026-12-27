@@ -26,6 +26,9 @@ from .mask import mask
 
 LOCKED_EVAL_V2_SHA256 = "af738183476df6cbfb1ad8fd22395697a9134e0006aaacd40b09b0c72bb9f78a"
 CHAMPION_TGZ_SHA256 = "526f2336b24897c7609f819612cc939116bab78060c4b0fa96e04c0457e02665"
+BASE_TRAIN_SHA256 = "c37da43b535c5b41ca61f6d483e9010862968490a6fcfd4ab5e7d80f2dfd41d8"
+BASE_DPO_SHA256 = "59bc36f27fa31f2097855ea4c7405c0cc44ee82543b2fa5bc060d520caffc6e2"
+REPO_FAMILIES = ("AGAP", "BDAT-AA", "BDAT-BA", "BDAT-DA", "BDAT-TA", "CBDC", "CON", "DEN", "FBX", "LEND", "MSF", "OPF", "PLT", "PLT-BA", "XBF")
 CHAMPION_MODEL = "run4_sft"
 DEFAULT_UNIT_BUDGET = 10.0
 WALL_CLOCK_DEADLINE_S = 12600.0
@@ -184,6 +187,60 @@ def format_turkish_telegram_summary(result: dict[str, Any]) -> str:
         f"drive={result.get('drive_upload', 'n/a')}"
     )
     return mask(text)[:MAX_TELEGRAM_SUMMARY_CHARS]
+
+
+def load_name_rules_patterns(path: str | pathlib.Path) -> list[str]:
+    """Load name_rules.json (list of [name, regex, placeholder]); fail closed on 0 or malformed rules."""
+    p = pathlib.Path(path)
+    if not p.exists():
+        raise ValueError("name_rules.json missing")
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(data, list) or not data:
+        raise ValueError("name_rules.json must be a non-empty list of [name, regex, placeholder]")
+    patterns: list[str] = []
+    for entry in data:
+        if not isinstance(entry, (list, tuple)) or len(entry) < 2 or not isinstance(entry[1], str) or not entry[1].strip():
+            raise ValueError("malformed entry in name_rules.json")
+        re.compile(entry[1])
+        patterns.append(entry[1])
+    if not patterns:
+        raise ValueError("name_rules.json yielded zero patterns")
+    return patterns
+
+
+def build_nightly_prep_cmd(
+    *,
+    scripts_dir: pathlib.Path,
+    run_dir: pathlib.Path,
+    eval_path: pathlib.Path,
+    home: pathlib.Path | None = None,
+) -> list[str]:
+    """Build exact INTERFACE.md step 1 nightly_prep.py command with all 15 --repos-root and required flags."""
+    h = home or pathlib.Path.home()
+    w_dir = h / "agent-work"
+    c_dir = w_dir / "colab-data"
+    state_p = c_dir / "nightly-runs" / "state.json"
+    cmd = [
+        "python3", str(scripts_dir / "nightly_prep.py"),
+        "--out", str(run_dir / "data"),
+        "--eval", str(eval_path),
+        "--eval-sha", LOCKED_EVAL_V2_SHA256,
+        "--seed", datetime.now(timezone.utc).strftime("%Y%m%d"),
+        "--base-dir", str(c_dir / "run5data-v1"),
+        "--base-train-sha", BASE_TRAIN_SHA256,
+        "--base-dpo-sha", BASE_DPO_SHA256,
+        "--masker-dir", str(w_dir / "colab-pipeline" / "orch17-pipeline"),
+        "--name-rules", str(c_dir / "private" / "name_rules.json"),
+        "--repos-list", str(c_dir / "private" / "repos.txt"),
+        "--brain-dir", str(h / ".gemini" / "antigravity-cli" / "brain"),
+        "--conv-db", str(h / ".gemini" / "antigravity-cli" / "conversation_summaries.db"),
+        "--merge-log", str(c_dir / "merge-decisions.jsonl"),
+    ]
+    for fam in REPO_FAMILIES:
+        cmd.extend(["--repos-root", str(w_dir / fam)])
+    if state_p.exists():
+        cmd.extend(["--state", str(state_p)])
+    return cmd
 
 
 def _parse_status_output(text: str) -> tuple[int | None, int | None, bool]:
@@ -358,7 +415,7 @@ def run_interface_nightly(
                 remote_exit = ec
                 break
             if pcount == 0:
-                remote_exit = 0
+                remote_exit = 1
                 break
         else:
             status = "aborted_deadline"
@@ -391,7 +448,7 @@ def run_interface_nightly(
 
         results_local = run_dir / "results.json"
         res_obj = json.loads(results_local.read_text(encoding="utf-8")) if results_local.exists() else {}
-        sha_ok = _verify_sha256sums(out_dir, sha_file) if sha_file.exists() else True
+        sha_ok = _verify_sha256sums(out_dir, sha_file)
         if res_obj.get("status") == "completed" and sha_ok:
             status = "completed"
             drive_status = "dry_run_ok" if dry_run_drive else "uploaded"
@@ -427,12 +484,7 @@ def _send_telegram_via_bridge(msg: str) -> None:
     bridge_p = pathlib.Path("/opt/agent-host/telegram_bridge/telegram_bridge.py")
     if not bridge_p.exists():
         return
-    spec = importlib.util.spec_from_file_location("tg_bridge_notify", bridge_p)
-    if spec and spec.loader:
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        if hasattr(mod, "notify"):
-            mod.notify(msg)
+    subprocess.run(["python3", str(bridge_p), "notify", msg], check=False, timeout=15)
 
 
 def run_nightly_cli_entrypoint(
@@ -445,8 +497,7 @@ def run_nightly_cli_entrypoint(
 ) -> dict[str, Any]:
     """Live CLI entrypoint invoked by nightly.sh following INTERFACE.md steps 1-3."""
     home = pathlib.Path.home()
-    w_dir = home / "agent-work"
-    c_dir = w_dir / "colab-data"
+    c_dir = home / "agent-work" / "colab-data"
     s_dir = pathlib.Path(scripts_dir)
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     run_dir = c_dir / "nightly-runs" / run_id
@@ -460,23 +511,13 @@ def run_nightly_cli_entrypoint(
     if not name_rules_p.exists() or not rule_v2_p.exists() or not champion_tgz.exists():
         return {"status": "aborted_missing_private_inputs"}
 
-    rules_data = json.loads(name_rules_p.read_text(encoding="utf-8"))
-    patterns = list(rules_data.get("patterns", [])) if isinstance(rules_data, dict) else []
+    try:
+        patterns = load_name_rules_patterns(name_rules_p)
+    except Exception:
+        return {"status": "aborted_invalid_name_rules"}
 
     def _run_prep() -> int:
-        cmd = [
-            "python3", str(s_dir / "nightly_prep.py"),
-            "--out", str(run_dir / "data"),
-            "--eval", str(eval_path),
-            "--eval-sha", LOCKED_EVAL_V2_SHA256,
-            "--seed", datetime.now(timezone.utc).strftime("%Y%m%d"),
-            "--base-dir", str(c_dir / "run5data-v1"),
-            "--name-rules", str(name_rules_p),
-            "--repos-list", str(c_dir / "private" / "repos.txt"),
-            "--merge-log", str(c_dir / "merge-decisions.jsonl"),
-        ]
-        if state_p.exists():
-            cmd.extend(["--state", str(state_p)])
+        cmd = build_nightly_prep_cmd(scripts_dir=s_dir, run_dir=run_dir, eval_path=pathlib.Path(eval_path), home=home)
         return subprocess.run(cmd, check=False).returncode
 
     return run_interface_nightly(

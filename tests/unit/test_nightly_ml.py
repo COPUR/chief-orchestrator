@@ -128,7 +128,11 @@ def test_interface_nightly_skip_leak_budget_deadline_and_success_state_copy(tmp_
     adapter_ok.get_units.side_effect = [40.0, 36.0]
     adapter_ok.create_runtime.return_value = "nightly-0103"
     adapter_ok.run_stage.side_effect = [{"ok": True, "output": "launched"}, {"ok": True, "output": "EXIT_CODE=0"}]
-    adapter_ok.download.side_effect = lambda _rt, _rem, loc: pathlib.Path(loc).write_text('{"status":"completed"}', encoding="utf-8")
+    adapter_ok.download.side_effect = lambda _rt, rem, loc: (
+        pathlib.Path(loc).write_text('{"status":"completed"}', encoding="utf-8")
+        if rem.endswith("results.json")
+        else pathlib.Path(loc).write_text("", encoding="utf-8")
+    )
     adapter_ok.list_runtimes.return_value = []
 
     r_ok = NML.run_interface_nightly(
@@ -295,7 +299,7 @@ def test_cli_entrypoint_missing_inputs_and_sft_ckpt_and_out_parts_reassembly(tmp
     (c_dir / "private").mkdir(parents=True)
     (c_dir / "rules").mkdir(parents=True)
     (c_dir / "run4sft").mkdir(parents=True)
-    (c_dir / "private" / "name_rules.json").write_text('{"patterns":[]}', encoding="utf-8")
+    (c_dir / "private" / "name_rules.json").write_text('[["org","secret-org","<ORG>"]]', encoding="utf-8")
     (c_dir / "rules" / "keep_or_revert_v2.json").write_text("{}", encoding="utf-8")
     (c_dir / "run4sft" / "adapter_sft.tgz").write_bytes(b"tgz")
     monkeypatch.setattr("subprocess.run", lambda *a, **kw: MagicMock(returncode=10, stdout="", stderr=""))
