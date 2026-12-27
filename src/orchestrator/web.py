@@ -414,6 +414,15 @@ def handler(app):
                     return self._send(403, {"error": "owner role required"})
                 code, obj = app.intake_config_api().handle("POST", u.path, actor=sess["user"], role=sess["role"], csrf_valid=True, payload=body or {})
                 return self._send(code, obj)
+            if u.path.startswith("/api/intake/config/repos/") and u.path.endswith("/dry-run"):
+                if not D.decide({"user": sess["user"], "role": sess["role"], "via": "gui"}, "intake.config.read", u.path):
+                    return self._send(403, {"error": "forbidden"})
+                slug = u.path[len("/api/intake/config/repos/") : -len("/dry-run")].strip("/")
+                cfg_rec = app.intake_config_api()._store.get(slug)
+                if cfg_rec is None:
+                    return self._send(404, {"code": "not_found"})
+                from .intake.adapters.github import GitHubSource
+                return self._send(200, GitHubSource().dry_run_repo(cfg_rec))
             return self._send(404, {"error": "not found"})
 
         def do_PUT(self):
