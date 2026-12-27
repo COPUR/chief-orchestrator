@@ -317,3 +317,99 @@ def test_nightly_sh_exits_nonzero_on_failed_pipeline_and_readme_matches_system_u
     assert "~/.config/systemd/user" not in readme
     assert "--user" not in readme
     assert "nightly.sh" in readme
+
+
+def test_colab_cli_flags_and_order_against_subcommand_help(monkeypatch):
+    import shutil
+    import subprocess
+
+    seen: list[list[str]] = []
+
+    def _fake_run(cmd, **kw):
+        seen.append(list(cmd))
+        m = MagicMock(returncode=0, stdout="No active sessions\n", stderr="")
+        if cmd[1] == "usage":
+            m.stdout = "100.0\n"
+        return m
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    cli = NML.ColabCliAdapter(cli_bin="colab")
+    name = cli.create_runtime(preferred_gpu="L4", session_name="nightly-test")
+    assert name == "nightly-test"
+    cli.upload(name, "/tmp/a.jsonl", "/content/a.jsonl")
+    cli.run_stage(name, "/tmp/train4.py")
+    cli.download(name, "/content/out.json", "/tmp/out.json")
+    cli.drivemount(name, "/content/drive")
+    assert cli.list_runtimes() == []
+    cli.delete_runtime(name)
+
+    assert seen[0] == ["colab", "new", "--session", "nightly-test", "--gpu", "L4"]
+    assert seen[1] == ["colab", "upload", "--session", "nightly-test", "/tmp/a.jsonl", "/content/a.jsonl"]
+    assert seen[2] == ["colab", "exec", "--session", "nightly-test", "--file", "/tmp/train4.py", "--timeout", "0"]
+    assert seen[3] == ["colab", "download", "--session", "nightly-test", "/content/out.json", "/tmp/out.json"]
+    assert seen[4] == ["colab", "drivemount", "--session", "nightly-test", "/content/drive"]
+    assert seen[5] == ["colab", "sessions"]
+    assert seen[6] == ["colab", "stop", "--session", "nightly-test"]
+
+    # Verify flags against real colab <subcmd> --help (0 sessions / 0 units)
+    monkeypatch.undo()
+    colab_bin = shutil.which("colab")
+    if colab_bin:
+        for sub, required_flags in (
+            ("new", ("--session", "--gpu")),
+            ("upload", ("--session", "local_path", "remote_path")),
+            ("exec", ("--session", "--file", "--timeout")),
+            ("download", ("--session", "remote_path", "local_path")),
+            ("drivemount", ("--session",)),
+            ("stop", ("--session",)),
+        ):
+            p = subprocess.run([colab_bin, sub, "--help"], capture_output=True, text=True, timeout=15)
+            assert p.returncode == 0
+            for fl in required_flags:
+                assert fl in p.stdout, f"flag {fl!r} missing from colab {sub} --help"
+
+
+def test_nightly_pipeline_require_all_stages_aborts_on_missing_inputs_and_builds_run_data(tmp_path):
+    adapter = MagicMock()
+    res_missing = NML.run_nightly_pipeline(adapter=adapter, require_all_stages=True)
+    assert res_missing["status"] == "aborted_missing_inputs"
+    adapter.create_runtime.assert_not_called()
+
+    data_root = tmp_path / "runs"
+    data_root.mkdir()
+    ev_file = tmp_path / "eval_locked_v2.jsonl"
+    ev_file.write_text('{"id":"e1","source_hash":"h1","prompt":"eval prompt"}\n', encoding="utf-8")
+    ev_sha = hashlib.sha256(ev_file.read_bytes()).hexdigest()
+
+    adapter_ok = MagicMock()
+    adapter_ok.get_units.side_effect = [100.0, 96.0, 95.0]
+    adapter_ok.create_runtime.return_value = "nightly-s1"
+    adapter_ok.run_stage.return_value = {"ok": True}
+    adapter_ok.list_runtimes.return_value = []
+    kept = {"balanced_accuracy": 0.80, "macro_f1": 0.78, "change_request_recall": 0.75, "areas": {}}
+    cand = {"balanced_accuracy": 0.83, "macro_f1": 0.81, "change_request_recall": 0.78, "areas": {}}
+
+    res = NML.run_nightly_pipeline(
+        adapter=adapter_ok,
+        require_all_stages=True,
+        data_root=data_root,
+        train_rows=[{"id": "t1", "source_hash": "h2", "prompt": "train prompt"}],
+        eval_rows=[{"id": "e1", "source_hash": "h1", "prompt": "eval prompt"}],
+        eval_path=ev_file,
+        expected_eval_sha=ev_sha,
+        gitleaks_fn=lambda _d: 0,
+        scorer_fn=lambda: (cand, kept),
+    )
+    assert res["status"] == "completed"
+    # Stage 1 populated run1data (not an empty directory)
+    assert (data_root / "run1data" / "train.jsonl").exists()
+
+
+def test_nightly_sh_dry_run_imports_modules_and_readme_copies_python_modules():
+    script = (ROOT / "deploy" / "vm" / "nightly-ml" / "nightly.sh").read_text(encoding="utf-8")
+    assert "colab stop --session" in script
+    assert 'RUNTIME_ID="nightly-ml-' in script
+    assert "orchestrator.nightly_ml" in script and "orchestrator.mask" in script
+
+    readme = (ROOT / "deploy" / "vm" / "nightly-ml" / "README.md").read_text(encoding="utf-8")
+    assert "nightly_ml.py" in readme and "mask.py" in readme
