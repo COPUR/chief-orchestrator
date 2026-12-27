@@ -587,9 +587,14 @@ def run_nightly_cli_entrypoint(
     home = pathlib.Path.home()
     c_dir = home / "agent-work" / "colab-data"
     s_dir = pathlib.Path(scripts_dir)
-    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    run_dir = c_dir / "nightly-runs" / run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
+    base_run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    runs_root = c_dir / "nightly-runs"
+    run_dir = runs_root / base_run_id
+    suffix = 1
+    while run_dir.exists():
+        run_dir = runs_root / f"{base_run_id}-{suffix}"
+        suffix += 1
+    run_dir.mkdir(parents=True, exist_ok=False)
 
     name_rules_p = c_dir / "private" / "name_rules.json"
     repos_list_p = c_dir / "private" / "repos.txt"
