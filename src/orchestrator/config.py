@@ -1076,3 +1076,17 @@ def gate_a_runtime_env(env: dict[str, str] | None = None) -> dict[str, str]:
         "kaneo_env_file": source.get("KANEO_ENV_FILE", "").strip() or "/etc/agent-host/kaneo-linux-agent-bot.env",
         "credentials_dir": source.get("CREDENTIALS_DIRECTORY", "").strip(),
     }
+
+
+def chief_feed_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor ChiefFeedWorkflow settings via single config loader."""
+    source = os.environ if env is None else env
+    return {
+        "interval_s": int(source.get("CHIEF_FEED_INTERVAL_S", "").strip() or "300"),
+        "paused": source.get("CHIEF_FEED_PAUSED", "").strip().lower() in ("1", "true", "yes"),
+        "ba_refs_path": source.get("CHIEF_FEED_BA_REFS_PATH", "").strip() or "config/ba-choreography-refs.yaml",
+        "orders_dir": source.get("CHIEF_FEED_ORDERS_DIR", "").strip() or str(pathlib.Path("~/grok-handover/orders/intake").expanduser()),
+        "approvals_path": source.get("CHIEF_FEED_APPROVALS_PATH", "").strip() or "/etc/agent-host-agents/order-approvals.json",
+        "hold_dir": source.get("CHIEF_FEED_HOLD_DIR", "").strip() or str(pathlib.Path("~/grok-handover/locks").expanduser()),
+        "temporal_namespace": source.get("TEMPORAL_NAMESPACE", "").strip() or "agentops",
+    }
