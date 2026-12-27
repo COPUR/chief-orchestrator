@@ -575,3 +575,10 @@ def card_has_existing_approval_or_active_order(
         if isinstance(v, dict) and str(v.get("card_key") or "").strip().upper() == norm:
             return True
     return False
+
+
+def card_sizing_instructions_for_role(role: str, repo_paths: list[str] | None = None, provider: str = "") -> dict[str, Any]:
+    """Assemble provider-agnostic COSMIC/SP sizing skill context for card authoring and sizing."""
+    from ..sizing_skill import assemble_card_sizing_context
+
+    return assemble_card_sizing_context(role, repo_paths or [], provider=provider)

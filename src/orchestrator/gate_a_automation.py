@@ -616,3 +616,10 @@ class GateAAutomationWorkflow:
             start_to_close_timeout=timedelta(seconds=timeout_s),
             retry_policy=GATE_A_ACTIVITY_RETRY_POLICY,
         )
+
+
+def check_card_sizing_estimate(card_text: str) -> dict[str, Any]:
+    """Gate A estimation check: verify COSMIC / ISO 19761 CFP + E/X/R/W breakdown and SP grooming/velocity-only label."""
+    from .sizing_skill import validate_card_sizing_estimate
+
+    return validate_card_sizing_estimate(card_text)
