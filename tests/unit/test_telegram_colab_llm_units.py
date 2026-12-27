@@ -333,3 +333,69 @@ def test_controller_routes_commands_to_temporal_workflow_bridge():
     ctrl.handle_command("100000001", "/llm_status")
     ctrl.handle_command("100000001", "/llm_off")
     assert [c[0] for c in wf_calls] == ["start", "touch", "query", "stop"]
+
+
+def test_exact_l4_launch_flags_unclosed_think_strip_and_shallow_deployed_import(tmp_path):
+    import os
+    import shutil
+    import subprocess
+
+    # 1. Exact L4 llama-server flags + detached launch
+    script = TLLM.build_llama_server_launch_script(auth_header="tok-" + "a1b2c3d4")
+    for flag in (
+        "DeepSeek-R1-Distill-Qwen-32B-abliterated-Q4_K_M.gguf",
+        "-ngl 99",
+        "-c 20480",
+        "-np 1",
+        "--cache-type-k q8_0",
+        "--cache-type-v q8_0",
+        "--flash-attn on",
+        "--host 127.0.0.1",
+        "--port 8081",
+        "nohup",
+    ):
+        assert flag in script, f"missing {flag!r} in launch script"
+
+    # 2. Unclosed <think> stripped when show_think=False
+    chunks = TLLM.format_llm_reply_chunks("Answer before<think>unclosed reasoning...", show_think=False)
+    assert chunks == ["Answer before"]
+
+    # 3. Query defaults: port 8081, timeout > 300s, sampling params (0.6, 0.95, 1.08, 3500)
+    assert TLLM.DEFAULT_LLAMA_TIMEOUT_S >= 360
+    assert TLLM.DEFAULT_SAMPLING_PARAMS == {"temperature": 0.6, "top_p": 0.95, "repeat_penalty": 1.08, "max_tokens": 3500}
+
+    # 4. Shallow deployed path does not raise IndexError on parents[3]
+    shallow = tmp_path / "telegram_bridge.py"
+    shutil.copy2(ROOT / "deploy" / "vm" / "telegram_bridge" / "telegram_bridge.py", shallow)
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env["ORCHESTRATOR_SRC_DIR"] = str(ROOT / "src")
+    p = subprocess.run(
+        [sys.executable, "-c", f"import importlib.util; s=importlib.util.spec_from_file_location('tb',{str(shallow)!r}); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); print('ok')"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert p.returncode == 0 and "ok" in p.stdout, p.stderr
+
+
+def test_temporal_bridge_class_exists_and_llm_status_refreshes_ledger(tmp_path):
+    assert hasattr(TLLM, "TemporalColabLLMBridge")
+    ledger = TLLM.DailyUnitLedger(tmp_path / "daily.json")
+    colab = MagicMock()
+    colab.usage.side_effect = [
+        {"included_pro_plus": 40.0, "payg": 0.0},
+        {"included_pro_plus": 38.5, "payg": 0.0},
+    ]
+    colab.sessions.return_value = []
+    sent: list[tuple[str, str]] = []
+    ctrl = TLLM.TelegramColabLLMController(
+        owner_chat_id="100000001",
+        colab=colab,
+        sender=lambda cid, txt: sent.append((cid, txt)),
+        llm_querier=lambda _p, _a: "ok",
+        daily_ledger=ledger,
+    )
+    ctrl.handle_command("100000001", "/llm_on")
+    st = ctrl.handle_command("100000001", "/llm_status")
+    assert st["daily_units_used"] == pytest.approx(1.5)
