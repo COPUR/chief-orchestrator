@@ -535,3 +535,60 @@ def test_behavior_sibling_mask_blocks_aws_and_password_and_missing_ctrl_replies_
     monkeypatch.setattr(tg, "send", lambda txt, buttons=None: (sent.append(txt) or {"ok": True}))
     bridge.handle_update(tg, {"message": {"chat": {"id": 100000001}, "text": "/llm hello"}}, llm_controller=None)
     assert any("LLM unavailable" in s for s in sent)
+
+
+def test_run_auto_connects_temporal_and_fails_closed_when_unavailable(monkeypatch, tmp_path):
+    from temporalio import activity
+    from temporalio.testing import WorkflowEnvironment
+    from temporalio.worker import Worker
+
+    bridge = _load_bridge()
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_ID", "100000001")
+    monkeypatch.setenv("BRIDGE_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("BRIDGE_DRY_RUN", "1")
+
+    tg = bridge.Telegram()
+    sent: list[str] = []
+    monkeypatch.setattr(tg, "send_llm", lambda txt, **kw: (sent.append(txt) or []))
+
+    # 1. When Temporal connect fails: /llm_on says "session manager unavailable" (no unguarded runtime)
+    monkeypatch.setattr(bridge, "_connect_temporal_client", lambda: (_ for _ in ()).throw(ConnectionError("down")))
+    ctrl_down = bridge.build_default_llm_controller(tg)
+    assert ctrl_down is not None
+    res_down = ctrl_down.handle_command("100000001", "/llm_on")
+    assert res_down["ok"] is False and res_down["code"] == "session_manager_unavailable"
+    assert any("session manager unavailable" in s.lower() for s in sent)
+
+    # 2. When Temporal connect succeeds (no passed client): build_default_llm_controller wires TemporalColabLLMBridge
+    stopped: list[str] = []
+
+    @activity.defn(name="start_colab_llm_session")
+    async def _start(session_id: str) -> dict[str, Any]:
+        return {"session_id": session_id, "included_pro_plus": 40.0}
+
+    @activity.defn(name="stop_colab_llm_session")
+    async def _stop(session_id: str) -> dict[str, Any]:
+        stopped.append(session_id)
+        return {"stopped": True, "remaining_sessions": 0}
+
+    async def _run():
+        async with await WorkflowEnvironment.start_time_skipping() as env:
+            async with Worker(
+                env.client,
+                task_queue="chief-plt",
+                workflows=[TLLM.ColabLLMSessionWorkflow],
+                activities=[_start, _stop],
+            ):
+                monkeypatch.setattr(bridge, "_connect_temporal_client", lambda: env.client)
+                ctrl = bridge.build_default_llm_controller(tg)
+                assert ctrl is not None and ctrl._wf is not None
+                res = await env.client.execute_workflow(
+                    TLLM.ColabLLMSessionWorkflow.run,
+                    {"session_id": "llm-auto-idle", "idle_timeout_s": 900, "daily_cap": 6.0, "daily_used": 0.5},
+                    id="plt-253-auto-idle",
+                    task_queue="chief-plt",
+                )
+                assert res["status"] == "stopped_idle_timeout"
+                assert stopped == ["llm-auto-idle"]
+
+    asyncio.run(_run())
