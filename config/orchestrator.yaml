@@ -138,3 +138,10 @@ kaneo_cache:
   burst: 2
   max_retry_after_s: 60.0
   service_keys: {}
+locks:
+  enabled: false
+  url: redis://127.0.0.1:6379/0
+  password_file: /etc/agent-host-redis/redis-password
+  ttl_s: 30.0
+  wait_s: 0.0
+  namespace: orch
