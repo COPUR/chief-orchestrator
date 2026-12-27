@@ -228,3 +228,107 @@ def test_controller_full_lifecycle_in_unit_suite_for_ci_coverage():
     now[0] += 905.0
     assert ctrl.check_idle_timeout()["stopped"] is True
     assert ctrl.handle_command("100000001", "/llm_off")["active"] is False
+
+
+def test_standalone_bridge_import_without_pythonpath():
+    import os
+    import subprocess
+
+    bridge_p = ROOT / "deploy" / "vm" / "telegram_bridge" / "telegram_bridge.py"
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env["TELEGRAM_ALLOWED_CHAT_ID"] = "100000001"
+    p = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            f"import importlib.util; s=importlib.util.spec_from_file_location('tb', {str(bridge_p)!r}); "
+            "m=importlib.util.module_from_spec(s); s.loader.exec_module(m); "
+            "tg=m.Telegram(); c=m.build_default_llm_controller(tg); print(type(c).__name__)",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert p.returncode == 0, p.stderr
+    assert "TelegramColabLLMController" in p.stdout
+
+
+def test_query_llama_server_sends_auth_header_and_daily_unit_ledger_tracks_deltas(tmp_path):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import json
+    import threading
+
+    seen_auth: list[str] = []
+
+    class _H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            seen_auth.append(self.headers.get("Authorization", ""))
+            raw = json.dumps({"choices": [{"message": {"content": "advisory reply from llama"}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        tok = "hdr-" + "a1b2c3d4e5f6"
+        reply = TLLM.query_llama_server(
+            "Explain Raft",
+            tok,
+            base_url=f"http://127.0.0.1:{srv.server_address[1]}",
+        )
+        assert reply == "advisory reply from llama"
+        assert seen_auth == [f"Bearer {tok}"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    ledger_p = tmp_path / "daily_units.json"
+    ledger = TLLM.DailyUnitLedger(ledger_p)
+    assert ledger.observe_balance(50.0) == 0.0
+    assert ledger.observe_balance(47.5) == pytest.approx(2.5)
+    assert ledger.observe_balance(46.0) == pytest.approx(4.0)
+    # Reload from disk preserves daily_used with zero raw text
+    ledger2 = TLLM.DailyUnitLedger(ledger_p)
+    assert ledger2.daily_used == pytest.approx(4.0)
+
+
+def test_controller_routes_commands_to_temporal_workflow_bridge():
+    wf_calls: list[tuple[str, Any]] = []
+
+    class _FakeWfBridge:
+        def start(self, session_id: str, daily_used: float) -> None:
+            wf_calls.append(("start", session_id))
+
+        def touch(self, session_id: str) -> None:
+            wf_calls.append(("touch", session_id))
+
+        def query(self, session_id: str) -> dict[str, Any]:
+            wf_calls.append(("query", session_id))
+            return {"active": True, "session_id": session_id, "daily_units_used": 1.2}
+
+        def stop(self, session_id: str, reason: str) -> None:
+            wf_calls.append(("stop", session_id, reason))
+
+    sent: list[tuple[str, str]] = []
+    colab = MagicMock()
+    colab.usage.return_value = {"included_pro_plus": 30.0, "payg": 0.0}
+    colab.sessions.return_value = []
+    ctrl = TLLM.TelegramColabLLMController(
+        owner_chat_id="100000001",
+        colab=colab,
+        sender=lambda cid, txt: sent.append((cid, txt)),
+        llm_querier=lambda _p, _a: "ok",
+        workflow_bridge=_FakeWfBridge(),
+    )
+    ctrl.handle_command("100000001", "/llm_on")
+    ctrl.handle_command("100000001", "/llm hello")
+    ctrl.handle_command("100000001", "/llm_status")
+    ctrl.handle_command("100000001", "/llm_off")
+    assert [c[0] for c in wf_calls] == ["start", "touch", "query", "stop"]
