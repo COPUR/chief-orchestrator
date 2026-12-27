@@ -40,11 +40,24 @@ import urllib.request
 
 from pathlib import Path
 
-_parents = Path(__file__).resolve().parents
-_fallback_src = (_parents[3] / "src") if len(_parents) > 3 else Path("/opt/agent-host/chief-orch-runtime/src")
-_ORCH_SRC = Path(os.environ.get("ORCHESTRATOR_SRC_DIR") or _fallback_src)
-if _ORCH_SRC.is_dir() and str(_ORCH_SRC) not in sys.path:
-    sys.path.insert(0, str(_ORCH_SRC))
+
+def _load_llm_module():
+    """Load telegram_colab_llm from sibling file beside telegram_bridge.py or installed package; never crash."""
+    sibling = Path(__file__).with_name("telegram_colab_llm.py")
+    if sibling.is_file():
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("telegram_colab_llm", sibling)
+        if spec and spec.loader:
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+    try:
+        from orchestrator import telegram_colab_llm as mod
+
+        return mod
+    except Exception:
+        return None
 from pathlib import Path
 
 API = "https://api.telegram.org"
@@ -255,23 +268,28 @@ def handle_update(tg: Telegram, upd: dict, llm_controller=None) -> None:
 
 
 def build_default_llm_controller(tg: Telegram):
-    """Build default owner-only Colab LLM controller wired to RealColabLLMCli, DailyUnitLedger, and query_llama_server."""
-    from orchestrator.telegram_colab_llm import (
-        DailyUnitLedger,
-        RealColabLLMCli,
-        TelegramColabLLMController,
-        query_llama_server,
-    )
+    """Build default owner-only Colab LLM controller wired to RealColabLLMCli (colab exec) and DailyUnitLedger."""
+    mod = _load_llm_module()
+    if mod is None:
+        return None
 
-    base_url = os.environ.get("LLAMA_SERVER_URL", "http://127.0.0.1:8081")
-    ledger = DailyUnitLedger(state_dir() / "daily_units.json")
-    return TelegramColabLLMController(
+    cli = mod.RealColabLLMCli()
+    ledger = mod.DailyUnitLedger(state_dir() / "daily_units.json")
+    holder: dict = {}
+
+    def _query(prompt: str, auth: str) -> str:
+        sid = holder["ctrl"].active_session or ""
+        return cli.query_via_exec(sid, prompt, auth)
+
+    ctrl = mod.TelegramColabLLMController(
         owner_chat_id=allowed_chat_id(),
-        colab=RealColabLLMCli(),
+        colab=cli,
         sender=lambda _cid, txt: tg.send_llm(txt),
-        llm_querier=lambda prompt, auth: query_llama_server(prompt, auth, base_url=base_url),
+        llm_querier=_query,
         daily_ledger=ledger,
     )
+    holder["ctrl"] = ctrl
+    return ctrl
 
 
 def run() -> None:

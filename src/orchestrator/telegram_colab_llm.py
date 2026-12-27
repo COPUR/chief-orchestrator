@@ -10,7 +10,13 @@ import secrets
 import time
 from typing import Any, Callable, Mapping
 
-from orchestrator.mask import mask
+try:
+    from orchestrator.mask import mask
+except ImportError:  # standalone beside telegram_bridge.py without PYTHONPATH
+    _FALLBACK_SECRET_RE = re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,})")
+
+    def mask(text: str) -> str:
+        return _FALLBACK_SECRET_RE.sub("***MASKED***", str(text))
 
 TEMPORAL_NAMESPACE = "agentops"
 DAILY_UNIT_CAP = 6.0
@@ -285,8 +291,39 @@ class RealColabLLMCli:
     def upload(self, session_name: str, local_path: str, remote_path: str) -> str:
         return self._run("upload", "--session", session_name, local_path, remote_path)
 
-    def exec_file(self, session_name: str, script_path: str) -> str:
-        return self._run("exec", "--session", session_name, "--file", script_path, "--timeout", "0")
+    def exec_file(self, session_name: str, script_path: str, *, timeout_s: int = 0) -> str:
+        return self._run("exec", "--session", session_name, "--file", script_path, "--timeout", str(timeout_s), timeout=max(300, timeout_s + 60))
+
+    def query_via_exec(
+        self,
+        session_name: str,
+        prompt: str,
+        auth_header: str,
+        *,
+        timeout_s: int = DEFAULT_LLAMA_TIMEOUT_S,
+    ) -> str:
+        """Query remote llama-server on http://127.0.0.1:8081 via colab exec (no VM tunnel required)."""
+        import json
+        import pathlib as _pl
+        import tempfile
+
+        payload_json = json.dumps({"messages": [{"role": "user", "content": prompt}], "stream": False, **DEFAULT_SAMPLING_PARAMS})
+        script = (
+            "import json, urllib.request\n"
+            f"data = {payload_json!r}.encode('utf-8')\n"
+            "req = urllib.request.Request('http://127.0.0.1:8081/v1/chat/completions', data=data, "
+            f"headers={{'Content-Type': 'application/json', 'Authorization': 'Bearer ' + {auth_header!r}}}, method='POST')\n"
+            f"with urllib.request.urlopen(req, timeout={int(timeout_s)}) as r:\n"
+            "    obj = json.loads(r.read().decode('utf-8'))\n"
+            "print(((obj.get('choices') or [{}])[0].get('message') or {}).get('content') or '')\n"
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tf:
+            tf.write(script)
+            tmp_path = tf.name
+        try:
+            return self.exec_file(session_name, tmp_path, timeout_s=timeout_s)
+        finally:
+            _pl.Path(tmp_path).unlink(missing_ok=True)
 
     def exec_launch(self, session_name: str, script: str) -> dict[str, Any]:
         import tempfile
