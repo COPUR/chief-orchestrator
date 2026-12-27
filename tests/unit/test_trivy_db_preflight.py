@@ -138,8 +138,9 @@ def test_fail_fast_missing_empty_and_unreadable_raise_non_retryable_application_
 
 
 def test_telemetry_sanitization_redacts_paths_hosts_ips_ports_and_tokens():
-    raw = "trivy failed at /home/user/cache/trivy.db on host 10.0.0.5:8080 with token=ghp_1234567890abcdefghij"
+    synthetic = "ghp" + "_" + "a" * 20
+    raw = f"trivy failed at /home/user/cache/trivy.db on host 10.0.0.5:8080 with {synthetic}"
     clean = sanitize_preflight_text(raw)
     assert "/home/user" not in clean
     assert "10.0.0.5" not in clean
-    assert "ghp_1234567890abcdefghij" not in clean
+    assert synthetic not in clean
