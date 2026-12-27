@@ -50,7 +50,7 @@ class GitHubHandoffPipeline:
         card_key = str(item.get("card_key") or "")
         body = str(item.get("body") or "")
         repo = str(cfg.get("repo") or "")
-        queue = str(cfg.get("queue") or f"chief-{str(cfg.get('chief') or 'plt').lower()}")
+        queue = str(cfg.get("queue") or "").strip() or str(cfg.get("chief") or "plt").lower()
         drafter_role = str(cfg.get("drafter_role_profile") or "drafter_standard")
         gate_a_role = str(cfg.get("gate_a_role_profile") or "reviewer_gate_a")
 

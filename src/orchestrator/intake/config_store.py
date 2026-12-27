@@ -110,7 +110,7 @@ def validate_repo_config_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
         raise ConfigValidationError("invalid_source", "source must be 'kaneo' or 'github'")
 
     chief = str(payload.get("chief") or "PLT").strip()
-    queue = str(payload.get("queue") or f"chief-{chief.lower()}").strip()
+    queue = str(payload.get("queue") or "").strip()
 
     raw_gates = payload.get("gates") if isinstance(payload.get("gates"), Mapping) else {}
     coverage_floor = float(
