@@ -128,6 +128,16 @@ profiles:
         kaneo: {enabled: true, projects: [DEN], statuses: [to-do], via: api, poll_interval_s: 120}
 
 
+kaneo_cache:
+  enabled: false
+  url: redis://127.0.0.1:6379/0
+  password_file: /etc/agent-host-redis/redis-password
+  namespace: kaneo
+  ttl_s: 30.0
+  rate_per_s: 2.0
+  burst: 2
+  max_retry_after_s: 60.0
+  service_keys: {}
 locks:
   enabled: false
   url: redis://127.0.0.1:6379/0
