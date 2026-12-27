@@ -12,11 +12,22 @@ from typing import Any, Callable, Mapping
 
 try:
     from orchestrator.mask import mask
-except ImportError:  # standalone beside telegram_bridge.py without PYTHONPATH
-    _FALLBACK_SECRET_RE = re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,})")
+except ImportError:  # standalone beside telegram_bridge.py: load sibling mask.py
+    import importlib.util as _ilu
+    import pathlib as _pl
 
-    def mask(text: str) -> str:
-        return _FALLBACK_SECRET_RE.sub("***MASKED***", str(text))
+    _sib_mask = _pl.Path(__file__).with_name("mask.py")
+    if _sib_mask.is_file():
+        _mspec = _ilu.spec_from_file_location("mask", _sib_mask)
+        _mmod = _ilu.module_from_spec(_mspec)
+        assert _mspec and _mspec.loader
+        _mspec.loader.exec_module(_mmod)
+        mask = _mmod.mask
+    else:
+        _FALLBACK_SECRET_RE = re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|(?i)(?:password|secret|token|api[_-]?key)\s*[=:]\s*\S+)")
+
+        def mask(text: str) -> str:
+            return _FALLBACK_SECRET_RE.sub("***MASKED***", str(text))
 
 TEMPORAL_NAMESPACE = "agentops"
 DAILY_UNIT_CAP = 6.0
@@ -321,7 +332,8 @@ class RealColabLLMCli:
             tf.write(script)
             tmp_path = tf.name
         try:
-            return self.exec_file(session_name, tmp_path, timeout_s=timeout_s)
+            self.upload(session_name, tmp_path, "/content/query_llm.py")
+            return self.exec_file(session_name, "/content/query_llm.py", timeout_s=timeout_s)
         finally:
             _pl.Path(tmp_path).unlink(missing_ok=True)
 

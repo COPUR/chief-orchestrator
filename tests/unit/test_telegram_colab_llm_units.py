@@ -423,8 +423,9 @@ def test_gate_b5_worker_registration_exec_query_standalone_degrade_and_gitleaksi
     cli = TLLM.RealColabLLMCli(cli_bin="colab")
     out = cli.query_via_exec("llm-s9", "Explain Raft", "hdr-" + "12345678")
     assert out == "advisory via colab exec"
-    assert seen[0][:4] == ["colab", "exec", "--session", "llm-s9"]
-    assert "--file" in seen[0] and "--timeout" in seen[0] and str(TLLM.DEFAULT_LLAMA_TIMEOUT_S) in seen[0]
+    assert seen[0][:4] == ["colab", "upload", "--session", "llm-s9"]
+    assert seen[1][:4] == ["colab", "exec", "--session", "llm-s9"]
+    assert "--file" in seen[1] and "--timeout" in seen[1] and str(TLLM.DEFAULT_LLAMA_TIMEOUT_S) in seen[1]
     monkeypatch.undo()
 
     # 3. Standalone copy of telegram_bridge.py with NO PYTHONPATH and NO ORCHESTRATOR_SRC_DIR still boots cleanly
