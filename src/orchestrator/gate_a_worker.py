@@ -294,6 +294,12 @@ def _parse_draft_file(draft_path: pathlib.Path, sha: str) -> CardDraft | None:
     target_repo = repo_m.group(1).strip() if repo_m else "COPUR/chief-orchestrator"
     feat_m = re.search(r"(?im)^(?:Feature file|Gherkin):\s*(\S+)", text)
     feature_path = feat_m.group(1).strip() if feat_m else ""
+    companion_card = draft_path.with_suffix(".card.md")
+    try:
+        card_text = companion_card.read_text(encoding="utf-8") if companion_card.is_file() else ""
+    except OSError as exc:
+        _LOGGER.warning("companion card read failed: %s", redact_log_text(f"{type(exc).__name__}: {exc}"))
+        card_text = ""
     return CardDraft(
         card_key=card_key,
         family=family,
@@ -305,6 +311,7 @@ def _parse_draft_file(draft_path: pathlib.Path, sha: str) -> CardDraft | None:
         dependencies=[],
         done_dependencies=[],
         mapping_chain_complete=True,
+        card_text=card_text,
     )
 
 

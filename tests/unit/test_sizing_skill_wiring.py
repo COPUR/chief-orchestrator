@@ -192,3 +192,60 @@ def test_resolve_skill_set_is_additive_with_other_policy_modules(tmp_path):
     r2 = resolve_skill_set("chief", ["src/app.py"], provider="p2", modules_dir=mod_dir)
     assert r1 == r2
     assert "golden-principles" in r1 and "sizing" in r1
+
+
+def test_parse_draft_file_loads_companion_card_md_for_gate_a_sizing(tmp_path, monkeypatch):
+    from orchestrator.gate_a_automation import evaluate_checklist_gaps
+    from orchestrator.gate_a_worker import _parse_draft_file
+
+    feat = tmp_path / "198.feature"
+    feat.write_text("Feature: F\n", encoding="utf-8")
+    order_body = f"ORDERS v2\nCard: PLT-256\nRepository: COPUR/chief-orchestrator\nGherkin: {feat}\n"
+
+    # 1. Missing companion .card.md -> must NOT crash or pass silently; must flag sizing finding
+    order_missing = tmp_path / "plt-256-missing.md"
+    order_missing.write_text(order_body, encoding="utf-8")
+    draft_missing = _parse_draft_file(order_missing, "a" * 64)
+    assert draft_missing is not None
+    gaps_missing = evaluate_checklist_gaps(draft_missing)
+    assert any(g.startswith("sizing_non_conforming:") for g in gaps_missing)
+
+    # 2. Non-conforming companion .card.md -> sizing finding
+    order_bad = tmp_path / "plt-256-bad.md"
+    order_bad.write_text(order_body, encoding="utf-8")
+    (tmp_path / "plt-256-bad.card.md").write_text("# PLT-256\nSize: 5 SP\n", encoding="utf-8")
+    draft_bad = _parse_draft_file(order_bad, "b" * 64)
+    assert draft_bad is not None
+    gaps_bad = evaluate_checklist_gaps(draft_bad)
+    assert any(g.startswith("sizing_non_conforming:") for g in gaps_bad)
+
+    # 3. Unreadable companion .card.md -> must NOT crash; must flag sizing finding
+    order_unreadable = tmp_path / "plt-256-unreadable.md"
+    order_unreadable.write_text(order_body, encoding="utf-8")
+    card_unreadable = tmp_path / "plt-256-unreadable.card.md"
+    card_unreadable.write_text("secret", encoding="utf-8")
+    orig_read_text = pathlib.Path.read_text
+
+    def _deny_card(self, *a, **kw):
+        if self == card_unreadable:
+            raise PermissionError("denied")
+        return orig_read_text(self, *a, **kw)
+
+    monkeypatch.setattr(pathlib.Path, "read_text", _deny_card)
+    draft_unreadable = _parse_draft_file(order_unreadable, "c" * 64)
+    monkeypatch.undo()
+    assert draft_unreadable is not None
+    gaps_unreadable = evaluate_checklist_gaps(draft_unreadable)
+    assert any(g.startswith("sizing_non_conforming:") for g in gaps_unreadable)
+
+    # 4. Conforming companion .card.md -> zero sizing findings
+    order_ok = tmp_path / "plt-256-ok.md"
+    order_ok.write_text(order_body, encoding="utf-8")
+    (tmp_path / "plt-256-ok.card.md").write_text(
+        "# PLT-256\n## Size (COSMIC / ISO 19761)\n- FP1: 1 E + 1 R + 1 W + 1 X = 4 CFP\n- Story Points (grooming/velocity-only): 3 SP\n",
+        encoding="utf-8",
+    )
+    draft_ok = _parse_draft_file(order_ok, "d" * 64)
+    assert draft_ok is not None
+    gaps_ok = evaluate_checklist_gaps(draft_ok)
+    assert not any(g.startswith("sizing_non_conforming:") for g in gaps_ok)
