@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import importlib
 import os
+import shutil
 import pathlib
 import subprocess
 import sys
@@ -227,13 +228,16 @@ def test_telegram_bridge_install_renders_service_user_home_without_percent_h_and
     assert f"{svc_home}/.local/state" in rw_tokens
     assert f"{svc_home}/.config/colab-cli" in rw_tokens
 
-    verify = subprocess.run(
-        ["systemd-analyze", "verify", str(out_unit)],
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    assert verify.returncode == 0, f"systemd-analyze verify failed:\n{verify.stdout}\n{verify.stderr}"
+    # systemd-analyze is not installed on every CI runner; the rendered-content assertions above
+    # always run, and the unit verification runs wherever systemd-analyze is available.
+    if shutil.which("systemd-analyze") is not None:
+        verify = subprocess.run(
+            ["systemd-analyze", "verify", str(out_unit)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert verify.returncode == 0, f"systemd-analyze verify failed:\n{verify.stdout}\n{verify.stderr}"
 
 
 def test_static_entrypoint_orchestrator_symbols_exist():
