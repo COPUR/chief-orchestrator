@@ -275,6 +275,7 @@ def draft_order_for_card(
     card_ctx_path.write_text(f"# {card_key}: {title}\n\n{desc}\n", encoding="utf-8")
 
     target_repo = extract_target_repo(desc, family_spec)
+    sizing_ctx = card_sizing_instructions_for_role("drafter", [target_repo])
     prompt = (
         f"Read {card_ctx_path} and draft a concise ORDERS v2 order for {family_spec['chief']} "
         f"(Repository: {target_repo}) card {card_key}: {mapping['UseCaseId']} / {mapping['FeatureSetId']} / "
@@ -283,7 +284,8 @@ def draft_order_for_card(
         "no questions, at most 1200 characters. Name the card key and the UseCaseId, FeatureSetId and "
         "FeatureId verbatim. If the card has a Repository line, that repository (under COPUR/) is the "
         "target; if unconfirmed, write 'Repository: UNCONFIRMED'. Require TDD, >= 85% coverage bundle "
-        "and per module, no deleted or weakened tests, a PR only (no merge)."
+        "and per module, no deleted or weakened tests, a PR only (no merge).\n"
+        f"{sizing_ctx['instructions']}"
     )
     runner = agy_runner or _default_agy_drafter
     try:

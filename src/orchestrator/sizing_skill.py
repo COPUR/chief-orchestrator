@@ -69,20 +69,30 @@ def resolve_skill_set(
     repo_paths: Sequence[str],
     provider: str = "",
     *,
-    module_path: str | pathlib.Path = DEFAULT_SIZING_MODULE,
+    module_path: str | pathlib.Path | None = None,
+    modules_dir: str | pathlib.Path | None = None,
 ) -> list[str]:
-    """Resolve ordered skill IDs for a role and repo paths, ignoring provider completely."""
+    """Resolve ordered skill IDs additively across policy modules for a role and repo paths, ignoring provider."""
     _ = provider  # Explicitly provider-agnostic
-    mod = load_sizing_module(module_path)
-    fm = mod.front_matter
-    mod_id = str(fm.get("id") or "").strip()
-    roles = {str(r).strip() for r in (fm.get("roles") or []) if str(r).strip()}
-    patterns = [str(p) for p in (fm.get("paths") or [])]
-    always_apply = bool(fm.get("always_apply", False))
+    if module_path is not None:
+        paths_to_load = [pathlib.Path(module_path)]
+    else:
+        mdir = pathlib.Path(modules_dir) if modules_dir is not None else (REPO_ROOT / "policies" / "modules")
+        paths_to_load = sorted(mdir.glob("*.md")) if mdir.is_dir() else [DEFAULT_SIZING_MODULE]
 
-    if mod_id and role in roles and (always_apply or _matches_repo_paths(patterns, repo_paths)):
-        return [mod_id]
-    return []
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for mp in paths_to_load:
+        mod = load_sizing_module(mp)
+        fm = mod.front_matter
+        mod_id = str(fm.get("id") or "").strip()
+        roles = {str(r).strip() for r in (fm.get("roles") or []) if str(r).strip()}
+        patterns = [str(p) for p in (fm.get("paths") or [])]
+        always_apply = bool(fm.get("always_apply", False))
+        if mod_id and mod_id not in seen and role in roles and (always_apply or _matches_repo_paths(patterns, repo_paths)):
+            resolved.append(mod_id)
+            seen.add(mod_id)
+    return resolved
 
 
 def _render_skill_md(mod: PolicyModule) -> str:

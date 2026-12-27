@@ -113,3 +113,82 @@ def test_gate_a_estimation_check_flags_non_conforming_and_passes_conforming():
         "- Story Points (separate; grooming/velocity-only): 3 SP\n"
     )
     assert good["ok"] is True and good["findings"] == []
+
+
+def test_evaluate_checklist_gaps_calls_check_card_sizing_estimate_on_card_text(tmp_path):
+    from orchestrator.gate_a_automation import CardDraft, evaluate_checklist_gaps
+
+    feat = tmp_path / "f.feature"
+    feat.write_text("Feature: F\n", encoding="utf-8")
+
+    bad_draft = CardDraft(
+        card_key="PLT-256",
+        family="PLT",
+        target_repo="COPUR/chief-orchestrator",
+        order_sha256="a" * 64,
+        feature_path=str(feat),
+        aidlc_required=False,
+        aidlc_evidence_present=False,
+        card_text="Size: 5 SP\n",
+    )
+    gaps_bad = evaluate_checklist_gaps(bad_draft)
+    assert any(g.startswith("sizing_non_conforming:") for g in gaps_bad)
+
+    good_draft = CardDraft(
+        card_key="PLT-256",
+        family="PLT",
+        target_repo="COPUR/chief-orchestrator",
+        order_sha256="a" * 64,
+        feature_path=str(feat),
+        aidlc_required=False,
+        aidlc_evidence_present=False,
+        card_text=(
+            "## Size (COSMIC / ISO 19761)\n"
+            "- FP1: 1 E + 1 R + 1 W + 1 X = 4 CFP\n"
+            "- Story Points (grooming/velocity-only): 3 SP\n"
+        ),
+    )
+    gaps_good = evaluate_checklist_gaps(good_draft)
+    assert not any(g.startswith("sizing_non_conforming:") for g in gaps_good)
+
+
+def test_draft_order_for_card_includes_sizing_skill_and_rules_in_prompt(tmp_path):
+    from orchestrator.intake import bridge as IB
+
+    captured_prompts: list[str] = []
+
+    def _fake_runner(prompt, order_path, _timeout):
+        captured_prompts.append(prompt)
+        order_path.write_text("ORDERS v2\nCard: PLT-256\nUseCaseId: UC-1\nFeatureSetId: FS-1\nFeatureId: F-1\n", encoding="utf-8")
+        return "ok"
+
+    IB.draft_order_for_card(
+        card={"card_key": "PLT-256", "description": "Repository: COPUR/chief-orchestrator\n"},
+        family_spec={"chief": "chief-plt", "default_repo": "COPUR/chief-orchestrator"},
+        mapping={"UseCaseId": "UC-1", "FeatureSetId": "FS-1", "FeatureId": "F-1", "Gherkin": "plt/198.feature"},
+        orders_dir=tmp_path / "orders",
+        failures_file=tmp_path / "fails.json",
+        agy_runner=_fake_runner,
+        active_agy_fn=lambda: 0,
+    )
+    assert len(captured_prompts) == 1
+    p = captured_prompts[0]
+    assert "skills/sizing/SKILL.md" in p
+    assert "COSMIC" in p and "ISO 19761" in p and "grooming/velocity-only" in p
+
+
+def test_resolve_skill_set_is_additive_with_other_policy_modules(tmp_path):
+    mod_dir = tmp_path / "modules"
+    mod_dir.mkdir()
+    (mod_dir / "golden-principles.md").write_text(
+        "---\nid: golden-principles\ndescription: GP\npaths: ['**/*']\nalways_apply: true\nroles: [chief, drafter]\n---\n# GP\n",
+        encoding="utf-8",
+    )
+    (mod_dir / "sizing.md").write_text(
+        (ROOT / "policies" / "modules" / "sizing.md").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    r1 = resolve_skill_set("chief", ["src/app.py"], provider="p1", modules_dir=mod_dir)
+    r2 = resolve_skill_set("chief", ["src/app.py"], provider="p2", modules_dir=mod_dir)
+    assert r1 == r2
+    assert "golden-principles" in r1 and "sizing" in r1
