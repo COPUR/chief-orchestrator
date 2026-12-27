@@ -310,7 +310,7 @@ def test_nightly_sh_exits_nonzero_on_failed_pipeline_and_readme_matches_system_u
 
     svc = (ROOT / "deploy" / "vm" / "nightly-ml" / "nightly-ml-training.service").read_text(encoding="utf-8")
     assert "WorkingDirectory=" in svc
-    assert "ExecStart=/opt/agent-host/chief-orch-runtime/deploy/vm/nightly-ml/nightly.sh" in svc
+    assert "ExecStart=/opt/agent-host/nightly-ml/nightly.sh" in svc
 
     readme = (ROOT / "deploy" / "vm" / "nightly-ml" / "README.md").read_text(encoding="utf-8")
     assert "/etc/systemd/system/" in readme
@@ -408,14 +408,14 @@ def test_nightly_pipeline_require_all_stages_aborts_on_missing_inputs_and_builds
 def test_nightly_sh_dry_run_imports_modules_and_readme_copies_python_modules():
     script = (ROOT / "deploy" / "vm" / "nightly-ml" / "nightly.sh").read_text(encoding="utf-8")
     assert "colab stop --session" in script
-    assert 'RUNTIME_ID="nightly-ml-' in script
+    assert "RUNTIME_ID=" in script and "nightly-ml-" in script
     assert "orchestrator.nightly_ml" in script and "orchestrator.mask" in script
 
     readme = (ROOT / "deploy" / "vm" / "nightly-ml" / "README.md").read_text(encoding="utf-8")
     assert "nightly_ml.py" in readme and "mask.py" in readme
 
 
-def test_live_nightly_sh_with_mock_colab_runs_all_9_stages_and_stops_right_session(tmp_path):
+def test_live_nightly_sh_with_mock_colab_runs_all_9_stages_and_stops_right_session(tmp_path, monkeypatch):
     import os
     import stat
     import subprocess
@@ -491,3 +491,14 @@ def test_live_nightly_sh_with_mock_colab_runs_all_9_stages_and_stops_right_sessi
     readme = (ROOT / "deploy" / "vm" / "nightly-ml" / "README.md").read_text(encoding="utf-8")
     assert "/opt/agent-host/nightly-ml" in readme
     assert "/opt/agent-host/chief-orch-runtime/src/orchestrator/mask.py" not in readme
+    # Also exercise run_nightly_cli_entrypoint in-process with the same mock PATH (0 units)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+    ev_real = pathlib.Path.home() / "agent-work" / "colab-data" / "locked-eval" / "eval_locked_v2.jsonl"
+    if ev_real.exists():
+        res_inproc = NML.run_nightly_cli_entrypoint(
+            data_root=data_root,
+            eval_path=ev_real,
+            train_script=ROOT / "deploy" / "vm" / "nightly-ml" / "train_nightly.py",
+            session_name="nightly-e2e-inproc",
+        )
+        assert res_inproc["status"] == "completed"

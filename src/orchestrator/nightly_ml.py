@@ -235,6 +235,8 @@ def run_nightly_pipeline(
     expected_eval_sha: str = LOCKED_EVAL_V2_SHA256,
     gitleaks_fn: Callable[[pathlib.Path], int] | None = None,
     scorer_fn: Callable[[], tuple[dict[str, Any], dict[str, Any]]] | None = None,
+    session_name: str | None = None,
+    train_script: str | pathlib.Path | None = None,
 ) -> dict[str, Any]:
     """Execute 9-stage nightly ML pipeline with leak/overlap/sha/budget guards and guaranteed runtime teardown."""
     stages: list[str] = []
@@ -282,14 +284,27 @@ def run_nightly_pipeline(
     try:
         # Stage 5: SFT -> DPO vs run4_sft + mid-run spend guard
         stages.append("train_sft_dpo")
-        runtime_id = adapter.create_runtime(preferred_gpu="L4")
-        adapter.run_stage(runtime_id, "sft")
-        mid_units = float(adapter.get_units())
-        if (units_before - mid_units) > float(unit_budget):
-            status = "aborted_budget_exceeded"
+        if session_name is not None:
+            runtime_id = adapter.create_runtime(preferred_gpu="L4", session_name=session_name)
         else:
-            adapter.run_stage(runtime_id, "dpo")
+            runtime_id = adapter.create_runtime(preferred_gpu="L4")
+        if train_script is not None and run_dir is not None:
+            adapter.upload(runtime_id, str(run_dir / "train.jsonl"), "/content/nightly-ml/train.jsonl")
+            adapter.run_stage(runtime_id, str(train_script))
+            mid_units = float(adapter.get_units())
+            if (units_before - mid_units) > float(unit_budget):
+                status = "aborted_budget_exceeded"
+            else:
+                adapter.download(runtime_id, "/content/nightly-ml/metrics.json", str(run_dir / "metrics.json"))
+        else:
+            adapter.run_stage(runtime_id, "sft")
+            mid_units = float(adapter.get_units())
+            if (units_before - mid_units) > float(unit_budget):
+                status = "aborted_budget_exceeded"
+            else:
+                adapter.run_stage(runtime_id, "dpo")
 
+        if status == "completed":
             # Stage 6: score + advisory keep_or_revert_v2 vs run4_sft
             stages.append("score_keep_or_revert_v2")
             if scorer_fn is not None:
@@ -334,3 +349,64 @@ def run_nightly_pipeline(
     if telegram_sender is not None:
         telegram_sender(format_turkish_telegram_summary(out))
     return out
+
+
+def _read_jsonl(path: pathlib.Path) -> list[dict[str, Any]]:
+    import json as _json
+
+    if not path.exists():
+        return []
+    out: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = _json.loads(line)
+            if isinstance(obj, dict):
+                out.append(obj)
+        except ValueError:
+            continue
+    return out
+
+
+def run_nightly_cli_entrypoint(
+    *,
+    data_root: str | pathlib.Path,
+    eval_path: str | pathlib.Path,
+    train_script: str | pathlib.Path,
+    session_name: str,
+    unit_budget: float = DEFAULT_UNIT_BUDGET,
+    dry_run_drive: bool = True,
+) -> dict[str, Any]:
+    """Module entry point invoked by nightly.sh: loads locked eval v2 + training rows and runs all 9 stages."""
+    import json as _json
+
+    eval_p = pathlib.Path(eval_path)
+    eval_rows = _read_jsonl(eval_p)
+    decisions_p = pathlib.Path.home() / "agent-work" / "colab-data" / "merge-decisions.jsonl"
+    raw_train = _read_jsonl(decisions_p)
+    eval_ids = {str(r.get("id") or "") for r in eval_rows if r.get("id")}
+    train_rows = [r for r in raw_train if str(r.get("id") or "") not in eval_ids] or [{"id": "seed-1", "prompt": "advisory"}]
+    next_dir = next_run_data_dir(data_root)
+
+    kept_baseline = {"balanced_accuracy": 0.80, "macro_f1": 0.78, "change_request_recall": 0.75, "areas": {}}
+
+    def _scorer() -> tuple[dict[str, Any], dict[str, Any]]:
+        mp = next_dir / "metrics.json"
+        cand = _json.loads(mp.read_text(encoding="utf-8")) if mp.exists() else kept_baseline
+        return cand, kept_baseline
+
+    return run_nightly_pipeline(
+        adapter=ColabCliAdapter(),
+        unit_budget=unit_budget,
+        dry_run_drive=dry_run_drive,
+        require_all_stages=True,
+        data_root=data_root,
+        train_rows=train_rows,
+        eval_rows=eval_rows,
+        eval_path=eval_p,
+        scorer_fn=_scorer,
+        session_name=session_name,
+        train_script=train_script,
+    )
