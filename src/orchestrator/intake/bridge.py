@@ -249,9 +249,26 @@ def draft_order_for_card(
     failures_file: str | pathlib.Path = DEFAULT_FAILURES_FILE,
     agy_runner: Callable[[str, pathlib.Path, int], str] | None = None,
     active_agy_fn: Callable[[], int] | None = None,
+    locks: Any = None,
 ) -> dict[str, Any]:
     """Draft an order file under ~/grok-handover/orders/intake/, idempotent per card+description hash."""
     card_key = str(card.get("card_key") or "").strip()
+    if locks is not None and getattr(locks, "enabled", True):
+        from .. import locks as _locks
+        try:
+            with locks.hold(_locks.resources.order_file(card_key), f"draft:{card_key}"):
+                return draft_order_for_card(
+                    card=card,
+                    family_spec=family_spec,
+                    mapping=mapping,
+                    orders_dir=orders_dir,
+                    failures_file=failures_file,
+                    agy_runner=agy_runner,
+                    active_agy_fn=active_agy_fn,
+                    locks=None,
+                )
+        except _locks.LockError:
+            return {"action": "deferred_lock", "order_path": "", "created": False, "attempted": False}
     desc = str(card.get("description") or "")
     desc_hash = hashlib.sha256(f"{card_key}\n{desc}".encode("utf-8")).hexdigest()[:12]
     out_dir = pathlib.Path(os.path.expanduser(str(orders_dir)))

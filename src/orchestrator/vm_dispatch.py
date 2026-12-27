@@ -301,8 +301,19 @@ def dispatch_vm_chief_order(
     exec_fn = runner or _default_runner
     ts_tsi = _now_tsi()
 
+    import contextlib
+    from . import locks as _locks
+
+    lcfg = cfg.get("locks") or {}
     try:
-        proc = exec_fn(cmd, timeout=timeout_s)
+        with contextlib.ExitStack() as stack:
+            if lcfg.get("enabled"):
+                lm = _locks.LockManager(lcfg)
+                owner = f"vm_dispatch:{fam}:{idem_key}"
+                stack.enter_context(lm.hold(_locks.resources.family_slot(fam), owner))
+                if card_key:
+                    stack.enter_context(lm.hold(_locks.resources.worktree(card_key), owner))
+            proc = exec_fn(cmd, timeout=timeout_s)
     except subprocess.TimeoutExpired as exc:
         outcome = _redact(
             {
