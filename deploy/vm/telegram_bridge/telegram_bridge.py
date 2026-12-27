@@ -270,15 +270,33 @@ def handle_update(tg: Telegram, upd: dict, llm_controller=None) -> None:
         tg.send("Commands: /status, /llm_on, /llm, /llm_off, /llm_status, /think. Approvals arrive with Onayla / Reddet buttons. Gates A/B stay in the Grok chat.")
 
 
+def _connect_temporal_client():
+    """Connect to Temporal (namespace agentops) using TEMPORAL_ADDRESS env var."""
+    import asyncio
+    from temporalio.client import Client
+
+    addr = os.environ.get("TEMPORAL_ADDRESS", "127.0.0.1:7233")
+    ns = os.environ.get("TEMPORAL_NAMESPACE", "agentops")
+    return asyncio.run(Client.connect(addr, namespace=ns))
+
+
 def build_default_llm_controller(tg: Telegram, temporal_client=None):
-    """Build default owner-only Colab LLM controller wired to RealColabLLMCli (colab exec), TemporalColabLLMBridge, and DailyUnitLedger."""
+    """Build default owner-only Colab LLM controller auto-connecting Temporal (agentops); fail-closed on /llm_on if down."""
     mod = _load_llm_module()
     if mod is None:
         return None
 
+    client = temporal_client
+    if client is None:
+        try:
+            client = _connect_temporal_client()
+        except Exception as exc:
+            print(f"temporal connect failed: {type(exc).__name__}", file=sys.stderr)
+            client = None
+
     cli = mod.RealColabLLMCli()
     ledger = mod.DailyUnitLedger(state_dir() / "daily_units.json")
-    wf_bridge = mod.TemporalColabLLMBridge(temporal_client) if temporal_client is not None else None
+    wf_bridge = mod.TemporalColabLLMBridge(client) if client is not None else None
     holder: dict = {}
 
     def _query(prompt: str, auth: str) -> str:
@@ -291,6 +309,7 @@ def build_default_llm_controller(tg: Telegram, temporal_client=None):
         sender=lambda _cid, txt: tg.send_llm(txt),
         llm_querier=_query,
         workflow_bridge=wf_bridge,
+        require_workflow_bridge=True,
         daily_ledger=ledger,
     )
     holder["ctrl"] = ctrl

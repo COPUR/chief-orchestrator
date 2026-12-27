@@ -143,6 +143,7 @@ class TelegramColabLLMController:
         clock: Callable[[], float] | None = None,
         launch_profile: Mapping[str, Any] | None = None,
         workflow_bridge: Any = None,
+        require_workflow_bridge: bool = False,
         daily_ledger: Any = None,
     ) -> None:
         self._owner = str(owner_chat_id)
@@ -150,6 +151,7 @@ class TelegramColabLLMController:
         self._sender = sender
         self._querier = llm_querier
         self._wf = workflow_bridge
+        self._require_wf = bool(require_workflow_bridge)
         self._ledger = daily_ledger
         self.daily_units_used = float(daily_ledger.daily_used if daily_ledger is not None else daily_units_used)
         self.daily_unit_cap = float(daily_unit_cap)
@@ -221,6 +223,10 @@ class TelegramColabLLMController:
             return {"ok": True, "active": False}
 
         if cmd == "/llm_on":
+            if self._require_wf and self._wf is None:
+                self._sender(self._owner, "Session manager unavailable; refusing unguarded runtime.")
+                self._record_meta("start_refused", code="session_manager_unavailable")
+                return {"ok": False, "code": "session_manager_unavailable"}
             usage = self._colab.usage()
             included = float(usage.get("included_pro_plus", 0.0))
             if self._ledger is not None:
