@@ -205,8 +205,18 @@ class TelegramColabLLMController:
 
         if cmd == "/llm_status":
             if self._ledger is not None:
-                usage = self._colab.usage()
+                try:
+                    usage = self._colab.usage()
+                except Exception as exc:
+                    self._sender(self._owner, f"LLM status failed: {mask(str(exc))}")
+                    return {"ok": False, "code": "status_failed"}
                 self.daily_units_used = self._ledger.observe_balance(float(usage.get("included_pro_plus", 0.0)))
+            else:
+                try:
+                    self._colab.usage()
+                except Exception as exc:
+                    self._sender(self._owner, f"LLM status failed: {mask(str(exc))}")
+                    return {"ok": False, "code": "status_failed"}
             if self._wf is not None and self.active_session:
                 wf_st = self._wf.query(self.active_session)
                 if isinstance(wf_st, Mapping) and wf_st.get("active") is False:
@@ -227,7 +237,11 @@ class TelegramColabLLMController:
                 self._sender(self._owner, "Session manager unavailable; refusing unguarded runtime.")
                 self._record_meta("start_refused", code="session_manager_unavailable")
                 return {"ok": False, "code": "session_manager_unavailable"}
-            usage = self._colab.usage()
+            try:
+                usage = self._colab.usage()
+            except Exception as exc:
+                self._sender(self._owner, f"LLM startup failed: {mask(str(exc))}")
+                return {"ok": False, "code": "startup_failed"}
             included = float(usage.get("included_pro_plus", 0.0))
             if self._ledger is not None:
                 self.daily_units_used = self._ledger.observe_balance(included)
@@ -241,7 +255,11 @@ class TelegramColabLLMController:
             sid = f"llm-l4-{secrets.token_hex(4)}"
             auth_header = secrets.token_hex(24)
             script = build_llama_server_launch_script(auth_header=auth_header, profile=self._profile)
-            self._colab.new(sid, gpu=self._profile.get("gpu", "L4"))
+            try:
+                self._colab.new(sid, gpu=self._profile.get("gpu", "L4"))
+            except Exception as exc:
+                self._sender(self._owner, f"LLM startup failed: {mask(str(exc))}")
+                return {"ok": False, "code": "startup_failed"}
             self.active_session = sid
             self.active_auth_header = auth_header
             try:
