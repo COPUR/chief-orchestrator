@@ -1,0 +1,522 @@
+"""Dedicated Gate A control-plane worker (task queue 'gate-a', concurrency <= 2, watcher + 30m sweep)."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import timedelta
+import hashlib
+import json
+import logging
+import os
+import pathlib
+import re
+import signal
+import subprocess
+import sys
+import threading
+import traceback
+import urllib.error
+import urllib.request
+from typing import Any, Callable
+
+import yaml
+from temporalio.client import Client
+from temporalio.exceptions import WorkflowAlreadyStartedError
+from temporalio.worker import Worker
+
+from . import config as _cfg_mod
+from .gate_a_adapters import build_adapter_registry_from_config
+from .gate_a_automation import (
+    AdapterRegistry,
+    CardDraft,
+    GateAAutomationWorkflow,
+    GateAChecklistInput,
+    KaneoCardNotFoundError,
+    UnparseableCardIdError,
+    get_gate_a_runtime_hooks,
+    load_roles_config_from_yaml,
+    run_gate_a_activity,
+    set_gate_a_runtime_hooks,
+    validate_card_key,
+)
+
+GATE_A_TASK_QUEUE = "gate-a"
+GATE_A_MAX_CONCURRENCY = 2
+GATE_A_SWEEP_INTERVAL_S = 1800  # 30 minutes
+DEFAULT_PRIVILEGED_WRITER_CMD = ["sudo", "-n", "/opt/agent-host/bin/gate-a-approve"]
+
+
+def build_gate_a_worker_spec() -> dict[str, Any]:
+    """Return the Temporal worker specification for chief-orch-worker@gate-a."""
+    return {
+        "task_queue": GATE_A_TASK_QUEUE,
+        "workflows": [GateAAutomationWorkflow],
+        "activities": [run_gate_a_activity],
+        "max_concurrent_activities": GATE_A_MAX_CONCURRENCY,
+        "sweep_interval_s": GATE_A_SWEEP_INTERVAL_S,
+    }
+
+
+_LOG_REDACT_PATTERNS = (
+    re.compile(r"(?:/[A-Za-z0-9_.-]+){2,}"),
+    re.compile(r"~/[^\s'\",;:]+"),
+    re.compile(r"\b(?:ali|[c\u00e7]opur)\b", re.I),
+    re.compile(r"\b(?:istanbul|ankara|dubai|t[u\u00fc]rkiye|turkey)\b", re.I),
+)
+
+
+def redact_log_text(text: str) -> str:
+    """Redact home dirs, absolute paths, location names, and owner names from log text."""
+    out = str(text)
+    home = os.path.expanduser("~")
+    if home and home != "~":
+        out = out.replace(home, "[REDACTED_PATH]")
+    for pat in _LOG_REDACT_PATTERNS:
+        out = pat.sub("[REDACTED]", out)
+    return out
+
+
+class _RedactingFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.msg = redact_log_text(record.getMessage())
+        record.args = ()
+        return True
+
+
+class _RedactingFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_log_text(super().format(record))
+
+
+def _redacting_excepthook(exc_type: type[BaseException], exc_val: BaseException, exc_tb: Any) -> None:
+    formatted = "".join(traceback.format_exception(exc_type, exc_val, exc_tb))
+    sys.stderr.write(redact_log_text(formatted))
+    sys.stderr.flush()
+
+
+def _redacting_thread_excepthook(args: threading.ExceptHookArgs) -> None:
+    _redacting_excepthook(args.exc_type, args.exc_value or Exception("thread error"), args.exc_traceback)
+
+
+def install_redacting_hooks() -> None:
+    sys.excepthook = _redacting_excepthook
+    threading.excepthook = _redacting_thread_excepthook
+
+
+_LOGGER = logging.getLogger("orchestrator.gate_a_worker")
+_LOGGER.addFilter(_RedactingFilter())
+
+
+def _load_kaneo_api_key(env: dict[str, str]) -> str:
+    if env.get("kaneo_api_key"):
+        return env["kaneo_api_key"]
+    candidates = [pathlib.Path(env.get("kaneo_env_file") or "")]
+    cred_dir = env.get("credentials_dir") or ""
+    if cred_dir:
+        candidates.append(pathlib.Path(cred_dir) / "kaneo_bot_env")
+    for p in candidates:
+        if not p.is_file():
+            continue
+        try:
+            content = p.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for line in content.splitlines():
+            line = line.strip()
+            if line.startswith("KANEO_API_KEY="):
+                return line.split("=", 1)[1].strip().strip('"').strip("'")
+    return ""
+
+
+def _project_id_from_config(cfg_path: str, family_slug: str) -> str:
+    p = pathlib.Path(cfg_path)
+    if not p.is_file():
+        return ""
+    data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+    owners = (data.get("kaneo") or {}).get("expected_owners") or {}
+    for pid, meta in owners.items():
+        if isinstance(meta, dict) and str(meta.get("project", "")).upper() == family_slug.upper():
+            return str(pid)
+    return ""
+
+
+def compute_gate_a_activity_timeout_s(cfg_data: dict[str, Any]) -> int:
+    """Compute activity start_to_close_timeout >= max configured provider timeout_s."""
+    gate_a = cfg_data.get("gate_a") or {}
+    providers = gate_a.get("providers") or {}
+    max_t = 60
+    for pcfg in providers.values():
+        if isinstance(pcfg, dict):
+            try:
+                max_t = max(max_t, int(pcfg.get("timeout_s") or 0))
+            except (TypeError, ValueError):
+                pass
+    return max_t
+
+
+def _resolve_kaneo_task_id(base_url: str, api_key: str, card_key: str, cfg_path: str = "") -> str:
+    proj, _, num_str = card_key.partition("-")
+    headers = {"x-api-key": api_key} if api_key else {}
+    pid = _project_id_from_config(cfg_path, proj) if cfg_path else ""
+    try:
+        if pid:
+            page = 1
+            total_pages = 1
+            while page <= total_pages:
+                req = urllib.request.Request(
+                    f"{base_url.rstrip('/')}/api/task/tasks/{pid}?page={page}",
+                    headers=headers,
+                    method="GET",
+                )
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                cols = ((data.get("data") or {}).get("columns") or []) if isinstance(data, dict) else []
+                for col in cols:
+                    for t in (col.get("tasks") or []) if isinstance(col, dict) else []:
+                        if isinstance(t, dict) and str(t.get("number", "")) == num_str and t.get("id"):
+                            return str(t["id"])
+                pag = (data.get("pagination") or {}) if isinstance(data, dict) else {}
+                try:
+                    total_pages = max(1, int(pag.get("totalPages") or 1))
+                except (TypeError, ValueError):
+                    total_pages = 1
+                page += 1
+            raise KaneoCardNotFoundError(f"kaneo task not found for {card_key} in project {pid}")
+
+        req = urllib.request.Request(f"{base_url.rstrip('/')}/api/project/{proj}/tasks", headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        tasks = data if isinstance(data, list) else (data.get("tasks") or data.get("data") or [])
+        for t in tasks:
+            if isinstance(t, dict) and str(t.get("number", "")) == num_str and t.get("id"):
+                return str(t["id"])
+        raise KaneoCardNotFoundError(f"kaneo task not found for {card_key}")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise KaneoCardNotFoundError(f"kaneo task not found (HTTP 404) for {card_key}") from exc
+        raise
+
+
+def _default_kaneo_comment(card_key: str, body: str) -> None:
+    """Default Kaneo decision comment callback via linux-agent-bot HTTP API."""
+    env = _cfg_mod.gate_a_runtime_env()
+    base_url = env["kaneo_api_url"].rstrip("/")
+    api_key = _load_kaneo_api_key(env)
+    task_id = _resolve_kaneo_task_id(base_url, api_key, card_key, cfg_path=env.get("config_path", ""))
+    payload = json.dumps({"taskId": task_id, "comment": redact_log_text(body)}).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["x-api-key"] = api_key
+    req = urllib.request.Request(f"{base_url}/api/activity/comment", data=payload, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        _ = resp.read()
+
+
+def _make_cmd_writer(writer_cmd: list[str]) -> Callable[[pathlib.Path, str, str], None]:
+    def _invoke(approvals_path: pathlib.Path, card_key: str, order_sha256: str) -> None:
+        import os
+
+        if approvals_path.exists() and approvals_path.stat().st_uid == os.geteuid() and writer_cmd[0] != "sudo":
+            os.chmod(approvals_path, 0o644)
+        try:
+            subprocess.run(
+                [*writer_cmd, str(approvals_path), card_key, order_sha256],
+                shell=False,
+                check=True,
+                timeout=30,
+            )
+        finally:
+            if approvals_path.exists() and approvals_path.stat().st_uid == os.geteuid() and writer_cmd[0] != "sudo":
+                os.chmod(approvals_path, 0o444)
+
+    return _invoke
+
+
+def build_gate_a_worker(client: Any, **overrides: Any) -> Worker:
+    """Build a Temporal Worker bound to task queue 'gate-a' with concurrency <= 2."""
+    config_path = overrides.get("config_path")
+    registry: AdapterRegistry | None = overrides.get("registry")
+    if registry is None and config_path:
+        cfg_data = yaml.safe_load(pathlib.Path(config_path).read_text(encoding="utf-8")) or {}
+        registry = build_adapter_registry_from_config(cfg_data)
+
+    kaneo_cb = overrides.get("kaneo_comment") or _default_kaneo_comment
+    writer_cmd = overrides.get("writer_cmd") or DEFAULT_PRIVILEGED_WRITER_CMD
+    approval_writer = _make_cmd_writer(list(writer_cmd))
+
+    set_gate_a_runtime_hooks(
+        registry=registry,
+        kaneo_comment=kaneo_cb,
+        approval_writer=approval_writer,
+    )
+    return Worker(
+        client,
+        task_queue=GATE_A_TASK_QUEUE,
+        workflows=[GateAAutomationWorkflow],
+        activities=[run_gate_a_activity],
+        max_concurrent_activities=GATE_A_MAX_CONCURRENCY,
+        graceful_shutdown_timeout=timedelta(seconds=20),
+    )
+
+
+def compute_draft_sha256(draft_path: pathlib.Path) -> str:
+    """Compute the 64-hex SHA-256 of a draft file used as the idempotent Temporal workflow ID."""
+    return hashlib.sha256(draft_path.read_bytes()).hexdigest()
+
+
+def _approved_shas(approvals_path: pathlib.Path) -> set[str]:
+    if not approvals_path.exists():
+        return set()
+    try:
+        data = json.loads(approvals_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    return {
+        str(v.get("order_sha256", "")).lower()
+        for v in data.values()
+        if isinstance(v, dict) and v.get("order_sha256")
+    }
+
+
+def _parse_draft_file(draft_path: pathlib.Path, sha: str) -> CardDraft | None:
+    text = draft_path.read_text(encoding="utf-8")
+    is_order = bool(re.search(r"(?im)^(?:ORDERS\s+v\d+|Card:|Family:|Repository:)", text))
+    if not is_order:
+        return None
+
+    fam_m = re.search(r"(?im)^Family:\s*([A-Za-z0-9_-]+)", text)
+    header_family = fam_m.group(1).upper() if fam_m else ""
+
+    card_line_m = re.search(r"(?im)^Card:\s*(\S+)", text)
+    if card_line_m:
+        card_key = validate_card_key(card_line_m.group(1))
+    else:
+        fn_m = re.match(r"^([a-zA-Z][a-zA-Z0-9]*)-([1-9][0-9]*)(?:-|$)", draft_path.stem)
+        if not fn_m:
+            raise UnparseableCardIdError(f"missing valid Card: line and numbered filename in {draft_path.name}")
+        fn_family = fn_m.group(1).upper()
+        if header_family and fn_family != header_family:
+            raise UnparseableCardIdError(f"filename family {fn_family} mismatches header family {header_family}")
+        card_key = validate_card_key(f"{fn_family}-{fn_m.group(2)}")
+
+    family = card_key.split("-", 1)[0]
+    repo_m = re.search(r"(?im)^Repository:\s*(\S+)", text)
+    target_repo = repo_m.group(1).strip() if repo_m else "COPUR/chief-orchestrator"
+    feat_m = re.search(r"(?im)^(?:Feature file|Gherkin):\s*(\S+)", text)
+    feature_path = feat_m.group(1).strip() if feat_m else ""
+    return CardDraft(
+        card_key=card_key,
+        family=family,
+        target_repo=target_repo,
+        order_sha256=sha,
+        feature_path=feature_path,
+        aidlc_required=False,
+        aidlc_evidence_present=False,
+        dependencies=[],
+        done_dependencies=[],
+        mapping_chain_complete=True,
+    )
+
+
+def scan_intake_folder_once(
+    orders_dir: pathlib.Path,
+    approvals_path: pathlib.Path,
+    *,
+    starter: Callable[[str, pathlib.Path], Any],
+) -> list[dict[str, str]]:
+    """Scan intake folder for unapproved order drafts and start GateAAutomationWorkflow with id=draft_sha256."""
+    if not orders_dir.is_dir():
+        return []
+    approved = _approved_shas(approvals_path)
+    started: list[dict[str, str]] = []
+    for path in sorted(orders_dir.glob("*.md")):
+        if path.name.endswith(".card.md") or path.name.startswith("._"):
+            continue
+        sha = compute_draft_sha256(path)
+        if sha in approved:
+            continue
+        starter(sha, path)
+        started.append({"workflow_id": sha, "draft_path": str(path), "task_queue": GATE_A_TASK_QUEUE})
+    return started
+
+
+async def process_intake_once(
+    client: Any,
+    *,
+    intake_dir: str | pathlib.Path,
+    approvals_path: str | pathlib.Path,
+    config_path: str | pathlib.Path,
+    kaneo_comment: Callable[[str, str], None] | None = None,
+    writer_cmd: list[str] | None = None,
+    wait: bool = True,
+) -> list[dict[str, Any]]:
+    """Start GateAAutomationWorkflow on 'gate-a' for every unapproved draft, preserving installed runtime hooks."""
+    cfg_p = pathlib.Path(config_path)
+    cfg_data = yaml.safe_load(cfg_p.read_text(encoding="utf-8")) or {}
+    roles = load_roles_config_from_yaml(cfg_p)
+    activity_timeout_s = compute_gate_a_activity_timeout_s(cfg_data)
+
+    existing_hooks = get_gate_a_runtime_hooks()
+    registry = existing_hooks.get("registry")
+    if registry is None:
+        registry = build_adapter_registry_from_config(cfg_data)
+        set_gate_a_runtime_hooks(registry=registry)
+    if kaneo_comment is not None:
+        set_gate_a_runtime_hooks(kaneo_comment=kaneo_comment)
+    elif existing_hooks.get("kaneo_comment") is None:
+        set_gate_a_runtime_hooks(kaneo_comment=_default_kaneo_comment)
+    if writer_cmd is not None:
+        set_gate_a_runtime_hooks(approval_writer=_make_cmd_writer(list(writer_cmd)))
+    elif existing_hooks.get("approval_writer") is None:
+        set_gate_a_runtime_hooks(approval_writer=_make_cmd_writer(list(DEFAULT_PRIVILEGED_WRITER_CMD)))
+
+    orders_dir = pathlib.Path(intake_dir)
+    app_path = pathlib.Path(approvals_path)
+    approved = _approved_shas(app_path)
+    results: list[dict[str, Any]] = []
+
+    if not orders_dir.is_dir():
+        return results
+
+    for path in sorted(orders_dir.glob("*.md")):
+        if path.name.endswith(".card.md") or path.name.startswith("._"):
+            continue
+        sha = compute_draft_sha256(path)
+        if sha in approved:
+            continue
+        try:
+            draft = _parse_draft_file(path, sha)
+        except UnparseableCardIdError as exc:
+            results.append(
+                {
+                    "workflow_id": sha,
+                    "task_queue": GATE_A_TASK_QUEUE,
+                    "status": "needs_refinement",
+                    "reason": str(exc),
+                }
+            )
+            continue
+        if draft is None:
+            continue
+        inp = GateAChecklistInput(
+            draft=draft,
+            roles=roles,
+            approvals_path=str(app_path),
+            config_path=str(cfg_p),
+            max_retries=2,
+            activity_timeout_s=activity_timeout_s,
+        )
+        try:
+            handle = await client.start_workflow(
+                GateAAutomationWorkflow.run,
+                inp,
+                id=sha,
+                task_queue=GATE_A_TASK_QUEUE,
+            )
+        except WorkflowAlreadyStartedError:
+            results.append(
+                {
+                    "workflow_id": sha,
+                    "task_queue": GATE_A_TASK_QUEUE,
+                    "status": "ALREADY_STARTED",
+                    "card_key": draft.card_key,
+                }
+            )
+            continue
+        if wait:
+            res = await handle.result()
+            status = res.get("status", "UNKNOWN") if isinstance(res, dict) else "UNKNOWN"
+        else:
+            status = "STARTED"
+        results.append(
+            {
+                "workflow_id": sha,
+                "task_queue": GATE_A_TASK_QUEUE,
+                "status": status,
+                "card_key": draft.card_key,
+            }
+        )
+    return results
+
+
+async def watch_intake(
+    client: Any,
+    *,
+    intake_dir: str | pathlib.Path,
+    approvals_path: str | pathlib.Path,
+    config_path: str | pathlib.Path,
+    kaneo_comment: Callable[[str, str], None] | None = None,
+    writer_cmd: list[str] | None = None,
+    poll_interval_s: float = 1.0,
+    stop_event: asyncio.Event | None = None,
+) -> None:
+    """Event watcher reacting to new drafts in intake_dir plus a sweep every GATE_A_SWEEP_INTERVAL_S seconds."""
+    seen: set[str] = set()
+    elapsed = 0.0
+    while stop_event is None or not stop_event.is_set():
+        orders_dir = pathlib.Path(intake_dir)
+        current = (
+            {p.name for p in orders_dir.glob("*.md") if not p.name.endswith(".card.md") and not p.name.startswith("._")}
+            if orders_dir.is_dir()
+            else set()
+        )
+        if (current - seen) or elapsed >= GATE_A_SWEEP_INTERVAL_S:
+            await process_intake_once(
+                client,
+                intake_dir=intake_dir,
+                approvals_path=approvals_path,
+                config_path=config_path,
+                kaneo_comment=kaneo_comment,
+                writer_cmd=writer_cmd,
+            )
+            seen = current
+            elapsed = 0.0
+        await asyncio.sleep(poll_interval_s)
+        elapsed += poll_interval_s
+
+
+async def _run_main() -> None:  # pragma: no cover
+    env = _cfg_mod.gate_a_runtime_env()
+    cfg_path = pathlib.Path(env["config_path"])
+    cfg_data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    temporal_cfg = cfg_data.get("temporal") or {}
+    target = str(temporal_cfg.get("target") or "127.0.0.1:7233")
+    namespace = str(temporal_cfg.get("namespace") or "agentops")
+    intake_dir = env["intake_dir"]
+    approvals_path = env["approvals_path"]
+
+    client = await Client.connect(target, namespace=namespace)
+    worker = build_gate_a_worker(
+        client,
+        intake_dir=intake_dir,
+        approvals_path=approvals_path,
+        config_path=str(cfg_path),
+    )
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, stop_event.set)
+
+    async with worker:
+        watch_task = asyncio.create_task(
+            watch_intake(
+                client,
+                intake_dir=intake_dir,
+                approvals_path=approvals_path,
+                config_path=str(cfg_path),
+                stop_event=stop_event,
+            )
+        )
+        await stop_event.wait()
+        watch_task.cancel()
+        try:
+            await watch_task
+        except asyncio.CancelledError:
+            pass
+
+
+if __name__ == "__main__":  # pragma: no cover
+    install_redacting_hooks()
+    asyncio.run(_run_main())
