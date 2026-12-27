@@ -376,7 +376,7 @@ def test_gate_a_worker_real_imports_execute_workflow_and_helpers_coverage(tmp_pa
     assert GAW._approved_shas(bad_json) == set()
     assert GAW._load_quarantine(bad_json) == {}
 
-    monkeypatch.setattr(GAW._cfg_mod, "gate_a_runtime_env", lambda: {"kaneo_api_url": "http://127.0.0.1:5173", "kaneo_api_key": "k", "config_path": str(cfg)}, raising=False)
+    monkeypatch.setattr(GAW._cfg_mod, "gate_a_runtime_env", lambda: {"kaneo_api_url": "http://127.0.0.1:5173", "kaneo_api_key": "k", "config_path": str(cfg)})
     GAW._default_kaneo_comment("PLT-42", "ok /home/x")
 
     class _WClient:
