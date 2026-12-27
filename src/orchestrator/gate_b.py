@@ -144,3 +144,31 @@ def evaluate_and_execute_gate_b(
     if pr_commenter is not None:
         pr_commenter(repo, pr_number, report)
     return record
+
+
+def evaluate_repo_ratchet_gate(
+    *,
+    store,
+    slug: str,
+    card_key: str,
+    bundle_pct: float,
+    module_pcts: dict[str, float],
+    added_exclusions: int = 0,
+    ratchet: dict | None = None,
+    merged: bool = False,
+) -> dict:
+    """Evaluate per-repo coverage gate and auto-disable terminal ratchet in config_store on merge (PLT-251)."""
+    from orchestrator.intake.github_handoff import evaluate_coverage_with_ratchet, retire_ratchet_on_terminal_merge
+
+    verdict = evaluate_coverage_with_ratchet(
+        card_key=card_key,
+        bundle_pct=bundle_pct,
+        module_pcts=module_pcts,
+        added_exclusions=added_exclusions,
+        ratchet=ratchet,
+    )
+    ratchet_disabled = False
+    if verdict["ok"] and merged and ratchet and ratchet.get("active") and card_key == ratchet.get("terminal_card"):
+        retire_ratchet_on_terminal_merge(store, slug=slug, card_key=card_key, ratchet=ratchet, actor="gate-b")
+        ratchet_disabled = True
+    return {**verdict, "ratchet_disabled": ratchet_disabled}

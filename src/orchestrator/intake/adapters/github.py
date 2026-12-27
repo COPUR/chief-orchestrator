@@ -1,6 +1,6 @@
-"""GitHub Projects v2 and Issues intake source adapter, public-repo trust policy, claim ledger, and dry-run preview.
+"""GitHub Issues intake SourcePort adapter, single ready-label trust policy, PostgreSQL claim ledger, and dry-run preview.
 
-Trace: UC-PLT-133 / PLT-FS-84 / PLT-F183 (PLT-250).
+Trace: UC-PLT-133 / PLT-FS-84 / PLT-F183 (PLT-250, Issues-only v2).
 """
 
 from __future__ import annotations
@@ -9,11 +9,20 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import re
-from typing import Any, Callable, Mapping
+import subprocess
+from typing import Any, Callable, Mapping, Sequence
+import urllib.parse
+import urllib.request
+
+from orchestrator.intake.ports import PollResult, SourcePort, register_source
+from orchestrator.mask import mask
 
 TEMPORAL_NAMESPACE = "agentops"
 _BLOCKER_LINE_RE = re.compile(r"(?im)^\s*(?:-\s*)?Blocked\s+by\s*:\s*(.+)$")
-_CARD_REF_RE = re.compile(r"\b[A-Z]{2,8}-\d+\b")
+_BLOCKER_REF_RE = re.compile(r"(?:#\d+|\b[A-Z]{2,8}-\d+\b)")
+_CARD_PREFIX_RE = re.compile(r"^\s*([A-Z]{2,8}-\d+)\s*:")
+_SAFE_SCHEMA_RE = re.compile(r"^[a-z_][a-z0-9_]{1,62}$")
+_TEST_SCHEMA_RE = re.compile(r"^chief_intake_cfg_t[a-z0-9]+$")
 
 
 def _parse_iso(ts: str | None) -> datetime | None:
@@ -22,10 +31,19 @@ def _parse_iso(ts: str | None) -> datetime | None:
     return datetime.fromisoformat(str(ts).strip().replace("Z", "+00:00"))
 
 
+def derive_card_key(issue: Mapping[str, Any]) -> str:
+    """Derive card key from title prefix (e.g. SMD-24:) or fallback to GH-<number>."""
+    title = str(issue.get("title") or "")
+    m = _CARD_PREFIX_RE.match(title)
+    if m:
+        return m.group(1)
+    return f"GH-{int(issue['number'])}"
+
+
 def compute_content_sha256(item: Mapping[str, Any]) -> str:
-    """Hash inert structured item fields (never comments) for idempotent claim & drift detection."""
+    """Hash inert structured issue fields (never comments) for idempotent claim & drift detection."""
     payload = {
-        "id": str(item.get("id") or ""),
+        "number": int(item.get("number") or 0),
         "title": str(item.get("title") or ""),
         "body": str(item.get("body") or ""),
     }
@@ -33,183 +51,345 @@ def compute_content_sha256(item: Mapping[str, Any]) -> str:
 
 
 def parse_declared_blockers(body: str) -> list[str]:
-    """Parse declared 'Blocked by:' card references from item body."""
+    """Parse declared 'Blocked by:' references (#n or CARD-n) from issue body."""
     refs: list[str] = []
     for m in _BLOCKER_LINE_RE.finditer(body or ""):
         val = m.group(1).strip()
         if val.lower() in ("none", "n/a", "-", ""):
             continue
-        for ref in _CARD_REF_RE.findall(val):
+        for ref in _BLOCKER_REF_RE.findall(val):
             if ref not in refs:
                 refs.append(ref)
     return refs
 
 
-def evaluate_trust_policy(item: Mapping[str, Any], cfg: Mapping[str, Any]) -> str | None:
-    """Return None if trusted, else a refusal reason code. Comments are never read."""
+def evaluate_ready_label_trust(
+    issue: Mapping[str, Any],
+    events: Sequence[Mapping[str, Any]],
+    cfg: Mapping[str, Any],
+) -> tuple[str | None, str]:
+    """Return (None, actor) if trusted, else (reason_code, actor). Never reads comments."""
+    ready_label = str(cfg.get("ready_label") or "").strip()
     allowlist = {str(a).strip().lower() for a in (cfg.get("allowlist") or ("owner",))}
     allowlist.add("owner")
-    author = str(item.get("author") or "").strip().lower()
-    if author in allowlist:
-        return None
 
-    trust_label = str(cfg.get("trust_label") or "").strip()
-    labels = {str(l).strip() for l in (item.get("labels") or ())}
-    if not trust_label or trust_label not in labels:
-        return "refused_untrusted_author"
+    matching = [
+        ev for ev in events
+        if str(ev.get("event") or "").lower() == "labeled"
+        and str((ev.get("label") or {}).get("name") or "") == ready_label
+    ]
+    if not matching:
+        return "refused_untrusted_label_actor", ""
 
-    applied_by = str(item.get("trust_label_applied_by") or "").strip().lower()
-    if applied_by not in allowlist:
-        return "refused_untrusted_author"
+    latest = matching[-1]
+    actor_obj = latest.get("actor") or {}
+    actor_login = str(actor_obj.get("login") or "").strip()
+    actor_type = str(actor_obj.get("type") or "").strip()
+    if actor_type.lower() == "bot" or actor_login.lower().endswith("[bot]") or actor_login.lower() not in allowlist:
+        return "refused_untrusted_label_actor", actor_login
 
-    edited_at = _parse_iso(item.get("edited_at"))
-    applied_at = _parse_iso(item.get("trust_label_applied_at"))
-    if edited_at is not None and applied_at is not None and edited_at > applied_at:
-        return "refused_edited_after_trust_label"
-    return None
+    author_login = str((issue.get("user") or {}).get("login") or "").strip().lower()
+    if author_login not in allowlist:
+        edited_at = _parse_iso(issue.get("updated_at"))
+        labeled_at = _parse_iso(latest.get("created_at"))
+        if edited_at is not None and labeled_at is not None and edited_at > labeled_at:
+            return "refused_edited_after_ready_label", actor_login
 
-
-class ClaimLedger:
-    """Idempotent claim and refusal ledger keyed by (repo_slug, source_item_id)."""
-
-    def __init__(self) -> None:
-        self.claims: dict[tuple[str, str], dict[str, Any]] = {}
-        self.refusals: list[dict[str, Any]] = []
-
-    def claim(self, repo_slug: str, item: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
-        item_id = str(item["id"])
-        key = (repo_slug, item_id)
-        sha = compute_content_sha256(item)
-        if key in self.claims:
-            return "already_claimed", dict(self.claims[key])
-        wf_id = f"gh-intake-{repo_slug}-{item_id}-{sha[:12]}"
-        rec = {
-            "repo_slug": repo_slug,
-            "source_item_id": item_id,
-            "content_sha256": sha,
-            "workflow_id": wf_id,
-            "namespace": TEMPORAL_NAMESPACE,
-            "claimed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        }
-        self.claims[key] = rec
-        return "claimed", dict(rec)
-
-    def record_refusal(self, repo_slug: str, item: Mapping[str, Any], reason: str) -> dict[str, Any]:
-        rec = {
-            "repo_slug": repo_slug,
-            "source_item_id": str(item.get("id") or ""),
-            "author": str(item.get("author") or ""),
-            "reason": reason,
-            "recorded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        }
-        self.refusals.append(rec)
-        return dict(rec)
+    return None, actor_login
 
 
-class GitHubSource:
-    """GitHub Projects v2 and optional Issues intake adapter."""
+class GitHubHTTPClient:
+    """Real GitHub Issues + label events HTTP client authenticated via app_credential_ref only."""
 
     def __init__(
         self,
         *,
-        board_fetcher: Callable[[int, str], dict[str, Any]] | None = None,
-        issue_fetcher: Callable[[str, str, str], list[dict[str, Any]]] | None = None,
-        blocker_checker: Callable[[str, str, str], bool] | None = None,
-        ledger: ClaimLedger | None = None,
+        base_url: str = "https://api.github.com",
+        secret_reader: Callable[[str], str] | None = None,
+        timeout_s: int = 15,
     ) -> None:
-        self._board_fetcher = board_fetcher
-        self._issue_fetcher = issue_fetcher
-        self._blocker_checker = blocker_checker or (lambda _r, _ref, _c: True)
-        self.ledger = ledger or ClaimLedger()
+        self._base_url = base_url.rstrip("/")
+        self._secret_reader = secret_reader or (lambda _ref: "")
+        self._timeout_s = timeout_s
 
-    def poll_repo(self, cfg: Mapping[str, Any], *, dry_run: bool = False) -> dict[str, Any]:
-        slug = str(cfg.get("slug") or "")
+    def _get_json(self, path: str, cred_ref: str) -> Any:
+        token = self._secret_reader(cred_ref) if cred_ref else ""
+        headers = {"Accept": "application/vnd.github+json", "User-Agent": "chief-orchestrator"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(f"{self._base_url}{path}", headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=self._timeout_s) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def list_open_issues(self, repo: str, ready_label: str, cred_ref: str) -> list[dict[str, Any]]:
+        q = urllib.parse.urlencode({"state": "open", "labels": ready_label, "per_page": "100"})
+        raw = self._get_json(f"/repos/{repo}/issues?{q}", cred_ref)
+        return [it for it in (raw or []) if isinstance(it, dict) and "pull_request" not in it]
+
+    def list_issue_events(self, repo: str, issue_number: int, cred_ref: str) -> list[dict[str, Any]]:
+        raw = self._get_json(f"/repos/{repo}/issues/{int(issue_number)}/events?per_page=100", cred_ref)
+        return [ev for ev in (raw or []) if isinstance(ev, dict)]
+
+
+class PgClaimLedger:
+    """PostgreSQL-backed idempotent claim ledger and refusal ledger in schema chief_intake_cfg."""
+
+    def __init__(
+        self,
+        *,
+        container: str = "ah-acc-db",
+        db: str = "temporal",
+        user: str = "temporal",
+        schema: str = "chief_intake_cfg",
+    ) -> None:
+        if not _SAFE_SCHEMA_RE.match(schema):
+            raise ValueError(f"unsafe schema name: {schema}")
+        self.container = container
+        self.db = db
+        self.user = user
+        self.schema = schema
+
+    def _psql(self, args: Sequence[str], sql: str, timeout: int = 60) -> str:
+        cmd = [
+            "docker", "exec", "-i", self.container, "psql",
+            "-X", "-q", "-v", "ON_ERROR_STOP=1",
+            "-U", self.user, "-d", self.db, "-At", "-F", "\x1f",
+            *args,
+        ]
+        p = subprocess.run(cmd, input=sql, text=True, capture_output=True, timeout=timeout)
+        if p.returncode != 0:
+            raise RuntimeError(mask(p.stderr.strip()[-300:]))
+        return p.stdout
+
+    def ensure_schema(self) -> None:
+        s = self.schema
+        self._psql([], f"""
+CREATE SCHEMA IF NOT EXISTS {s};
+CREATE TABLE IF NOT EXISTS {s}.claim_ledger (
+    repo_slug TEXT NOT NULL,
+    source_item_id TEXT NOT NULL,
+    card_key TEXT NOT NULL,
+    content_sha256 TEXT NOT NULL,
+    workflow_id TEXT NOT NULL,
+    namespace TEXT NOT NULL DEFAULT 'agentops',
+    claimed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (repo_slug, source_item_id)
+);
+CREATE TABLE IF NOT EXISTS {s}.claim_refusals (
+    seq BIGSERIAL PRIMARY KEY,
+    repo_slug TEXT NOT NULL,
+    issue_number INTEGER NOT NULL,
+    card_key TEXT NOT NULL,
+    actor TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL,
+    recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+""")
+
+    def drop_test_schema(self) -> None:
+        if not _TEST_SCHEMA_RE.match(self.schema):
+            raise RuntimeError(f"refuse to drop non-test schema {self.schema}")
+        self._psql([], f"DROP SCHEMA IF EXISTS {self.schema} CASCADE;")
+
+    def claim(self, repo_slug: str, issue: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+        item_id = str(issue["number"])
+        card_key = derive_card_key(issue)
+        sha = compute_content_sha256(issue)
+        wf_id = f"gh-intake-{repo_slug}-{item_id}-{sha[:12]}"
+        sql = (
+            f"INSERT INTO {self.schema}.claim_ledger"
+            "(repo_slug, source_item_id, card_key, content_sha256, workflow_id, namespace) "
+            "VALUES (:'slug', :'item_id', :'card_key', :'sha', :'wf_id', :'ns') "
+            "ON CONFLICT (repo_slug, source_item_id) DO NOTHING RETURNING workflow_id;"
+        )
+        out = self._psql(
+            [
+                "-v", f"slug={repo_slug}",
+                "-v", f"item_id={item_id}",
+                "-v", f"card_key={card_key}",
+                "-v", f"sha={sha}",
+                "-v", f"wf_id={wf_id}",
+                "-v", f"ns={TEMPORAL_NAMESPACE}",
+            ],
+            sql,
+        )
+        inserted = bool([l for l in out.splitlines() if l.strip()])
+        rec = {
+            "repo_slug": repo_slug,
+            "source_item_id": item_id,
+            "card_key": card_key,
+            "content_sha256": sha,
+            "workflow_id": wf_id,
+            "namespace": TEMPORAL_NAMESPACE,
+        }
+        return ("claimed" if inserted else "already_claimed"), rec
+
+    def record_refusal(self, repo_slug: str, issue_number: int, card_key: str, actor: str, reason: str) -> dict[str, Any]:
+        sql = (
+            f"INSERT INTO {self.schema}.claim_refusals(repo_slug, issue_number, card_key, actor, reason) "
+            "VALUES (:'slug', (:'num')::integer, :'card_key', :'actor', :'reason');"
+        )
+        self._psql(
+            [
+                "-v", f"slug={repo_slug}",
+                "-v", f"num={int(issue_number)}",
+                "-v", f"card_key={card_key}",
+                "-v", f"actor={actor}",
+                "-v", f"reason={reason}",
+            ],
+            sql,
+        )
+        return {
+            "repo_slug": repo_slug,
+            "issue_number": int(issue_number),
+            "card_key": card_key,
+            "actor": actor,
+            "reason": reason,
+            "recorded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+
+    def list_claims(self, repo_slug: str) -> list[dict[str, Any]]:
+        out = self._psql(
+            ["-v", f"slug={repo_slug}"],
+            f"SELECT source_item_id, card_key, content_sha256, workflow_id, namespace "
+            f"FROM {self.schema}.claim_ledger WHERE repo_slug = :'slug' ORDER BY source_item_id;",
+        )
+        rows = []
+        for line in out.splitlines():
+            if not line.strip():
+                continue
+            item_id, card_key, sha, wf_id, ns = line.split("\x1f", 4)
+            rows.append({
+                "repo_slug": repo_slug,
+                "source_item_id": item_id,
+                "card_key": card_key,
+                "content_sha256": sha,
+                "workflow_id": wf_id,
+                "namespace": ns,
+            })
+        return rows
+
+    def list_refusals(self, repo_slug: str) -> list[dict[str, Any]]:
+        out = self._psql(
+            ["-v", f"slug={repo_slug}"],
+            f"SELECT issue_number, card_key, actor, reason "
+            f"FROM {self.schema}.claim_refusals WHERE repo_slug = :'slug' ORDER BY seq;",
+        )
+        rows = []
+        for line in out.splitlines():
+            if not line.strip():
+                continue
+            num_s, card_key, actor, reason = line.split("\x1f", 3)
+            rows.append({
+                "repo_slug": repo_slug,
+                "issue_number": int(num_s),
+                "card_key": card_key,
+                "actor": actor,
+                "reason": reason,
+            })
+        return rows
+
+
+@register_source("github")
+class GitHubSource(SourcePort):
+    """GitHub Issues intake SourcePort adapter (no Projects board, no PRs, no comments)."""
+
+    name = "github"
+    supports_poll = True
+    supports_webhook = False
+
+    def __init__(
+        self,
+        ctx: Any = None,
+        options: dict | None = None,
+        instance: str = "",
+        *,
+        client: GitHubHTTPClient | None = None,
+        ledger: PgClaimLedger | None = None,
+        blocker_merged_checker: Callable[[str], bool] | None = None,
+    ) -> None:
+        if ctx is not None:
+            super().__init__(ctx, options or {}, instance=instance)
+        else:
+            self.ctx, self.instance, self.options = None, instance or self.name, dict(options or {})
+        self._client = client or GitHubHTTPClient()
+        self._ledger = ledger
+        self._blocker_merged_checker = blocker_merged_checker or (lambda _ref: True)
+
+    def poll(self, cursor: Any) -> PollResult:
+        res = self.poll_repo(self.options)
+        return PollResult(items=res["claimed"], next_cursor=cursor)
+
+    def _evaluate_repo(self, cfg: Mapping[str, Any], *, persist: bool) -> dict[str, Any]:
+        slug = str(cfg.get("slug") or cfg.get("repo") or "unknown")
         repo = str(cfg.get("repo") or "")
-        if not dry_run and not bool(cfg.get("enabled", False)):
-            return {"claimed": [], "already_claimed": [], "refused": [], "error": "repo_disabled"}
+        ready_label = str(cfg.get("ready_label") or "").strip()
+        status_labels = cfg.get("status_labels") if isinstance(cfg.get("status_labels"), Mapping) else {}
+        cred_ref = str(cfg.get("app_credential_ref") or "").strip()
 
-        candidates: list[dict[str, Any]] = []
-        board_num = cfg.get("board_number")
-        ready_status = str(cfg.get("ready_status") or "").strip()
-        proj_cred = str(cfg.get("project_credential_ref") or "").strip()
-        app_cred = str(cfg.get("app_credential_ref") or "").strip()
+        if not ready_label or not status_labels or not repo:
+            return {"claimed": [], "already_claimed": [], "refused": [], "would_claim": []}
 
-        if board_num is not None and self._board_fetcher is not None:
-            board = self._board_fetcher(int(board_num), proj_cred)
-            if board.get("redacted"):
-                return {"claimed": [], "already_claimed": [], "refused": [], "error": "board_redacted_fail_closed"}
-            options = set(board.get("status_options") or ())
-            if ready_status and ready_status in options:
-                for it in board.get("items") or ():
-                    if str(it.get("status") or "") == ready_status:
-                        candidates.append(dict(it))
-
-        if bool(cfg.get("issues_enabled", False)) and self._issue_fetcher is not None:
-            ready_label = str(cfg.get("ready_label") or "").strip()
-            if ready_label:
-                for it in self._issue_fetcher(repo, ready_label, app_cred) or ():
-                    if ready_label in (it.get("labels") or ()):
-                        candidates.append(dict(it))
-
+        issues = self._client.list_open_issues(repo, ready_label, cred_ref)
         claimed: list[dict[str, Any]] = []
-        already_claimed: list[str] = []
+        already_claimed: list[dict[str, Any]] = []
         refused: list[dict[str, Any]] = []
 
-        for item in candidates:
-            trust_err = evaluate_trust_policy(item, cfg)
+        for issue in issues:
+            num = int(issue["number"])
+            card_key = derive_card_key(issue)
+            events = self._client.list_issue_events(repo, num, cred_ref)
+
+            trust_err, actor = evaluate_ready_label_trust(issue, events, cfg)
             if trust_err is not None:
-                ref = (
-                    {"repo_slug": slug, "source_item_id": str(item.get("id") or ""), "reason": trust_err}
-                    if dry_run
-                    else self.ledger.record_refusal(slug, item, trust_err)
+                rec = (
+                    self._ledger.record_refusal(slug, num, card_key, actor, trust_err)
+                    if persist and self._ledger is not None
+                    else {"issue_number": num, "card_key": card_key, "actor": actor, "reason": trust_err}
                 )
-                refused.append(ref)
+                refused.append(rec)
                 continue
 
-            blockers = parse_declared_blockers(str(item.get("body") or ""))
-            if any(not self._blocker_checker(repo, b, app_cred) for b in blockers):
-                ref = (
-                    {"repo_slug": slug, "source_item_id": str(item.get("id") or ""), "reason": "refused_unmerged_blocker"}
-                    if dry_run
-                    else self.ledger.record_refusal(slug, item, "refused_unmerged_blocker")
+            blockers = parse_declared_blockers(str(issue.get("body") or ""))
+            unmerged = [b for b in blockers if not self._blocker_merged_checker(b)]
+            if unmerged:
+                rec = (
+                    self._ledger.record_refusal(slug, num, card_key, actor, "refused_unmerged_blocker")
+                    if persist and self._ledger is not None
+                    else {"issue_number": num, "card_key": card_key, "actor": actor, "reason": "refused_unmerged_blocker"}
                 )
-                refused.append(ref)
+                refused.append(rec)
                 continue
 
-            if dry_run:
-                sha = compute_content_sha256(item)
-                claimed.append(
-                    {
-                        "repo_slug": slug,
-                        "source_item_id": str(item["id"]),
-                        "content_sha256": sha,
-                        "workflow_id": f"gh-intake-{slug}-{item['id']}-{sha[:12]}",
-                        "namespace": TEMPORAL_NAMESPACE,
-                    }
-                )
-            else:
-                outcome, rec = self.ledger.claim(slug, item)
-                if outcome == "already_claimed":
-                    already_claimed.append(rec["source_item_id"])
-                else:
+            if persist and self._ledger is not None:
+                outcome, rec = self._ledger.claim(slug, issue)
+                if outcome == "claimed":
                     claimed.append(rec)
+                else:
+                    already_claimed.append(rec)
+            else:
+                sha = compute_content_sha256(issue)
+                claimed.append({
+                    "repo_slug": slug,
+                    "source_item_id": str(num),
+                    "card_key": card_key,
+                    "content_sha256": sha,
+                    "workflow_id": f"gh-intake-{slug}-{num}-{sha[:12]}",
+                    "namespace": TEMPORAL_NAMESPACE,
+                })
 
-        return {"claimed": claimed, "already_claimed": already_claimed, "refused": refused, "error": None}
+        return {
+            "claimed": claimed if persist else [],
+            "already_claimed": already_claimed,
+            "refused": refused,
+            "would_claim": claimed if not persist else [],
+        }
 
+    def poll_repo(self, cfg: Mapping[str, Any]) -> dict[str, Any]:
+        if not cfg.get("enabled", False):
+            return {"claimed": [], "already_claimed": [], "refused": [], "would_claim": []}
+        return self._evaluate_repo(cfg, persist=True)
 
-def handle_dry_run_endpoint(
-    store: Any,
-    source: GitHubSource,
-    *,
-    slug: str,
-    role: str,
-) -> tuple[int, dict[str, Any]]:
-    """Side-effect-free POST /api/intake/config/repos/{slug}/dry-run preview (viewer+ allowed, works while disabled)."""
-    if role.strip().lower() not in ("owner", "viewer"):
-        return 403, {"code": "forbidden"}
-    cfg = store.get(slug)
-    if cfg is None:
-        return 404, {"code": "not_found"}
-    preview_cfg = {**cfg, "ready_status": cfg.get("ready_status") or "Ready"}
-    res = source.poll_repo(preview_cfg, dry_run=True)
-    return 200, {"would_claim": res["claimed"], "refused": res["refused"], "error": res["error"]}
+    def dry_run_repo(self, cfg: Mapping[str, Any]) -> dict[str, Any]:
+        """Side-effect-free preview (works even when repo intake is disabled)."""
+        return self._evaluate_repo(cfg, persist=False)

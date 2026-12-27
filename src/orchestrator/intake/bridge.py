@@ -484,3 +484,28 @@ def poll_once(
             results.append(br)
 
     return {"polled": True, "waiting_approval": waiting_count, "results": results}
+
+
+def handoff_github_issue(*, cfg, item, drafter, gate_a_checker, enqueuer):
+    """Route a claimed GitHub issue through mapping check, role-based draft, Gate A, and idempotent enqueue."""
+    from orchestrator.intake.github_handoff import GitHubHandoffPipeline
+
+    norm_item = dict(item)
+    norm_item.setdefault("card_key", str(norm_item.get("id") or ""))
+
+    def _draft_adapter(_card: str, _data: dict, role: str) -> str:
+        res = drafter(norm_item, role)
+        return res[0] if isinstance(res, tuple) else str(res)
+
+    def _enqueue_adapter(queue: str, ns: str, payload: dict):
+        return enqueuer(queue=queue, namespace=ns, payload=payload)
+
+    def _gate_a_adapter(role: str, card: str, sha: str) -> dict:
+        return dict(gate_a_checker(card, sha, role) or {})
+
+    pipe = GitHubHandoffPipeline(
+        drafter=_draft_adapter,
+        gate_a_approver=_gate_a_adapter,
+        enqueue_fn=_enqueue_adapter,
+    )
+    return pipe.process_claimed_item(norm_item, cfg)

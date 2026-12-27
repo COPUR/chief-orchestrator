@@ -208,3 +208,68 @@ def test_smd23_requires_85_and_auto_disables_ratchet_in_config_store() -> None:
     )
     assert res_next["ok"] is False
     assert "coverage_ge_85_bundle_and_modules" in res_next["blocking"]
+
+
+def test_wired_bridge_mergegates_and_gate_b_ratchet_entry_points() -> None:
+    import secrets
+    from orchestrator import gate_b, mergegates
+    from orchestrator.intake import bridge, config_store as cs
+
+    schema = f"chief_intake_cfg_t{secrets.token_hex(4)}"
+    pg = cs.PgIntakeConfigStore(container="ah-acc-db", db="temporal", user="temporal", schema=schema)
+    try:
+        pg.ensure_schema()
+        pg.upsert(
+            "smartdock",
+            {
+                "repo": "COPUR/SmartDock",
+                "source": "github",
+                "chief": "PLT",
+                "queue": "plt-queue",
+                "app_credential_ref": "github-app-default",
+                "ready_label": "ready-for-agent",
+                "status_labels": {"claimed": "agent:claimed", "in_progress": "agent:in-progress", "blocked": "agent:blocked"},
+            },
+            actor="owner",
+        )
+        enqueued: list[dict[str, Any]] = []
+        res = bridge.handoff_github_issue(
+            cfg=pg.get("smartdock"),
+            item={"id": "SMD-24", "body": VALID_MAPPING_BODY},
+            drafter=lambda _i, _p: ("ORDERS v2\nCard: SMD-24\nRepository: COPUR/SmartDock", "drafter-actor"),
+            gate_a_checker=lambda _c, sha, _r: {"approved": True, "order_sha256": sha, "actor": "gate-a-actor", "role": "role:reviewer-gate-a"},
+            enqueuer=lambda **kw: enqueued.append(kw),
+        )
+        assert res["status"] == "enqueued"
+        assert len(enqueued) == 1 and enqueued[0]["queue"] == "plt-queue"
+
+        ratchet = {
+            "active": True,
+            "baseline_card": "SMD-12",
+            "baseline_bundle_pct": 74.0,
+            "baseline_modules": {"dock.core": 70.0},
+            "terminal_card": "SMD-23",
+        }
+        v_fail = mergegates.evaluate_repo_coverage_gate(
+            card_key="SMD-18",
+            bundle_pct=75.2,
+            module_pcts={"dock.core": 69.5, "dock.new": 88.0},
+            added_exclusions=0,
+            ratchet=ratchet,
+        )
+        assert v_fail["ok"] is False and v_fail["code"] == "coverage_ratchet_regression"
+
+        v_smd23 = gate_b.evaluate_repo_ratchet_gate(
+            store=pg,
+            slug="smartdock",
+            card_key="SMD-23",
+            bundle_pct=86.4,
+            module_pcts={"dock.core": 85.5},
+            added_exclusions=0,
+            ratchet=ratchet,
+            merged=True,
+        )
+        assert v_smd23["ok"] is True and v_smd23["ratchet_disabled"] is True
+        assert pg.verify_audit_chain() is True
+    finally:
+        pg.drop_test_schema()
