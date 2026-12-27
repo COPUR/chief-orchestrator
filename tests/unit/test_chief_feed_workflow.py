@@ -10,12 +10,15 @@ from temporalio import activity
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 
+from orchestrator import chief_feed as CF
 from orchestrator.chief_feed import (
     CHIEF_FEED_FAMILIES,
     BaMvpIterationWorkflow,
     ChiefFeedWorkflow,
     build_chief_feed_schedule_specs,
+    ensure_chief_feed_schedules,
     family_namespace,
+    find_next_approved_order_for_family,
     resolve_registry_ids,
 )
 
@@ -43,8 +46,10 @@ def test_registry_ids_resolve_or_mark_unmapped():
     assert missing["FeatureId"] == "unmapped"
 
 
-def test_temporal_chief_feed_dispatch_busy_pause_idempotency_and_tier():
+def test_temporal_chief_feed_dispatch_busy_pause_idempotency_and_tier(monkeypatch):
     enqueued: list[dict] = []
+    upserted: list[list] = []
+    monkeypatch.setattr(CF.workflow, "upsert_search_attributes", lambda attrs: upserted.append(list(attrs)))
 
     @activity.defn(name="chief_feed_inspect_board")
     def _inspect_board(family: str) -> dict:
@@ -113,8 +118,41 @@ def test_temporal_chief_feed_dispatch_busy_pause_idempotency_and_tier():
     asyncio.run(_run())
 
 
-def test_temporal_chief_feed_empty_backlog_runs_ba_mvp_iteration_child():
+def test_find_next_approved_order_honors_approvals_holds_and_tier_and_schedules(tmp_path):
+    import hashlib
+    import json
+
+    orders = tmp_path / "orders"
+    orders.mkdir()
+    hold_dir = tmp_path / "locks"
+    hold_dir.mkdir()
+    o1 = orders / "plt-264.md"
+    o1.write_text("ORDERS v2\nCard: PLT-264\nFamily: PLT\nCapabilityTier: elevated\n", encoding="utf-8")
+    sha1 = hashlib.sha256(o1.read_bytes()).hexdigest()
+    approvals = tmp_path / "approvals.json"
+    approvals.write_text(json.dumps({"PLT-264": {"order_sha256": sha1}}), encoding="utf-8")
+
+    found = find_next_approved_order_for_family("PLT", orders_dir=orders, approvals_path=approvals, hold_dir=hold_dir)
+    assert found is not None and found["card_key"] == "PLT-264" and found["capability_tier"] == "elevated"
+
+    # Hold marker blocks family
+    (hold_dir / "PLT.hold").write_text("hold", encoding="utf-8")
+    assert find_next_approved_order_for_family("PLT", orders_dir=orders, approvals_path=approvals, hold_dir=hold_dir) is None
+
+    # ensure_chief_feed_schedules creates all 8 native Temporal schedules
+    created_ids: list[str] = []
+
+    class _FakeClient:
+        async def create_schedule(self, sid, sched):
+            created_ids.append(sid)
+
+    res = asyncio.run(ensure_chief_feed_schedules(_FakeClient(), interval_s=300, paused=False))
+    assert len(res) == 8 and len(created_ids) == 8
+
+
+def test_temporal_chief_feed_empty_backlog_runs_ba_mvp_iteration_child(monkeypatch):
     ba_calls: list[dict] = []
+    monkeypatch.setattr(CF.workflow, "upsert_search_attributes", lambda *a, **kw: None)
 
     @activity.defn(name="chief_feed_inspect_board")
     def _inspect_board(family: str) -> dict:
@@ -155,3 +193,35 @@ def test_temporal_chief_feed_empty_backlog_runs_ba_mvp_iteration_child():
                 assert ba_calls[0]["ba_refs_path"] == "config/ba-refs.yaml"
 
     asyncio.run(_run())
+
+
+def test_find_next_approved_order_honors_approvals_holds_and_tier_and_schedules(tmp_path):
+    import hashlib
+    import json
+
+    orders = tmp_path / "orders"
+    orders.mkdir()
+    hold_dir = tmp_path / "locks"
+    hold_dir.mkdir()
+    o1 = orders / "plt-264.md"
+    o1.write_text("ORDERS v2\nCard: PLT-264\nFamily: PLT\nCapabilityTier: elevated\n", encoding="utf-8")
+    sha1 = hashlib.sha256(o1.read_bytes()).hexdigest()
+    approvals = tmp_path / "approvals.json"
+    approvals.write_text(json.dumps({"PLT-264": {"order_sha256": sha1}}), encoding="utf-8")
+
+    found = find_next_approved_order_for_family("PLT", orders_dir=orders, approvals_path=approvals, hold_dir=hold_dir)
+    assert found is not None and found["card_key"] == "PLT-264" and found["capability_tier"] == "elevated"
+
+    # Hold marker blocks family
+    (hold_dir / "PLT.hold").write_text("hold", encoding="utf-8")
+    assert find_next_approved_order_for_family("PLT", orders_dir=orders, approvals_path=approvals, hold_dir=hold_dir) is None
+
+    # ensure_chief_feed_schedules creates all 8 native Temporal schedules
+    created_ids: list[str] = []
+
+    class _FakeClient:
+        async def create_schedule(self, sid, sched):
+            created_ids.append(sid)
+
+    res = asyncio.run(ensure_chief_feed_schedules(_FakeClient(), interval_s=300, paused=False))
+    assert len(res) == 8 and len(created_ids) == 8
