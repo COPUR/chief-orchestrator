@@ -399,3 +399,55 @@ def test_temporal_bridge_class_exists_and_llm_status_refreshes_ledger(tmp_path):
     ctrl.handle_command("100000001", "/llm_on")
     st = ctrl.handle_command("100000001", "/llm_status")
     assert st["daily_units_used"] == pytest.approx(1.5)
+
+
+def test_gate_b5_worker_registration_exec_query_standalone_degrade_and_gitleaksignore(tmp_path, monkeypatch):
+    import os
+    import shutil
+    import subprocess
+    from orchestrator import worker as W
+
+    # 1. ColabLLMSessionWorkflow + activities registered in worker.py
+    assert TLLM.ColabLLMSessionWorkflow in W.WORKFLOWS
+    assert TLLM.start_colab_llm_session in W.ACTS
+    assert TLLM.stop_colab_llm_session in W.ACTS
+
+    # 2. RealColabLLMCli.query_via_exec calls colab exec --session --file --timeout 420 (no VM base_url)
+    seen: list[list[str]] = []
+
+    def _fake_run(cmd, **kw):
+        seen.append(list(cmd))
+        return MagicMock(returncode=0, stdout="advisory via colab exec\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    cli = TLLM.RealColabLLMCli(cli_bin="colab")
+    out = cli.query_via_exec("llm-s9", "Explain Raft", "hdr-" + "12345678")
+    assert out == "advisory via colab exec"
+    assert seen[0][:4] == ["colab", "exec", "--session", "llm-s9"]
+    assert "--file" in seen[0] and "--timeout" in seen[0] and str(TLLM.DEFAULT_LLAMA_TIMEOUT_S) in seen[0]
+    monkeypatch.undo()
+
+    # 3. Standalone copy of telegram_bridge.py with NO PYTHONPATH and NO ORCHESTRATOR_SRC_DIR still boots cleanly
+    shallow = tmp_path / "telegram_bridge.py"
+    shutil.copy2(ROOT / "deploy" / "vm" / "telegram_bridge" / "telegram_bridge.py", shallow)
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "ORCHESTRATOR_SRC_DIR")}
+    env["TELEGRAM_ALLOWED_CHAT_ID"] = "100000001"
+    env["BRIDGE_DRY_RUN"] = "1"
+    p = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            f"import importlib.util; s=importlib.util.spec_from_file_location('tb',{str(shallow)!r}); "
+            "m=importlib.util.module_from_spec(s); s.loader.exec_module(m); "
+            "tg=m.Telegram(); c=m.build_default_llm_controller(tg); print('boot_ok')",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert p.returncode == 0 and "boot_ok" in p.stdout, p.stderr
+
+    # 4. Root .gitleaksignore has ONLY the exact approved synthetic fingerprint
+    gli = (ROOT / ".gitleaksignore").read_text(encoding="utf-8")
+    assert "4a3290fd7cfe713bac0c40f8fd0501ea4d688ca8:tests/journey/test_telegram_colab_llm_bridge_locked_journey.py:generic-api-key:126" in gli
