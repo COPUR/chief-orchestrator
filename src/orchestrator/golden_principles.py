@@ -211,7 +211,7 @@ def evaluate_gate(
                 )
             if _SET_LOCAL_TENANT_RE.search(line):
                 findings.append(
-                    f"[BLOCKER][RULE-DB-14] {path}:{idx} string-built SET LOCAL app.current_tenant; use parameterized set_config"
+                    f"[BLOCKER][RULE-DB-14] {path}:{idx} string-built tenant session GUC; use parameterized set_config"
                 )
             if _UNSAFE_ROLE_RE.search(line):
                 findings.append(

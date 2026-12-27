@@ -3,7 +3,7 @@ reads live from the event store, package files and Temporal. Login: local users 
 + RBAC (viewer / release-manager), server-side sessions, HttpOnly SameSite=Strict cookie, CSRF header, confirmation
 and an AuditAction event for every planner action. No secrets are ever sent to the browser."""
 from __future__ import annotations
-import asyncio, http.cookies, json, pathlib, secrets, threading, time, urllib.parse
+import asyncio, http.cookies, json, logging, pathlib, secrets, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from . import arena_feed as AF, auth as A, config as C, decisions as D, events as E, gamify as G, packages as P, release as R
 
@@ -344,60 +344,88 @@ def handler(app):
             except ValueError:
                 return None
 
+        def _audit_unauthorized(self, status: int, path: str, reason: str) -> None:
+            logging.getLogger("orchestrator.audit").warning(
+                "AuditAction unauthorized_web_access status=%d path=%s reason=%s", status, path, reason
+            )
+
+        def _reject_unsolicited_tenant_header(self, path: str) -> bool:
+            if self.headers.get("X-Tenant-Id") is not None:
+                self._audit_unauthorized(403, path, "unsolicited_x_tenant_id")
+                self._send(403, {"error": "unsolicited X-Tenant-Id header rejected"})
+                return True
+            return False
+
         def do_GET(self):
             u = urllib.parse.urlparse(self.path); q = urllib.parse.parse_qs(u.query)
-            if u.path in STATIC:
-                f, ct = STATIC[u.path]
-                return self._send(200, raw=(UI / f).read_bytes(), ctype=ct)
-            if u.path == "/auth/oidc/login":
-                if app.c["auth"]["mode"] != "oidc":
-                    return self._send(503, {"error": "OIDC is not active: auth.mode is local until the ELMS Keycloak realm runs"})
-                url, verifier = A.oidc_authorize_url(app.c["auth"]["oidc"], secrets.token_urlsafe(16))
-                return self._send(501, {"error": "OIDC callback (code exchange + JWKS verification) not enabled yet", "authorize": url.split("?")[0]})
-            sess, _ = self._sess()
-            if not sess:
-                return self._send(401, {"error": "login required"})
-            ident = {"user": sess["user"], "role": sess["role"], "via": "gui"}
-            if not D.decide(ident, GET_ACTION.get(u.path, "read"), u.path):
-                return self._send(403, {"error": "forbidden"})
-            if u.path == "/api/me":
-                return self._send(200, {"user": sess["user"], "role": sess["role"], "can_plan": A.can(sess["role"], "plan")})
-            if u.path == "/api/lanes":
-                return self._send(200, reconcile_lanes(app.lanes(app.c), stale_after_s=app.c["arena"]["stale_running_after_s"]))
-            if u.path not in GETS:
-                return self._send(404, {"error": "not found"})
             try:
-                return self._send(200, getattr(app, GETS[u.path])(q))
-            except KeyError as e:
-                return self._send(404, {"error": f"unknown {e}"})
+                if self._reject_unsolicited_tenant_header(u.path):
+                    return
+                if u.path in STATIC:
+                    f, ct = STATIC[u.path]
+                    return self._send(200, raw=(UI / f).read_bytes(), ctype=ct)
+                if u.path == "/auth/oidc/login":
+                    if app.c["auth"]["mode"] != "oidc":
+                        return self._send(503, {"error": "OIDC is not active: auth.mode is local until the ELMS Keycloak realm runs"})
+                    url, verifier = A.oidc_authorize_url(app.c["auth"]["oidc"], secrets.token_urlsafe(16))
+                    return self._send(501, {"error": "OIDC callback (code exchange + JWKS verification) not enabled yet", "authorize": url.split("?")[0]})
+                sess, _ = self._sess()
+                if not sess:
+                    self._audit_unauthorized(401, u.path, "login_required")
+                    return self._send(401, {"error": "login required"})
+                ident = {"user": sess["user"], "role": sess["role"], "via": "gui"}
+                if not D.decide(ident, GET_ACTION.get(u.path, "read"), u.path):
+                    self._audit_unauthorized(403, u.path, "forbidden")
+                    return self._send(403, {"error": "forbidden"})
+                if u.path == "/api/me":
+                    return self._send(200, {"user": sess["user"], "role": sess["role"], "can_plan": A.can(sess["role"], "plan")})
+                if u.path == "/api/lanes":
+                    return self._send(200, reconcile_lanes(app.lanes(app.c), stale_after_s=app.c["arena"]["stale_running_after_s"]))
+                if u.path not in GETS:
+                    return self._send(404, {"error": "not found"})
+                try:
+                    return self._send(200, getattr(app, GETS[u.path])(q))
+                except KeyError as e:
+                    return self._send(404, {"error": f"unknown {e}"})
+            finally:
+                pass
 
         def do_POST(self):
             u = urllib.parse.urlparse(self.path); body = self._body()
-            if u.path == "/api/login":
-                if body is None:
-                    return self._send(400, {"error": "json body required"})
-                code, obj, sid = app.login(body)
-                ck = f"sid={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={app.c['web']['session_ttl_s']}" if sid else None
-                return self._send(code, obj, cookie=ck)
-            sess, sid = self._sess()
-            if not sess:
-                return self._send(401, {"error": "login required"})
-            if not secrets.compare_digest(self.headers.get("X-CSRF-Token", ""), sess["csrf"]):
-                return self._send(403, {"error": "csrf"})
-            if u.path == "/api/logout":
-                app.sessions.drop(sid)
-                return self._send(200, {"ok": True}, cookie="sid=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
-            if u.path == "/api/plan":
-                if not D.decide({"user": sess["user"], "role": sess["role"], "via": "gui"}, "plan", (body or {}).get("repo")):
-                    return self._send(403, {"error": "release-manager role required"})
-                code, obj = app.plan(sess, body or {})
-                return self._send(code, obj)
-            if u.path in ("/api/intake/chat", "/api/intake/confirm"):
-                if not D.decide({"user": sess["user"], "role": sess["role"], "via": "gui"}, "intake.submit", u.path):
-                    return self._send(403, {"error": "intake.submit role required"})
-                code, obj = (app.intake_chat if u.path.endswith("chat") else app.intake_confirm)(sess, body or {})
-                return self._send(code, obj)
-            return self._send(404, {"error": "not found"})
+            try:
+                if self._reject_unsolicited_tenant_header(u.path):
+                    return
+                if u.path == "/api/login":
+                    if body is None:
+                        return self._send(400, {"error": "json body required"})
+                    code, obj, sid = app.login(body)
+                    ck = f"sid={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={app.c['web']['session_ttl_s']}" if sid else None
+                    return self._send(code, obj, cookie=ck)
+                sess, sid = self._sess()
+                if not sess:
+                    self._audit_unauthorized(401, u.path, "login_required")
+                    return self._send(401, {"error": "login required"})
+                if not secrets.compare_digest(self.headers.get("X-CSRF-Token", ""), sess["csrf"]):
+                    self._audit_unauthorized(403, u.path, "csrf")
+                    return self._send(403, {"error": "csrf"})
+                if u.path == "/api/logout":
+                    app.sessions.drop(sid)
+                    return self._send(200, {"ok": True}, cookie="sid=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+                if u.path == "/api/plan":
+                    if not D.decide({"user": sess["user"], "role": sess["role"], "via": "gui"}, "plan", (body or {}).get("repo")):
+                        self._audit_unauthorized(403, u.path, "plan_forbidden")
+                        return self._send(403, {"error": "release-manager role required"})
+                    code, obj = app.plan(sess, body or {})
+                    return self._send(code, obj)
+                if u.path in ("/api/intake/chat", "/api/intake/confirm"):
+                    if not D.decide({"user": sess["user"], "role": sess["role"], "via": "gui"}, "intake.submit", u.path):
+                        self._audit_unauthorized(403, u.path, "intake_forbidden")
+                        return self._send(403, {"error": "intake.submit role required"})
+                    code, obj = (app.intake_chat if u.path.endswith("chat") else app.intake_confirm)(sess, body or {})
+                    return self._send(code, obj)
+                return self._send(404, {"error": "not found"})
+            finally:
+                pass
     return H
 
 
