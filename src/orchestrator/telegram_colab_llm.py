@@ -37,14 +37,17 @@ def build_llama_server_launch_script(
     auth_header: str,
     profile: Mapping[str, Any] | None = None,
 ) -> str:
-    """Build remote Colab launch script with EXIT/INT/TERM/ERR trap and per-session auth header."""
+    """Build remote Colab launch script with model download, random auth header, and EXIT/INT/TERM/ERR trap."""
     p = {**DEFAULT_LAUNCH_PROFILE, **(dict(profile) if profile else {})}
     return (
         "#!/usr/bin/env bash\n"
         "set -euo pipefail\n"
-        "cleanup() { pkill -f llama-server || true; }\n"
+        f"export LLM_AUTH_HEADER={auth_header!r}\n"
+        "cleanup() { pkill -f llama-server || true; unset LLM_AUTH_HEADER || true; }\n"
         "trap cleanup EXIT INT TERM ERR\n"
         f"# Model: {p['model_repo']} ({p['gguf_provider']} {p['gguf_quant']})\n"
+        f"huggingface-cli download {p['gguf_provider']}/{p['model_repo'].split('/')[-1]}-GGUF "
+        f"--include '*{p['gguf_quant']}*.gguf' --local-dir /content/models\n"
         f"llama-server --host 127.0.0.1 --port 8080 --ctx-size {int(p['ctx_size'])} "
         f"--n-gpu-layers {int(p['n_gpu_layers'])} --api-key \"$LLM_AUTH_HEADER\"\n"
     )
@@ -214,3 +217,128 @@ class TelegramColabLLMController:
             return {"ok": True, "chunks": len(chunks)}
 
         return {"ok": False, "code": "unknown_command"}
+
+
+class RealColabLLMCli:
+    """Colab CLI wrapper using only real subcommands (usage, new, upload, exec, download, sessions, stop, status)."""
+
+    def __init__(self, cli_bin: str = "colab") -> None:
+        self.cli_bin = cli_bin
+
+    def _run(self, *args: str, timeout: int = 300) -> str:
+        import subprocess
+
+        p = subprocess.run([self.cli_bin, *args], capture_output=True, text=True, timeout=timeout)
+        if p.returncode != 0:
+            raise RuntimeError(mask(p.stderr.strip()[-300:] or f"colab exited {p.returncode}"))
+        return p.stdout.strip()
+
+    def usage(self) -> dict[str, float]:
+        out = self._run("usage")
+        m = re.search(r"(\d+(?:\.\d+)?)", out)
+        return {"included_pro_plus": float(m.group(1)) if m else 0.0, "payg": 0.0}
+
+    def new(self, session_name: str, gpu: str = "L4") -> str:
+        self._run("new", "--session", session_name, "--gpu", gpu)
+        return session_name
+
+    def upload(self, session_name: str, local_path: str, remote_path: str) -> str:
+        return self._run("upload", "--session", session_name, local_path, remote_path)
+
+    def exec_file(self, session_name: str, script_path: str) -> str:
+        return self._run("exec", "--session", session_name, "--file", script_path, "--timeout", "0")
+
+    def sessions(self) -> list[str]:
+        out = self._run("sessions")
+        if not out or "no active sessions" in out.lower():
+            return []
+        return [l.strip() for l in out.splitlines() if l.strip()]
+
+    def stop(self, session_name: str) -> None:
+        self._run("stop", "--session", session_name)
+
+
+try:
+    from datetime import timedelta
+    from temporalio import workflow as _wf
+    from temporalio.common import RetryPolicy as _RetryPolicy
+
+    @_wf.defn(name="ColabLLMSessionWorkflow")
+    class ColabLLMSessionWorkflow:
+        """Deterministic Temporal workflow in namespace agentops for on-demand Colab L4 LLM sessions.
+
+        Zero raw prompt or reply text ever enters workflow inputs, signals, queries, or history.
+        """
+
+        def __init__(self) -> None:
+            self._active = False
+            self._session_id = ""
+            self._stop_reason = ""
+            self._touched = False
+            self._daily_used = 0.0
+            self._daily_cap = DAILY_UNIT_CAP
+
+        @_wf.signal
+        def touch_activity(self) -> None:
+            self._touched = True
+
+        @_wf.signal
+        def stop_session(self, reason: str = "owner_off") -> None:
+            self._stop_reason = reason
+
+        @_wf.signal
+        def record_units_delta(self, delta: float) -> None:
+            self._daily_used += float(delta)
+            if self._daily_used >= self._daily_cap:
+                self._stop_reason = "daily_cap_reached"
+
+        @_wf.query
+        def get_state(self) -> dict[str, Any]:
+            return {
+                "active": self._active,
+                "session_id": self._session_id,
+                "daily_units_used": self._daily_used,
+                "daily_cap": self._daily_cap,
+            }
+
+        @_wf.run
+        async def run(self, params: dict[str, Any]) -> dict[str, Any]:
+            self._session_id = str(params["session_id"])
+            idle_s = int(params.get("idle_timeout_s", int(IDLE_TIMEOUT_S)))
+            self._daily_cap = float(params.get("daily_cap", DAILY_UNIT_CAP))
+            self._daily_used = float(params.get("daily_used", 0.0))
+
+            if self._daily_used >= self._daily_cap:
+                return {"status": "refused_daily_cap", "session_id": self._session_id}
+
+            retry = _RetryPolicy(maximum_attempts=2)
+            try:
+                await _wf.execute_activity(
+                    "start_colab_llm_session",
+                    self._session_id,
+                    start_to_close_timeout=timedelta(minutes=5),
+                    retry_policy=retry,
+                )
+                self._active = True
+                while not self._stop_reason:
+                    self._touched = False
+                    try:
+                        await _wf.wait_condition(
+                            lambda: bool(self._stop_reason) or self._touched,
+                            timeout=timedelta(seconds=idle_s),
+                        )
+                    except TimeoutError:
+                        self._stop_reason = "idle_timeout"
+                        break
+            finally:
+                self._active = False
+                await _wf.execute_activity(
+                    "stop_colab_llm_session",
+                    self._session_id,
+                    start_to_close_timeout=timedelta(minutes=2),
+                    retry_policy=retry,
+                )
+
+            return {"status": f"stopped_{self._stop_reason}", "session_id": self._session_id}
+except ImportError:  # pragma: no cover
+    pass

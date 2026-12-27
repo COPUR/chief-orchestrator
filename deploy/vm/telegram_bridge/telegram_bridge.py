@@ -112,6 +112,11 @@ class Telegram:
             p["reply_markup"] = {"inline_keyboard": [buttons]}
         return self.call("sendMessage", p)
 
+    def send_llm(self, text: str) -> dict:
+        """Dedicated 4,096-char LLM reply sender (preserves code blocks; separate from 600-char sanitize())."""
+        clean = str(text or "")[:4096]
+        return self.call("sendMessage", {"chat_id": allowed_chat_id(), "text": clean, "disable_web_page_preview": "true"})
+
 
 def _atomic_write(path: Path, obj: dict) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -199,7 +204,7 @@ def expire_approvals(now: float | None = None) -> None:
             f.unlink(missing_ok=True)
 
 
-def handle_update(tg: Telegram, upd: dict) -> None:
+def handle_update(tg: Telegram, upd: dict, llm_controller=None) -> None:
     d = state_dir()
     if "callback_query" in upd:
         cq = upd["callback_query"]
@@ -227,10 +232,13 @@ def handle_update(tg: Telegram, upd: dict) -> None:
     if not is_allowed(chat):
         return
     text = (msg.get("text") or "").strip()
-    if text.split("@")[0] in ("/status", "/durum"):
+    cmd = text.split(" ", 1)[0].split("@")[0].lower()
+    if cmd in ("/llm_on", "/llm", "/llm_off", "/llm_status", "/think") and llm_controller is not None:
+        llm_controller.handle_command(str(chat), text)
+    elif text.split("@")[0] in ("/status", "/durum"):
         tg.send(status_text())
     elif text.split("@")[0] in ("/start", "/help"):
-        tg.send("Commands: /status. Approvals arrive with Onayla / Reddet buttons. Gates A/B stay in the Grok chat.")
+        tg.send("Commands: /status, /llm_on, /llm, /llm_off, /llm_status, /think. Approvals arrive with Onayla / Reddet buttons. Gates A/B stay in the Grok chat.")
 
 
 def run() -> None:
