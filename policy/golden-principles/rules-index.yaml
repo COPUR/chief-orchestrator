@@ -1,0 +1,345 @@
+rules:
+- id: RULE-AUTH-01
+  severity: BLOCKER
+  module: 'module skill; Gate A check; Gate B check; CI rule (Semgrep: rule-auth-01);
+    journey test'
+  aliases: []
+  targets:
+  - 'module skill; Gate A check; Gate B check; CI rule (Semgrep: rule-auth-01); journey
+    test'
+- id: RULE-CONC-01
+  severity: BLOCKER
+  module: module skill; Gate A check; Gate B check; CI rule (go test -race; Go repos
+    only); journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; CI rule (go test -race; Go repos only);
+    journey test
+- id: RULE-CONC-01..06
+  severity: STANDARD
+  module: generator (module front matter -> id, description, paths, always_apply)
+  aliases: []
+  targets:
+  - generator (module front matter -> id, description, paths, always_apply)
+- id: RULE-CONC-02
+  severity: BLOCKER
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-CONC-03
+  severity: BLOCKER
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-CONC-04
+  severity: CRITICAL
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-CONC-05
+  severity: CRITICAL
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-CONC-06
+  severity: BLOCKER
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-DB-01
+  severity: BLOCKER
+  module: 'module skill; Gate A check; Gate B check; CI rule (ArchUnit: no @Transactional
+    on controllers / self-invocation); journey test'
+  aliases: []
+  targets:
+  - 'module skill; Gate A check; Gate B check; CI rule (ArchUnit: no @Transactional
+    on controllers / self-invocation); journey test'
+- id: RULE-DB-01..11
+  severity: STANDARD
+  module: generator (module front matter -> id, description, paths, always_apply)
+  aliases: []
+  targets:
+  - generator (module front matter -> id, description, paths, always_apply)
+- id: RULE-DB-02
+  severity: CRITICAL
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-DB-03
+  severity: BLOCKER
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-DB-04
+  severity: CRITICAL
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-DB-05
+  severity: BLOCKER
+  module: 'module skill; Gate A check; Gate B check; CI rule (ArchUnit: no @Entity
+    in controller signatures); journey test'
+  aliases: []
+  targets:
+  - 'module skill; Gate A check; Gate B check; CI rule (ArchUnit: no @Entity in controller
+    signatures); journey test'
+- id: RULE-DB-06
+  severity: BLOCKER
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-DB-07
+  severity: BLOCKER
+  module: 'module skill; Gate A check; Gate B check; CI rule (golangci-lint: sqlclosecheck,
+    rowserrcheck; Go repos only); journey test'
+  aliases: []
+  targets:
+  - 'module skill; Gate A check; Gate B check; CI rule (golangci-lint: sqlclosecheck,
+    rowserrcheck; Go repos only); journey test'
+- id: RULE-DB-08
+  severity: CRITICAL
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-DB-09
+  severity: CRITICAL
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-DB-10
+  severity: CRITICAL
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-DB-13
+  severity: CRITICAL
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-DIST-01
+  severity: CRITICAL
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-DIST-01..05
+  severity: STANDARD
+  module: generator (module front matter -> id, description, paths, always_apply)
+  aliases: []
+  targets:
+  - generator (module front matter -> id, description, paths, always_apply)
+- id: RULE-DIST-02
+  severity: CRITICAL
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-DIST-03
+  severity: CRITICAL
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-DIST-04
+  severity: BLOCKER
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-DIST-05
+  severity: CRITICAL
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-GOV-01
+  severity: BLOCKER
+  module: core skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - core skill; Gate A check; Gate B check; journey test
+  - generator (module front matter -> id, description, paths, always_apply)
+- id: RULE-GOV-01..02
+  severity: BLOCKER
+  module: core skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - core skill; Gate A check; Gate B check; journey test
+- id: RULE-GOV-02
+  severity: STANDARD
+  module: core skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - core skill; Gate A check; Gate B check; journey test
+- id: RULE-GOV-04
+  severity: BLOCKER
+  module: core skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - core skill; Gate A check; Gate B check; journey test
+- id: RULE-JAVA-01
+  severity: STANDARD
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-K8S-01
+  severity: BLOCKER
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-K8S-01 & OBS-01
+  severity: BLOCKER
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-KAFKA-01
+  severity: BLOCKER
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-KAFKA-01..04
+  severity: BLOCKER
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-KAFKA-02
+  severity: BLOCKER
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-KAFKA-03
+  severity: BLOCKER
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-KAFKA-04
+  severity: BLOCKER
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-META-01
+  severity: BLOCKER
+  module: core skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - core skill; Gate A check; Gate B check; journey test
+  - 'generator (replaces sync-ai-rules.sh): AGENTS.md, GEMINI.md, CLAUDE.md + .claude/rules,
+    .cursor/rules/*.mdc, orchestrator skill format'
+  - core skill; Gate A check; Gate B check
+  - generator
+  - generator (module front matter -> id, description, paths, always_apply)
+- id: RULE-OBS-01
+  severity: CRITICAL
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-REDIS-01
+  severity: BLOCKER
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-REDIS-01..02
+  severity: BLOCKER
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-REDIS-02
+  severity: BLOCKER
+  module: module skill; Gate A check; Gate B check; journey test
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-SEC-01
+  severity: BLOCKER
+  module: 'core skill; Gate A check; Gate B check; CI rule (gitleaks: default + PII/secret
+    log rules); journey test'
+  aliases: []
+  targets:
+  - 'core skill; Gate A check; Gate B check; CI rule (gitleaks: default + PII/secret
+    log rules); journey test'
+- id: RULE-SEC-01..09
+  severity: STANDARD
+  module: generator (module front matter -> id, description, paths, always_apply)
+  aliases: []
+  targets:
+  - generator (module front matter -> id, description, paths, always_apply)
+- id: RULE-SEC-02
+  severity: BLOCKER
+  module: 'module skill; Gate A check; Gate B check; CI rule (Semgrep: rule-sec-02);
+    journey test'
+  aliases: []
+  targets:
+  - 'module skill; Gate A check; Gate B check; CI rule (Semgrep: rule-sec-02); journey
+    test'
+- id: RULE-SEC-02..04
+  severity: BLOCKER
+  module: 'module skill; Gate A check; Gate B check; CI rule (Semgrep: rule-sec-02..04);
+    journey test'
+  aliases: []
+  targets:
+  - 'module skill; Gate A check; Gate B check; CI rule (Semgrep: rule-sec-02..04);
+    journey test'
+- id: RULE-SEC-03
+  severity: BLOCKER
+  module: 'module skill; Gate A check; Gate B check; CI rule (Semgrep: rule-sec-03);
+    journey test'
+  aliases: []
+  targets:
+  - 'module skill; Gate A check; Gate B check; CI rule (Semgrep: rule-sec-03); journey
+    test'
+- id: RULE-SEC-04
+  severity: BLOCKER
+  module: 'module skill; Gate A check; Gate B check; CI rule (Semgrep: rule-sec-04);
+    journey test'
+  aliases: []
+  targets:
+  - 'module skill; Gate A check; Gate B check; CI rule (Semgrep: rule-sec-04); journey
+    test'
+- id: RULE-SEC-05
+  severity: BLOCKER
+  module: 'module skill; Gate A check; Gate B check; CI rule (Semgrep: rule-sec-05);
+    journey test'
+  aliases: []
+  targets:
+  - 'module skill; Gate A check; Gate B check; CI rule (Semgrep: rule-sec-05); journey
+    test'
+- id: RULE-SEC-06
+  severity: BLOCKER
+  module: 'module skill; Gate A check; Gate B check; CI rule (Semgrep: rule-sec-06);
+    journey test'
+  aliases: []
+  targets:
+  - 'module skill; Gate A check; Gate B check; CI rule (Semgrep: rule-sec-06); journey
+    test'
+- id: RULE-SEC-07
+  severity: CRITICAL
+  module: 'module skill; Gate A check; Gate B check; CI rule (Semgrep: rule-sec-07);
+    journey test'
+  aliases: []
+  targets:
+  - 'module skill; Gate A check; Gate B check; CI rule (Semgrep: rule-sec-07); journey
+    test'
