@@ -1,0 +1,115 @@
+"""TDD unit tests for PLT-256 (UC-PLT-138 / PLT-FS-89 / PLT-F188): COSMIC/SP sizing skill wiring."""
+
+from __future__ import annotations
+
+import pathlib
+
+import pytest
+
+from orchestrator.sizing_skill import (
+    ADAPTERS,
+    assemble_card_sizing_context,
+    generate_skill_artifacts,
+    load_sizing_module,
+    resolve_skill_set,
+    validate_card_sizing_estimate,
+)
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
+def test_sizing_module_schema_and_role_resolution():
+    mod = load_sizing_module(ROOT / "policies" / "modules" / "sizing.md")
+    for field in ("id", "description", "paths", "always_apply", "roles"):
+        assert field in mod.front_matter
+    assert mod.front_matter["id"] == "sizing"
+
+    for role in ("chief", "business-architect", "drafter", "subagent_worker", "gate_a_checker"):
+        resolved = resolve_skill_set(role, ["src/orchestrator/gate_a_automation.py"], provider="provider-alpha")
+        assert "sizing" in resolved
+
+
+def test_provider_invariance_and_zero_hardcoded_models(tmp_path):
+    r1 = resolve_skill_set("chief", ["src/app.py"], provider="provider-alpha")
+    r2 = resolve_skill_set("chief", ["src/app.py"], provider="provider-beta")
+    r3 = resolve_skill_set("chief", ["src/app.py"], provider="")
+    assert r1 == r2 == r3
+
+    emitted = generate_skill_artifacts(
+        module_path=ROOT / "policies" / "modules" / "sizing.md",
+        out_root=tmp_path,
+        adapters=ADAPTERS,
+    )
+    assert set(ADAPTERS) == {"agents-md", "gemini-md", "claude", "cursor", "orchestrator-skill"}
+    skill_md = (tmp_path / "skills" / "sizing" / "SKILL.md").read_text(encoding="utf-8")
+    for forbidden in ("gpt-4", "claude-3", "gemini-2", "openai", "anthropic"):
+        assert forbidden not in skill_md.lower()
+    # Deterministic second run produces identical bytes
+    emitted2 = generate_skill_artifacts(
+        module_path=ROOT / "policies" / "modules" / "sizing.md",
+        out_root=tmp_path,
+        adapters=ADAPTERS,
+    )
+    assert emitted == emitted2
+
+
+def test_generated_skill_md_contains_verbatim_cosmic_sp_rules():
+    skill_path = ROOT / "skills" / "sizing" / "SKILL.md"
+    assert skill_path.is_file()
+    text = skill_path.read_text(encoding="utf-8")
+    for required in (
+        "COSMIC",
+        "ISO 19761",
+        "Entry (E)",
+        "Exit (X)",
+        "Read (R)",
+        "Write (W)",
+        "Effort = β0 + (β1 × CFP)",
+        "β0 ≈ 1.8, β1 ≈ 0.92, R² ≈ 0.78, slope p ≈ 0.0001",
+        "grooming/velocity-only",
+        "Ertaban, Gezgin, Bağrıyanık",
+    ):
+        assert required in text
+
+
+def test_card_sizing_step_wiring_loads_skill_for_authoring_roles():
+    for role in ("chief", "business-architect", "drafter", "subagent_worker"):
+        ctx = assemble_card_sizing_context(role, ["src/orchestrator/intake/bridge.py"], provider="any-provider")
+        assert "sizing" in ctx["skills"]
+        assert ctx["skill_path"].endswith("skills/sizing/SKILL.md")
+        assert "COSMIC" in ctx["instructions"]
+        assert "ISO 19761" in ctx["instructions"]
+        assert "grooming/velocity-only" in ctx["instructions"]
+
+
+def test_gate_a_estimation_check_flags_non_conforming_and_passes_conforming():
+    # Missing estimate
+    bad_missing = validate_card_sizing_estimate("# PLT-999\nNo size section here.\n")
+    assert bad_missing["ok"] is False and bad_missing["findings"]
+
+    # Bare CFP without E/X/R/W breakdown
+    bad_bare = validate_card_sizing_estimate("Size: 8 CFP (COSMIC / ISO 19761)\n")
+    assert bad_bare["ok"] is False
+
+    # Missing COSMIC / ISO 19761 citation
+    bad_cite = validate_card_sizing_estimate("FP1: 1 E + 1 R + 1 W + 1 X = 4 CFP\n")
+    assert bad_cite["ok"] is False
+
+    # SP-only without CFP
+    bad_sp_only = validate_card_sizing_estimate("Story Points: 5 SP (grooming/velocity-only)\n")
+    assert bad_sp_only["ok"] is False
+
+    # Unlabelled SP alongside CFP
+    bad_unlabelled_sp = validate_card_sizing_estimate(
+        "Size (COSMIC / ISO 19761): FP1: 1 E + 1 R + 1 W + 1 X = 4 CFP. 5 SP.\n"
+    )
+    assert bad_unlabelled_sp["ok"] is False
+
+    # Conforming card passes with zero findings
+    good = validate_card_sizing_estimate(
+        "## Size (COSMIC CFP — ISO 19761)\n"
+        "- FP1 Process order: 1 E + 1 R + 1 W + 1 X = 4 CFP\n"
+        "- Total: 4 CFP (COSMIC / ISO 19761)\n"
+        "- Story Points (separate; grooming/velocity-only): 3 SP\n"
+    )
+    assert good["ok"] is True and good["findings"] == []
