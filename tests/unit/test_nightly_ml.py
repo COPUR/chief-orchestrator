@@ -462,3 +462,75 @@ def test_launch_and_status_scripts_coverage_and_ds_masker_upload_gate(tmp_path, 
     assert res["status"] == "aborted_upload_leak"
     adapter.create_runtime.assert_not_called()
     assert len(tg_msgs) == 1 and "aborted_upload_leak" in tg_msgs[0]
+
+
+def test_champion_tgz_extracted_before_masker_gate_catches_repo_hit_and_invalid_rules_notifies(tmp_path, monkeypatch):
+    import stat
+    import tarfile
+
+    # 1. Build a champion_tgz containing a text file with a repos.txt repo name
+    champ_src = tmp_path / "champ_src"
+    (champ_src / "adapter_sft").mkdir(parents=True)
+    (champ_src / "adapter_sft" / "README.md").write_text("Leaked ChampRepoXYZ\n", encoding="utf-8")
+    champ_tgz = tmp_path / "adapter_sft.tgz"
+    with tarfile.open(champ_tgz, "w:gz") as tf:
+        tf.add(champ_src / "adapter_sft", arcname="adapter_sft")
+
+    r_dir = tmp_path / "r_champ"
+    (r_dir / "data").mkdir(parents=True)
+    (r_dir / "data" / "train_sft.jsonl").write_text('{"prompt":"clean"}\n', encoding="utf-8")
+    ev = tmp_path / "ev.jsonl"
+    ev.write_text('{"id":"1","prompt":"clean"}\n', encoding="utf-8")
+    rule = tmp_path / "rule.json"
+    rule.write_text("{}\n", encoding="utf-8")
+    nr = tmp_path / "name_rules.json"
+    nr.write_text('[["org","DummyOrg","<ORG>"]]', encoding="utf-8")
+    repos_txt = tmp_path / "repos.txt"
+    repos_txt.write_text("ChampRepoXYZ\n", encoding="utf-8")
+    fake_gl = tmp_path / "gitleaks"
+    fake_gl.write_text("#!/usr/bin/env python3\nimport sys\nfor i,a in enumerate(sys.argv):\n  if a=='--report-path': open(sys.argv[i+1],'w').write('[]')\n", encoding="utf-8")
+    fake_gl.chmod(fake_gl.stat().st_mode | stat.S_IXUSR)
+
+    tg: list[str] = []
+    adapter = MagicMock()
+    res = NML.run_interface_nightly(
+        prep_runner=lambda: 0,
+        run_dir=r_dir,
+        scripts_dir=ROOT / "deploy" / "vm" / "nightly-ml",
+        eval_path=ev,
+        rule_v2_path=rule,
+        state_path=tmp_path / "state.json",
+        adapter=adapter,
+        session_name="nightly-champ-hit",
+        launch_script=ROOT / "deploy" / "vm" / "nightly-ml" / "launch.py",
+        status_script=ROOT / "deploy" / "vm" / "nightly-ml" / "status.py",
+        champion_tgz=champ_tgz,
+        masker_dir=ROOT / "tests" / "unit" / "nightly_ml" / "stubs",
+        name_rules_path=nr,
+        repos_list_path=repos_txt,
+        gitleaks_bin=str(fake_gl),
+        telegram_sender=tg.append,
+    )
+    assert res["status"] == "aborted_upload_leak"
+    adapter.create_runtime.assert_not_called()
+    assert len(tg) == 1 and "aborted_upload_leak" in tg[0]
+
+    # 2. aborted_invalid_name_rules also sends Telegram summary
+    c_dir = tmp_path / "agent-work" / "colab-data"
+    (c_dir / "private").mkdir(parents=True)
+    (c_dir / "rules").mkdir(parents=True)
+    (c_dir / "run4sft").mkdir(parents=True)
+    (c_dir / "private" / "name_rules.json").write_text("[]", encoding="utf-8")
+    (c_dir / "private" / "repos.txt").write_text("DummyRepo\n", encoding="utf-8")
+    (c_dir / "rules" / "keep_or_revert_v2.json").write_text("{}\n", encoding="utf-8")
+    (c_dir / "run4sft" / "adapter_sft.tgz").write_bytes(b"tgz")
+    tg2: list[str] = []
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(NML, "_send_telegram_via_bridge", tg2.append)
+    r_inv = NML.run_nightly_cli_entrypoint(
+        scripts_dir=ROOT / "deploy" / "vm" / "nightly-ml",
+        eval_path=ev,
+        session_name="nightly-inv",
+    )
+    assert r_inv["status"] == "aborted_invalid_name_rules"
+    assert len(tg2) == 1 and "aborted_invalid_name_rules" in tg2[0]
