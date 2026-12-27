@@ -69,30 +69,12 @@ def _gh(chief, args):
 
 @activity.defn
 def mac_guard() -> dict:
-    if GUARD.exists():
-        rc, out, _ = _run([str(GUARD)], timeout=60)
-        try:
-            return json.loads(out.strip().splitlines()[-1])
-        except Exception:
-            return {"ok": rc == 0, "reason": "unparsed"}
-    # Linux VM native resource guard (no Mac script required)
-    try:
-        load1 = os.getloadavg()[0]
-        cpus = os.cpu_count() or 1
-        load_pct = round((load1 / cpus) * 100.0, 1)
-        meminfo = pathlib.Path("/proc/meminfo").read_text(encoding="utf-8")
-        vals = {}
-        for ln in meminfo.splitlines():
-            if ":" in ln:
-                k, v = ln.split(":", 1)
-                vals[k.strip()] = int(v.strip().split()[0])
-        total = max(1, vals.get("MemTotal", 1))
-        avail = vals.get("MemAvailable", vals.get("MemFree", total))
-        free_pct = round((avail / total) * 100.0, 1)
-        ok = load_pct <= 90.0 and free_pct >= 15.0
-        return {"ok": ok, "platform": "linux-vm", "load_pct": load_pct, "free_mem_pct": free_pct}
-    except Exception:
-        return {"ok": True, "platform": "linux-vm", "reason": "fallback"}
+    from . import config as _cfg
+    from .guard_preflight import run_resource_guard
+
+    env_cfg = _cfg.guard_preflight_env()
+    target = pathlib.Path(env_cfg["guard_script_path"]) if env_cfg["guard_script_path"] else GUARD
+    return run_resource_guard(guard_path=target, policy_mode=env_cfg["policy_mode"], timeout_s=env_cfg["timeout_s"])
 
 
 @activity.defn
