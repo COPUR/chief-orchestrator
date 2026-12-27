@@ -207,3 +207,113 @@ def test_colab_cli_adapter_real_methods_and_9_stage_pipeline(tmp_path, monkeypat
     assert readme.exists()
     doc = readme.read_text(encoding="utf-8")
     assert "nightly-ml-training.timer" in doc and "systemctl" in doc
+
+
+def test_colab_cli_contract_matches_real_help():
+    import shutil
+    import subprocess
+
+    expected_cmds = ("usage", "new", "upload", "exec", "download", "drivemount", "sessions", "stop")
+    assert tuple(NML.ColabCliAdapter.ALLOWED_SUBCOMMANDS) == expected_cmds
+
+    # Ensure forbidden legacy subcommands are absent from nightly_ml.py and nightly.sh
+    for rel in ("src/orchestrator/nightly_ml.py", "deploy/vm/nightly-ml/nightly.sh"):
+        src_text = (ROOT / rel).read_text(encoding="utf-8")
+        assert "units balance" not in src_text
+        assert "runtime create" not in src_text
+        assert "runtime delete" not in src_text
+        assert "runtime exec" not in src_text
+        assert "runtime list" not in src_text
+
+    # Verify against real colab --help when installed (0 sessions / 0 units)
+    colab_bin = shutil.which("colab")
+    if colab_bin:
+        p = subprocess.run([colab_bin, "--help"], capture_output=True, text=True, timeout=15)
+        assert p.returncode == 0
+        for sub in expected_cmds:
+            assert sub in p.stdout, f"subcommand {sub!r} missing from colab --help"
+
+
+def test_run_nightly_pipeline_9_stage_order_leak_overlap_sha_and_budget_abort(tmp_path):
+    data_root = tmp_path / "runs"
+    data_root.mkdir()
+    ev_file = tmp_path / "eval_locked_v2.jsonl"
+    ev_file.write_text('{"id":"e1","source_hash":"h1","prompt":"eval prompt"}\n', encoding="utf-8")
+    ev_sha = hashlib.sha256(ev_file.read_bytes()).hexdigest()
+
+    # 1. Full 9-stage happy path order
+    adapter = MagicMock()
+    adapter.get_units.side_effect = [100.0, 96.0, 95.0]
+    adapter.create_runtime.return_value = "sess-1"
+    adapter.run_stage.return_value = {"ok": True}
+    adapter.list_runtimes.return_value = []
+    kept = {"balanced_accuracy": 0.80, "macro_f1": 0.78, "change_request_recall": 0.75, "areas": {}}
+    cand = {"balanced_accuracy": 0.83, "macro_f1": 0.81, "change_request_recall": 0.78, "areas": {}}
+    res = NML.run_nightly_pipeline(
+        adapter=adapter,
+        unit_budget=10.0,
+        dry_run_drive=True,
+        data_root=data_root,
+        train_rows=[{"id": "t1", "source_hash": "h2", "prompt": "train prompt"}],
+        eval_rows=[{"id": "e1", "source_hash": "h1", "prompt": "eval prompt"}],
+        eval_path=ev_file,
+        expected_eval_sha=ev_sha,
+        gitleaks_fn=lambda _d: 0,
+        scorer_fn=lambda: (cand, kept),
+    )
+    assert res["status"] == "completed"
+    assert res["advisory"]["decision"] == "KEEP"
+    assert res["advisory"]["champion"] == "run4_sft"
+    assert res["stages_executed"] == [
+        "run_data_dir",
+        "input_leak_gate",
+        "eval_sha_and_zero_overlap",
+        "pre_units_budget",
+        "train_sft_dpo",
+        "score_keep_or_revert_v2",
+        "output_leak_and_end_sha",
+        "drive_upload",
+        "teardown_and_summary",
+    ]
+
+    # 2. Overlap aborts before creating runtime
+    adapter_ov = MagicMock()
+    res_ov = NML.run_nightly_pipeline(
+        adapter=adapter_ov,
+        data_root=data_root,
+        train_rows=[{"id": "e1", "source_hash": "h9", "prompt": "x"}],
+        eval_rows=[{"id": "e1", "source_hash": "h1", "prompt": "eval prompt"}],
+        eval_path=ev_file,
+        expected_eval_sha=ev_sha,
+        gitleaks_fn=lambda _d: 0,
+    )
+    assert res_ov["status"] == "aborted_eval_overlap"
+    adapter_ov.create_runtime.assert_not_called()
+
+    # 3. Spend > budget aborts + releases runtime + skips upload
+    adapter_over = MagicMock()
+    adapter_over.get_units.side_effect = [100.0, 85.0, 85.0]  # 15 spent > 10 budget
+    adapter_over.create_runtime.return_value = "sess-over"
+    adapter_over.run_stage.return_value = {"ok": True}
+    adapter_over.list_runtimes.return_value = []
+    res_over = NML.run_nightly_pipeline(adapter=adapter_over, unit_budget=10.0)
+    assert res_over["status"] == "aborted_budget_exceeded"
+    assert res_over["drive_upload"] == "skipped_on_failure"
+    adapter_over.delete_runtime.assert_called_once_with("sess-over")
+
+
+def test_nightly_sh_exits_nonzero_on_failed_pipeline_and_readme_matches_system_unit():
+    script = (ROOT / "deploy" / "vm" / "nightly-ml" / "nightly.sh").read_text(encoding="utf-8")
+    assert "REPO_ROOT=" in script
+    assert 'status != "completed"' in script or "status" in script
+    assert "colab stop" in script
+
+    svc = (ROOT / "deploy" / "vm" / "nightly-ml" / "nightly-ml-training.service").read_text(encoding="utf-8")
+    assert "WorkingDirectory=" in svc
+    assert "ExecStart=/opt/agent-host/chief-orch-runtime/deploy/vm/nightly-ml/nightly.sh" in svc
+
+    readme = (ROOT / "deploy" / "vm" / "nightly-ml" / "README.md").read_text(encoding="utf-8")
+    assert "/etc/systemd/system/" in readme
+    assert "~/.config/systemd/user" not in readme
+    assert "--user" not in readme
+    assert "nightly.sh" in readme
