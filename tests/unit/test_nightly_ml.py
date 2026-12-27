@@ -398,3 +398,66 @@ def test_name_rules_list_format_fail_closed_dead_proc_and_missing_out_sha_fail(t
         gitleaks_fn=lambda _d: 0,
     )
     assert res_nosha["status"] == "failed" and res_nosha["state_updated"] is False
+
+
+def test_launch_and_status_scripts_coverage_and_ds_masker_upload_gate(tmp_path, monkeypatch):
+    import importlib.util
+    import os
+    import stat
+    import subprocess
+
+    # 1. Execute launch.py and status.py with mocked subprocess (>=85% cov individually)
+    run_calls: list[Any] = []
+    popen_calls: list[Any] = []
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: (run_calls.append(a) or MagicMock(returncode=0, stdout="EXIT_CODE=0\nPROC_COUNT=0\n")))
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: (popen_calls.append(a) or MagicMock()))
+    monkeypatch.setattr(os, "makedirs", lambda *a, **kw: None)
+    monkeypatch.setattr("builtins.open", lambda *a, **kw: MagicMock(__enter__=lambda s: s, __exit__=lambda *x: None))
+
+    for mod_name, fname in (("nightly_launch_mod", "launch.py"), ("nightly_status_mod", "status.py")):
+        spec = importlib.util.spec_from_file_location(mod_name, ROOT / "deploy" / "vm" / "nightly-ml" / fname)
+        mod = importlib.util.module_from_spec(spec)
+        assert spec and spec.loader
+        spec.loader.exec_module(mod)
+        mod.main()
+    assert len(run_calls) >= 2 and len(popen_calls) >= 1
+    monkeypatch.undo()
+
+    # 2. DS Masker upload gate catches repo name from repos.txt and sends Telegram summary on abort
+    tg_msgs: list[str] = []
+    r_dir = tmp_path / "r_repo_hit"
+    (r_dir / "data").mkdir(parents=True)
+    (r_dir / "data" / "train_sft.jsonl").write_text('{"prompt":"leaked SecretRepoXYZ here"}\n', encoding="utf-8")
+    ev = tmp_path / "ev.jsonl"
+    ev.write_text('{"id":"1","prompt":"clean"}\n', encoding="utf-8")
+    rule = tmp_path / "rule.json"
+    rule.write_text("{}\n", encoding="utf-8")
+    nr = tmp_path / "name_rules.json"
+    nr.write_text('[["org","DummyOrg","<ORG>"]]', encoding="utf-8")
+    repos_txt = tmp_path / "repos.txt"
+    repos_txt.write_text("SecretRepoXYZ\n", encoding="utf-8")
+    fake_gl = tmp_path / "gitleaks"
+    fake_gl.write_text("#!/usr/bin/env python3\nimport json, sys\nfor i,a in enumerate(sys.argv):\n  if a=='--report-path': open(sys.argv[i+1],'w').write('[]')\n", encoding="utf-8")
+    fake_gl.chmod(fake_gl.stat().st_mode | stat.S_IXUSR)
+
+    adapter = MagicMock()
+    res = NML.run_interface_nightly(
+        prep_runner=lambda: 0,
+        run_dir=r_dir,
+        scripts_dir=ROOT / "deploy" / "vm" / "nightly-ml",
+        eval_path=ev,
+        rule_v2_path=rule,
+        state_path=tmp_path / "state.json",
+        adapter=adapter,
+        session_name="nightly-repo-hit",
+        launch_script=ROOT / "deploy" / "vm" / "nightly-ml" / "launch.py",
+        status_script=ROOT / "deploy" / "vm" / "nightly-ml" / "status.py",
+        masker_dir=ROOT / "tests" / "unit" / "nightly_ml" / "stubs",
+        name_rules_path=nr,
+        repos_list_path=repos_txt,
+        gitleaks_bin=str(fake_gl),
+        telegram_sender=tg_msgs.append,
+    )
+    assert res["status"] == "aborted_upload_leak"
+    adapter.create_runtime.assert_not_called()
+    assert len(tg_msgs) == 1 and "aborted_upload_leak" in tg_msgs[0]
