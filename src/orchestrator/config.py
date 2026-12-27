@@ -1067,13 +1067,12 @@ def gate_a_quarantine_path(env: dict[str, str] | None = None) -> pathlib.Path:
 def gate_a_runtime_env(env: dict[str, str] | None = None) -> dict[str, str]:
     """Return Twelve-Factor Gate A worker runtime configuration from env with portable defaults."""
     source = os.environ if env is None else env
-    home = pathlib.Path.home()
     return {
-        "config_path": source.get("CHIEF_CONFIG", "").strip() or str(ROOT / "config" / "orchestrator.yaml"),
-        "intake_dir": source.get("GATE_A_INTAKE_DIR", "").strip() or str(home / "grok-handover" / "orders" / "intake"),
-        "approvals_path": source.get("GATE_A_APPROVALS_PATH", "").strip() or str(home / "grok-handover" / "orders" / "order-approvals.json"),
+        "config_path": source.get("CHIEF_CONFIG", "").strip() or str(DEFAULT_FILE),
+        "intake_dir": source.get("GATE_A_INTAKE_DIR", "").strip() or str(pathlib.Path("~/grok-handover/orders/intake").expanduser()),
+        "approvals_path": source.get("GATE_A_APPROVALS_PATH", "").strip() or "/etc/agent-host-agents/order-approvals.json",
         "kaneo_api_url": source.get("KANEO_API_URL", "").strip() or "http://127.0.0.1:5173",
         "kaneo_api_key": source.get("KANEO_API_KEY", "").strip(),
-        "kaneo_env_file": source.get("KANEO_ENV_FILE", "").strip() or "/etc/agent-host/kaneo-bot.env",
+        "kaneo_env_file": source.get("KANEO_ENV_FILE", "").strip() or "/etc/agent-host/kaneo-linux-agent-bot.env",
         "credentials_dir": source.get("CREDENTIALS_DIRECTORY", "").strip(),
     }

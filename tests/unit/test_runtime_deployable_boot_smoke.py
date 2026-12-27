@@ -32,11 +32,11 @@ def test_gate_a_runtime_env_keys_and_defaults():
         "credentials_dir",
     }
     assert set(defaults.keys()) == expected_keys
-    assert defaults["kaneo_api_url"].startswith("http://127.0.0.1:")
+    assert defaults["kaneo_api_url"] == "http://127.0.0.1:5173"
     assert defaults["kaneo_api_key"] == ""
-    assert defaults["intake_dir"].endswith("grok-handover/orders/intake")
-    assert defaults["approvals_path"].endswith("grok-handover/orders/order-approvals.json")
-    assert defaults["kaneo_env_file"] == "/etc/agent-host/kaneo-bot.env"
+    assert defaults["intake_dir"] == str(pathlib.Path("~/grok-handover/orders/intake").expanduser())
+    assert defaults["approvals_path"] == "/etc/agent-host-agents/order-approvals.json"
+    assert defaults["kaneo_env_file"] == "/etc/agent-host/kaneo-linux-agent-bot.env"
 
     custom = cfg_mod.gate_a_runtime_env(
         env={
@@ -164,20 +164,27 @@ def test_telegram_bridge_subprocess_dry_run_boot_smoke(tmp_path):
 def test_telegram_bridge_systemd_unit_encodes_interpreter_path_and_readwritepaths():
     assert BRIDGE_UNIT.is_file(), f"missing repository systemd unit: {BRIDGE_UNIT}"
     text = BRIDGE_UNIT.read_text(encoding="utf-8")
+    assert "__SERVICE_" not in text
     lines = [l.strip() for l in text.splitlines() if l.strip() and not l.strip().startswith("#")]
-    assert any(l == "ExecStart=/opt/agent-host/chief-orchestrator/.venv/bin/python3 /opt/agent-host/telegram_bridge/telegram_bridge.py run" for l in lines)
+    assert "ExecStart=/opt/agent-host/chief-orch-runtime/.venv/bin/python /opt/agent-host/telegram_bridge/telegram_bridge.py run" in lines
     assert any(l.startswith("User=") and l != "User=root" for l in lines)
     assert any(l.startswith("Group=") and l != "Group=root" for l in lines)
-    assert any(l == "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin" for l in lines)
-    assert any(l == "EnvironmentFile=-/etc/agent-host/telegram-bridge.env" for l in lines)
-    assert any(l == "ProtectSystem=strict" for l in lines)
-    assert not any(l == "ProtectHome=read-only" for l in lines)
+    assert "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin" in lines
+    assert "EnvironmentFile=/etc/agent-host/telegram.env" in lines
+    assert "ProtectSystem=strict" in lines
+    assert "ProtectHome=read-only" not in lines
+    assert not any(l.startswith("Environment=BRIDGE_STATE_DIR=") for l in lines)
     rw_tokens = []
     for l in lines:
         if l.startswith("ReadWritePaths="):
             rw_tokens.extend(l.split("=", 1)[1].split())
     assert "%h/.config/colab-cli" in rw_tokens
-    assert "%h/.local/state/telegram-bridge" in rw_tokens
+    assert "%h/.local/state" in rw_tokens
+
+    readme = (BRIDGE_UNIT.parent / "README.md").read_text(encoding="utf-8")
+    assert "/opt/agent-host/chief-orch-runtime/.venv/bin/python" in readme
+    assert ".local/state/agent-bridge" in readme
+    assert ".config/colab-cli" in readme
 
 
 def test_static_entrypoint_orchestrator_symbols_exist():
