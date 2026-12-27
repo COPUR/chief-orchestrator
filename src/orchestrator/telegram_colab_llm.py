@@ -16,19 +16,34 @@ TEMPORAL_NAMESPACE = "agentops"
 DAILY_UNIT_CAP = 6.0
 IDLE_TIMEOUT_S = 900.0
 MAX_TELEGRAM_LLM_CHARS = 4096
+DEFAULT_LLAMA_TIMEOUT_S = 420
+DEFAULT_SAMPLING_PARAMS: dict[str, Any] = {
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "repeat_penalty": 1.08,
+    "max_tokens": 3500,
+}
 
 DEFAULT_LAUNCH_PROFILE: dict[str, Any] = {
     "model_repo": "huihui-ai/DeepSeek-R1-Distill-Qwen-32B-abliterated",
     "gguf_provider": "bartowski",
     "gguf_quant": "Q4_K_M",
+    "gguf_file": "DeepSeek-R1-Distill-Qwen-32B-abliterated-Q4_K_M.gguf",
     "gpu": "L4",
-    "ctx_size": 8192,
+    "ctx_size": 20480,
     "n_gpu_layers": 99,
+    "np": 1,
+    "cache_type_k": "q8_0",
+    "cache_type_v": "q8_0",
+    "flash_attn": "on",
+    "host": "127.0.0.1",
+    "port": 8081,
 }
 
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b")
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_THINK_UNCLOSED_RE = re.compile(r"<think>.*$", re.DOTALL | re.IGNORECASE)
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
@@ -37,7 +52,7 @@ def build_llama_server_launch_script(
     auth_header: str,
     profile: Mapping[str, Any] | None = None,
 ) -> str:
-    """Build remote Colab launch script with model download, random auth header, and EXIT/INT/TERM/ERR trap."""
+    """Build detached remote Colab launch script with exact L4 flags, random auth header, and failure trap."""
     p = {**DEFAULT_LAUNCH_PROFILE, **(dict(profile) if profile else {})}
     return (
         "#!/usr/bin/env bash\n"
@@ -48,8 +63,11 @@ def build_llama_server_launch_script(
         f"# Model: {p['model_repo']} ({p['gguf_provider']} {p['gguf_quant']})\n"
         f"huggingface-cli download {p['gguf_provider']}/{p['model_repo'].split('/')[-1]}-GGUF "
         f"--include '*{p['gguf_quant']}*.gguf' --local-dir /content/models\n"
-        f"llama-server --host 127.0.0.1 --port 8080 --ctx-size {int(p['ctx_size'])} "
-        f"--n-gpu-layers {int(p['n_gpu_layers'])} --api-key \"$LLM_AUTH_HEADER\"\n"
+        f"nohup llama-server -m /content/models/{p['gguf_file']} -ngl {int(p['n_gpu_layers'])} "
+        f"-c {int(p['ctx_size'])} -np {int(p['np'])} --cache-type-k {p['cache_type_k']} "
+        f"--cache-type-v {p['cache_type_v']} --flash-attn {p['flash_attn']} "
+        f"--host {p['host']} --port {int(p['port'])} --api-key \"$LLM_AUTH_HEADER\" >/content/llama.log 2>&1 &\n"
+        "trap - EXIT\n"
     )
 
 
@@ -74,6 +92,7 @@ def format_llm_reply_chunks(
     out = str(text or "")
     if not show_think:
         out = _THINK_RE.sub("", out)
+        out = _THINK_UNCLOSED_RE.sub("", out)
     out = _CTRL_RE.sub("", out)
     if auth_header:
         out = out.replace(auth_header, "[redacted]")
@@ -166,8 +185,13 @@ class TelegramColabLLMController:
             return {"ok": True, "show_think": self.show_think}
 
         if cmd == "/llm_status":
+            if self._ledger is not None:
+                usage = self._colab.usage()
+                self.daily_units_used = self._ledger.observe_balance(float(usage.get("included_pro_plus", 0.0)))
             if self._wf is not None and self.active_session:
-                self._wf.query(self.active_session)
+                wf_st = self._wf.query(self.active_session)
+                if isinstance(wf_st, Mapping) and wf_st.get("active") is False:
+                    self.active_session = None
             state_str = "active" if self.active_session else "inactive"
             think_str = "on" if self.show_think else "off"
             msg = f"LLM session: {state_str} | /think: {think_str} | daily units: {self.daily_units_used:.1f}/{self.daily_unit_cap:.1f}"
@@ -408,14 +432,20 @@ def query_llama_server(
     prompt: str,
     auth_header: str,
     *,
-    base_url: str = "http://127.0.0.1:8080",
-    timeout_s: int = 60,
+    base_url: str = "http://127.0.0.1:8081",
+    timeout_s: int = DEFAULT_LLAMA_TIMEOUT_S,
 ) -> str:
-    """Query llama-server /v1/chat/completions with per-session random auth header."""
+    """Query llama-server /v1/chat/completions with per-session random auth header and DS sampling defaults."""
     import json
     import urllib.request
 
-    payload = json.dumps({"messages": [{"role": "user", "content": prompt}], "stream": False}).encode("utf-8")
+    payload = json.dumps(
+        {
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": False,
+            **DEFAULT_SAMPLING_PARAMS,
+        }
+    ).encode("utf-8")
     req = urllib.request.Request(
         f"{base_url.rstrip('/')}/v1/chat/completions",
         data=payload,
@@ -463,3 +493,38 @@ class DailyUnitLedger:
             encoding="utf-8",
         )
         return self.daily_used
+
+
+class TemporalColabLLMBridge:
+    """Sync bridge from TelegramColabLLMController to ColabLLMSessionWorkflow in namespace agentops."""
+
+    def __init__(self, client: Any, *, task_queue: str = "chief-plt") -> None:
+        self._client = client
+        self._task_queue = task_queue
+
+    def _run_coro(self, coro: Any) -> Any:
+        import asyncio
+
+        return asyncio.run(coro)
+
+    def start(self, session_id: str, daily_used: float) -> None:
+        self._run_coro(
+            self._client.start_workflow(
+                ColabLLMSessionWorkflow.run,
+                {"session_id": session_id, "idle_timeout_s": int(IDLE_TIMEOUT_S), "daily_cap": DAILY_UNIT_CAP, "daily_used": daily_used},
+                id=f"plt-telegram-llm-{session_id}",
+                task_queue=self._task_queue,
+            )
+        )
+
+    def touch(self, session_id: str) -> None:
+        h = self._client.get_workflow_handle(f"plt-telegram-llm-{session_id}")
+        self._run_coro(h.signal(ColabLLMSessionWorkflow.touch_activity))
+
+    def query(self, session_id: str) -> dict[str, Any]:
+        h = self._client.get_workflow_handle(f"plt-telegram-llm-{session_id}")
+        return dict(self._run_coro(h.query(ColabLLMSessionWorkflow.get_state)) or {})
+
+    def stop(self, session_id: str, reason: str) -> None:
+        h = self._client.get_workflow_handle(f"plt-telegram-llm-{session_id}")
+        self._run_coro(h.signal(ColabLLMSessionWorkflow.stop_session, reason))

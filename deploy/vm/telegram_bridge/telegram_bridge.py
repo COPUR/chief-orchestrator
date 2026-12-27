@@ -40,7 +40,9 @@ import urllib.request
 
 from pathlib import Path
 
-_ORCH_SRC = Path(os.environ.get("ORCHESTRATOR_SRC_DIR") or (Path(__file__).resolve().parents[3] / "src"))
+_parents = Path(__file__).resolve().parents
+_fallback_src = (_parents[3] / "src") if len(_parents) > 3 else Path("/opt/agent-host/chief-orch-runtime/src")
+_ORCH_SRC = Path(os.environ.get("ORCHESTRATOR_SRC_DIR") or _fallback_src)
 if _ORCH_SRC.is_dir() and str(_ORCH_SRC) not in sys.path:
     sys.path.insert(0, str(_ORCH_SRC))
 from pathlib import Path
@@ -261,7 +263,7 @@ def build_default_llm_controller(tg: Telegram):
         query_llama_server,
     )
 
-    base_url = os.environ.get("LLAMA_SERVER_URL", "http://127.0.0.1:8080")
+    base_url = os.environ.get("LLAMA_SERVER_URL", "http://127.0.0.1:8081")
     ledger = DailyUnitLedger(state_dir() / "daily_units.json")
     return TelegramColabLLMController(
         owner_chat_id=allowed_chat_id(),
