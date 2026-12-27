@@ -1052,3 +1052,13 @@ def repo(c, slug) -> dict:
         if r["slug"] == slug:
             return r
     raise ConfigError(f"unknown repo {slug}")
+
+
+def gate_a_quarantine_path(env: dict[str, str] | None = None) -> pathlib.Path:
+    """Return configurable writable Gate A quarantine path from env via single config loader."""
+    source = os.environ if env is None else env
+    explicit = source.get("GATE_A_QUARANTINE_PATH", "").strip()
+    if explicit:
+        return pathlib.Path(explicit)
+    state_dir = source.get("ORCHESTRATOR_STATE_DIR", "").strip() or "var/gate-a"
+    return pathlib.Path(state_dir) / "gate-a-quarantine.json"

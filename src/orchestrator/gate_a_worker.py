@@ -341,12 +341,8 @@ def _load_quarantine(qpath: pathlib.Path | None) -> dict[str, str]:
 
 
 def default_quarantine_path(_approvals_path: str | pathlib.Path | None = None) -> pathlib.Path:
-    """Return configurable writable quarantine path in runtime state dir (never inside approvals_path.parent)."""
-    env_p = os.environ.get("GATE_A_QUARANTINE_PATH", "").strip()
-    if env_p:
-        return pathlib.Path(env_p)
-    state_dir = os.environ.get("ORCHESTRATOR_STATE_DIR", "").strip() or "var/gate-a"
-    return pathlib.Path(state_dir) / "gate-a-quarantine.json"
+    """Return configurable writable quarantine path in runtime state dir via config.py (never inside approvals_path.parent)."""
+    return _cfg_mod.gate_a_quarantine_path()
 
 
 def _save_quarantine(qpath: pathlib.Path | None, data: dict[str, str]) -> None:
