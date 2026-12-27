@@ -4,6 +4,10 @@
 # triple leak gate, pinned locked eval v2 integrity check (start & end), and guaranteed runtime teardown trap.
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+cd "$REPO_ROOT"
+
 DRY_RUN=0
 if [[ "${1:-}" == "--dry-run" ]]; then
   DRY_RUN=1
@@ -35,7 +39,7 @@ verify_eval_sha() {
 
 cleanup() {
   if [[ -n "$RUNTIME_ID" ]]; then
-    colab runtime delete "$RUNTIME_ID" || true
+    colab stop "$RUNTIME_ID" || true
   fi
 }
 trap cleanup EXIT
@@ -50,5 +54,9 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
 fi
 
 # Live 9-stage execution delegated to orchestrator.nightly_ml with ColabCliAdapter
-PYTHONPATH=src python3 -c "from orchestrator.nightly_ml import ColabCliAdapter, run_nightly_pipeline; print(run_nightly_pipeline(adapter=ColabCliAdapter(), unit_budget=float('$UNIT_BUDGET'), dry_run_drive=('$DRY_RUN_DRIVE' == '1')))"
+set +e
+PYTHONPATH=src python3 -c "import sys; from orchestrator.nightly_ml import ColabCliAdapter, run_nightly_pipeline; r = run_nightly_pipeline(adapter=ColabCliAdapter(), unit_budget=float('$UNIT_BUDGET'), dry_run_drive=('$DRY_RUN_DRIVE' == '1')); print(r); sys.exit(0 if r.get('status') == 'completed' else 1)"
+PIPE_RC=$?
+set -e
 verify_eval_sha "end"
+exit "$PIPE_RC"

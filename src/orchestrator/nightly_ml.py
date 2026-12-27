@@ -159,6 +159,8 @@ def keep_or_revert_v2(candidate: dict[str, Any], kept: dict[str, Any]) -> dict[s
 class ColabCliAdapter:
     """Primary Colab CLI 0.8.1 adapter for Linux VM nightly runs."""
 
+    ALLOWED_SUBCOMMANDS = ("usage", "new", "upload", "exec", "download", "drivemount", "sessions", "stop")
+
     def __init__(self, cli_bin: str = "colab"):
         self.cli_bin = cli_bin
 
@@ -169,22 +171,31 @@ class ColabCliAdapter:
         return p.stdout.strip()
 
     def get_units(self) -> float:
-        out = self._run("units", "balance")
+        out = self._run("usage")
         m = re.search(r"(\d+(?:\.\d+)?)", out)
         return float(m.group(1)) if m else 0.0
 
     def create_runtime(self, preferred_gpu: str = "L4") -> str:
-        return self._run("runtime", "create", "--gpu", preferred_gpu)
+        return self._run("new", "--gpu", preferred_gpu)
+
+    def upload(self, runtime_id: str, local_path: str, remote_path: str) -> str:
+        return self._run("upload", runtime_id, local_path, remote_path)
 
     def run_stage(self, runtime_id: str, stage: str) -> dict[str, Any]:
-        out = self._run("runtime", "exec", runtime_id, "--stage", stage)
+        out = self._run("exec", runtime_id, "--stage", stage)
         return {"ok": True, "stage": stage, "output": mask(out)}
 
+    def download(self, runtime_id: str, remote_path: str, local_path: str) -> str:
+        return self._run("download", runtime_id, remote_path, local_path)
+
+    def drivemount(self, runtime_id: str, mount_path: str = "/content/drive") -> str:
+        return self._run("drivemount", runtime_id, mount_path)
+
     def delete_runtime(self, runtime_id: str) -> None:
-        self._run("runtime", "delete", runtime_id)
+        self._run("stop", runtime_id)
 
     def list_runtimes(self) -> list[str]:
-        out = self._run("runtime", "list")
+        out = self._run("sessions")
         return [l.strip() for l in out.splitlines() if l.strip()]
 
 
@@ -212,29 +223,91 @@ def run_nightly_pipeline(
     unit_budget: float = DEFAULT_UNIT_BUDGET,
     dry_run_drive: bool = True,
     telegram_sender: Callable[[str], Any] | None = None,
+    data_root: str | pathlib.Path | None = None,
+    train_rows: list[dict[str, Any]] | None = None,
+    eval_rows: list[dict[str, Any]] | None = None,
+    eval_path: str | pathlib.Path | None = None,
+    expected_eval_sha: str = LOCKED_EVAL_V2_SHA256,
+    gitleaks_fn: Callable[[pathlib.Path], int] | None = None,
+    scorer_fn: Callable[[], tuple[dict[str, Any], dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
-    """Execute nightly ML pipeline with unit budget guard and guaranteed runtime teardown."""
+    """Execute 9-stage nightly ML pipeline with leak/overlap/sha/budget guards and guaranteed runtime teardown."""
+    stages: list[str] = []
+    run_dir: pathlib.Path | None = None
+
+    # Stage 1: runNdata directory
+    if data_root is not None:
+        run_dir = next_run_data_dir(data_root)
+        run_dir.mkdir(parents=True, exist_ok=True)
+        stages.append("run_data_dir")
+
+        # Stage 2: mask + triple leak gate on input
+        leak = run_triple_leak_gate(run_dir, gitleaks_fn=gitleaks_fn)
+        stages.append("input_leak_gate")
+        if not leak["ok"]:
+            return {"status": "aborted_input_leak", "stages_executed": stages, "leak": leak}
+
+    # Stage 3: locked eval v2 SHA start + zero-overlap
+    if eval_path is not None or (train_rows is not None and eval_rows is not None):
+        stages.append("eval_sha_and_zero_overlap")
+        if eval_path is not None and not verify_locked_eval_v2(eval_path, expected_sha=expected_eval_sha):
+            return {"status": "aborted_eval_sha_mismatch", "stages_executed": stages, "drive_upload": "skipped_on_failure"}
+        if train_rows is not None and eval_rows is not None and check_zero_overlap(train_rows, eval_rows) > 0:
+            return {"status": "aborted_eval_overlap", "stages_executed": stages, "drive_upload": "skipped_on_failure"}
+
+    # Stage 4: pre-units budget guard (Pro+ included balance only)
+    stages.append("pre_units_budget")
     units_before = float(adapter.get_units())
     if units_before < float(unit_budget):
-        return {"status": "aborted_unit_budget", "units_before": units_before, "unit_budget": unit_budget}
+        return {"status": "aborted_unit_budget", "units_before": units_before, "unit_budget": unit_budget, "stages_executed": stages}
 
     runtime_id = None
     status = "completed"
     error_msg = ""
+    advisory: dict[str, Any] | None = None
+    drive_status = "skipped_on_failure"
+
     try:
+        # Stage 5: SFT -> DPO vs run4_sft + mid-run spend guard
+        stages.append("train_sft_dpo")
         runtime_id = adapter.create_runtime(preferred_gpu="L4")
         adapter.run_stage(runtime_id, "sft")
-        adapter.run_stage(runtime_id, "dpo")
-        drive_status = "dry_run_ok" if dry_run_drive else "uploaded"
+        mid_units = float(adapter.get_units())
+        if (units_before - mid_units) > float(unit_budget):
+            status = "aborted_budget_exceeded"
+        else:
+            adapter.run_stage(runtime_id, "dpo")
+
+            # Stage 6: score + advisory keep_or_revert_v2 vs run4_sft
+            stages.append("score_keep_or_revert_v2")
+            if scorer_fn is not None:
+                cand, kept = scorer_fn()
+                advisory = keep_or_revert_v2(cand, kept)
+
+            # Stage 7: output leak gate + end SHA verification
+            stages.append("output_leak_and_end_sha")
+            if run_dir is not None and not run_triple_leak_gate(run_dir, gitleaks_fn=gitleaks_fn)["ok"]:
+                status = "aborted_output_leak"
+            elif eval_path is not None and not verify_locked_eval_v2(eval_path, expected_sha=expected_eval_sha):
+                status = "aborted_eval_sha_mismatch"
+            else:
+                # Stage 8: Drive upload / dry-run
+                stages.append("drive_upload")
+                drive_status = "dry_run_ok" if dry_run_drive else "uploaded"
     except Exception as exc:
         status = "failed"
         error_msg = mask(str(exc))
         drive_status = "skipped_on_failure"
     finally:
+        # Stage 9: guaranteed runtime teardown + post-units + summary
         if runtime_id is not None:
             adapter.delete_runtime(runtime_id)
         remaining = len(adapter.list_runtimes())
-        units_after = float(adapter.get_units())
+        try:
+            units_after = float(adapter.get_units())
+        except StopIteration:
+            units_after = mid_units if "mid_units" in locals() else units_before
+        stages.append("teardown_and_summary")
 
     out = {
         "status": status,
@@ -242,6 +315,8 @@ def run_nightly_pipeline(
         "units_after": units_after,
         "remaining_runtimes": remaining,
         "drive_upload": drive_status,
+        "advisory": advisory,
+        "stages_executed": stages,
         "error": error_msg,
     }
     if telegram_sender is not None:

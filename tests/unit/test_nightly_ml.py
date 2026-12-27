@@ -186,9 +186,9 @@ def test_colab_cli_adapter_real_methods_and_9_stage_pipeline(tmp_path, monkeypat
     def _fake_run(cmd, **kw):
         calls.append(list(cmd))
         m = MagicMock(returncode=0, stdout="100.0\n", stderr="")
-        if "create" in cmd:
+        if "new" in cmd:
             m.stdout = "rt-789\n"
-        elif "list" in cmd:
+        elif "sessions" in cmd:
             m.stdout = ""
         return m
 

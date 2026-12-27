@@ -6,6 +6,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 User=alicopur
+WorkingDirectory=/opt/agent-host/chief-orch-runtime
 Environment=NIGHTLY_ML_UNIT_BUDGET=10
 Environment=NIGHTLY_ML_DRY_RUN_DRIVE=1
 ExecStart=/opt/agent-host/chief-orch-runtime/deploy/vm/nightly-ml/nightly.sh
