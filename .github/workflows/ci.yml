@@ -46,7 +46,7 @@ jobs:
             tests/functional/test_release_cli_functional.py \
             tests/functional/test_release_functional.py \
             tests/functional/test_release_more_functional.py \
-            -q -p no:cacheprovider --cov=src/orchestrator --cov-config=.coveragerc --cov-report=term-missing:skip-covered --cov-fail-under=85
+            -q -p no:cacheprovider --cov=src/orchestrator --cov=deploy/vm/nightly-ml --cov-config=.coveragerc --cov-report=term-missing:skip-covered --cov-fail-under=85
   shift-left-security:
     runs-on: [self-hosted, copur-free, linux, arm64]
     timeout-minutes: 30

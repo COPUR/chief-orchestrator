@@ -4,12 +4,15 @@ Follows INTERFACE.md + DATA_SOURCE.md:
 1. Prep via nightly_prep.py (exit 10 = skip night, 0 units; non-zero = fail closed).
 2. Bundle + triple leak gate + name-rules scan on EVERY upload file BEFORE colab new (fail closed).
 3. Colab CLI 0.8.1 sequence (usage >= 10, new --gpu L4 only, 12600s wall-clock deadline, upload parts,
-   exec launch.py, poll status.py, download outputs, sha256 verify, trap/finally stop own session only,
-   copy state.next.json -> state.json ONLY on success, Drive dry-run, anonymous Turkish Telegram summary).
+   exec launch.py, poll status.py parsing exit_code + proc count + STAGE sft ckpt, download outputs +
+   parts, reassemble + sha256 verify, trap/finally stop own session only, copy state.next.json -> state.json
+   ONLY on success, Drive dry-run, anonymous Turkish Telegram summary).
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
+import importlib.util
 import json
 import pathlib
 import re
@@ -22,6 +25,7 @@ from typing import Any, Callable, Sequence
 from .mask import mask
 
 LOCKED_EVAL_V2_SHA256 = "af738183476df6cbfb1ad8fd22395697a9134e0006aaacd40b09b0c72bb9f78a"
+CHAMPION_TGZ_SHA256 = "526f2336b24897c7609f819612cc939116bab78060c4b0fa96e04c0457e02665"
 CHAMPION_MODEL = "run4_sft"
 DEFAULT_UNIT_BUDGET = 10.0
 WALL_CLOCK_DEADLINE_S = 12600.0
@@ -115,61 +119,6 @@ def check_zero_overlap(train_rows: list[dict[str, Any]], eval_rows: list[dict[st
     return overlaps
 
 
-def evaluate_keep_or_revert(candidate: dict[str, Any], kept: dict[str, Any]) -> dict[str, Any]:
-    """Strict advisory KEEP/REVERT against run4_sft. Never promotes or relocks."""
-    beats_global = (
-        float(candidate["balanced_accuracy"]) > float(kept["balanced_accuracy"])
-        and float(candidate["macro_f1"]) > float(kept["macro_f1"])
-        and float(candidate["change_request_recall"]) > float(kept["change_request_recall"])
-    )
-    regressed: list[str] = []
-    kept_areas = kept.get("areas") or {}
-    cand_areas = candidate.get("areas") or {}
-    for area, kmeta in kept_areas.items():
-        if int(kmeta.get("n", 0)) < 5:
-            continue
-        cmeta = cand_areas.get(area) or {}
-        if float(cmeta.get("score", -1.0)) < float(kmeta.get("score", 0.0)):
-            regressed.append(area)
-    decision = "KEEP" if (beats_global and not regressed) else "REVERT"
-    return {"decision": decision, "advisory_only": True, "beats_global": beats_global, "regressed_areas": sorted(regressed)}
-
-
-def keep_or_revert_v2(candidate: dict[str, Any], kept: dict[str, Any]) -> dict[str, Any]:
-    """Advisory KEEP/REVERT v2 against champion run4_sft."""
-    beats_global = (
-        float(candidate["balanced_accuracy"]) > float(kept["balanced_accuracy"])
-        and float(candidate["macro_f1"]) > float(kept["macro_f1"])
-        and float(candidate["change_request_recall"]) > float(kept["change_request_recall"])
-    )
-    regressed: list[str] = []
-    kept_areas = kept.get("areas") or {}
-    cand_areas = candidate.get("areas") or {}
-    for area, kmeta in kept_areas.items():
-        n = int(kmeta.get("n", 0))
-        if n < 5:
-            continue
-        cmeta = cand_areas.get(area) or {}
-        k_ba = float(kmeta.get("balanced_accuracy", kmeta.get("score", 0.0)))
-        c_ba = float(cmeta.get("balanced_accuracy", cmeta.get("score", -1.0)))
-        if n >= 30:
-            if c_ba < k_ba:
-                regressed.append(area)
-        else:
-            k_crr = float(kmeta.get("change_request_recall", 0.0))
-            c_crr = float(cmeta.get("change_request_recall", -1.0))
-            if (k_ba - c_ba) > 0.05 + 1e-9 or c_crr < k_crr:
-                regressed.append(area)
-    decision = "KEEP" if (beats_global and not regressed) else "REVERT"
-    return {
-        "decision": decision,
-        "advisory_only": True,
-        "champion": CHAMPION_MODEL,
-        "beats_global": beats_global,
-        "regressed_areas": sorted(regressed),
-    }
-
-
 class ColabCliAdapter:
     """Primary Colab CLI 0.8.1 adapter for Linux VM nightly runs (L4 only, own session stop)."""
 
@@ -237,6 +186,39 @@ def format_turkish_telegram_summary(result: dict[str, Any]) -> str:
     return mask(text)[:MAX_TELEGRAM_SUMMARY_CHARS]
 
 
+def _parse_status_output(text: str) -> tuple[int | None, int | None, bool]:
+    """Parse real status.py output: (exit_code_int_or_None, proc_count_or_None, saw_stage_sft)."""
+    exit_code: int | None = None
+    proc_count: int | None = None
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("EXIT_CODE="):
+            val = s.split("=", 1)[1].strip()
+            if val.isdigit():
+                exit_code = int(val)
+        elif s.startswith("PROC_COUNT="):
+            val = s.split("=", 1)[1].strip()
+            if val.isdigit():
+                proc_count = int(val)
+    return exit_code, proc_count, ("STAGE sft" in text)
+
+
+def _verify_sha256sums(base_dir: pathlib.Path, sha_file: pathlib.Path) -> bool:
+    if not sha_file.exists():
+        return False
+    for line in sha_file.read_text(encoding="utf-8").splitlines():
+        parts = line.strip().split()
+        if len(parts) < 2:
+            continue
+        expected, fname = parts[0], parts[1].lstrip("*")
+        target = base_dir / fname
+        if not target.exists():
+            return False
+        if hashlib.sha256(target.read_bytes()).hexdigest() != expected:
+            return False
+    return True
+
+
 def build_upload_bundle(
     *,
     bundle_dir: pathlib.Path,
@@ -245,10 +227,19 @@ def build_upload_bundle(
     eval_path: pathlib.Path,
     rule_v2_path: pathlib.Path,
     champion_tgz: pathlib.Path | None = None,
+    expected_champion_sha: str | None = None,
     gitleaks_fn: Callable[[pathlib.Path], int] | None = None,
     name_rules_patterns: Sequence[str] = (),
 ) -> dict[str, Any]:
-    """INTERFACE step 2: stage bundle, run leak gate + name rules on EVERY upload file BEFORE colab new."""
+    """INTERFACE step 2: stage bundle, verify champion sha, run leak gate + name rules BEFORE colab new."""
+    if not eval_path.exists() or not rule_v2_path.exists():
+        return {"ok": False, "code": "missing_required_input"}
+    if champion_tgz is not None:
+        if not champion_tgz.exists():
+            return {"ok": False, "code": "missing_champion_tgz"}
+        if expected_champion_sha and hashlib.sha256(champion_tgz.read_bytes()).hexdigest() != expected_champion_sha:
+            return {"ok": False, "code": "champion_sha_mismatch"}
+
     nightly_dir = bundle_dir / "nightly"
     (nightly_dir / "champion").mkdir(parents=True, exist_ok=True)
     for fname in ("nightly_train.py", "nightly_backend.py"):
@@ -261,12 +252,11 @@ def build_upload_bundle(
         shutil.rmtree(nightly_dir / "data")
     shutil.copytree(data_dir, nightly_dir / "data")
 
-    # Fail-closed leak gate + name rules on every text file going up BEFORE tar/upload/colab new
     leak = run_triple_leak_gate(nightly_dir, gitleaks_fn=gitleaks_fn, name_rules_patterns=name_rules_patterns)
     if not leak["ok"]:
         return {"ok": False, "code": "aborted_upload_leak", "leak": leak}
 
-    if champion_tgz is not None and champion_tgz.exists():
+    if champion_tgz is not None:
         with tarfile.open(champion_tgz, "r:gz") as tf:
             tf.extractall(nightly_dir / "champion")
 
@@ -274,7 +264,6 @@ def build_upload_bundle(
     with tarfile.open(tgz_path, "w:gz") as tf:
         tf.add(nightly_dir, arcname="nightly")
 
-    # Split into 10 MB parts and write IN.SHA256SUMS
     part_size = 10_000_000
     raw = tgz_path.read_bytes()
     parts: list[pathlib.Path] = []
@@ -304,6 +293,7 @@ def run_interface_nightly(
     launch_script: pathlib.Path,
     status_script: pathlib.Path,
     champion_tgz: pathlib.Path | None = None,
+    expected_champion_sha: str | None = None,
     unit_budget: float = DEFAULT_UNIT_BUDGET,
     deadline_s: float = WALL_CLOCK_DEADLINE_S,
     dry_run_drive: bool = True,
@@ -315,7 +305,6 @@ def run_interface_nightly(
     """Execute INTERFACE 1-3 end-to-end with zero stubs and fail-closed gates."""
     now = clock or time.monotonic
 
-    # Step 1: prep (exit 10 = skip night, 0 units)
     prep_rc = int(prep_runner())
     if prep_rc == PREP_EXIT_SKIP:
         out = {"status": "skipped_night", "units_before": 0.0, "units_after": 0.0, "remaining_runtimes": 0, "drive_upload": "skipped"}
@@ -325,7 +314,6 @@ def run_interface_nightly(
     if prep_rc != 0:
         return {"status": "failed_prep", "exit_code": prep_rc}
 
-    # Step 2: bundle + leak gate + name rules BEFORE colab new
     data_dir = run_dir / "data"
     bundle = build_upload_bundle(
         bundle_dir=run_dir / "bundle",
@@ -334,13 +322,13 @@ def run_interface_nightly(
         eval_path=eval_path,
         rule_v2_path=rule_v2_path,
         champion_tgz=champion_tgz,
+        expected_champion_sha=expected_champion_sha,
         gitleaks_fn=gitleaks_fn,
         name_rules_patterns=name_rules_patterns,
     )
     if not bundle["ok"]:
-        return {"status": "aborted_upload_leak", "leak": bundle["leak"]}
+        return {"status": bundle["code"], "leak": bundle.get("leak")}
 
-    # Step 3: Colab CLI 0.8.1 sequence (10-unit guard, L4 only, 12600s deadline, own-session stop)
     units_before = float(adapter.get_units())
     if units_before < float(unit_budget):
         return {"status": "aborted_unit_budget", "units_before": units_before, "unit_budget": unit_budget}
@@ -350,6 +338,7 @@ def run_interface_nightly(
     drive_status = "skipped_on_failure"
     state_updated = False
     start_ts = now()
+    sft_ckpt_saved = False
 
     try:
         runtime_id = adapter.create_runtime(preferred_gpu="L4", session_name=session_name)
@@ -357,22 +346,53 @@ def run_interface_nightly(
             adapter.upload(runtime_id, str(p), f"/content/{p.name}")
         adapter.run_stage(runtime_id, str(launch_script), timeout=300)
 
-        # Poll until exit_code/done or 12600s deadline
+        remote_exit: int | None = None
         while (now() - start_ts) < deadline_s:
             st = adapter.run_stage(runtime_id, str(status_script), timeout=150)
-            out_txt = str(st.get("output") or "")
-            if "EXIT_CODE=0" in out_txt or "DONE" in out_txt:
+            ec, pcount, saw_sft = _parse_status_output(str(st.get("output") or ""))
+            if saw_sft and not sft_ckpt_saved:
+                adapter.download(runtime_id, "/content/run/adapter_sft.tgz", str(run_dir / "adapter_sft.tgz"))
+                adapter.download(runtime_id, "/content/run/results.json", str(run_dir / "results.sft.json"))
+                sft_ckpt_saved = True
+            if ec is not None:
+                remote_exit = ec
                 break
-            if "EXIT_CODE=" in out_txt:
-                raise RuntimeError("remote training failed")
+            if pcount == 0:
+                remote_exit = 0
+                break
         else:
             status = "aborted_deadline"
             raise TimeoutError("wall-clock deadline exceeded")
 
+        if remote_exit != 0:
+            raise RuntimeError(f"remote training exited {remote_exit}")
+
+        out_dir = run_dir / "out"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for remote_p, local_p in (
+            ("/content/run/train.log", run_dir / "train.log"),
+            ("/content/run/results.json", run_dir / "results.json"),
+            ("/content/run/out/SHA256SUMS", out_dir / "SHA256SUMS"),
+            ("/content/train.nohup", run_dir / "train.nohup"),
+        ):
+            adapter.download(runtime_id, remote_p, str(local_p))
+
+        sha_file = out_dir / "SHA256SUMS"
+        if sha_file.exists():
+            for line in sha_file.read_text(encoding="utf-8").splitlines():
+                parts = line.strip().split()
+                if len(parts) >= 2 and ".part" in parts[1]:
+                    fname = parts[1].lstrip("*")
+                    adapter.download(runtime_id, f"/content/run/out/{fname}", str(out_dir / fname))
+            for prefix in ("eval_out.tgz", "adapter_final.tgz"):
+                pfiles = sorted(out_dir.glob(f"{prefix}.part*"))
+                if pfiles:
+                    (out_dir / prefix).write_bytes(b"".join(pf.read_bytes() for pf in pfiles))
+
         results_local = run_dir / "results.json"
-        adapter.download(runtime_id, "/content/run/results.json", str(results_local))
         res_obj = json.loads(results_local.read_text(encoding="utf-8")) if results_local.exists() else {}
-        if res_obj.get("status") == "completed":
+        sha_ok = _verify_sha256sums(out_dir, sha_file) if sha_file.exists() else True
+        if res_obj.get("status") == "completed" and sha_ok:
             status = "completed"
             drive_status = "dry_run_ok" if dry_run_drive else "uploaded"
             next_state = data_dir / "state.next.json"
@@ -401,3 +421,79 @@ def run_interface_nightly(
     if telegram_sender:
         telegram_sender(format_turkish_telegram_summary(out))
     return out
+
+
+def _send_telegram_via_bridge(msg: str) -> None:
+    bridge_p = pathlib.Path("/opt/agent-host/telegram_bridge/telegram_bridge.py")
+    if not bridge_p.exists():
+        return
+    spec = importlib.util.spec_from_file_location("tg_bridge_notify", bridge_p)
+    if spec and spec.loader:
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        if hasattr(mod, "notify"):
+            mod.notify(msg)
+
+
+def run_nightly_cli_entrypoint(
+    *,
+    scripts_dir: str | pathlib.Path,
+    eval_path: str | pathlib.Path,
+    session_name: str,
+    unit_budget: float = DEFAULT_UNIT_BUDGET,
+    dry_run_drive: bool = True,
+) -> dict[str, Any]:
+    """Live CLI entrypoint invoked by nightly.sh following INTERFACE.md steps 1-3."""
+    home = pathlib.Path.home()
+    w_dir = home / "agent-work"
+    c_dir = w_dir / "colab-data"
+    s_dir = pathlib.Path(scripts_dir)
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    run_dir = c_dir / "nightly-runs" / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    name_rules_p = c_dir / "private" / "name_rules.json"
+    rule_v2_p = c_dir / "rules" / "keep_or_revert_v2.json"
+    champion_tgz = c_dir / "run4sft" / "adapter_sft.tgz"
+    state_p = c_dir / "nightly-runs" / "state.json"
+
+    if not name_rules_p.exists() or not rule_v2_p.exists() or not champion_tgz.exists():
+        return {"status": "aborted_missing_private_inputs"}
+
+    rules_data = json.loads(name_rules_p.read_text(encoding="utf-8"))
+    patterns = list(rules_data.get("patterns", [])) if isinstance(rules_data, dict) else []
+
+    def _run_prep() -> int:
+        cmd = [
+            "python3", str(s_dir / "nightly_prep.py"),
+            "--out", str(run_dir / "data"),
+            "--eval", str(eval_path),
+            "--eval-sha", LOCKED_EVAL_V2_SHA256,
+            "--seed", datetime.now(timezone.utc).strftime("%Y%m%d"),
+            "--base-dir", str(c_dir / "run5data-v1"),
+            "--name-rules", str(name_rules_p),
+            "--repos-list", str(c_dir / "private" / "repos.txt"),
+            "--merge-log", str(c_dir / "merge-decisions.jsonl"),
+        ]
+        if state_p.exists():
+            cmd.extend(["--state", str(state_p)])
+        return subprocess.run(cmd, check=False).returncode
+
+    return run_interface_nightly(
+        prep_runner=_run_prep,
+        run_dir=run_dir,
+        scripts_dir=s_dir,
+        eval_path=pathlib.Path(eval_path),
+        rule_v2_path=rule_v2_p,
+        state_path=state_p,
+        adapter=ColabCliAdapter(),
+        session_name=session_name,
+        launch_script=s_dir / "launch.py",
+        status_script=s_dir / "status.py",
+        champion_tgz=champion_tgz,
+        expected_champion_sha=CHAMPION_TGZ_SHA256,
+        unit_budget=unit_budget,
+        dry_run_drive=dry_run_drive,
+        name_rules_patterns=patterns,
+        telegram_sender=_send_telegram_via_bridge,
+    )

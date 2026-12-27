@@ -49,34 +49,19 @@ def test_locked_eval_sha256_and_zero_overlap(tmp_path):
     assert NML.check_zero_overlap([{"id": "t2", "source_hash": "h9", "prompt": "exact eval prompt here"}], eval_rows) >= 1
 
 
-def test_strict_advisory_keep_or_revert_and_v2():
-    kept = {
-        "balanced_accuracy": 0.80,
-        "macro_f1": 0.78,
-        "change_request_recall": 0.75,
-        "areas": {
-            "large": {"n": 35, "balanced_accuracy": 0.85, "change_request_recall": 0.80, "score": 0.85},
-            "medium": {"n": 15, "balanced_accuracy": 0.82, "change_request_recall": 0.78, "score": 0.82},
-            "tiny": {"n": 3, "balanced_accuracy": 0.90, "change_request_recall": 0.90, "score": 0.90},
-        },
-    }
-    cand_ok = {
-        "balanced_accuracy": 0.83,
-        "macro_f1": 0.81,
-        "change_request_recall": 0.77,
-        "areas": {
-            "large": {"n": 35, "balanced_accuracy": 0.85, "change_request_recall": 0.80, "score": 0.85},
-            "medium": {"n": 15, "balanced_accuracy": 0.78, "change_request_recall": 0.78, "score": 0.82},
-            "tiny": {"n": 3, "balanced_accuracy": 0.40, "change_request_recall": 0.40, "score": 0.40},
-        },
-    }
-    assert NML.evaluate_keep_or_revert(cand_ok, kept)["decision"] == "KEEP"
-    r_v2 = NML.keep_or_revert_v2(cand_ok, kept)
-    assert r_v2["decision"] == "KEEP" and r_v2["champion"] == "run4_sft"
+def test_parse_status_output_and_sha256sums_verification(tmp_path):
+    ec, pc, sft = NML._parse_status_output("2026-12-27\nEXIT_CODE=0\nSTAGE sft\nPROC_COUNT=0\n")
+    assert ec == 0 and pc == 0 and sft is True
+    ec2, pc2, sft2 = NML._parse_status_output("2026-12-27\nEXIT_CODE=\nPROC_COUNT=1\n")
+    assert ec2 is None and pc2 == 1 and sft2 is False
 
-    # Large (n>=30) BA drop -> REVERT
-    cand_bad = {**cand_ok, "areas": {**cand_ok["areas"], "large": {"n": 35, "balanced_accuracy": 0.84, "change_request_recall": 0.80}}}
-    assert NML.keep_or_revert_v2(cand_bad, kept)["decision"] == "REVERT"
+    f = tmp_path / "out.bin"
+    f.write_bytes(b"hello")
+    sha_f = tmp_path / "SHA256SUMS"
+    sha_f.write_text(f"{hashlib.sha256(b'hello').hexdigest()}  out.bin\n", encoding="utf-8")
+    assert NML._verify_sha256sums(tmp_path, sha_f) is True
+    sha_f.write_text("0" * 64 + "  out.bin\n", encoding="utf-8")
+    assert NML._verify_sha256sums(tmp_path, sha_f) is False
 
 
 def test_interface_nightly_skip_leak_budget_deadline_and_success_state_copy(tmp_path):
@@ -237,3 +222,86 @@ def test_installed_nightly_sh_live_with_fake_colab_completes_and_missing_input_e
         timeout=15,
     )
     assert p_miss.returncode != 0
+
+
+def test_cli_entrypoint_missing_inputs_and_sft_ckpt_and_out_parts_reassembly(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    r_miss = NML.run_nightly_cli_entrypoint(
+        scripts_dir=ROOT / "deploy" / "vm" / "nightly-ml",
+        eval_path=tmp_path / "missing.jsonl",
+        session_name="nightly-test",
+    )
+    assert r_miss["status"] == "aborted_missing_private_inputs"
+
+    # Exercise STAGE sft checkpoint download + out/SHA256SUMS .part reassembly + sha verification
+    r_dir = tmp_path / "run_parts"
+    (r_dir / "data").mkdir(parents=True)
+    (r_dir / "data" / "train_sft.jsonl").write_text('{"prompt":"ok"}\n', encoding="utf-8")
+    (r_dir / "data" / "state.next.json").write_text('{"seen":[]}\n', encoding="utf-8")
+    ev = tmp_path / "ev.jsonl"
+    ev.write_text('{"id":"1"}\n', encoding="utf-8")
+    rule = tmp_path / "rule.json"
+    rule.write_text("{}\n", encoding="utf-8")
+    launch_py = tmp_path / "launch.py"
+    launch_py.write_text("print('launched')\n", encoding="utf-8")
+    status_py = tmp_path / "status.py"
+    status_py.write_text("print('EXIT_CODE=0')\n", encoding="utf-8")
+
+    part_bytes = b"eval-tar-bytes"
+    part_sha = hashlib.sha256(part_bytes).hexdigest()
+
+    def _dl(_rt, rem, loc):
+        lp = pathlib.Path(loc)
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        if rem.endswith("results.json"):
+            lp.write_text('{"status":"completed"}', encoding="utf-8")
+        elif rem.endswith("SHA256SUMS"):
+            lp.write_text(f"{part_sha}  eval_out.tgz\n{part_sha}  eval_out.tgz.part000\n", encoding="utf-8")
+        elif rem.endswith(".part000"):
+            lp.write_bytes(part_bytes)
+        else:
+            lp.write_text("log\n", encoding="utf-8")
+
+    adapter = MagicMock()
+    adapter.get_units.side_effect = [25.0, 20.0]
+    adapter.create_runtime.return_value = "nightly-p1"
+    adapter.run_stage.side_effect = [
+        {"ok": True, "output": "launched"},
+        {"ok": True, "output": "STAGE sft\nPROC_COUNT=1\n"},
+        {"ok": True, "output": "EXIT_CODE=0\nPROC_COUNT=0\n"},
+    ]
+    adapter.download.side_effect = _dl
+    adapter.list_runtimes.return_value = []
+
+    res = NML.run_interface_nightly(
+        prep_runner=lambda: 0,
+        run_dir=r_dir,
+        scripts_dir=ROOT / "deploy" / "vm" / "nightly-ml",
+        eval_path=ev,
+        rule_v2_path=rule,
+        state_path=tmp_path / "state.json",
+        adapter=adapter,
+        session_name="nightly-p1",
+        launch_script=launch_py,
+        status_script=status_py,
+        gitleaks_fn=lambda _d: 0,
+    )
+    assert res["status"] == "completed" and res["state_updated"] is True
+    assert (r_dir / "adapter_sft.tgz").exists()
+    assert (r_dir / "out" / "eval_out.tgz").read_bytes() == part_bytes
+
+    # Also exercise run_nightly_cli_entrypoint skip-night (exit 10) path in isolated HOME
+    c_dir = tmp_path / "agent-work" / "colab-data"
+    (c_dir / "private").mkdir(parents=True)
+    (c_dir / "rules").mkdir(parents=True)
+    (c_dir / "run4sft").mkdir(parents=True)
+    (c_dir / "private" / "name_rules.json").write_text('{"patterns":[]}', encoding="utf-8")
+    (c_dir / "rules" / "keep_or_revert_v2.json").write_text("{}", encoding="utf-8")
+    (c_dir / "run4sft" / "adapter_sft.tgz").write_bytes(b"tgz")
+    monkeypatch.setattr("subprocess.run", lambda *a, **kw: MagicMock(returncode=10, stdout="", stderr=""))
+    r_skip = NML.run_nightly_cli_entrypoint(
+        scripts_dir=ROOT / "deploy" / "vm" / "nightly-ml",
+        eval_path=ev,
+        session_name="nightly-skip",
+    )
+    assert r_skip["status"] == "skipped_night"

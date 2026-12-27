@@ -5,8 +5,12 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-cd "$REPO_ROOT"
+if [[ -d "$SCRIPT_DIR/src" ]]; then
+  WORK_ROOT="$SCRIPT_DIR"
+else
+  WORK_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+fi
+cd "$WORK_ROOT"
 
 DRY_RUN=0
 if [[ "${1:-}" == "--dry-run" ]]; then
@@ -19,11 +23,9 @@ flock -n 9 || { echo "nightly-ml-training already running; skipping overlap"; ex
 
 UNIT_BUDGET="${NIGHTLY_ML_UNIT_BUDGET:-10}"
 DRY_RUN_DRIVE="${NIGHTLY_ML_DRY_RUN_DRIVE:-1}"
-DATA_ROOT="${NIGHTLY_ML_DATA_ROOT:-$HOME/agent-work/colab-data}"
-TRAIN_SCRIPT="${NIGHTLY_ML_TRAIN_SCRIPT:-$SCRIPT_DIR/train_nightly.py}"
 readonly EVAL_V2="$HOME/agent-work/colab-data/locked-eval/eval_locked_v2.jsonl"
 readonly EVAL_SHA="af738183476df6cbfb1ad8fd22395697a9134e0006aaacd40b09b0c72bb9f78a"
-RUNTIME_ID="${NIGHTLY_ML_SESSION_NAME:-nightly-ml-$(date -u +%Y%m%dT%H%M%SZ)}"
+RUNTIME_ID="${NIGHTLY_ML_SESSION_NAME:-nightly-$(date -u +%m%d)}"
 
 verify_eval_sha() {
   local phase="$1"
@@ -47,7 +49,7 @@ cleanup() {
 trap cleanup EXIT
 
 verify_eval_sha "start"
-echo "[nightly-ml] dry_run=$DRY_RUN unit_budget=$UNIT_BUDGET dry_run_drive=$DRY_RUN_DRIVE champion=run4_sft session=$RUNTIME_ID"
+echo "[nightly-ml] dry_run=$DRY_RUN unit_budget=$UNIT_BUDGET dry_run_drive=$DRY_RUN_DRIVE session=$RUNTIME_ID"
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   PYTHONPATH=src python3 -c "import orchestrator.mask, orchestrator.nightly_ml"
@@ -56,9 +58,8 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   exit 0
 fi
 
-# Live 9-stage execution delegated to orchestrator.nightly_ml.run_nightly_cli_entrypoint
 set +e
-PYTHONPATH=src python3 -c "import sys; from orchestrator.nightly_ml import run_nightly_cli_entrypoint; r = run_nightly_cli_entrypoint(data_root='$DATA_ROOT', eval_path='$EVAL_V2', train_script='$TRAIN_SCRIPT', session_name='$RUNTIME_ID', unit_budget=float('$UNIT_BUDGET'), dry_run_drive=('$DRY_RUN_DRIVE' == '1')); print(r); sys.exit(0 if r.get('status') == 'completed' else 1)"
+PYTHONPATH=src python3 -c "import sys; from orchestrator.nightly_ml import run_nightly_cli_entrypoint; r = run_nightly_cli_entrypoint(scripts_dir='$SCRIPT_DIR', eval_path='$EVAL_V2', session_name='$RUNTIME_ID', unit_budget=float('$UNIT_BUDGET'), dry_run_drive=('$DRY_RUN_DRIVE' == '1')); print(r); sys.exit(0 if r.get('status') in ('completed', 'skipped_night') else 1)"
 PIPE_RC=$?
 set -e
 verify_eval_sha "end"
