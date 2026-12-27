@@ -26,6 +26,8 @@ from .mask import mask
 
 LOCKED_EVAL_V2_SHA256 = "af738183476df6cbfb1ad8fd22395697a9134e0006aaacd40b09b0c72bb9f78a"
 CHAMPION_TGZ_SHA256 = "526f2336b24897c7609f819612cc939116bab78060c4b0fa96e04c0457e02665"
+CHAMPION_SAFETENSORS_SHA256 = "b245cd326233717bba20c4b8622b5852c8d99f2ea4f396fad27df47eefa32ad1"
+BINARY_WEIGHT_SUFFIXES = frozenset({".safetensors", ".bin", ".pt", ".ckpt"})
 BASE_TRAIN_SHA256 = "c37da43b535c5b41ca61f6d483e9010862968490a6fcfd4ab5e7d80f2dfd41d8"
 BASE_DPO_SHA256 = "59bc36f27fa31f2097855ea4c7405c0cc44ee82543b2fa5bc060d520caffc6e2"
 REPO_FAMILIES = ("AGAP", "BDAT-AA", "BDAT-BA", "BDAT-DA", "BDAT-TA", "CBDC", "CON", "DEN", "FBX", "LEND", "MSF", "OPF", "PLT", "PLT-BA", "XBF")
@@ -297,22 +299,42 @@ def run_ds_masker_gate(
     repo_names = {l.strip() for l in repos_list_path.read_text(encoding="utf-8").splitlines() if l.strip()}
     repo_names |= set(getattr(mod, "REMOTE_NAMES", set()))
     masker = mod.Masker(str(masker_dir), str(name_rules_path), repo_names - {"mock"})
-    dirs = [pathlib.Path(target_dir)] + [p for p in sorted(pathlib.Path(target_dir).rglob("*")) if p.is_dir()]
+    # Binary weight files are verified by SHA-256, not text regex (prevents false positives on raw bytes).
+    import tempfile
+
     all_ok = True
     results: dict[str, Any] = {}
-    for d in dirs:
-        g = masker.gate(str(d), gitleaks_bin)
-        results[d.name] = g
-        if not g.get("pass"):
-            all_ok = False
-    # Also scan all text files (.md, .json, .jinja, .txt, .jsonl) against repo_names (e.g. champion README/configs)
-    repo_rxs = [re.compile(rf"\b{re.escape(rn)}\b", re.IGNORECASE) for rn in (repo_names - {"mock"}) if rn]
-    for f in sorted(pathlib.Path(target_dir).rglob("*")):
-        if f.is_file() and f.suffix.lower() in {".md", ".json", ".jinja", ".txt", ".jsonl", ".yaml", ".yml"}:
-            txt = f.read_text(encoding="utf-8", errors="replace")
-            if any(rx.search(txt) for rx in repo_rxs):
+    root = pathlib.Path(target_dir)
+    with tempfile.TemporaryDirectory() as scan_tmp:
+        scan_root = pathlib.Path(scan_tmp)
+        for f in sorted(root.rglob("*")):
+            if not f.is_file():
+                continue
+            if f.suffix.lower() in BINARY_WEIGHT_SUFFIXES:
+                actual_sha = hashlib.sha256(f.read_bytes()).hexdigest()
+                if actual_sha != CHAMPION_SAFETENSORS_SHA256:
+                    all_ok = False
+                    results["binary_sha_mismatch"] = f.name
+                continue
+            rel = f.relative_to(root)
+            dest = scan_root / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(f, dest)
+
+        dirs = [scan_root] + [p for p in sorted(scan_root.rglob("*")) if p.is_dir()]
+        for d in dirs:
+            g = masker.gate(str(d), gitleaks_bin)
+            results[d.name] = g
+            if not g.get("pass"):
                 all_ok = False
-                results["text_repo_hits"] = results.get("text_repo_hits", 0) + 1
+
+        repo_rxs = [re.compile(rf"\b{re.escape(rn)}\b", re.IGNORECASE) for rn in (repo_names - {"mock"}) if rn]
+        for f in sorted(scan_root.rglob("*")):
+            if f.is_file() and f.suffix.lower() in {".md", ".json", ".jinja", ".txt", ".jsonl", ".yaml", ".yml", ".py"}:
+                txt = f.read_text(encoding="utf-8", errors="replace")
+                if any(rx.search(txt) for rx in repo_rxs):
+                    all_ok = False
+                    results["text_repo_hits"] = results.get("text_repo_hits", 0) + 1
     return {"ok": all_ok, "pass": all_ok, "dirs": results}
 
 
