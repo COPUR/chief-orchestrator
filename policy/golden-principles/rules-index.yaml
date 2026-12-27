@@ -343,3 +343,22 @@ rules:
   targets:
   - 'module skill; Gate A check; Gate B check; CI rule (Semgrep: rule-sec-07); journey
     test'
+- id: RULE-DB-14
+  severity: BLOCKER
+  module: 10-db-jpa
+  aliases:
+  - RULE-MT-08
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-SEC-10
+  severity: CRITICAL
+  module: 40-security-oidc-k8s
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test
+- id: RULE-SEC-11
+  severity: BLOCKER
+  module: 40-security-oidc-k8s
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; journey test

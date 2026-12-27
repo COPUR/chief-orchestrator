@@ -20,3 +20,8 @@ The earlier concurrent-update locking rule (old RULE-DB-09; module-local RULE-DB
 
 ## DEC-14 severity conflicts
 Where a v4.0 module line and the v4.0 master table give different severities for the same rule, the stricter BLOCKER wins until the owner says otherwise: RULE-KAFKA-01, RULE-KAFKA-02, RULE-KAFKA-04 (module RULE-KAFKA-01..04 BLOCKER, table CRITICAL), RULE-SEC-04 (module RULE-SEC-02..04 BLOCKER, table CRITICAL), RULE-REDIS-02 (module RULE-REDIS-01..02 BLOCKER, table CRITICAL).
+
+## DEC-15 owner rules delta (owner, 25 Dec 2026 19:03 TSI)
+- Appended to `10-db-jpa.md`: `[BLOCKER][RULE-DB-14]` (source alias `RULE-MT-08`, RLS & composite tenant schema) and `Addendum to RULE-DB-07` (`BLOCKER`, PgBouncer transaction pooling).
+- Appended to `40-security-oidc-k8s.md`: `[CRITICAL][RULE-SEC-10]` (`pgAudit`/ORM audit hooks) and `[BLOCKER][RULE-SEC-11]` (fail-closed tenant resolution).
+- Excluded: `RULE-CONC-07` (held for owner decision per 12:23 TSI locking decision) and `RULE-CONC-08` (covered by `RULE-CONC-06` BLOCKER).

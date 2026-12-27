@@ -57,3 +57,7 @@ Known limits: RULE-ID assignment for lines without an explicit id is keyword-bas
 | **total** | 2307 | 1509 | 242 | 102 | 1113 | 5 | 43 | 4 | 798 |
 
 Revision history: v1 first draft; v2 fixed a front-matter classification bug and marked embedded Java 21-27 scope lines corrected (DEC-02); v3 (DEC-11) relabelled the 158 merged-duplicate rows as consolidated-by-author (in v4), added canonical_ref, and made the earlier v4 master + modules canonical; v4 (DEC-12) makes the owner's 12:11-12:13 v4.0 files canonical, adds them as rows, labels earlier files superseded-by-author (v4.0 files 12:11), and flagged earlier-version content absent in v4.0 for the owner; v5 (DEC-13, DEC-14) maps the 5 migration rows to restored RULE-DB-13 CRITICAL, marks the 4 locking rows deliberately-excluded (covered by DEC-07 per owner 12:23), and sets the DEC-14 conflict rules to BLOCKER. Earlier revisions are kept in the draft-v1, draft-v2, draft-v3 (ledger v3) and draft-v4 (ledger v4) folders.
+
+## DEC-15 Delta Ledger (`v4.0-ali-1211/owner-rules-20261225-1903.txt`, 457 lines)
+- Source archived unchanged at `sources/v4.0-ali-1211/owner-rules-20261225-1903.txt` (`sha256 be12964ffd4291fae2fae76eea97ffd700d3ee05283a0e6f9973926e2f391b0c`).
+- All 457 lines ledgered in `traceability.csv` with `delta_status` in `{covered, added, held-for-owner-decision}` while keeping `status` compatible with the PLT-171 locked journey.

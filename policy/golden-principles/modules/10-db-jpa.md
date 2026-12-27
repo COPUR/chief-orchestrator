@@ -27,7 +27,24 @@ roles:
 - gate_a_checker
 - gate_b_reviewer
 - subagent_worker
-severity: BLOCKER
+severity:
+  default: BLOCKER
+  RULE-DB-01: BLOCKER
+  RULE-DB-02: CRITICAL
+  RULE-DB-03: BLOCKER
+  RULE-DB-04: CRITICAL
+  RULE-DB-05: BLOCKER
+  RULE-DB-06: BLOCKER
+  RULE-DB-07: BLOCKER
+  RULE-DB-08: CRITICAL
+  RULE-DB-09: BLOCKER
+  RULE-DB-12: BLOCKER
+  RULE-DB-13: CRITICAL
+  RULE-DB-14: BLOCKER
+  RULE-BIAN-01: BLOCKER
+  RULE-BIAN-02: BLOCKER
+  RULE-BIAN-03: BLOCKER
+  RULE-BIAN-04: BLOCKER
 ---
 
 description: v4.0 Database transactions, Spring JPA open-in-view, Boundary DTO vs Read Projection, CSV export safety, FastAPI sessions, Go sql.Rows, PgBouncer, and zero-downtime migrations. globs:
@@ -74,3 +91,9 @@ Append to the neutral module 10-db-jpa.md. Canonical ids; module-local ids stay 
 
 ## Restored rule (DEC-13, owner 25 Dec 2026 12:23 TSİ)
 - `[CRITICAL][RULE-DB-13]` Zero-Downtime Migration (Expand & Contract): Rolling deployment sırasında çalışan eski pod'ları kıracak tek aşamalı `DROP COLUMN` veya `RENAME COLUMN` yapma. Büyük PostgreSQL tablolarında `CREATE INDEX CONCURRENTLY`, `NOT VALID` constraint ve DDL `lock_timeout` kullan.
+
+## Additions (owner file, 25 Dec 2026 19:03 TSI)
+- `[BLOCKER][RULE-DB-14]` (source alias `RULE-MT-08`) PostgreSQL Row-Level Security (RLS) & Composite Tenant Schema: Separate DDL migration owner role and DML runtime role with `NOSUPERUSER` and `NOBYPASSRLS`; every tenant table must `ENABLE ROW LEVEL SECURITY` and `FORCE ROW LEVEL SECURITY`; policy `USING` and `WITH CHECK` clauses must fail closed via `NULLIF(current_setting('app.current_tenant', true), '')::uuid`; never use string-built `SET LOCAL`, always use parameterized `SELECT set_config('app.current_tenant', $1, true)` inside an open transaction (including read-only transactions); keep explicit `WHERE tenant_id = $1` predicates for composite `(tenant_id, ...)` indexes; use composite `(tenant_id, id)` primary keys and composite foreign keys blocking cross-tenant references at schema level.
+
+### Addendum to RULE-DB-07 (owner file, 25 Dec 2026 19:03 TSI)
+- Behind PgBouncer in transaction pooling mode (`pool_mode = transaction`), keep tenant and session state strictly transaction-local; avoid session-level `SET`, `LISTEN`/`NOTIFY`, and session advisory locks; ensure prepared-statement compatibility via PgBouncer 1.21+ `max_prepared_statements` or JDBC `prepareThreshold=0`; enforce server TLS `verify-full`.
