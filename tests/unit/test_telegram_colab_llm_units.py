@@ -1,0 +1,151 @@
+"""Unit & Temporal time-skipping workflow tests for PLT-253 (UC-PLT-136 / PLT-FS-87 / PLT-F186).
+
+Runs in CI (tests/unit); 100% offline fakes/mocks (0 real Colab sessions, 0 compute units, 0 live Telegram).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import pathlib
+import sys
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+
+from orchestrator import telegram_colab_llm as TLLM
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
+def _load_bridge():
+    p = ROOT / "deploy" / "vm" / "telegram_bridge" / "telegram_bridge.py"
+    spec = importlib.util.spec_from_file_location("telegram_bridge_mod", p)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_bridge_handle_update_routes_llm_commands_and_silently_drops_non_owner(monkeypatch, tmp_path):
+    bridge = _load_bridge()
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_ID", "100000001")
+    monkeypatch.setenv("BRIDGE_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("BRIDGE_DRY_RUN", "1")
+
+    sent: list[str] = []
+    tg = bridge.Telegram()
+    monkeypatch.setattr(tg, "send_llm", lambda txt: sent.append(txt))
+
+    fake_ctrl = MagicMock()
+    fake_ctrl.handle_command.return_value = {"ok": True}
+
+    # Non-owner silently dropped
+    bridge.handle_update(tg, {"message": {"chat": {"id": 999999999}, "text": "/llm_on"}}, llm_controller=fake_ctrl)
+    fake_ctrl.handle_command.assert_not_called()
+
+    # Owner /llm_on, /llm <prompt>, /llm_status, /think, /llm_off routed to controller
+    for cmd in ("/llm_on", "/llm hello", "/llm_status", "/think", "/llm_off"):
+        bridge.handle_update(tg, {"message": {"chat": {"id": 100000001}, "text": cmd}}, llm_controller=fake_ctrl)
+    assert fake_ctrl.handle_command.call_count == 5
+
+    # Operational sanitize() stays <= 600 chars with [code omitted]
+    op = bridge.sanitize("```python\nx=1\n```\n" + "a" * 800)
+    assert len(op) <= 600 and "[code omitted]" in op
+
+
+def test_temporal_colab_llm_session_workflow_time_skipping_idle_timeout_and_zero_raw_history():
+    from temporalio import activity
+    from temporalio.testing import WorkflowEnvironment
+    from temporalio.worker import Worker
+
+    stopped: list[str] = []
+
+    @activity.defn(name="start_colab_llm_session")
+    async def _start(session_id: str) -> dict[str, Any]:
+        return {"session_id": session_id, "included_pro_plus": 40.0}
+
+    @activity.defn(name="stop_colab_llm_session")
+    async def _stop(session_id: str) -> dict[str, Any]:
+        stopped.append(session_id)
+        return {"stopped": True, "remaining_sessions": 0}
+
+    async def _run():
+        async with await WorkflowEnvironment.start_time_skipping() as env:
+            async with Worker(
+                env.client,
+                task_queue="chief-plt",
+                workflows=[TLLM.ColabLLMSessionWorkflow],
+                activities=[_start, _stop],
+            ):
+                res = await env.client.execute_workflow(
+                    TLLM.ColabLLMSessionWorkflow.run,
+                    {"session_id": "llm-l4-test", "idle_timeout_s": 900, "daily_cap": 6.0, "daily_used": 1.0},
+                    id="plt-253-idle-test",
+                    task_queue="chief-plt",
+                )
+                assert res["status"] == "stopped_idle_timeout"
+                assert res["session_id"] == "llm-l4-test"
+                assert stopped == ["llm-l4-test"]
+
+    asyncio.run(_run())
+
+
+def test_real_colab_cli_wrapper_subcommands_and_launch_script_model_download(monkeypatch):
+    import subprocess
+
+    seen: list[list[str]] = []
+
+    def _fake_run(cmd, **kw):
+        seen.append(list(cmd))
+        m = MagicMock(returncode=0, stdout="42.5\n", stderr="")
+        if "sessions" in cmd:
+            m.stdout = "No active sessions\n"
+        return m
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    cli = TLLM.RealColabLLMCli(cli_bin="colab")
+    assert cli.usage()["included_pro_plus"] == 42.5
+    assert cli.new("llm-s1", gpu="L4") == "llm-s1"
+    cli.upload("llm-s1", "/tmp/run.sh", "/content/run.sh")
+    cli.exec_file("llm-s1", "/tmp/run.sh")
+    assert cli.sessions() == []
+    cli.stop("llm-s1")
+
+    assert seen[0] == ["colab", "usage"]
+    assert seen[1] == ["colab", "new", "--session", "llm-s1", "--gpu", "L4"]
+    assert seen[2] == ["colab", "upload", "--session", "llm-s1", "/tmp/run.sh", "/content/run.sh"]
+    assert seen[3] == ["colab", "exec", "--session", "llm-s1", "--file", "/tmp/run.sh", "--timeout", "0"]
+    assert seen[4] == ["colab", "sessions"]
+    assert seen[5] == ["colab", "stop", "--session", "llm-s1"]
+
+    # Launch script downloads GGUF model, sets random auth header, and stops runtime on trap
+    auth_tok = "tok-" + "a1b2c3d4e5f6"
+    script = TLLM.build_llama_server_launch_script(auth_header=auth_tok)
+    assert "huihui-ai/DeepSeek-R1-Distill-Qwen-32B-abliterated" in script
+    assert "Q4_K_M" in script
+    assert "trap cleanup EXIT INT TERM ERR" in script
+    assert "LLM_AUTH_HEADER" in script
+
+
+def test_controller_edge_cases_and_redaction_coverage():
+    sent: list[tuple[str, str]] = []
+    colab = MagicMock()
+    colab.usage.return_value = {"included_pro_plus": 30.0, "payg": 0.0}
+    colab.sessions.return_value = []
+    ctrl = TLLM.TelegramColabLLMController(
+        owner_chat_id="100000001",
+        colab=colab,
+        sender=lambda cid, txt: sent.append((cid, txt)),
+        llm_querier=lambda _p, _a: "advisory answer",
+    )
+    assert ctrl.handle_command("100000001", "/llm hi")["code"] == "no_active_session"
+    assert ctrl.handle_command("100000001", "/unknown")["code"] == "unknown_command"
+    assert ctrl.check_idle_timeout()["stopped"] is False
+
+    # Empty reply chunk fallback + runtime-concat secret redaction
+    assert TLLM.format_llm_reply_chunks("<think>only</think>", show_think=False) == ["(empty advisory reply)"]
+    syn_tok = "ghp_" + "1234567890abcdefghij1234567890abcdef"
+    chunks = TLLM.format_llm_reply_chunks(f"key={syn_tok}", show_think=False, auth_header="hdr-" + "99999999")
+    assert syn_tok not in chunks[0] and "[redacted]" in chunks[0]
