@@ -165,8 +165,7 @@ def _save_json(path: pathlib.Path, data: dict[str, Any]) -> None:
 
 
 FIXED_RULES_LINE = (
-    "Rules: TDD, no test deleted/skipped/weakened, coverage >= 85% bundle and per module, "
-    "Java 25, BIAN/Spring transaction rules, no merge/approve/deploy."
+    "Rules: TDD, no test deleted/skipped/weakened, coverage >= 85% bundle and per module, no merge/approve/deploy."
 )
 
 
@@ -301,8 +300,9 @@ def draft_order_for_card(
         fails[fail_key] = int(fails.get(fail_key, 0)) + 1
         _save_json(fp, fails)
         return {"action": "invalid_draft_discarded", "order_path": "", "created": False, "attempted": True}
-    if FIXED_RULES_LINE not in draft_text:
-        order_path.write_text(draft_text.rstrip() + "\n" + FIXED_RULES_LINE + "\n", encoding="utf-8")
+    rules_line = rules_line_for_repo(target_repo)
+    if rules_line not in draft_text:
+        order_path.write_text(draft_text.rstrip() + "\n" + rules_line + "\n", encoding="utf-8")
     return {"action": "drafted", "order_path": str(order_path), "created": True, "attempted": True}
 
 
@@ -427,6 +427,13 @@ def poll_once(
     families = families_from_config(cfg)
     owners = (cfg.get("kaneo") or {}).get("expected_owners") or {}
     proj_to_pid = {str(v.get("project", "")).upper(): pid for pid, v in owners.items()}
+    dedupe_store = _load_json(pathlib.Path(os.path.expanduser(str(dedupe_file))))
+    active_card_keys: set[str] = set()
+    for dk, dv in dedupe_store.items():
+        if isinstance(dv, dict) and dv.get("card_key"):
+            active_card_keys.add(str(dv["card_key"]).strip().upper())
+        elif ":" in str(dk):
+            active_card_keys.add(str(dk).split(":", 1)[0].strip().upper())
     waiting_count = 0
     results: list[dict[str, Any]] = []
 
@@ -443,6 +450,15 @@ def poll_once(
                 "project": proj,
                 "description": str(raw.get("description") or ""),
             }
+            desc_hash = hashlib.sha256(f"{card_key}\n{card['description']}".encode("utf-8")).hexdigest()[:12]
+            existing_order = pathlib.Path(os.path.expanduser(str(orders_dir))) / f"{card_key.lower()}-{desc_hash}.md"
+            if not existing_order.exists() and card_has_existing_approval_or_active_order(
+                card_key,
+                approvals_path=pathlib.Path(os.path.expanduser(str(approvals_file))),
+                active_card_keys=active_card_keys,
+            ):
+                results.append({"card_key": card_key, "action": "skipped_already_approved_or_active"})
+                continue
             parsed = parse_use_case_mapping(card["description"])
             if not parsed["ok"]:
                 results.append({"card_key": card_key, "action": "blocked_mapping_gap"})
@@ -495,10 +511,39 @@ JAVA_RULES_LINE = (
 )
 
 
+_NON_JAVA_REPO_HINTS = (
+    "chief-orchestrator",
+    "n8n-mcp",
+    "infra-modules",
+    "docs",
+    "terraform",
+)
+_JAVA_REPO_HINTS = (
+    "ev_pnc_",
+    "smartdock",
+    "payments",
+    "lending",
+    "consent",
+    "cbdc",
+    "murabaha",
+    "gateway",
+    "service",
+    "spring",
+    "java",
+)
+
+
 def rules_line_for_repo(repo: str, *, repo_language: str | None = None) -> str:
     """Return Java 25/BIAN/Spring rules line only for Java repositories; generic rules for Python/non-Java."""
     lang = str(repo_language or "").strip().lower()
     if lang == "java":
+        return JAVA_RULES_LINE
+    if lang:
+        return GENERIC_RULES_LINE
+    low = str(repo or "").strip().lower()
+    if any(h in low for h in _NON_JAVA_REPO_HINTS):
+        return GENERIC_RULES_LINE
+    if any(h in low for h in _JAVA_REPO_HINTS):
         return JAVA_RULES_LINE
     return GENERIC_RULES_LINE
 

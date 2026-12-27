@@ -27,56 +27,20 @@ from temporalio.worker import Worker
 from . import config as _cfg_mod
 from .mask import mask as _mask_secret
 
-try:
-    from .gate_a_adapters import build_adapter_registry_from_config
-    from .gate_a_automation import (
-        AdapterRegistry,
-        CardDraft,
-        GateAAutomationWorkflow,
-        GateAChecklistInput,
-        KaneoCardNotFoundError,
-        UnparseableCardIdError,
-        get_gate_a_runtime_hooks,
-        load_roles_config_from_yaml,
-        run_gate_a_activity,
-        set_gate_a_runtime_hooks,
-        validate_card_key,
-    )
-except ImportError:  # standalone on main before PR #54 lands
-    class KaneoCardNotFoundError(RuntimeError):
-        pass
-
-    class UnparseableCardIdError(ValueError):
-        pass
-
-    class GateAAutomationWorkflow:
-        @staticmethod
-        async def run(inp: Any) -> Any:
-            return inp
-
-    def build_adapter_registry_from_config(_cfg: Any) -> Any:
-        return {}
-
-    def load_roles_config_from_yaml(_p: Any) -> dict[str, Any]:
-        return {}
-
-    def get_gate_a_runtime_hooks() -> dict[str, Any]:
-        return {}
-
-    def set_gate_a_runtime_hooks(**_kw: Any) -> None:
-        return None
-
-    def validate_card_key(k: str) -> str:
-        return k
-
-    def CardDraft(**kw: Any) -> dict[str, Any]:
-        return dict(kw)
-
-    def GateAChecklistInput(**kw: Any) -> dict[str, Any]:
-        return dict(kw)
-
-    AdapterRegistry = dict
-    run_gate_a_activity = None
+from .gate_a_adapters import build_adapter_registry_from_config
+from .gate_a_automation import (
+    AdapterRegistry,
+    CardDraft,
+    GateAAutomationWorkflow,
+    GateAChecklistInput,
+    KaneoCardNotFoundError,
+    UnparseableCardIdError,
+    get_gate_a_runtime_hooks,
+    load_roles_config_from_yaml,
+    run_gate_a_activity,
+    set_gate_a_runtime_hooks,
+    validate_card_key,
+)
 
 
 class UnknownProjectError(RuntimeError):
@@ -440,8 +404,13 @@ async def process_intake_once(
             continue
 
         ck = draft.get("card_key", "") if isinstance(draft, dict) else getattr(draft, "card_key", "")
-        proj = ck.partition("-")[0]
-        if expected_owners and proj not in expected_owners:
+        proj = ck.partition("-")[0].upper()
+        configured_slugs = {
+            str(meta.get("project", "")).upper()
+            for meta in expected_owners.values()
+            if isinstance(meta, dict) and meta.get("project")
+        }
+        if configured_slugs and proj not in configured_slugs:
             reason = f"unknown_project:{proj}"
             logging.getLogger("gate_a_worker").warning("quarantining %s: %s", ck, _mask_secret(reason))
             quarantined[sha] = reason
@@ -450,10 +419,19 @@ async def process_intake_once(
             results.append({"workflow_id": sha, "card_key": ck, "status": "quarantined", "reason": reason})
             continue
 
-        inp = {"card_key": ck, "draft": draft, "roles": roles, "approvals_path": str(app_path), "activity_timeout_s": activity_timeout_s}
+        inp = GateAChecklistInput(
+            draft=draft,
+            roles=roles,
+            approvals_path=str(app_path),
+            activity_timeout_s=activity_timeout_s,
+        )
         try:
-            await client.start_workflow(GateAAutomationWorkflow.run, inp, id=sha, task_queue=GATE_A_TASK_QUEUE)
-            results.append({"workflow_id": sha, "card_key": ck, "status": "started"})
+            if wait:
+                await client.execute_workflow(GateAAutomationWorkflow.run, inp, id=sha, task_queue=GATE_A_TASK_QUEUE)
+                results.append({"workflow_id": sha, "card_key": ck, "status": "completed"})
+            else:
+                await client.start_workflow(GateAAutomationWorkflow.run, inp, id=sha, task_queue=GATE_A_TASK_QUEUE)
+                results.append({"workflow_id": sha, "card_key": ck, "status": "started"})
         except WorkflowAlreadyStartedError:
             results.append({"workflow_id": sha, "card_key": ck, "status": "already_started"})
         except Exception as exc:
@@ -472,6 +450,7 @@ async def watch_intake(
     intake_dir: str | pathlib.Path,
     approvals_path: str | pathlib.Path,
     config_path: str | pathlib.Path,
+    quarantine_path: str | pathlib.Path | None = None,
     kaneo_comment: Callable[[str, str], None] | None = None,
     writer_cmd: list[str] | None = None,
     poll_interval_s: float = 1.0,
@@ -480,6 +459,7 @@ async def watch_intake(
     """Event watcher reacting to new drafts in intake_dir plus a sweep every GATE_A_SWEEP_INTERVAL_S seconds."""
     seen: set[str] = set()
     elapsed = 0.0
+    q_path = quarantine_path or (pathlib.Path(approvals_path).parent / "gate-a-quarantine.json")
     while stop_event is None or not stop_event.is_set():
         orders_dir = pathlib.Path(intake_dir)
         current = (
@@ -493,6 +473,7 @@ async def watch_intake(
                 intake_dir=intake_dir,
                 approvals_path=approvals_path,
                 config_path=config_path,
+                quarantine_path=q_path,
                 kaneo_comment=kaneo_comment,
                 writer_cmd=writer_cmd,
             )
