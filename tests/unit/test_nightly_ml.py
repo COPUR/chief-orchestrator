@@ -413,3 +413,81 @@ def test_nightly_sh_dry_run_imports_modules_and_readme_copies_python_modules():
 
     readme = (ROOT / "deploy" / "vm" / "nightly-ml" / "README.md").read_text(encoding="utf-8")
     assert "nightly_ml.py" in readme and "mask.py" in readme
+
+
+def test_live_nightly_sh_with_mock_colab_runs_all_9_stages_and_stops_right_session(tmp_path):
+    import os
+    import stat
+    import subprocess
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log_file = tmp_path / "colab.log"
+
+    fake_colab = bin_dir / "colab"
+    fake_colab.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, pathlib, sys\n"
+        f"log = pathlib.Path({str(log_file)!r})\n"
+        "with log.open('a', encoding='utf-8') as f:\n"
+        "    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+        "cmd = sys.argv[1] if len(sys.argv) > 1 else ''\n"
+        "if cmd == 'usage':\n"
+        "    print('100.0')\n"
+        "elif cmd == 'sessions':\n"
+        "    print('No active sessions')\n"
+        "elif cmd == 'download':\n"
+        "    local_out = pathlib.Path(sys.argv[-1])\n"
+        "    local_out.parent.mkdir(parents=True, exist_ok=True)\n"
+        "    local_out.write_text(json.dumps({'balanced_accuracy': 0.85, 'macro_f1': 0.83, 'change_request_recall': 0.81, 'areas': {}}), encoding='utf-8')\n"
+        "    print('ok')\n"
+        "else:\n"
+        "    print('ok')\n",
+        encoding="utf-8",
+    )
+    fake_colab.chmod(fake_colab.stat().st_mode | stat.S_IXUSR)
+
+    fake_gl = bin_dir / "gitleaks"
+    fake_gl.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    fake_gl.chmod(fake_gl.stat().st_mode | stat.S_IXUSR)
+
+    data_root = tmp_path / "runs"
+    data_root.mkdir()
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "NIGHTLY_ML_LOCK": str(tmp_path / "e2e.lock"),
+        "NIGHTLY_ML_DATA_ROOT": str(data_root),
+        "NIGHTLY_ML_SESSION_NAME": "nightly-e2e-test",
+    }
+    script = ROOT / "deploy" / "vm" / "nightly-ml" / "nightly.sh"
+    p = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, timeout=30)
+    assert p.returncode == 0, f"stdout={p.stdout}\nstderr={p.stderr}"
+    assert "'status': 'completed'" in p.stdout
+    for stage in (
+        "run_data_dir",
+        "input_leak_gate",
+        "eval_sha_and_zero_overlap",
+        "pre_units_budget",
+        "train_sft_dpo",
+        "score_keep_or_revert_v2",
+        "output_leak_and_end_sha",
+        "drive_upload",
+        "teardown_and_summary",
+    ):
+        assert stage in p.stdout, f"missing stage {stage}"
+
+    calls = log_file.read_text(encoding="utf-8").splitlines()
+    assert any(c.startswith("new --session nightly-e2e-test") for c in calls), calls
+    assert any(c.startswith("upload --session nightly-e2e-test") for c in calls), calls
+    assert any("exec --session nightly-e2e-test --file " in c and "train_nightly.py" in c for c in calls), calls
+    assert any(c.startswith("download --session nightly-e2e-test") for c in calls), calls
+    assert any(c == "stop --session nightly-e2e-test" for c in calls), calls
+
+    # Verify service PATH & install path + README does not overwrite runtime mask.py
+    svc = (ROOT / "deploy" / "vm" / "nightly-ml" / "nightly-ml-training.service").read_text(encoding="utf-8")
+    assert "Environment=PATH=" in svc
+    assert "/opt/agent-host/nightly-ml" in svc
+    readme = (ROOT / "deploy" / "vm" / "nightly-ml" / "README.md").read_text(encoding="utf-8")
+    assert "/opt/agent-host/nightly-ml" in readme
+    assert "/opt/agent-host/chief-orch-runtime/src/orchestrator/mask.py" not in readme
