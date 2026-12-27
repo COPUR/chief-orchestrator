@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """nightly_train.py - one night's decision-model run on Colab (L4): SFT then DPO from the run4_sft champion.
 
-Scores constant / base / champion (run4_sft) / SFT-only / SFT+DPO live on locked eval v2 and writes an
+Scores constant / base / champion (run4_sft) / SFT-only / SFT+DPO live on locked eval v2m and writes an
 ADVISORY keep-or-revert. Never promotes. Writes results.json after every stage; status is "completed"
 only if every stage ran. Torch lives in nightly_backend.py so this module is testable without a GPU.
 Exit codes: 0 completed (KEEP or REVERT), 2 missing input, 3 locked-eval sha, 4 data sha/overlap,
@@ -21,7 +21,7 @@ import tarfile
 import time
 import traceback
 
-LOCKED_EVAL_SHA = "af738183476df6cbfb1ad8fd22395697a9134e0006aaacd40b09b0c72bb9f78a"
+LOCKED_EVAL_SHA = "47c0ebdd5ea95a290222e6d092ea8c571f1e0de206409da629fcc2c97740fb45"  # locked eval v2m (v2 masked with the stricter rules, locked 2026-12-27)
 CHAMPION_WEIGHTS_SHA = "b245cd326233717bba20c4b8622b5852c8d99f2ea4f396fad27df47eefa32ad1"  # run4_sft adapter_model.safetensors
 RULE_V2_SHA = "928f3ced50e35c8eb5c064873c2cb025d08daf633c7ff041df8619819f826362"
 EXIT_INPUT, EXIT_EVAL, EXIT_DATA, EXIT_ADAPTER, EXIT_TRAIN, EXIT_BUDGET = 2, 3, 4, 5, 6, 7

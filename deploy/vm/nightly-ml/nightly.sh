@@ -23,8 +23,8 @@ flock -n 9 || { echo "nightly-ml-training already running; skipping overlap"; ex
 
 UNIT_BUDGET="${NIGHTLY_ML_UNIT_BUDGET:-10}"
 DRY_RUN_DRIVE="${NIGHTLY_ML_DRY_RUN_DRIVE:-1}"
-readonly EVAL_V2="$HOME/agent-work/colab-data/locked-eval/eval_locked_v2.jsonl"
-readonly EVAL_SHA="af738183476df6cbfb1ad8fd22395697a9134e0006aaacd40b09b0c72bb9f78a"
+readonly EVAL_V2="$HOME/agent-work/colab-data/eval_v2m/final/eval_locked_v2m.jsonl"
+readonly EVAL_SHA="47c0ebdd5ea95a290222e6d092ea8c571f1e0de206409da629fcc2c97740fb45"
 RUNTIME_ID="${NIGHTLY_ML_SESSION_NAME:-nightly-$(date -u +%m%d)}"
 
 verify_eval_sha() {

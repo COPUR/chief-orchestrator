@@ -14,7 +14,7 @@ def main() -> int:
     if os.path.exists("/content/adapter_sft.tgz"):
         sh("tar -xzf /content/adapter_sft.tgz -C /content/run && cp /content/prior_results.json /content/run/results.json")
     cmd = (
-        "cd /content/nightly && python3 nightly_train.py --data-dir data --eval eval_locked_v2.jsonl "
+        "cd /content/nightly && python3 nightly_train.py --data-dir data --eval eval_locked_v2m.jsonl "
         "--champion-dir champion/adapter_sft --rule-v2 keep_or_revert_v2.json --run-dir /content/run "
         f"--seed {seed} --max-seconds 12000; echo $? > /content/run/exit_code"
     )
