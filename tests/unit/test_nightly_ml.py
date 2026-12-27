@@ -305,3 +305,92 @@ def test_cli_entrypoint_missing_inputs_and_sft_ckpt_and_out_parts_reassembly(tmp
         session_name="nightly-skip",
     )
     assert r_skip["status"] == "skipped_night"
+
+
+def test_name_rules_list_format_fail_closed_dead_proc_and_missing_out_sha_fail(tmp_path, monkeypatch):
+    # 1. name_rules.json list format [name, regex, placeholder]; 0 or malformed -> ValueError
+    nr_ok = tmp_path / "nr_ok.json"
+    nr_ok.write_text(json.dumps([["org", "secret-org", "<ORG>"]]), encoding="utf-8")
+    assert NML.load_name_rules_patterns(nr_ok) == ["secret-org"]
+
+    nr_empty = tmp_path / "nr_empty.json"
+    nr_empty.write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError):
+        NML.load_name_rules_patterns(nr_empty)
+
+    nr_bad = tmp_path / "nr_bad.json"
+    nr_bad.write_text('{"patterns": []}', encoding="utf-8")
+    with pytest.raises(ValueError):
+        NML.load_name_rules_patterns(nr_bad)
+
+    # 2. All INTERFACE s1 prep args present (15 repos-root, base-train-sha, base-dpo-sha, masker-dir, brain-dir, conv-db)
+    cmd = NML.build_nightly_prep_cmd(
+        scripts_dir=ROOT / "deploy" / "vm" / "nightly-ml",
+        run_dir=tmp_path / "run",
+        eval_path=tmp_path / "eval.jsonl",
+        home=tmp_path,
+    )
+    assert "--base-train-sha" in cmd and "--base-dpo-sha" in cmd
+    assert "--masker-dir" in cmd and "--brain-dir" in cmd and "--conv-db" in cmd
+    assert cmd.count("--repos-root") == 15
+
+    # 3. Dead proc (PROC_COUNT=0 with no EXIT_CODE) -> failed
+    r_dead = tmp_path / "r_dead"
+    (r_dead / "data").mkdir(parents=True)
+    (r_dead / "data" / "train_sft.jsonl").write_text('{"prompt":"clean"}\n', encoding="utf-8")
+    ev = tmp_path / "ev.jsonl"
+    ev.write_text('{"id":"1"}\n', encoding="utf-8")
+    rule = tmp_path / "rule.json"
+    rule.write_text("{}\n", encoding="utf-8")
+    lpy = tmp_path / "launch.py"
+    lpy.write_text("print('launched')\n", encoding="utf-8")
+    spy = tmp_path / "status.py"
+    spy.write_text("print('PROC_COUNT=0')\n", encoding="utf-8")
+
+    ad_dead = MagicMock()
+    ad_dead.get_units.side_effect = [30.0, 29.0]
+    ad_dead.create_runtime.return_value = "nightly-dead"
+    ad_dead.run_stage.side_effect = [{"ok": True, "output": "launched"}, {"ok": True, "output": "EXIT_CODE=\nPROC_COUNT=0\n"}]
+    ad_dead.list_runtimes.return_value = []
+    res_dead = NML.run_interface_nightly(
+        prep_runner=lambda: 0,
+        run_dir=r_dead,
+        scripts_dir=ROOT / "deploy" / "vm" / "nightly-ml",
+        eval_path=ev,
+        rule_v2_path=rule,
+        state_path=tmp_path / "state.json",
+        adapter=ad_dead,
+        session_name="nightly-dead",
+        launch_script=lpy,
+        status_script=spy,
+        gitleaks_fn=lambda _d: 0,
+    )
+    assert res_dead["status"] == "failed"
+
+    # 4. Missing out/SHA256SUMS -> failed (no state update)
+    r_nosha = tmp_path / "r_nosha"
+    (r_nosha / "data").mkdir(parents=True)
+    (r_nosha / "data" / "train_sft.jsonl").write_text('{"prompt":"clean"}\n', encoding="utf-8")
+    (r_nosha / "data" / "state.next.json").write_text("{}\n", encoding="utf-8")
+    ad_nosha = MagicMock()
+    ad_nosha.get_units.side_effect = [30.0, 28.0]
+    ad_nosha.create_runtime.return_value = "nightly-nosha"
+    ad_nosha.run_stage.side_effect = [{"ok": True, "output": "launched"}, {"ok": True, "output": "EXIT_CODE=0\nPROC_COUNT=0\n"}]
+    ad_nosha.download.side_effect = lambda _rt, rem, loc: (
+        pathlib.Path(loc).write_text('{"status":"completed"}', encoding="utf-8") if rem.endswith("results.json") else None
+    )
+    ad_nosha.list_runtimes.return_value = []
+    res_nosha = NML.run_interface_nightly(
+        prep_runner=lambda: 0,
+        run_dir=r_nosha,
+        scripts_dir=ROOT / "deploy" / "vm" / "nightly-ml",
+        eval_path=ev,
+        rule_v2_path=rule,
+        state_path=tmp_path / "state_nosha.json",
+        adapter=ad_nosha,
+        session_name="nightly-nosha",
+        launch_script=lpy,
+        status_script=spy,
+        gitleaks_fn=lambda _d: 0,
+    )
+    assert res_nosha["status"] == "failed" and res_nosha["state_updated"] is False
