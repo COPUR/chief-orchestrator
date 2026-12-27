@@ -34,6 +34,9 @@ def test_gate_a_runtime_env_keys_and_defaults():
     assert set(defaults.keys()) == expected_keys
     assert defaults["kaneo_api_url"].startswith("http://127.0.0.1:")
     assert defaults["kaneo_api_key"] == ""
+    assert defaults["intake_dir"].endswith("grok-handover/orders/intake")
+    assert defaults["approvals_path"].endswith("grok-handover/orders/order-approvals.json")
+    assert defaults["kaneo_env_file"] == "/etc/agent-host/kaneo-bot.env"
 
     custom = cfg_mod.gate_a_runtime_env(
         env={
@@ -90,6 +93,44 @@ def test_gate_a_worker_subprocess_boot_smoke(tmp_path):
     combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
     for bad in ("AttributeError", "ImportError", "ModuleNotFoundError", "NameError"):
         assert bad not in combined, f"Gate A worker boot failed with {bad}:\n{combined}"
+    assert any(tok in combined.lower() for tok in ("connection refused", "failed client connect", "connecterror", "unavailable")), (
+        f"Gate A worker did not positively reach Temporal connect:\n{combined}"
+    )
+
+
+def test_orchestrator_worker_subprocess_boot_smoke(tmp_path):
+    cfg = tmp_path / "cfg.yaml"
+    cfg.write_text(
+        yaml.safe_dump(
+            {
+                "profiles": {"live": {}},
+                "temporal": {"target": "127.0.0.1:1", "namespace": "agentops"},
+                "worker": {"queue": "chief-plt"},
+                "repos": [{"slug": "plt", "repo": "COPUR/chief-orchestrator", "enabled": True, "test_runner": "manifest", "features": {}}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    env = dict(os.environ, PYTHONPATH=str(ROOT / "src"), CHIEF_CONFIG=str(cfg))
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "orchestrator.worker"],
+            cwd=str(ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    except subprocess.TimeoutExpired as exc:
+        out_s = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err_s = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        combined = out_s + "\n" + err_s
+    for bad in ("AttributeError", "ImportError", "ModuleNotFoundError", "NameError"):
+        assert bad not in combined, f"orchestrator.worker boot failed with {bad}:\n{combined}"
+    assert any(tok in combined.lower() for tok in ("connection refused", "failed client connect", "connecterror", "unavailable")), (
+        f"orchestrator.worker did not positively reach Temporal connect:\n{combined}"
+    )
 
 
 def test_telegram_bridge_subprocess_dry_run_boot_smoke(tmp_path):
@@ -123,16 +164,20 @@ def test_telegram_bridge_subprocess_dry_run_boot_smoke(tmp_path):
 def test_telegram_bridge_systemd_unit_encodes_interpreter_path_and_readwritepaths():
     assert BRIDGE_UNIT.is_file(), f"missing repository systemd unit: {BRIDGE_UNIT}"
     text = BRIDGE_UNIT.read_text(encoding="utf-8")
-    assert "ExecStart=" in text
-    assert "venv" in text or "python" in text
-    assert "telegram_bridge.py" in text
-    assert ".local/bin" in text
-    assert "ProtectSystem=strict" in text
-    assert "ReadWritePaths=" in text
-    rw_lines = [l for l in text.splitlines() if l.strip().startswith("ReadWritePaths=")]
-    rw_joined = " ".join(rw_lines)
-    assert ".config/colab" in rw_joined
-    assert "state" in rw_joined or "telegram_bridge" in rw_joined
+    lines = [l.strip() for l in text.splitlines() if l.strip() and not l.strip().startswith("#")]
+    assert any(l == "ExecStart=/opt/agent-host/chief-orchestrator/.venv/bin/python3 /opt/agent-host/telegram_bridge/telegram_bridge.py run" for l in lines)
+    assert any(l.startswith("User=") and l != "User=root" for l in lines)
+    assert any(l.startswith("Group=") and l != "Group=root" for l in lines)
+    assert any(l == "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin" for l in lines)
+    assert any(l == "EnvironmentFile=-/etc/agent-host/telegram-bridge.env" for l in lines)
+    assert any(l == "ProtectSystem=strict" for l in lines)
+    assert not any(l == "ProtectHome=read-only" for l in lines)
+    rw_tokens = []
+    for l in lines:
+        if l.startswith("ReadWritePaths="):
+            rw_tokens.extend(l.split("=", 1)[1].split())
+    assert "%h/.config/colab-cli" in rw_tokens
+    assert "%h/.local/state/telegram-bridge" in rw_tokens
 
 
 def test_static_entrypoint_orchestrator_symbols_exist():
