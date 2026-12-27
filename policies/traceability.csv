@@ -1,0 +1,2 @@
+rule_id,severity,card,use_case,feature_set,feature,gherkin,module
+RULE-GOV-04,BLOCKER,PLT-259,UC-PLT-141,PLT-FS-92,PLT-F191,tests/acceptance/features/plt/201_rework_escalation_capability_tier.feature,policies/modules/rework-escalation.md
