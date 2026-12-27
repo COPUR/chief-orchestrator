@@ -23,6 +23,7 @@ jobs:
           python3 -m venv .venv-ci
           ln -sfn .venv-ci .venv
           .venv-ci/bin/pip install --quiet -r requirements-dev.txt
+          .venv-ci/bin/pip install --quiet --extra-index-url https://download.pytorch.org/whl/cpu torch==2.6.0+cpu transformers==5.27.1 peft==0.22.0
       - name: Docs check, repo hygiene, auth/RBAC, single-loader, and compose limit gates
         run: PYTHONPATH=src .venv-ci/bin/python -m pytest tests/unit/test_docs_architecture.py tests/unit/test_repo_hygiene.py tests/unit/test_auth_units.py tests/unit/test_config_units.py tests/unit/test_container_limits_units.py -q -p no:cacheprovider
       - name: Intake and reports, host-independent (unit + adapter contract + functional; fakes on loopback, no live calls)

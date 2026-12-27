@@ -1,30 +1,29 @@
 # Nightly ML Training Systemd Timer (PLT-165)
 
-Portable Linux VM systemd system unit and timer for the nightly ML training pipeline (`UC-PLT-62 / PLT-FS-13 / PLT-F95`).
+Portable Linux VM systemd system unit and timer for the nightly ML training pipeline (`UC-PLT-62 / PLT-FS-13 / PLT-F95`), following `INTERFACE.md` and `DATA_SOURCE.md`.
 
 ## Files
-- `nightly-ml-training.service`: system oneshot unit with `WorkingDirectory=/opt/agent-host/nightly-ml`, `Environment=PATH=...`, and `ExecStart=/opt/agent-host/nightly-ml/nightly.sh`.
-- `nightly-ml-training.timer`: schedules daily execution at `01:00:00 Europe/Istanbul` with `Persistent=false`.
-- `nightly.sh`: pinned locked eval v2 SHA-256 verification (start and end, no env override), `flock` overlap guard, Pro+ unit budget guard (default `10`), and guaranteed `colab stop --session` teardown trap.
-- `train_nightly.py`: Colab L4 SFT -> DPO training script initialized from `run4_sft` (`adapter_sft_notok.tgz`).
+- `nightly_prep.py`, `nightly_train.py`, `nightly_backend.py`: byte-identical DS pipeline scripts.
+- `nightly.sh`: pinned locked eval v2 SHA-256 verification (start and end, no env override), `flock` overlap guard, 10-unit guard, L4-only, and guaranteed `colab stop --session` teardown trap.
+- `nightly-ml-training.service`: system oneshot unit (`User=__NIGHTLY_ML_USER__` and `Environment=PATH=` filled at install; zero personal usernames in repo).
+- `nightly-ml-training.timer`: daily `01:00:00 Europe/Istanbul`, `Persistent=false`.
 
 ## Installation (owner-approved cutover only)
-Install into the dedicated `/opt/agent-host/nightly-ml` directory (never overwrite the live orchestrator runtime's `mask.py`):
+Install into `/opt/agent-host/nightly-ml` (never overwrite the live orchestrator runtime's `mask.py`, and never commit `name_rules.json`, data, eval, or rule files):
 ```bash
+NIGHTLY_USER="$(id -un)"
+NIGHTLY_HOME="$HOME"
 sudo install -d /opt/agent-host/nightly-ml/src/orchestrator
 sudo install -m 0755 deploy/vm/nightly-ml/nightly.sh /opt/agent-host/nightly-ml/nightly.sh
-sudo install -m 0755 deploy/vm/nightly-ml/train_nightly.py /opt/agent-host/nightly-ml/train_nightly.py
+sudo install -m 0644 deploy/vm/nightly-ml/nightly_prep.py /opt/agent-host/nightly-ml/nightly_prep.py
+sudo install -m 0644 deploy/vm/nightly-ml/nightly_train.py /opt/agent-host/nightly-ml/nightly_train.py
+sudo install -m 0644 deploy/vm/nightly-ml/nightly_backend.py /opt/agent-host/nightly-ml/nightly_backend.py
 sudo install -m 0644 src/orchestrator/nightly_ml.py /opt/agent-host/nightly-ml/src/orchestrator/nightly_ml.py
 sudo install -m 0644 src/orchestrator/mask.py /opt/agent-host/nightly-ml/src/orchestrator/mask.py
-sudo install -m 0644 deploy/vm/nightly-ml/nightly-ml-training.service /etc/systemd/system/nightly-ml-training.service
+sed -e "s|__NIGHTLY_ML_USER__|${NIGHTLY_USER}|g" -e "s|__NIGHTLY_ML_HOME__|${NIGHTLY_HOME}|g" \
+  deploy/vm/nightly-ml/nightly-ml-training.service | sudo tee /etc/systemd/system/nightly-ml-training.service >/dev/null
 sudo install -m 0644 deploy/vm/nightly-ml/nightly-ml-training.timer /etc/systemd/system/nightly-ml-training.timer
 sudo systemctl daemon-reload
-```
-
-## Dry-Run Verification (0 Colab units)
-Verifies pinned locked eval v2 SHA-256 (start & end) and imports `orchestrator.nightly_ml` and `orchestrator.mask`:
-```bash
-bash /opt/agent-host/nightly-ml/nightly.sh --dry-run
 ```
 
 ## Enabling the Timer (owner approval required)
