@@ -484,3 +484,49 @@ def poll_once(
             results.append(br)
 
     return {"polled": True, "waiting_approval": waiting_count, "results": results}
+
+
+GENERIC_RULES_LINE = (
+    "Rules: TDD, no test deleted/skipped/weakened, coverage >= 85% bundle and per module, no merge/approve/deploy."
+)
+JAVA_RULES_LINE = (
+    "Rules: TDD, no test deleted/skipped/weakened, coverage >= 85% bundle and per module, "
+    "Java 25, BIAN/Spring transaction rules, no merge/approve/deploy."
+)
+
+
+def rules_line_for_repo(repo: str, *, repo_language: str | None = None) -> str:
+    """Return Java 25/BIAN/Spring rules line only for Java repositories; generic rules for Python/non-Java."""
+    lang = str(repo_language or "").strip().lower()
+    if lang == "java":
+        return JAVA_RULES_LINE
+    return GENERIC_RULES_LINE
+
+
+def card_has_existing_approval_or_active_order(
+    card_key: str,
+    *,
+    approvals_path: str | pathlib.Path,
+    active_card_keys: set[str] | None = None,
+) -> bool:
+    """Deduplicate by logical card_key before drafting (checks active store + approvals by key or card_key field)."""
+    norm = str(card_key or "").strip().upper()
+    if not norm:
+        return False
+    if active_card_keys and norm in {str(k).strip().upper() for k in active_card_keys}:
+        return True
+    p = pathlib.Path(approvals_path)
+    if not p.exists():
+        return False
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(data, dict):
+        return False
+    for k, v in data.items():
+        if str(k).strip().upper() == norm:
+            return True
+        if isinstance(v, dict) and str(v.get("card_key") or "").strip().upper() == norm:
+            return True
+    return False

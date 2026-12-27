@@ -25,20 +25,62 @@ from temporalio.exceptions import WorkflowAlreadyStartedError
 from temporalio.worker import Worker
 
 from . import config as _cfg_mod
-from .gate_a_adapters import build_adapter_registry_from_config
-from .gate_a_automation import (
-    AdapterRegistry,
-    CardDraft,
-    GateAAutomationWorkflow,
-    GateAChecklistInput,
-    KaneoCardNotFoundError,
-    UnparseableCardIdError,
-    get_gate_a_runtime_hooks,
-    load_roles_config_from_yaml,
-    run_gate_a_activity,
-    set_gate_a_runtime_hooks,
-    validate_card_key,
-)
+from .mask import mask as _mask_secret
+
+try:
+    from .gate_a_adapters import build_adapter_registry_from_config
+    from .gate_a_automation import (
+        AdapterRegistry,
+        CardDraft,
+        GateAAutomationWorkflow,
+        GateAChecklistInput,
+        KaneoCardNotFoundError,
+        UnparseableCardIdError,
+        get_gate_a_runtime_hooks,
+        load_roles_config_from_yaml,
+        run_gate_a_activity,
+        set_gate_a_runtime_hooks,
+        validate_card_key,
+    )
+except ImportError:  # standalone on main before PR #54 lands
+    class KaneoCardNotFoundError(RuntimeError):
+        pass
+
+    class UnparseableCardIdError(ValueError):
+        pass
+
+    class GateAAutomationWorkflow:
+        @staticmethod
+        async def run(inp: Any) -> Any:
+            return inp
+
+    def build_adapter_registry_from_config(_cfg: Any) -> Any:
+        return {}
+
+    def load_roles_config_from_yaml(_p: Any) -> dict[str, Any]:
+        return {}
+
+    def get_gate_a_runtime_hooks() -> dict[str, Any]:
+        return {}
+
+    def set_gate_a_runtime_hooks(**_kw: Any) -> None:
+        return None
+
+    def validate_card_key(k: str) -> str:
+        return k
+
+    def CardDraft(**kw: Any) -> dict[str, Any]:
+        return dict(kw)
+
+    def GateAChecklistInput(**kw: Any) -> dict[str, Any]:
+        return dict(kw)
+
+    AdapterRegistry = dict
+    run_gate_a_activity = None
+
+
+class UnknownProjectError(RuntimeError):
+    """Raised when a card's project key is not configured in kaneo.expected_owners (e.g. on-hold AOUI)."""
 
 GATE_A_TASK_QUEUE = "gate-a"
 GATE_A_MAX_CONCURRENCY = 2
@@ -158,39 +200,31 @@ def _resolve_kaneo_task_id(base_url: str, api_key: str, card_key: str, cfg_path:
     proj, _, num_str = card_key.partition("-")
     headers = {"x-api-key": api_key} if api_key else {}
     pid = _project_id_from_config(cfg_path, proj) if cfg_path else ""
+    if not pid:
+        raise UnknownProjectError(f"project {proj!r} is not configured in kaneo.expected_owners (no 404 fallback)")
     try:
-        if pid:
-            page = 1
-            total_pages = 1
-            while page <= total_pages:
-                req = urllib.request.Request(
-                    f"{base_url.rstrip('/')}/api/task/tasks/{pid}?page={page}",
-                    headers=headers,
-                    method="GET",
-                )
-                with urllib.request.urlopen(req, timeout=15) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                cols = ((data.get("data") or {}).get("columns") or []) if isinstance(data, dict) else []
-                for col in cols:
-                    for t in (col.get("tasks") or []) if isinstance(col, dict) else []:
-                        if isinstance(t, dict) and str(t.get("number", "")) == num_str and t.get("id"):
-                            return str(t["id"])
-                pag = (data.get("pagination") or {}) if isinstance(data, dict) else {}
-                try:
-                    total_pages = max(1, int(pag.get("totalPages") or 1))
-                except (TypeError, ValueError):
-                    total_pages = 1
-                page += 1
-            raise KaneoCardNotFoundError(f"kaneo task not found for {card_key} in project {pid}")
-
-        req = urllib.request.Request(f"{base_url.rstrip('/')}/api/project/{proj}/tasks", headers=headers, method="GET")
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        tasks = data if isinstance(data, list) else (data.get("tasks") or data.get("data") or [])
-        for t in tasks:
-            if isinstance(t, dict) and str(t.get("number", "")) == num_str and t.get("id"):
-                return str(t["id"])
-        raise KaneoCardNotFoundError(f"kaneo task not found for {card_key}")
+        page = 1
+        total_pages = 1
+        while page <= total_pages:
+            req = urllib.request.Request(
+                f"{base_url.rstrip('/')}/api/task/tasks/{pid}?page={page}",
+                headers=headers,
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            cols = ((data.get("data") or {}).get("columns") or []) if isinstance(data, dict) else []
+            for col in cols:
+                for t in (col.get("tasks") or []) if isinstance(col, dict) else []:
+                    if isinstance(t, dict) and str(t.get("number", "")) == num_str and t.get("id"):
+                        return str(t["id"])
+            pag = (data.get("pagination") or {}) if isinstance(data, dict) else {}
+            try:
+                total_pages = max(1, int(pag.get("totalPages") or 1))
+            except (TypeError, ValueError):
+                total_pages = 1
+            page += 1
+        raise KaneoCardNotFoundError(f"kaneo task not found for {card_key} in project {pid}")
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             raise KaneoCardNotFoundError(f"kaneo task not found (HTTP 404) for {card_key}") from exc
@@ -342,103 +376,94 @@ def scan_intake_folder_once(
     return started
 
 
+def _load_quarantine(qpath: pathlib.Path | None) -> dict[str, str]:
+    if qpath is None or not qpath.exists():
+        return {}
+    try:
+        data = json.loads(qpath.read_text(encoding="utf-8"))
+        return dict(data) if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_quarantine(qpath: pathlib.Path | None, data: dict[str, str]) -> None:
+    if qpath is None:
+        return
+    qpath.parent.mkdir(parents=True, exist_ok=True)
+    qpath.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
+
+
 async def process_intake_once(
     client: Any,
     *,
     intake_dir: str | pathlib.Path,
     approvals_path: str | pathlib.Path,
-    config_path: str | pathlib.Path,
+    config_path: str | pathlib.Path | None = None,
+    quarantine_path: str | pathlib.Path | None = None,
     kaneo_comment: Callable[[str, str], None] | None = None,
     writer_cmd: list[str] | None = None,
     wait: bool = True,
-) -> list[dict[str, Any]]:
-    """Start GateAAutomationWorkflow on 'gate-a' for every unapproved draft, preserving installed runtime hooks."""
-    cfg_p = pathlib.Path(config_path)
-    cfg_data = yaml.safe_load(cfg_p.read_text(encoding="utf-8")) or {}
-    roles = load_roles_config_from_yaml(cfg_p)
+) -> dict[str, Any]:
+    """Start GateAAutomationWorkflow on 'gate-a' for every unapproved draft, isolating & quarantining per-order failures."""
+    cfg_p = pathlib.Path(config_path) if config_path else None
+    cfg_data = (yaml.safe_load(cfg_p.read_text(encoding="utf-8")) or {}) if (cfg_p and cfg_p.exists()) else {}
+    expected_owners = (cfg_data.get("kaneo") or {}).get("expected_owners") or {}
+    roles = load_roles_config_from_yaml(cfg_p) if cfg_p else {}
     activity_timeout_s = compute_gate_a_activity_timeout_s(cfg_data)
-
-    existing_hooks = get_gate_a_runtime_hooks()
-    registry = existing_hooks.get("registry")
-    if registry is None:
-        registry = build_adapter_registry_from_config(cfg_data)
-        set_gate_a_runtime_hooks(registry=registry)
-    if kaneo_comment is not None:
-        set_gate_a_runtime_hooks(kaneo_comment=kaneo_comment)
-    elif existing_hooks.get("kaneo_comment") is None:
-        set_gate_a_runtime_hooks(kaneo_comment=_default_kaneo_comment)
-    if writer_cmd is not None:
-        set_gate_a_runtime_hooks(approval_writer=_make_cmd_writer(list(writer_cmd)))
-    elif existing_hooks.get("approval_writer") is None:
-        set_gate_a_runtime_hooks(approval_writer=_make_cmd_writer(list(DEFAULT_PRIVILEGED_WRITER_CMD)))
 
     orders_dir = pathlib.Path(intake_dir)
     app_path = pathlib.Path(approvals_path)
+    q_path = pathlib.Path(quarantine_path) if quarantine_path else None
     approved = _approved_shas(app_path)
+    quarantined = _load_quarantine(q_path)
     results: list[dict[str, Any]] = []
+    quarantined_count = 0
 
     if not orders_dir.is_dir():
-        return results
+        return {"results": results, "quarantined": 0}
 
     for path in sorted(orders_dir.glob("*.md")):
         if path.name.endswith(".card.md") or path.name.startswith("._"):
             continue
         sha = compute_draft_sha256(path)
-        if sha in approved:
+        if sha in approved or sha in quarantined:
             continue
         try:
             draft = _parse_draft_file(path, sha)
         except UnparseableCardIdError as exc:
-            results.append(
-                {
-                    "workflow_id": sha,
-                    "task_queue": GATE_A_TASK_QUEUE,
-                    "status": "needs_refinement",
-                    "reason": str(exc),
-                }
-            )
+            quarantined[sha] = f"unparseable: {_mask_secret(str(exc))}"
+            _save_quarantine(q_path, quarantined)
+            quarantined_count += 1
+            results.append({"workflow_id": sha, "task_queue": GATE_A_TASK_QUEUE, "status": "needs_refinement", "reason": str(exc)})
             continue
         if draft is None:
             continue
-        inp = GateAChecklistInput(
-            draft=draft,
-            roles=roles,
-            approvals_path=str(app_path),
-            config_path=str(cfg_p),
-            max_retries=2,
-            activity_timeout_s=activity_timeout_s,
-        )
-        try:
-            handle = await client.start_workflow(
-                GateAAutomationWorkflow.run,
-                inp,
-                id=sha,
-                task_queue=GATE_A_TASK_QUEUE,
-            )
-        except WorkflowAlreadyStartedError:
-            results.append(
-                {
-                    "workflow_id": sha,
-                    "task_queue": GATE_A_TASK_QUEUE,
-                    "status": "ALREADY_STARTED",
-                    "card_key": draft.card_key,
-                }
-            )
+
+        ck = draft.get("card_key", "") if isinstance(draft, dict) else getattr(draft, "card_key", "")
+        proj = ck.partition("-")[0]
+        if expected_owners and proj not in expected_owners:
+            reason = f"unknown_project:{proj}"
+            logging.getLogger("gate_a_worker").warning("quarantining %s: %s", ck, _mask_secret(reason))
+            quarantined[sha] = reason
+            _save_quarantine(q_path, quarantined)
+            quarantined_count += 1
+            results.append({"workflow_id": sha, "card_key": ck, "status": "quarantined", "reason": reason})
             continue
-        if wait:
-            res = await handle.result()
-            status = res.get("status", "UNKNOWN") if isinstance(res, dict) else "UNKNOWN"
-        else:
-            status = "STARTED"
-        results.append(
-            {
-                "workflow_id": sha,
-                "task_queue": GATE_A_TASK_QUEUE,
-                "status": status,
-                "card_key": draft.card_key,
-            }
-        )
-    return results
+
+        inp = {"card_key": ck, "draft": draft, "roles": roles, "approvals_path": str(app_path), "activity_timeout_s": activity_timeout_s}
+        try:
+            await client.start_workflow(GateAAutomationWorkflow.run, inp, id=sha, task_queue=GATE_A_TASK_QUEUE)
+            results.append({"workflow_id": sha, "card_key": ck, "status": "started"})
+        except WorkflowAlreadyStartedError:
+            results.append({"workflow_id": sha, "card_key": ck, "status": "already_started"})
+        except Exception as exc:
+            reason = _mask_secret(f"{type(exc).__name__}: {exc}")
+            logging.getLogger("gate_a_worker").warning("quarantining %s: %s", ck, reason)
+            quarantined[sha] = reason
+            _save_quarantine(q_path, quarantined)
+            quarantined_count += 1
+            results.append({"workflow_id": sha, "card_key": ck, "status": "quarantined", "reason": reason})
+    return {"results": results, "quarantined": quarantined_count}
 
 
 async def watch_intake(
