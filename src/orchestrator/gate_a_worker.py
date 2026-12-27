@@ -284,20 +284,10 @@ def _parse_draft_file(draft_path: pathlib.Path, sha: str) -> CardDraft | None:
     if not is_order:
         return None
 
-    fam_m = re.search(r"(?im)^Family:\s*([A-Za-z0-9_-]+)", text)
-    header_family = fam_m.group(1).upper() if fam_m else ""
-
     card_line_m = re.search(r"(?im)^Card:\s*(\S+)", text)
-    if card_line_m:
-        card_key = validate_card_key(card_line_m.group(1))
-    else:
-        fn_m = re.match(r"^([a-zA-Z][a-zA-Z0-9]*)-([1-9][0-9]*)(?:-|$)", draft_path.stem)
-        if not fn_m:
-            raise UnparseableCardIdError(f"missing valid Card: line and numbered filename in {draft_path.name}")
-        fn_family = fn_m.group(1).upper()
-        if header_family and fn_family != header_family:
-            raise UnparseableCardIdError(f"filename family {fn_family} mismatches header family {header_family}")
-        card_key = validate_card_key(f"{fn_family}-{fn_m.group(2)}")
+    if not card_line_m:
+        raise UnparseableCardIdError(f"missing valid Card: line in {draft_path.name}")
+    card_key = validate_card_key(card_line_m.group(1))
 
     family = card_key.split("-", 1)[0]
     repo_m = re.search(r"(?im)^Repository:\s*(\S+)", text)
@@ -350,11 +340,23 @@ def _load_quarantine(qpath: pathlib.Path | None) -> dict[str, str]:
         return {}
 
 
+def default_quarantine_path(_approvals_path: str | pathlib.Path | None = None) -> pathlib.Path:
+    """Return configurable writable quarantine path in runtime state dir (never inside approvals_path.parent)."""
+    env_p = os.environ.get("GATE_A_QUARANTINE_PATH", "").strip()
+    if env_p:
+        return pathlib.Path(env_p)
+    state_dir = os.environ.get("ORCHESTRATOR_STATE_DIR", "").strip() or "var/gate-a"
+    return pathlib.Path(state_dir) / "gate-a-quarantine.json"
+
+
 def _save_quarantine(qpath: pathlib.Path | None, data: dict[str, str]) -> None:
     if qpath is None:
         return
-    qpath.parent.mkdir(parents=True, exist_ok=True)
-    qpath.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
+    try:
+        qpath.parent.mkdir(parents=True, exist_ok=True)
+        qpath.write_text(json.dumps(data, sort_keys=True), encoding="utf-8")
+    except OSError as exc:
+        _LOGGER.warning("quarantine write failed: %s", redact_log_text(f"{type(exc).__name__}: {exc}"))
 
 
 async def process_intake_once(
@@ -459,7 +461,7 @@ async def watch_intake(
     """Event watcher reacting to new drafts in intake_dir plus a sweep every GATE_A_SWEEP_INTERVAL_S seconds."""
     seen: set[str] = set()
     elapsed = 0.0
-    q_path = quarantine_path or (pathlib.Path(approvals_path).parent / "gate-a-quarantine.json")
+    q_path = quarantine_path or default_quarantine_path(approvals_path)
     while stop_event is None or not stop_event.is_set():
         orders_dir = pathlib.Path(intake_dir)
         current = (

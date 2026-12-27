@@ -394,11 +394,37 @@ def test_gate_a_worker_real_imports_execute_workflow_and_helpers_coverage(tmp_pa
     )
     assert r_wait_false["results"][0]["status"] == "already_started"
 
-    # _parse_draft_file non-order returns None, filename fallback works
+    # _parse_draft_file non-order returns None; numbered filename without ^Card: fails closed (no filename fallback)
     non_order = tmp_path / "readme.md"
     non_order.write_text("just notes\n", encoding="utf-8")
     assert GAW._parse_draft_file(non_order, "c" * 64) is None
-    fn_order = tmp_path / "plt-77-slug.md"
-    fn_order.write_text("ORDERS v2\nFamily: PLT\nRepository: COPUR/chief-orchestrator\n", encoding="utf-8")
-    parsed_fn = GAW._parse_draft_file(fn_order, "d" * 64)
-    assert parsed_fn is not None and parsed_fn.card_key == "PLT-77"
+
+    fn_no_card = tmp_path / "plt-254-abcdef123456.md"
+    fn_no_card.write_text("ORDERS v2\nFamily: PLT\nRepository: COPUR/chief-orchestrator\n", encoding="utf-8")
+    with pytest.raises(GAW.UnparseableCardIdError):
+        GAW._parse_draft_file(fn_no_card, "d" * 64)
+
+    fn_with_card = tmp_path / "plt-254-abcdef999999.md"
+    fn_with_card.write_text("ORDERS v2\nCard: PLT-254\nRepository: COPUR/chief-orchestrator\n", encoding="utf-8")
+    parsed_ok = GAW._parse_draft_file(fn_with_card, "e" * 64)
+    assert parsed_ok is not None and parsed_ok.card_key == "PLT-254"
+
+
+def test_quarantine_unwritable_dir_survives_without_crash_and_uses_runtime_state_dir(tmp_path, monkeypatch, caplog):
+    # Unwritable quarantine path must log redacted warning and never crash
+    ro_dir = tmp_path / "ro_approvals"
+    ro_dir.mkdir()
+    q_ro = ro_dir / "gate-a-quarantine.json"
+
+    def _deny_write(self, *a, **kw):
+        raise PermissionError("Permission denied: /var/lib/approvals/gate-a-quarantine.json")
+
+    monkeypatch.setattr(pathlib.Path, "write_text", _deny_write)
+    with caplog.at_level("WARNING"):
+        GAW._save_quarantine(q_ro, {"sha1": "unknown_project:AOUI"})
+    assert any("quarantine" in r.message.lower() for r in caplog.records)
+    assert all("/var/lib/approvals" not in r.message for r in caplog.records)
+
+    # Default quarantine path must NOT be inside approvals_path.parent (which may be read-only)
+    default_q = GAW.default_quarantine_path(tmp_path / "ro_approvals" / "order-approvals.json")
+    assert default_q.parent != (tmp_path / "ro_approvals")
