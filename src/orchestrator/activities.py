@@ -252,12 +252,17 @@ def security_scan(chief: str, repo: str, snap: dict) -> dict:
     review = [x.upper() for x in sec.get("review_severities", []) if x.upper() not in block]
     sev = ",".join(block + review)
 
+    from .trivy_preflight import ensure_trivy_db_ready
+
+    preflight = ensure_trivy_db_ready()
+    cache_dir = str(preflight["cache_dir"])
+
     def trivy(ref):
         wt = tempfile.mkdtemp(prefix="co-wt-")
         try:
             _run(["git", "-C", m, "worktree", "add", "-q", "--detach", wt, ref])
             activity.heartbeat(f"trivy {ref[:8]}")
-            rc, o, e = _run(["trivy", "fs", "--quiet", "--skip-db-update", "--scanners", "vuln", "--severity", sev,
+            rc, o, e = _run(["trivy", "fs", "--quiet", "--skip-db-update", "--cache-dir", cache_dir, "--scanners", "vuln", "--severity", sev,
                              "--format", "json", wt], timeout=900)
             if rc != 0:
                 raise RuntimeError(f"trivy failed: {e[-200:]}")
