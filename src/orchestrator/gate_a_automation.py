@@ -353,6 +353,7 @@ class CardDraft:
     dependencies: list[str] = field(default_factory=list)
     done_dependencies: list[str] = field(default_factory=list)
     mapping_chain_complete: bool = True
+    card_text: str | None = None
 
 
 def evaluate_checklist_gaps(draft: CardDraft, registry: RepoRegistry | None = None) -> list[str]:
@@ -370,6 +371,11 @@ def evaluate_checklist_gaps(draft: CardDraft, registry: RepoRegistry | None = No
     ok, _ = reg.validate(draft.card_key, draft.family, draft.target_repo)
     if not ok:
         gaps.append("invalid_target_repo")
+    if draft.card_text is not None:
+        sizing = check_card_sizing_estimate(draft.card_text)
+        if not sizing["ok"]:
+            for finding in sizing["findings"]:
+                gaps.append(f"sizing_non_conforming:{finding}")
     return gaps
 
 
@@ -616,3 +622,10 @@ class GateAAutomationWorkflow:
             start_to_close_timeout=timedelta(seconds=timeout_s),
             retry_policy=GATE_A_ACTIVITY_RETRY_POLICY,
         )
+
+
+def check_card_sizing_estimate(card_text: str) -> dict[str, Any]:
+    """Gate A estimation check: verify COSMIC / ISO 19761 CFP + E/X/R/W breakdown and SP grooming/velocity-only label."""
+    from .sizing_skill import validate_card_sizing_estimate
+
+    return validate_card_sizing_estimate(card_text)
