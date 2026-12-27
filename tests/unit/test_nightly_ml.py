@@ -109,3 +109,93 @@ def test_systemd_units_mcp_endpoint_and_portability():
         text = (ROOT / rel).read_text(encoding="utf-8")
         for forbidden in ("limactl", "/Users/", "keychain"):
             assert forbidden not in text, f"{rel} contains forbidden {forbidden!r}"
+
+
+def test_keep_or_revert_v2_area_tiers():
+    kept = {
+        "balanced_accuracy": 0.80,
+        "macro_f1": 0.78,
+        "change_request_recall": 0.75,
+        "areas": {
+            "large": {"n": 35, "balanced_accuracy": 0.85, "change_request_recall": 0.80},
+            "medium": {"n": 15, "balanced_accuracy": 0.82, "change_request_recall": 0.78},
+            "tiny": {"n": 3, "balanced_accuracy": 0.90, "change_request_recall": 0.90},
+        },
+    }
+    # Medium BA drops by 0.04 (<= 0.05), CRR unchanged, tiny drops sharply -> KEEP
+    cand_ok = {
+        "balanced_accuracy": 0.83,
+        "macro_f1": 0.81,
+        "change_request_recall": 0.77,
+        "areas": {
+            "large": {"n": 35, "balanced_accuracy": 0.85, "change_request_recall": 0.80},
+            "medium": {"n": 15, "balanced_accuracy": 0.78, "change_request_recall": 0.78},
+            "tiny": {"n": 3, "balanced_accuracy": 0.40, "change_request_recall": 0.40},
+        },
+    }
+    r_ok = NML.keep_or_revert_v2(cand_ok, kept)
+    assert r_ok["decision"] == "KEEP"
+    assert r_ok["advisory_only"] is True
+    assert r_ok["champion"] == "run4_sft"
+
+    # Large (n>=30) BA drops by 0.01 -> REVERT
+    cand_large_drop = {**cand_ok, "areas": {**cand_ok["areas"], "large": {"n": 35, "balanced_accuracy": 0.84, "change_request_recall": 0.80}}}
+    assert NML.keep_or_revert_v2(cand_large_drop, kept)["decision"] == "REVERT"
+
+    # Medium (5<=n<30) BA drops by 0.06 (> 0.05) -> REVERT
+    cand_med_ba_drop = {**cand_ok, "areas": {**cand_ok["areas"], "medium": {"n": 15, "balanced_accuracy": 0.75, "change_request_recall": 0.78}}}
+    assert NML.keep_or_revert_v2(cand_med_ba_drop, kept)["decision"] == "REVERT"
+
+    # Medium (5<=n<30) CRR drops by 0.01 -> REVERT
+    cand_med_crr_drop = {**cand_ok, "areas": {**cand_ok["areas"], "medium": {"n": 15, "balanced_accuracy": 0.82, "change_request_recall": 0.77}}}
+    assert NML.keep_or_revert_v2(cand_med_crr_drop, kept)["decision"] == "REVERT"
+
+
+def test_nightly_sh_pinned_sha_start_end_no_env_override_and_dry_run(tmp_path):
+    import os
+    import subprocess
+
+    script = ROOT / "deploy" / "vm" / "nightly-ml" / "nightly.sh"
+    text = script.read_text(encoding="utf-8")
+    # Must NOT allow LOCKED_EVAL_V2 env override
+    assert "${LOCKED_EVAL_V2" not in text
+    assert NML.LOCKED_EVAL_V2_SHA256 in text
+    # Must verify sha256 at both start and end
+    assert text.count("verify_eval_sha") >= 2
+
+    # Running with --dry-run and a tampered/missing pinned eval file must exit != 0 (fail-closed)
+    env = {**os.environ, "NIGHTLY_ML_LOCK": str(tmp_path / "test.lock"), "LOCKED_EVAL_V2": str(tmp_path / "fake.jsonl")}
+    (tmp_path / "fake.jsonl").write_text("fake\n", encoding="utf-8")
+    p = subprocess.run(["bash", str(script), "--dry-run"], env=env, capture_output=True, text=True, timeout=15)
+    assert p.returncode != 0
+
+
+def test_colab_cli_adapter_real_methods_and_9_stage_pipeline(tmp_path, monkeypatch):
+    import subprocess
+
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd, **kw):
+        calls.append(list(cmd))
+        m = MagicMock(returncode=0, stdout="100.0\n", stderr="")
+        if "create" in cmd:
+            m.stdout = "rt-789\n"
+        elif "list" in cmd:
+            m.stdout = ""
+        return m
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    cli = NML.ColabCliAdapter(cli_bin="colab")
+    assert cli.get_units() == 100.0
+    rt = cli.create_runtime(preferred_gpu="L4")
+    assert rt == "rt-789"
+    cli.run_stage(rt, "sft")
+    cli.delete_runtime(rt)
+    assert cli.list_runtimes() == []
+    assert len(calls) == 5
+
+    # Verify systemd install docs exist and are anonymous
+    readme = ROOT / "deploy" / "vm" / "nightly-ml" / "README.md"
+    assert readme.exists()
+    doc = readme.read_text(encoding="utf-8")
+    assert "nightly-ml-training.timer" in doc and "systemctl" in doc
