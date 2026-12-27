@@ -1,0 +1,8 @@
+version: "4.0"
+rules:
+  - id: RULE-GOV-04
+    severity: BLOCKER
+    title: Rework Escalation by Capability Tier
+    module: policies/modules/rework-escalation.md
+    card: PLT-259
+    use_case: UC-PLT-141
