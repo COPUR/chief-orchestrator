@@ -135,9 +135,14 @@ class Telegram:
 
     def send_llm(self, text: str, *, show_think: bool = False, auth_header: str = "") -> list[dict]:
         """Dedicated 4,096-char LLM reply sender: redacts secrets/auth header and sends all chunks."""
-        from orchestrator.telegram_colab_llm import format_llm_reply_chunks
-
-        chunks = format_llm_reply_chunks(text, show_think=show_think, auth_header=auth_header)
+        mod = _load_llm_module()
+        if mod is not None and hasattr(mod, "format_llm_reply_chunks"):
+            chunks = mod.format_llm_reply_chunks(text, show_think=show_think, auth_header=auth_header)
+        else:
+            clean = sanitize(text)
+            if auth_header:
+                clean = clean.replace(auth_header, "[redacted]")
+            chunks = [clean[i : i + 4096] for i in range(0, max(1, len(clean)), 4096)]
         return [
             self.call("sendMessage", {"chat_id": allowed_chat_id(), "text": ch, "disable_web_page_preview": "true"})
             for ch in chunks
@@ -263,7 +268,11 @@ def handle_update(tg: Telegram, upd: dict, llm_controller=None) -> None:
         if llm_controller is None:
             tg.send("LLM unavailable")
         else:
-            llm_controller.handle_command(str(chat), text)
+            try:
+                llm_controller.handle_command(str(chat), text)
+            except Exception as exc:
+                print(f"update error: {type(exc).__name__}", file=sys.stderr)
+                tg.send(f"LLM bridge error ({type(exc).__name__}); please retry.")
     elif text.split("@")[0] in ("/status", "/durum"):
         tg.send(status_text())
     elif text.split("@")[0] in ("/start", "/help"):
