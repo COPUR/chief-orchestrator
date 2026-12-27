@@ -118,3 +118,102 @@ def test_llm_on_and_llm_status_guard_colab_cli_runtime_error_and_copies_identica
     assert (ROOT / "src" / "orchestrator" / "telegram_colab_llm.py").read_bytes() == (
         BRIDGE_DIR / "telegram_colab_llm.py"
     ).read_bytes()
+
+
+def test_telegram_bridge_send_llm_auth_redaction_outbox_approvals_status_and_callbacks(tmp_path, monkeypatch):
+    tb = _load_bridge()
+    monkeypatch.setenv("BRIDGE_DRY_RUN", "1")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "000000:dry-run")
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_ID", "424242")
+    monkeypatch.setenv("BRIDGE_STATE_DIR", str(tmp_path / "state"))
+    status_dir = tmp_path / "status_dir"
+    status_dir.mkdir()
+    (status_dir / "plt.txt").write_text("plt: idle\n", encoding="utf-8")
+    monkeypatch.setenv("AGENT_STATUS_DIR", str(status_dir))
+
+    sent: list[dict] = []
+    tg = tb.Telegram()
+    monkeypatch.setattr(tg, "call", lambda method, params, **kw: (sent.append({"method": method, "params": params}) or {"ok": True}))
+
+    # Fallback send_llm redacts auth_header when _load_llm_module returns None
+    monkeypatch.setattr(tb, "_load_llm_module", lambda: None)
+    auth_val = "hdr_" + "z" * 16
+    tg.send_llm(f"reply with {auth_val} inside", auth_header=auth_val)
+    assert auth_val not in sent[-1]["params"]["text"]
+    assert "[redacted]" in sent[-1]["params"]["text"]
+
+    # notify + flush_outbox
+    tb.notify("hello outbox")
+    tb.flush_outbox(tg)
+    assert any("hello outbox" in s["params"].get("text", "") for s in sent)
+
+    # request_approval + post_pending_approvals + callback_query (ok, not pending, invalid, non-owner) + read_decision
+    tb.request_approval("req-1", "Approve deploy?", "PLT")
+    tb.post_pending_approvals(tg)
+    assert tb.read_decision("req-1") is None
+    tb.handle_update(
+        tg,
+        {"callback_query": {"id": "cb1", "data": "ok:req-1", "from": {"id": 424242}, "message": {"chat": {"id": 424242}}}},
+    )
+    dec = tb.read_decision("req-1")
+    assert dec is not None and dec["decision"] == "approved"
+    # Second click -> no longer pending
+    tb.handle_update(
+        tg,
+        {"callback_query": {"id": "cb2", "data": "no:req-1", "from": {"id": 424242}, "message": {"chat": {"id": 424242}}}},
+    )
+    # Invalid callback data & non-owner callback ignored
+    tb.handle_update(
+        tg,
+        {"callback_query": {"id": "cb3", "data": "bad!!", "from": {"id": 424242}, "message": {"chat": {"id": 424242}}}},
+    )
+    tb.handle_update(
+        tg,
+        {"callback_query": {"id": "cb4", "data": "ok:req-1", "from": {"id": 999}, "message": {"chat": {"id": 999}}}},
+    )
+
+    # expire_approvals
+    tb.request_approval("req-exp", "Expire me", "PLT")
+    tb.post_pending_approvals(tg)
+    tb.expire_approvals(now=9999999999.0)
+    assert tb.read_decision("req-exp")["decision"] == "expired"
+
+    # /status, /start, /help, and status_text
+    st = tb.status_text()
+    assert "Agent host status" in st
+    tb.handle_update(tg, {"message": {"chat": {"id": 424242}, "text": "/status"}})
+    tb.handle_update(tg, {"message": {"chat": {"id": 424242}, "text": "/help"}})
+    assert any("Commands:" in s["params"].get("text", "") for s in sent)
+
+
+def test_telegram_bridge_run_loop_and_cli_main_subcommands(tmp_path, monkeypatch):
+    tb = _load_bridge()
+    monkeypatch.setenv("BRIDGE_DRY_RUN", "1")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "000000:dry-run")
+    monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_ID", "424242")
+    monkeypatch.setenv("BRIDGE_STATE_DIR", str(tmp_path / "state"))
+
+    # CLI subcommands: notify, request, decision (pending=3, decided=0), status, run (dry-run)
+    assert tb.main(["notify", "cli ping"]) == 0
+    assert tb.main(["request", "--id", "cli-1", "--text", "ok?", "--family", "PLT"]) == 0
+    assert tb.main(["decision", "cli-1"]) == 3
+    assert tb.main(["status"]) == 0
+    assert tb.main(["run"]) == 0
+
+    # Non-dry-run Telegram.call error path (mocked urlopen)
+    monkeypatch.setenv("BRIDGE_DRY_RUN", "0")
+    tg_live = tb.Telegram()
+
+    class _Resp:
+        def read(self):
+            return b'{"ok": true, "result": []}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(tb.urllib.request, "urlopen", lambda req, timeout=60: _Resp())
+    assert tg_live.call("getUpdates", {})["ok"] is True
+    assert tg_live.send("hello live")["ok"] is True
