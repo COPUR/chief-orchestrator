@@ -1076,3 +1076,16 @@ def gate_a_runtime_env(env: dict[str, str] | None = None) -> dict[str, str]:
         "kaneo_env_file": source.get("KANEO_ENV_FILE", "").strip() or "/etc/agent-host/kaneo-linux-agent-bot.env",
         "credentials_dir": source.get("CREDENTIALS_DIRECTORY", "").strip(),
     }
+
+
+def trivy_preflight_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor Trivy vulnerability DB preflight settings from env via single config loader."""
+    source = os.environ if env is None else env
+    return {
+        "trivy_bin": source.get("TRIVY_BIN", "").strip() or "trivy",
+        "cache_dir": source.get("TRIVY_CACHE_DIR", "").strip() or str(pathlib.Path.home() / ".cache" / "trivy"),
+        "policy_mode": (source.get("TRIVY_DB_POLICY", "").strip().lower() or "bootstrap"),
+        "lock_timeout_s": int(source.get("TRIVY_DB_LOCK_TIMEOUT_S", "").strip() or "120"),
+        "bootstrap_timeout_s": int(source.get("TRIVY_DB_BOOTSTRAP_TIMEOUT_S", "").strip() or "300"),
+        "temporal_namespace": source.get("TEMPORAL_NAMESPACE", "").strip() or "agentops",
+    }
