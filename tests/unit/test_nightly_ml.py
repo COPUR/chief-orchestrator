@@ -534,3 +534,47 @@ def test_champion_tgz_extracted_before_masker_gate_catches_repo_hit_and_invalid_
     )
     assert r_inv["status"] == "aborted_invalid_name_rules"
     assert len(tg2) == 1 and "aborted_invalid_name_rules" in tg2[0]
+
+
+def test_safetensors_binary_sha_verified_not_text_scanned(tmp_path, monkeypatch):
+    import stat
+
+    # Binary .safetensors file containing raw bytes that would trigger regex FP (e.g. PLATE_TR)
+    target = tmp_path / "bundle_tree"
+    (target / "champion" / "adapter_sft").mkdir(parents=True)
+    raw_weights = b"\x00\x0134 ABC 1234\xff\xfe"
+    st_file = target / "champion" / "adapter_sft" / "adapter_model.safetensors"
+    st_file.write_bytes(raw_weights)
+    (target / "champion" / "adapter_sft" / "README.md").write_text("Clean adapter readme\n", encoding="utf-8")
+
+    nr = tmp_path / "name_rules.json"
+    nr.write_text('[["org","DummyOrg","<ORG>"]]', encoding="utf-8")
+    repos_txt = tmp_path / "repos.txt"
+    repos_txt.write_text("DummyRepo\n", encoding="utf-8")
+    fake_gl = tmp_path / "gitleaks"
+    fake_gl.write_text("#!/usr/bin/env python3\nimport sys\nfor i,a in enumerate(sys.argv):\n  if a=='--report-path': open(sys.argv[i+1],'w').write('[]')\n", encoding="utf-8")
+    fake_gl.chmod(fake_gl.stat().st_mode | stat.S_IXUSR)
+
+    # 1. Matching SHA-256 passes without text-scanning binary bytes
+    monkeypatch.setattr(NML, "CHAMPION_SAFETENSORS_SHA256", hashlib.sha256(raw_weights).hexdigest())
+    g_ok = NML.run_ds_masker_gate(
+        target,
+        scripts_dir=ROOT / "deploy" / "vm" / "nightly-ml",
+        masker_dir=ROOT / "tests" / "unit" / "nightly_ml" / "stubs",
+        name_rules_path=nr,
+        repos_list_path=repos_txt,
+        gitleaks_bin=str(fake_gl),
+    )
+    assert g_ok["ok"] is True
+
+    # 2. Mismatched SHA-256 fails closed
+    monkeypatch.setattr(NML, "CHAMPION_SAFETENSORS_SHA256", "0" * 64)
+    g_bad = NML.run_ds_masker_gate(
+        target,
+        scripts_dir=ROOT / "deploy" / "vm" / "nightly-ml",
+        masker_dir=ROOT / "tests" / "unit" / "nightly_ml" / "stubs",
+        name_rules_path=nr,
+        repos_list_path=repos_txt,
+        gitleaks_bin=str(fake_gl),
+    )
+    assert g_bad["ok"] is False
