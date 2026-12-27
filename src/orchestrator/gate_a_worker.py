@@ -15,11 +15,13 @@ import subprocess
 import sys
 import threading
 import traceback
+import urllib.error
 import urllib.request
 from typing import Any, Callable
 
 import yaml
 from temporalio.client import Client
+from temporalio.exceptions import WorkflowAlreadyStartedError
 from temporalio.worker import Worker
 
 from . import config as _cfg_mod
@@ -29,9 +31,13 @@ from .gate_a_automation import (
     CardDraft,
     GateAAutomationWorkflow,
     GateAChecklistInput,
+    KaneoCardNotFoundError,
+    UnparseableCardIdError,
+    get_gate_a_runtime_hooks,
     load_roles_config_from_yaml,
     run_gate_a_activity,
     set_gate_a_runtime_hooks,
+    validate_card_key,
 )
 
 GATE_A_TASK_QUEUE = "gate-a"
@@ -134,42 +140,61 @@ def _project_id_from_config(cfg_path: str, family_slug: str) -> str:
     return ""
 
 
+def compute_gate_a_activity_timeout_s(cfg_data: dict[str, Any]) -> int:
+    """Compute activity start_to_close_timeout >= max configured provider timeout_s."""
+    gate_a = cfg_data.get("gate_a") or {}
+    providers = gate_a.get("providers") or {}
+    max_t = 60
+    for pcfg in providers.values():
+        if isinstance(pcfg, dict):
+            try:
+                max_t = max(max_t, int(pcfg.get("timeout_s") or 0))
+            except (TypeError, ValueError):
+                pass
+    return max_t
+
+
 def _resolve_kaneo_task_id(base_url: str, api_key: str, card_key: str, cfg_path: str = "") -> str:
     proj, _, num_str = card_key.partition("-")
     headers = {"x-api-key": api_key} if api_key else {}
     pid = _project_id_from_config(cfg_path, proj) if cfg_path else ""
-    if pid:
-        page = 1
-        total_pages = 1
-        while page <= total_pages:
-            req = urllib.request.Request(
-                f"{base_url.rstrip('/')}/api/task/tasks/{pid}?page={page}",
-                headers=headers,
-                method="GET",
-            )
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            cols = ((data.get("data") or {}).get("columns") or []) if isinstance(data, dict) else []
-            for col in cols:
-                for t in (col.get("tasks") or []) if isinstance(col, dict) else []:
-                    if isinstance(t, dict) and str(t.get("number", "")) == num_str and t.get("id"):
-                        return str(t["id"])
-            pag = (data.get("pagination") or {}) if isinstance(data, dict) else {}
-            try:
-                total_pages = max(1, int(pag.get("totalPages") or 1))
-            except (TypeError, ValueError):
-                total_pages = 1
-            page += 1
-        raise RuntimeError(f"kaneo task not found for {card_key} in project {pid}")
+    try:
+        if pid:
+            page = 1
+            total_pages = 1
+            while page <= total_pages:
+                req = urllib.request.Request(
+                    f"{base_url.rstrip('/')}/api/task/tasks/{pid}?page={page}",
+                    headers=headers,
+                    method="GET",
+                )
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                cols = ((data.get("data") or {}).get("columns") or []) if isinstance(data, dict) else []
+                for col in cols:
+                    for t in (col.get("tasks") or []) if isinstance(col, dict) else []:
+                        if isinstance(t, dict) and str(t.get("number", "")) == num_str and t.get("id"):
+                            return str(t["id"])
+                pag = (data.get("pagination") or {}) if isinstance(data, dict) else {}
+                try:
+                    total_pages = max(1, int(pag.get("totalPages") or 1))
+                except (TypeError, ValueError):
+                    total_pages = 1
+                page += 1
+            raise KaneoCardNotFoundError(f"kaneo task not found for {card_key} in project {pid}")
 
-    req = urllib.request.Request(f"{base_url.rstrip('/')}/api/project/{proj}/tasks", headers=headers, method="GET")
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    tasks = data if isinstance(data, list) else (data.get("tasks") or data.get("data") or [])
-    for t in tasks:
-        if isinstance(t, dict) and str(t.get("number", "")) == num_str and t.get("id"):
-            return str(t["id"])
-    raise RuntimeError(f"kaneo task not found for {card_key}")
+        req = urllib.request.Request(f"{base_url.rstrip('/')}/api/project/{proj}/tasks", headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        tasks = data if isinstance(data, list) else (data.get("tasks") or data.get("data") or [])
+        for t in tasks:
+            if isinstance(t, dict) and str(t.get("number", "")) == num_str and t.get("id"):
+                return str(t["id"])
+        raise KaneoCardNotFoundError(f"kaneo task not found for {card_key}")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise KaneoCardNotFoundError(f"kaneo task not found (HTTP 404) for {card_key}") from exc
+        raise
 
 
 def _default_kaneo_comment(card_key: str, body: str) -> None:
@@ -255,10 +280,27 @@ def _approved_shas(approvals_path: pathlib.Path) -> set[str]:
     }
 
 
-def _parse_draft_file(draft_path: pathlib.Path, sha: str) -> CardDraft:
+def _parse_draft_file(draft_path: pathlib.Path, sha: str) -> CardDraft | None:
     text = draft_path.read_text(encoding="utf-8")
-    card_m = re.search(r"(?im)^Card:\s*([A-Z]+-\d+)", text)
-    card_key = card_m.group(1).upper() if card_m else draft_path.stem.split("-")[0].upper() + "-0"
+    is_order = bool(re.search(r"(?im)^(?:ORDERS\s+v\d+|Card:|Family:|Repository:)", text))
+    if not is_order:
+        return None
+
+    fam_m = re.search(r"(?im)^Family:\s*([A-Za-z0-9_-]+)", text)
+    header_family = fam_m.group(1).upper() if fam_m else ""
+
+    card_line_m = re.search(r"(?im)^Card:\s*(\S+)", text)
+    if card_line_m:
+        card_key = validate_card_key(card_line_m.group(1))
+    else:
+        fn_m = re.match(r"^([a-zA-Z][a-zA-Z0-9]*)-([1-9][0-9]*)(?:-|$)", draft_path.stem)
+        if not fn_m:
+            raise UnparseableCardIdError(f"missing valid Card: line and numbered filename in {draft_path.name}")
+        fn_family = fn_m.group(1).upper()
+        if header_family and fn_family != header_family:
+            raise UnparseableCardIdError(f"filename family {fn_family} mismatches header family {header_family}")
+        card_key = validate_card_key(f"{fn_family}-{fn_m.group(2)}")
+
     family = card_key.split("-", 1)[0]
     repo_m = re.search(r"(?im)^Repository:\s*(\S+)", text)
     target_repo = repo_m.group(1).strip() if repo_m else "COPUR/chief-orchestrator"
@@ -308,62 +350,95 @@ async def process_intake_once(
     config_path: str | pathlib.Path,
     kaneo_comment: Callable[[str, str], None] | None = None,
     writer_cmd: list[str] | None = None,
+    wait: bool = True,
 ) -> list[dict[str, Any]]:
-    """Start GateAAutomationWorkflow on 'gate-a' for every unapproved draft and wait for completion."""
+    """Start GateAAutomationWorkflow on 'gate-a' for every unapproved draft, preserving installed runtime hooks."""
     cfg_p = pathlib.Path(config_path)
     cfg_data = yaml.safe_load(cfg_p.read_text(encoding="utf-8")) or {}
     roles = load_roles_config_from_yaml(cfg_p)
-    registry = build_adapter_registry_from_config(cfg_data)
+    activity_timeout_s = compute_gate_a_activity_timeout_s(cfg_data)
 
-    try:
-        registry.resolve(roles.gate_a_checker.provider)
-        registry.resolve(roles.subagent_worker.provider)
+    existing_hooks = get_gate_a_runtime_hooks()
+    registry = existing_hooks.get("registry")
+    if registry is None:
+        registry = build_adapter_registry_from_config(cfg_data)
+        set_gate_a_runtime_hooks(registry=registry)
+    if kaneo_comment is not None:
+        set_gate_a_runtime_hooks(kaneo_comment=kaneo_comment)
+    elif existing_hooks.get("kaneo_comment") is None:
+        set_gate_a_runtime_hooks(kaneo_comment=_default_kaneo_comment)
+    if writer_cmd is not None:
+        set_gate_a_runtime_hooks(approval_writer=_make_cmd_writer(list(writer_cmd)))
+    elif existing_hooks.get("approval_writer") is None:
+        set_gate_a_runtime_hooks(approval_writer=_make_cmd_writer(list(DEFAULT_PRIVILEGED_WRITER_CMD)))
 
-        effective_writer = list(writer_cmd) if writer_cmd else list(DEFAULT_PRIVILEGED_WRITER_CMD)
-        set_gate_a_runtime_hooks(
-            registry=registry,
-            kaneo_comment=kaneo_comment or _default_kaneo_comment,
-            approval_writer=_make_cmd_writer(effective_writer),
-        )
-        orders_dir = pathlib.Path(intake_dir)
-        app_path = pathlib.Path(approvals_path)
-        approved = _approved_shas(app_path)
-        results: list[dict[str, Any]] = []
+    orders_dir = pathlib.Path(intake_dir)
+    app_path = pathlib.Path(approvals_path)
+    approved = _approved_shas(app_path)
+    results: list[dict[str, Any]] = []
 
-        if not orders_dir.is_dir():
-            return results
+    if not orders_dir.is_dir():
+        return results
 
-        for path in sorted(orders_dir.glob("*.md")):
-            if path.name.endswith(".card.md") or path.name.startswith("._"):
-                continue
-            sha = compute_draft_sha256(path)
-            if sha in approved:
-                continue
+    for path in sorted(orders_dir.glob("*.md")):
+        if path.name.endswith(".card.md") or path.name.startswith("._"):
+            continue
+        sha = compute_draft_sha256(path)
+        if sha in approved:
+            continue
+        try:
             draft = _parse_draft_file(path, sha)
-            inp = GateAChecklistInput(
-                draft=draft,
-                roles=roles,
-                approvals_path=str(app_path),
-                config_path=str(cfg_p),
-                max_retries=2,
+        except UnparseableCardIdError as exc:
+            results.append(
+                {
+                    "workflow_id": sha,
+                    "task_queue": GATE_A_TASK_QUEUE,
+                    "status": "needs_refinement",
+                    "reason": str(exc),
+                }
             )
-            res = await client.execute_workflow(
+            continue
+        if draft is None:
+            continue
+        inp = GateAChecklistInput(
+            draft=draft,
+            roles=roles,
+            approvals_path=str(app_path),
+            config_path=str(cfg_p),
+            max_retries=2,
+            activity_timeout_s=activity_timeout_s,
+        )
+        try:
+            handle = await client.start_workflow(
                 GateAAutomationWorkflow.run,
                 inp,
                 id=sha,
                 task_queue=GATE_A_TASK_QUEUE,
             )
+        except WorkflowAlreadyStartedError:
             results.append(
                 {
                     "workflow_id": sha,
                     "task_queue": GATE_A_TASK_QUEUE,
-                    "status": res.get("status", "UNKNOWN"),
+                    "status": "ALREADY_STARTED",
                     "card_key": draft.card_key,
                 }
             )
-        return results
-    finally:
-        set_gate_a_runtime_hooks()
+            continue
+        if wait:
+            res = await handle.result()
+            status = res.get("status", "UNKNOWN") if isinstance(res, dict) else "UNKNOWN"
+        else:
+            status = "STARTED"
+        results.append(
+            {
+                "workflow_id": sha,
+                "task_queue": GATE_A_TASK_QUEUE,
+                "status": status,
+                "card_key": draft.card_key,
+            }
+        )
+    return results
 
 
 async def watch_intake(
