@@ -10,6 +10,7 @@ import pathlib
 import subprocess
 
 import pytest
+import yaml
 from gherkin.parser import Parser
 from gherkin.token_scanner import TokenScanner
 from temporalio.testing import WorkflowEnvironment
@@ -751,3 +752,242 @@ def test_r2_6_autonomous_gate_a_end_to_end_draft_to_approval_zero_manual(tmp_pat
     assert saved["DEN-701"]["approved_by"] == GA.APPROVED_BY_GATE_A
     assert saved["DEN-701"]["order_sha256"] == sha
     assert len(comments) == 1 and comments[0][0] == "DEN-701"
+
+
+def test_r3_1_prod_activity_resolves_family_repo_default_without_roots_env_and_fails_closed_if_missing(tmp_path, monkeypatch):
+    orders_dir = tmp_path / "orders"
+    orders_dir.mkdir()
+    approvals_path = tmp_path / "approvals.json"
+    approvals_path.write_text("{}", encoding="utf-8")
+    ws_root = tmp_path / "ws"
+    ws_root.mkdir()
+
+    # CHIEF_FEED_FAMILY_REPO_ROOTS and CHIEF_FEED_BA_FEATURES_DIR are BOTH unset (real prod worker env)
+    monkeypatch.delenv("CHIEF_FEED_FAMILY_REPO_ROOTS", raising=False)
+    monkeypatch.delenv("CHIEF_FEED_BA_FEATURES_DIR", raising=False)
+    monkeypatch.setenv("CHIEF_FEED_WORKSPACE_ROOT", str(ws_root))
+    monkeypatch.setenv("CHIEF_FEED_ORDERS_DIR", str(orders_dir))
+    monkeypatch.setenv("CHIEF_FEED_APPROVALS_PATH", str(approvals_path))
+
+    created: list[dict] = []
+    CF.set_chief_feed_runtime_hooks(kaneo_creator=lambda **kw: (created.append(kw) or {"card_key": "DEN-801", "task_id": "t-den-801"}))
+    try:
+        # Missing family checkout -> fail closed, 0 Kaneo cards, 0 drafts
+        r_missing = CF.ba_mvp_iteration_generate({"family": "DEN"})
+        assert r_missing["status"] == "ba_family_repo_unresolved", r_missing
+        assert r_missing["route_via_gate_a"] is False
+        assert created == []
+        assert list(orders_dir.glob("*.md")) == []
+
+        # Create the default workspace checkout for DEN -> resolves without CHIEF_FEED_FAMILY_REPO_ROOTS
+        den_checkout = ws_root / "DEN" / "daily-ev-news-agent"
+        (den_checkout / "docs").mkdir(parents=True)
+        (den_checkout / "docs/README.md").write_text("# DEN\nUC-NEWS-02\n", encoding="utf-8")
+
+        r_ok = CF.ba_mvp_iteration_generate({"family": "DEN"})
+        assert r_ok["status"] == "submitted_to_gate_a", r_ok
+        feat_p = den_checkout / "nodejs/tests/features/den/ev_news_source_dedup_guard.feature"
+        assert feat_p.is_file()
+        assert pathlib.Path(r_ok["feature_path"]) == feat_p
+    finally:
+        CF.clear_chief_feed_runtime_hooks()
+
+
+def test_r3_2_verify_all_three_ids_against_specs_fix_plt_ids_and_refs_only_fs_f_rules(tmp_path):
+    refs_path = CFG.chief_feed_env()["ba_refs_path"]
+    refs = yaml.safe_load(pathlib.Path(refs_path).read_text(encoding="utf-8"))
+
+    # PLT refs IDs must exist on main (not unmerged UC-PLT-143)
+    plt_inc = refs["families"]["PLT"]["increments"][0]
+    assert plt_inc["use_case_id"] != "UC-PLT-143"
+    assert plt_inc["feature_set_id"] != "PLT-FS-94"
+    assert plt_inc["feature_id"] != "PLT-F193"
+
+    # Full 3-ID repo (PLT/MSF style: repo defines UC, FS, and F) -> wrong FS or F MUST fail closed even if UC matches
+    plt_repo = tmp_path / "plt-repo"
+    (plt_repo / "tests/acceptance/features/plt").mkdir(parents=True)
+    (plt_repo / "tests/acceptance/features/plt/199_boot.feature").write_text(
+        "@UC-PLT-139 @PLT-FS-90 @PLT-F189\nFeature: Boot\n", encoding="utf-8"
+    )
+    ok_plt = CF.verify_ba_refs_ids(refs_path, family_repo_roots={"PLT": plt_repo}, family="PLT")
+    assert ok_plt["ok"] is True, ok_plt
+
+    bad_fs_refs = tmp_path / "bad-fs-refs.yaml"
+    bad_fs_refs.write_text(
+        "families:\n  PLT:\n    repo: COPUR/chief-orchestrator\n    kaneo_project: PLT\n"
+        "    increments:\n      - slug: x\n        use_case_id: UC-PLT-139\n"
+        "        feature_set_id: PLT-FS-999\n        feature_id: PLT-F189\n",
+        encoding="utf-8",
+    )
+    bad_fs_res = CF.verify_ba_refs_ids(bad_fs_refs, family_repo_roots={"PLT": plt_repo}, family="PLT")
+    assert bad_fs_res["ok"] is False
+
+    # Refs-only FS/F family (DEN/OPF/LEND): valid if FS/F in refs & UC in family specs; fails if UC absent
+    den_repo = tmp_path / "den-repo"
+    (den_repo / "docs").mkdir(parents=True)
+    (den_repo / "docs/README.md").write_text("UC-NEWS-02\n", encoding="utf-8")
+    assert CF.verify_ba_refs_ids(refs_path, family_repo_roots={"DEN": den_repo}, family="DEN")["ok"] is True
+
+    den_bad_repo = tmp_path / "den-bad"
+    (den_bad_repo / "docs").mkdir(parents=True)
+    (den_bad_repo / "docs/README.md").write_text("UC-NEWS-99\n", encoding="utf-8")
+    orders_dir = tmp_path / "orders"
+    orders_dir.mkdir()
+    existing_order = orders_dir / "ba-mvp-den-den_50.md"
+    existing_order.write_text("ORIGINAL CONTENT\n", encoding="utf-8")
+    r_fail = CF.generate_ba_mvp_iteration(
+        family="DEN",
+        ba_refs_path=refs_path,
+        intake_dir=orders_dir,
+        family_repo_root=den_bad_repo,
+        require_kaneo=True,
+        require_family_checkout=True,
+    )
+    assert r_fail["status"] == "ba_spec_id_unverified"
+    assert existing_order.read_text(encoding="utf-8") == "ORIGINAL CONTENT\n"
+
+
+def test_r3_3_never_emit_or_refresh_unmapped_until_kaneo_ids_gherkin_and_gates_verified(tmp_path):
+    orders_dir = tmp_path / "orders"
+    orders_dir.mkdir()
+    approvals_path = tmp_path / "approvals.json"
+    approvals_path.write_text("{}", encoding="utf-8")
+    den_repo = tmp_path / "den-repo"
+    (den_repo / "docs").mkdir(parents=True)
+    (den_repo / "docs/README.md").write_text("UC-NEWS-02\n", encoding="utf-8")
+
+    # Refs without increments under require_kaneo=True must fail closed (never emit "unmapped - Gate A to assign")
+    no_inc_refs = tmp_path / "no-inc.yaml"
+    no_inc_refs.write_text(
+        "families:\n  DEN:\n    repo: COPUR/daily-ev-news-agent\n    kaneo_project: DEN\n    feature_dir: nodejs/tests/features/den\n",
+        encoding="utf-8",
+    )
+    created: list[dict] = []
+    res = CF.generate_ba_mvp_iteration(
+        family="DEN",
+        ba_refs_path=no_inc_refs,
+        intake_dir=orders_dir,
+        approvals_path=approvals_path,
+        family_repo_root=den_repo,
+        kaneo_creator=lambda **kw: (created.append(kw) or {"card_key": "DEN-802", "task_id": "t-den-802"}),
+        require_kaneo=True,
+        require_family_checkout=True,
+    )
+    assert res["status"] in ("ba_mapping_unresolved", "ba_spec_id_unverified"), res
+    assert created == []
+    assert list(orders_dir.glob("*.md")) == []
+
+
+def test_r3_4_gate_a_worker_timeout_headroom_no_transient_quarantine_and_e2e_autonomous_approval(tmp_path):
+    from temporalio.testing import WorkflowEnvironment
+
+    orders_dir = tmp_path / "orders"
+    orders_dir.mkdir()
+    approvals_path = tmp_path / "approvals.json"
+    approvals_path.write_text("{}", encoding="utf-8")
+    q_path = tmp_path / "quarantine.json"
+    den_repo = tmp_path / "den-repo"
+    (den_repo / "docs").mkdir(parents=True)
+    (den_repo / "docs/README.md").write_text("# DEN\nUC-NEWS-02\n", encoding="utf-8")
+
+    ba_res = CF.generate_ba_mvp_iteration(
+        family="DEN",
+        ba_refs_path=CFG.chief_feed_env()["ba_refs_path"],
+        intake_dir=orders_dir,
+        approvals_path=approvals_path,
+        family_repo_root=den_repo,
+        kaneo_creator=lambda **kw: {"card_key": "DEN-808", "task_id": "t-den-808"},
+        require_kaneo=True,
+    )
+    assert ba_res["status"] == "submitted_to_gate_a"
+    order_path = pathlib.Path(ba_res["order_path"])
+    sha = hashlib.sha256(order_path.read_bytes()).hexdigest()
+
+    cfg_path = tmp_path / "orch.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "kaneo": {"expected_owners": {"pid-den": {"project": "DEN"}}},
+                "repos": [{"slug": "den", "chief": "DEN", "repo": "COPUR/daily-ev-news-agent"}],
+                "gate_a": {
+                    "allow_stub": False,
+                    "roles": {
+                        "drafter": {"provider": "drafter-p", "model": "m-d", "effort": "medium"},
+                        "gate_a_checker": {"provider": "checker-p", "model": "m-c", "effort": "high"},
+                        "subagent_worker": {"provider": "worker-p", "model": "m-w", "effort": "medium"},
+                    },
+                    "providers": {
+                        "checker-p": {"command": ["fake-checker"], "timeout_s": 180},
+                        "worker-p": {"command": ["fake-worker"], "timeout_s": 180},
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Transient TimeoutError during process_intake_once must NOT permanently quarantine the valid draft,
+    #    and activity_timeout_s passed into GateAChecklistInput must exceed provider timeout_s (>= 300s headroom).
+    seen_timeouts: list[int] = []
+
+    class _TimeoutClient:
+        async def execute_workflow(self, wf_run, inp, *, id, task_queue):
+            seen_timeouts.append(inp.activity_timeout_s)
+            raise TimeoutError("Activity task timed out (StartToClose)")
+
+    r_to = asyncio.run(
+        GAW.process_intake_once(
+            _TimeoutClient(),
+            intake_dir=orders_dir,
+            approvals_path=approvals_path,
+            config_path=cfg_path,
+            quarantine_path=q_path,
+            wait=True,
+        )
+    )
+    assert seen_timeouts and seen_timeouts[0] >= 300 and seen_timeouts[0] > 180
+    assert r_to["quarantined"] == 0
+    assert not q_path.exists() or sha not in json.loads(q_path.read_text(encoding="utf-8"))
+
+    # 2. Stale timeout quarantine entry is auto-evicted; full Temporal GateAAutomationWorkflow approves autonomously (0 manual)
+    q_path.write_text(json.dumps({sha: "WorkflowFailureError: Activity task timed out"}), encoding="utf-8")
+    cfg_data = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    reg = GAD.build_adapter_registry_from_config(
+        cfg_data,
+        runner=lambda cmd, prompt, t: (0, json.dumps({"result": '{"gaps": []}'}), ""),
+    )
+    comments: list[tuple[str, str]] = []
+
+    def _direct_writer(ap: pathlib.Path, ck: str, osha: str) -> None:
+        GA.write_approval_safe(ap, ck, osha)
+
+    async def _run_e2e():
+        async with await WorkflowEnvironment.start_time_skipping() as env:
+            worker = GAW.build_gate_a_worker(
+                env.client,
+                config_path=str(cfg_path),
+                registry=reg,
+                kaneo_comment=lambda ck, body: comments.append((ck, body)),
+            )
+            GA.set_gate_a_runtime_hooks(approval_writer=_direct_writer)
+            async with worker:
+                res = await GAW.process_intake_once(
+                    env.client,
+                    intake_dir=orders_dir,
+                    approvals_path=approvals_path,
+                    config_path=cfg_path,
+                    quarantine_path=q_path,
+                    wait=True,
+                )
+                assert res["quarantined"] == 0
+                assert any(x["card_key"] == "DEN-808" and x["status"] == "completed" for x in res["results"])
+
+    try:
+        asyncio.run(_run_e2e())
+    finally:
+        GA.clear_gate_a_runtime_hooks()
+
+    saved = json.loads(approvals_path.read_text(encoding="utf-8"))
+    assert saved["DEN-808"]["approved_by"] == GA.APPROVED_BY_GATE_A
+    assert saved["DEN-808"]["order_sha256"] == sha
+    assert len(comments) == 1 and comments[0][0] == "DEN-808"
