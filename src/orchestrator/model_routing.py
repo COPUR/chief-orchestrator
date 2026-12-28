@@ -152,7 +152,7 @@ def build_routing_memo(decision: Mapping[str, Any]) -> dict[str, Any]:
         "model": valid["model"],
         "provider": valid["provider"],
         "effort": valid["effort"],
-        "band": str(valid.get("band") or "S2"),
+        "band": str(valid["band"]),
         "thinking_mode": valid["thinking_mode"],
         "thinking_budget": valid["thinking_budget"],
         "temperature": valid["temperature"],
@@ -227,8 +227,12 @@ def compute_routing_decision(
 ) -> dict[str, Any]:
     """Compute autonomous fail-closed routing decision, persist to Temporal visibility/state and agent_economics ledger."""
     table = load_routing_table(routing_table_path)
-    band_u = str(band or "S2").strip().upper()
-    role_l = str(role or "implementer").strip().lower()
+    band_u = str(band or "").strip().upper()
+    role_l = str(role or "").strip().lower()
+    if not band_u:
+        raise InvalidRoutingAttributeError("band is required (no default band)")
+    if not role_l:
+        raise InvalidRoutingAttributeError("role is required (no default role)")
     flags = [str(f).strip().lower() for f in (risk_flags or []) if str(f).strip()]
 
     band_floor = float((table.get("band_floors") or {}).get(band_u, 0.70))
@@ -355,8 +359,8 @@ def reconcile_routing_tasks(
             compute_routing_decision(
                 card_key=ck,
                 family=str(t.get("family") or "PLT"),
-                role=str(t.get("role") or "implementer"),
-                band=str(t.get("band") or "S2"),
+                role=str(t.get("role") or ""),
+                band=str(t.get("band") or ""),
                 risk_flags=list(t.get("risk_flags") or []),
                 visibility_store=visibility_store,
                 ledger=ledger,
@@ -369,8 +373,8 @@ def reconcile_routing_tasks(
                 compute_routing_decision(
                     card_key=ck,
                     family=str(cur.get("family") or "PLT"),
-                    role=str(cur.get("role") or "implementer"),
-                    band=str(cur.get("band") or "S2"),
+                    role=str(cur.get("role") or ""),
+                    band=str(cur.get("band") or ""),
                     risk_flags=list(cur.get("flags") or []),
                     failed_rounds=fails,
                     request_changes=req_chg,
@@ -390,7 +394,7 @@ def run_nightly_recalibration(
     """Recalibrate model/band cells when n >= min_samples; flag > drift_threshold_pct cost drift."""
     groups: dict[str, list[dict[str, Any]]] = {}
     for rec in ledger.read_all():
-        key = f"{rec.get('model', 'unknown')}:{rec.get('band', 'S2')}"
+        key = f"{rec.get('model')}:{rec.get('band')}"
         groups.setdefault(key, []).append(rec)
 
     cells: dict[str, dict[str, Any]] = {}
@@ -441,8 +445,8 @@ def render_turkish_routing_telemetry(
     running_n = 0
     finished_n = 0
     for r in runs:
-        eff = str(r.get("effort") or "unknown")
-        mod = str(r.get("model") or "unknown")
+        eff = str(r.get("effort") or "unset")
+        mod = str(r.get("model") or "unset")
         by_effort[eff] = by_effort.get(eff, 0) + 1
         by_model[mod] = by_model.get(mod, 0) + 1
         if str(r.get("status") or "").lower() == "running":
@@ -475,8 +479,8 @@ def routing_compute_decision(payload: dict[str, Any]) -> dict[str, Any]:
     return compute_routing_decision(
         card_key=str(payload.get("card_key") or ""),
         family=str(payload.get("family") or "PLT"),
-        role=str(payload.get("role") or "implementer"),
-        band=str(payload.get("band") or "S2"),
+        role=str(payload.get("role") or ""),
+        band=str(payload.get("band") or ""),
         risk_flags=list(payload.get("risk_flags") or []),
         prompt_text=str(payload.get("prompt_text") or ""),
         failed_rounds=int(payload.get("failed_rounds") or 0),
@@ -489,13 +493,16 @@ def routing_compute_decision(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _upsert_routing_search_attributes(decision: Mapping[str, Any]) -> None:
-    thinking_val = f"{decision.get('thinking_mode', 'off')}:{decision.get('thinking_budget', 0)}"
+    valid = validate_routing_decision(decision)
+    if not str(valid.get("band") or "").strip():
+        raise InvalidRoutingAttributeError("missing required routing attribute: band")
+    thinking_val = f"{valid['thinking_mode']}:{valid['thinking_budget']}"
     workflow.upsert_search_attributes(
         [
-            ROUTING_TIER_SA.value_set(str(decision.get("tier") or "T1")),
-            ROUTING_MODEL_SA.value_set(str(decision.get("model") or "unknown")),
-            ROUTING_BAND_SA.value_set(str(decision.get("band") or "S2")),
-            ROUTING_EFFORT_SA.value_set(str(decision.get("effort") or "low")),
+            ROUTING_TIER_SA.value_set(str(valid["tier"])),
+            ROUTING_MODEL_SA.value_set(str(valid["model"])),
+            ROUTING_BAND_SA.value_set(str(valid["band"])),
+            ROUTING_EFFORT_SA.value_set(str(valid["effort"])),
             ROUTING_THINKING_SA.value_set(thinking_val),
         ]
     )

@@ -338,7 +338,7 @@ def test_addendum_no_default_effort_model_thinking_in_dispatch_paths_and_agy_dis
     agy_txt = (ROOT / "deploy/vm/agy_dispatch.sh").read_text(encoding="utf-8")
     assert "${EFFORT:-low}" not in agy_txt and "${AGY_EFFORT:-low}" not in agy_txt
     mr_txt = (ROOT / "src/orchestrator/model_routing.py").read_text(encoding="utf-8")
-    for forbidden in ('or "T1"', 'or "S2"', 'or "low"', 'or "unknown"', "or 'off'"):
+    for forbidden in ('or "T1"', 'or "S2"', 'or "low"', 'or "unknown"', ", 'off'"):
         assert forbidden not in mr_txt, f"silent default {forbidden} found in model_routing.py"
 
 
@@ -393,7 +393,7 @@ def test_addendum_vm_dispatch_requires_routing_decision_and_passes_model_effort_
         ledger=ledger,
     )
     res_file = tmp_path / "res.json"
-    res_file.write_text('{"family":"PLT","order":"x","exit_code":0,"status":"ok","conversation_id":"c1"}', encoding="utf-8")
+    res_file.write_text('{"family":"PLT","order":"x","exit_code":0,"status":"ok","conversation_id":"c1","result":{}}', encoding="utf-8")
     seen_env: dict[str, str] = {}
 
     def _capture_runner(cmd, timeout=30, env=None):

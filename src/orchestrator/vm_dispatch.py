@@ -270,6 +270,8 @@ def dispatch_vm_chief_order(
     kaneo_poster: Callable[..., dict] | None = None,
     legacy_dispatch: Callable[[], dict] | None = None,
     kaneo_transport: Callable[..., tuple[int, dict]] | None = None,
+    routing_decision: dict[str, Any] | None = None,
+    visibility_store: Any = None,
 ) -> dict:
     """Dispatch a family chief order inside the Linux VM and record outcome in Kaneo + Temporal."""
     vcfg = cfg["vm_dispatch"]
@@ -302,7 +304,24 @@ def dispatch_vm_chief_order(
     ts_tsi = _now_tsi()
 
     import contextlib
+    import inspect as _inspect
     from . import locks as _locks
+    from . import model_routing as _mr
+
+    dispatch_env: dict[str, str] | None = None
+    if routing_decision is not None or visibility_store is not None:
+        routed = (
+            _mr.validate_routing_decision(routing_decision)
+            if routing_decision is not None
+            else _mr.require_routing_decision(card_key or fam, visibility_store=visibility_store)
+        )
+        dispatch_env = {
+            **os.environ,
+            "AGY_MODEL": str(routed["model"]),
+            "AGY_EFFORT": str(routed["effort"]),
+            "AGY_THINKING_MODE": str(routed["thinking_mode"]),
+            "AGY_THINKING_BUDGET": str(routed["thinking_budget"]),
+        }
 
     lcfg = cfg.get("locks") or {}
     try:
@@ -313,7 +332,10 @@ def dispatch_vm_chief_order(
                 stack.enter_context(lm.hold(_locks.resources.family_slot(fam), owner))
                 if card_key:
                     stack.enter_context(lm.hold(_locks.resources.worktree(card_key), owner))
-            proc = exec_fn(cmd, timeout=timeout_s)
+            if dispatch_env is not None and "env" in _inspect.signature(exec_fn).parameters:
+                proc = exec_fn(cmd, timeout=timeout_s, env=dispatch_env)
+            else:
+                proc = exec_fn(cmd, timeout=timeout_s)
     except subprocess.TimeoutExpired as exc:
         outcome = _redact(
             {
