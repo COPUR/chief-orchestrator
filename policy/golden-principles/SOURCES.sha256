@@ -4,7 +4,7 @@ e1c9446315add00ec721b195c81a9ad54bcf26d522c8765d68a710ea42e93d07  ./files/produc
 148f53ec489027d10c0cb652956941f04932fa41a26de68afe8c71901422a9ab  ./files/share2/production-backend-platform-ruleset-v4.md
 de472d69016ac32df5d824d32492d88faab2894edef4967b70bb8f749047fc80  ./files/v4-final-answer.md
 03179ed5d7851d092abcb360b79b0c28d918de5f3accb0074e80d470e4bfa57b  ./files/v4-final-turn-answer.md
-0cc83c6e7c5dcb3d49270972e591fba986e2465029ea7dd8e1cf62cbd73c0c9a  ./mdc/00-core-governance.mdc
+32444d332c180a0027b46349c50d1546652d5d29a69d3b4e2faa3695c4057560  ./mdc/00-core-governance.mdc
 849281b5cbae7f63ee6c8b5863d11453a7189a381366206cd407a118b9d14919  ./mdc/10-db-jpa.mdc
 47bd7a57e3a80d6961287f4191c0257e9659ab3b13b68a95f65bea06b94d60ab  ./mdc/20-go-rust-async.mdc
 bfa40a330a6b703cbd88a213f57d27195ba567f065f598645c6c8677eaf71046  ./mdc/30-kafka-rabbitmq-redis.mdc

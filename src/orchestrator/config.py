@@ -1156,3 +1156,19 @@ def chief_feed_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         ),
         "kaneo_project_map": _parse_kaneo_project_map(source),
     }
+
+
+def model_routing_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor RULE-GOV-05 model & effort routing settings via single config loader."""
+    source = os.environ if env is None else env
+    return {
+        "routing_table_path": _abs(source.get("MODEL_ROUTING_TABLE_PATH", "").strip() or "config/routing-table.yaml"),
+        "ledger_path": _abs(source.get("AGENT_ECONOMICS_LEDGER_PATH", "").strip() or "var/agent-economics/ledger.jsonl"),
+        "schedule_id": source.get("ROUTING_RECONCILE_SCHEDULE_ID", "").strip() or "routing-reconcile",
+        "interval_s": int(source.get("ROUTING_RECONCILE_INTERVAL_S", "").strip() or "900"),
+        "overlap_policy": (source.get("ROUTING_RECONCILE_OVERLAP_POLICY", "").strip() or "SKIP").upper(),
+        "namespace": source.get("ROUTING_TEMPORAL_NAMESPACE", "").strip() or "agentops",
+        "min_recal_samples": int(source.get("ROUTING_RECAL_MIN_SAMPLES", "").strip() or "20"),
+        "drift_threshold_pct": float(source.get("ROUTING_DRIFT_THRESHOLD_PCT", "").strip() or "15.0"),
+        "redis_ttl_s": int(source.get("ROUTING_REDIS_TTL_S", "").strip() or "86400"),
+    }
