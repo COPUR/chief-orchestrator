@@ -16,7 +16,11 @@ from temporalio import activity, workflow
 from temporalio.common import SearchAttributeKey
 
 with workflow.unsafe.imports_passed_through():
+    import asyncio
+    import os
+    import yaml
     from temporalio.client import Schedule, ScheduleActionStartWorkflow, ScheduleIntervalSpec, ScheduleSpec, ScheduleState
+    from . import client as _client_mod
     from . import config as _cfg_mod
 
 TEMPORAL_NAMESPACE = "agentops"
@@ -110,6 +114,196 @@ def _is_family_held(hold_dir: pathlib.Path, family: str) -> bool:
     return any((hold_dir / name).exists() for name in (f"{fam}.hold", f"{fam}.stop", "GLOBAL.hold", "GLOBAL.stop", "halt", "stop"))
 
 
+class DurableFeedLedger:
+    """Durable on-VM JSON ledger deduplicating chief feed dispatches by attempt_key and card_key across restarts."""
+
+    def __init__(self, path: str | pathlib.Path) -> None:
+        self.path = pathlib.Path(path)
+        self._attempt_keys: set[str] = set()
+        self._card_keys: set[str] = set()
+        self._load()
+
+    def _load(self) -> None:
+        if not self.path.is_file():
+            return
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if isinstance(data, dict):
+            self._attempt_keys = {str(k) for k in (data.get("attempt_keys") or []) if k}
+            self._card_keys = {str(k).upper() for k in (data.get("card_keys") or []) if k}
+
+    def _save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        payload = json.dumps(
+            {"attempt_keys": sorted(self._attempt_keys), "card_keys": sorted(self._card_keys)},
+            indent=1,
+            sort_keys=True,
+        )
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, self.path)
+
+    def record(self, *, card_key: str, attempt_key: str) -> None:
+        if card_key:
+            self._card_keys.add(str(card_key).strip().upper())
+        if attempt_key:
+            self._attempt_keys.add(str(attempt_key).strip())
+        self._save()
+
+    def is_seen(self, *, card_key: str = "", attempt_key: str = "") -> bool:
+        if attempt_key and str(attempt_key).strip() in self._attempt_keys:
+            return True
+        if card_key and str(card_key).strip().upper() in self._card_keys:
+            return True
+        return False
+
+    def seen_attempt_keys(self) -> set[str]:
+        return set(self._attempt_keys)
+
+    def seen_card_keys(self) -> set[str]:
+        return set(self._card_keys)
+
+
+def _default_board_querier(wf_id: str) -> dict[str, Any]:
+    async def _q() -> dict[str, Any]:
+        cli = await _client_mod.connect()
+        return await cli.get_workflow_handle(wf_id).query("board")
+
+    return asyncio.run(_q())
+
+
+def _default_chief_signaller(wf_id: str, signal_name: str, payload: dict[str, Any]) -> None:
+    async def _s() -> None:
+        cli = await _client_mod.connect()
+        await cli.get_workflow_handle(wf_id).signal(signal_name, payload)
+
+    asyncio.run(_s())
+
+
+def inspect_chief_board(
+    family: str,
+    *,
+    board_querier: Any = None,
+    hold_dir: str | pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Query real chief-<FAMILY> ChiefWorkflow board; idle iff running==0 and queued==0; fail closed if unreadable."""
+    fam_u = str(family or "").strip().upper()
+    held = _is_family_held(pathlib.Path(hold_dir), fam_u) if hold_dir is not None else False
+    qfn = board_querier or _default_board_querier
+    wf_id = f"chief-{fam_u}"
+    try:
+        board = qfn(wf_id)
+        if not isinstance(board, dict):
+            raise ValueError("board response must be a mapping")
+    except Exception:
+        return {"family": fam_u, "running": 0, "queued": 0, "idle": False, "held": held, "board_unreadable": True, "seen_card_keys": [], "seen_attempt_keys": []}
+
+    running = int(board.get("running") or 0)
+    queued_raw = board.get("queued")
+    queued_list = list(queued_raw) if isinstance(queued_raw, list) else []
+    queued = len(queued_list) if isinstance(queued_raw, list) else int(queued_raw or 0)
+    seen_cards: set[str] = {str(c).strip().upper() for c in queued_list if c}
+    seen_attempts: set[str] = set()
+    for d in (board.get("vm_dispatches") or []):
+        if isinstance(d, dict):
+            if d.get("card_key"):
+                seen_cards.add(str(d["card_key"]).strip().upper())
+            if d.get("attempt_key"):
+                seen_attempts.add(str(d["attempt_key"]).strip())
+    idle = (running == 0 and queued == 0)
+    return {
+        "family": fam_u,
+        "running": running,
+        "queued": queued,
+        "idle": idle,
+        "held": held,
+        "board_unreadable": False,
+        "seen_card_keys": sorted(seen_cards),
+        "seen_attempt_keys": sorted(seen_attempts),
+    }
+
+
+def enqueue_order_to_chief(
+    family: str,
+    order: dict[str, Any],
+    *,
+    signaller: Any = None,
+    ledger: DurableFeedLedger | None = None,
+) -> dict[str, Any]:
+    """Signal chief-<FAMILY> ChiefWorkflow 'enqueue'; return enqueued=True only after signal succeeds."""
+    fam_u = str(family or "").strip().upper()
+    wf_id = f"chief-{fam_u}"
+    payload: dict[str, Any] = {
+        "card_key": str(order.get("card_key") or ""),
+        "order_path": str(order.get("order_path") or ""),
+        "attempt_key": str(order.get("attempt_key") or ""),
+        "task_id": str(order.get("task_id") or ""),
+    }
+    if order.get("capability_tier"):
+        payload["capability_tier"] = str(order["capability_tier"])
+    sfn = signaller or _default_chief_signaller
+    sfn(wf_id, "enqueue", payload)
+    if ledger is not None:
+        ledger.record(card_key=payload["card_key"], attempt_key=payload["attempt_key"])
+    return {"enqueued": True, "family": fam_u, "workflow_id": wf_id, **payload}
+
+
+def generate_ba_mvp_iteration(
+    *,
+    family: str,
+    ba_refs_path: str | pathlib.Path,
+    intake_dir: str | pathlib.Path,
+    registry: Mapping[str, Mapping[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Generate a BA MVP-iteration card + order draft for Gate A (no self-approve, max 1 pending/family)."""
+    refs_p = pathlib.Path(ba_refs_path)
+    if not refs_p.is_file():
+        raise FileNotFoundError(f"BA refs config not found: {refs_p.name}")
+    refs = yaml.safe_load(refs_p.read_text(encoding="utf-8"))
+    if not isinstance(refs, dict):
+        raise ValueError("BA refs config must be a YAML mapping")
+
+    fam_u = str(family or "").strip().upper()
+    fam_l = fam_u.lower()
+    out_dir = pathlib.Path(intake_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    existing = [p for p in out_dir.glob(f"ba-mvp-{fam_l}-*.md") if not p.name.endswith(".card.md")]
+    if existing:
+        return {"status": "pending_ba_draft_exists", "family": fam_u, "order_path": str(existing[0])}
+
+    fam_meta = (refs.get("families") or {}).get(fam_u) or {}
+    repo = str(fam_meta.get("repo") or "UNCONFIRMED")
+    ids = resolve_registry_ids(f"{fam_u}-NEXT", registry=registry)
+    stem = f"ba-mvp-{fam_l}-01"
+    card_path = out_dir / f"{stem}.card.md"
+    order_path = out_dir / f"{stem}.md"
+    card_path.write_text(
+        f"# {fam_u} BA MVP Iteration\n\n"
+        f"- UseCaseId: {ids['UseCaseId']}\n"
+        f"- FeatureSetId: {ids['FeatureSetId']}\n"
+        f"- FeatureId: {ids['FeatureId']}\n"
+        f"- Repository: {repo}\n"
+        "- Stage: UC -> FS -> feature -> Gherkin -> Kaneo (routed via Gate A; no self-approval)\n",
+        encoding="utf-8",
+    )
+    order_path.write_text(
+        f"ORDERS v2\nFamily: {fam_u}\nRepository: {repo}\n"
+        f"UseCaseId: {ids['UseCaseId']}\nFeatureSetId: {ids['FeatureSetId']}\nFeatureId: {ids['FeatureId']}\n"
+        "Route via Gate A for approval.\n",
+        encoding="utf-8",
+    )
+    return {
+        "status": "submitted_to_gate_a",
+        "family": fam_u,
+        "card_path": str(card_path),
+        "order_path": str(order_path),
+        "route_via_gate_a": True,
+        **ids,
+    }
+
+
 def find_next_approved_order_for_family(
     family: str,
     *,
@@ -117,6 +311,7 @@ def find_next_approved_order_for_family(
     approvals_path: str | pathlib.Path,
     hold_dir: str | pathlib.Path | None = None,
     seen_attempt_keys: set[str] | None = None,
+    seen_card_keys: set[str] | None = None,
 ) -> dict[str, Any] | None:
     """Return the next spec-ready, Gate-A-approved, unheld order for a family (1/card, preserving capability_tier)."""
     if hold_dir is not None and _is_family_held(pathlib.Path(hold_dir), family):
@@ -136,7 +331,8 @@ def find_next_approved_order_for_family(
         for v in approvals.values()
         if isinstance(v, dict) and v.get("order_sha256")
     }
-    seen = seen_attempt_keys or set()
+    seen_att = seen_attempt_keys or set()
+    seen_cards = {str(c).strip().upper() for c in (seen_card_keys or set()) if c}
     fam_u = family.upper()
     for p in sorted(o_dir.glob("*.md")):
         if p.name.endswith(".card.md") or p.name.startswith("._"):
@@ -155,7 +351,7 @@ def find_next_approved_order_for_family(
         if order_fam != fam_u:
             continue
         attempt_key = f"{card_key}:{sha[:12]}"
-        if attempt_key in seen:
+        if attempt_key in seen_att or card_key.upper() in seen_cards:
             continue
         tier_m = re.search(r"(?im)^(?:CapabilityTier|Tier):\s*(\S+)", text)
         out: dict[str, Any] = {
@@ -173,31 +369,38 @@ def find_next_approved_order_for_family(
 @activity.defn(name="chief_feed_inspect_board")
 def chief_feed_inspect_board(family: str) -> dict[str, Any]:
     env_cfg = _cfg_mod.chief_feed_env()
-    held = _is_family_held(pathlib.Path(env_cfg["hold_dir"]), family)
-    return {"family": family, "running": 0, "queued": 0, "held": held}
+    return inspect_chief_board(family, hold_dir=env_cfg["hold_dir"])
 
 
 @activity.defn(name="chief_feed_next_approved_order")
 def chief_feed_next_approved_order(family: str) -> dict[str, Any] | None:
     env_cfg = _cfg_mod.chief_feed_env()
+    ledger = DurableFeedLedger(pathlib.Path(env_cfg["hold_dir"]) / "chief-feed-ledger.json")
     return find_next_approved_order_for_family(
         family,
         orders_dir=env_cfg["orders_dir"],
         approvals_path=env_cfg["approvals_path"],
         hold_dir=env_cfg["hold_dir"],
+        seen_attempt_keys=ledger.seen_attempt_keys(),
+        seen_card_keys=ledger.seen_card_keys(),
     )
 
 
 @activity.defn(name="chief_feed_enqueue_order")
 def chief_feed_enqueue_order(family: str, order: dict[str, Any]) -> dict[str, Any]:
-    return {"enqueued": True, "family": family, "card_key": order.get("card_key", ""), "attempt_key": order.get("attempt_key", "")}
+    env_cfg = _cfg_mod.chief_feed_env()
+    ledger = DurableFeedLedger(pathlib.Path(env_cfg["hold_dir"]) / "chief-feed-ledger.json")
+    return enqueue_order_to_chief(family, order, ledger=ledger)
 
 
 @activity.defn(name="ba_mvp_iteration_generate")
 def ba_mvp_iteration_generate(payload: dict[str, Any]) -> dict[str, Any]:
-    fam = str(payload.get("family") or "")
-    ids = resolve_registry_ids(f"{fam}-NEXT")
-    return {"status": "submitted_to_gate_a", "family": fam, "route_via_gate_a": True, **ids}
+    env_cfg = _cfg_mod.chief_feed_env()
+    return generate_ba_mvp_iteration(
+        family=str(payload.get("family") or ""),
+        ba_refs_path=str(payload.get("ba_refs_path") or env_cfg["ba_refs_path"]),
+        intake_dir=env_cfg["orders_dir"],
+    )
 
 
 @workflow.defn(name="BaMvpIterationWorkflow")
