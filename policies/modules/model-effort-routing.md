@@ -1,3 +1,18 @@
+---
+id: model-effort-routing
+name: "Autonomous fail-closed model and effort routing (RULE-GOV-05)"
+description: "Autonomous, fail-closed model and effort routing inside the orchestrator using Temporal workflow state, visibility search attributes, and the append-only agent_economics ledger (RULE-GOV-05 / DEC-16)."
+paths:
+  - "**/*"
+always_apply: true
+roles:
+  - chief
+  - business-architect
+  - drafter
+  - subagent_worker
+  - gate_a_checker
+  - gate_b_reviewer
+---
 # Model & Effort Routing Policy (`RULE-GOV-05` / `DEC-16`)
 
 Autonomous, fail-closed model and effort routing inside the orchestrator (no external bot in the loop).
