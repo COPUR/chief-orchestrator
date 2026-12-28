@@ -319,3 +319,149 @@ def test_orchestrator_merge_deploy_restart_health_revert_and_deploy_telemetry(tm
         window_label="daily",
     )
     assert "paused" in paused_report.lower()
+
+
+def test_r1_gh_app_helpers_sha_input_builder_audit_parser_and_trusted_auditors(tmp_path):
+    from orchestrator import config as CFG
+    from orchestrator import gate_b_prod as GBP
+
+    env_cfg = CFG.gate_b_prod_env({})
+    assert env_cfg["activity_timeout_s"] > 120
+    assert env_cfg["gh_app_bin"]
+
+    # 1. GH App list open non-draft PRs + live SHA + squash merge (--match-head-commit)
+    cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], *, timeout: int = 30):
+        cmds.append(cmd)
+        if "list" in cmd:
+            return 0, json.dumps([
+                {"number": 10, "isDraft": True, "headRefOid": "d10"},
+                {"number": 11, "isDraft": False, "headRefOid": "sha11", "author": {"login": "chief-den"}, "mergeable": "MERGEABLE"},
+            ]), ""
+        if "view" in cmd:
+            return 0, json.dumps({"headRefOid": "sha11"}), ""
+        if "merge" in cmd:
+            return 0, "merged sha11", ""
+        return 0, "", ""
+
+    listed = GBP.gh_list_open_prs("COPUR/daily-ev-news-agent", runner=_fake_run)
+    assert [p["number"] for p in listed] == [11]
+    assert GBP.gh_fetch_head_sha("COPUR/daily-ev-news-agent", 11, runner=_fake_run) == "sha11"
+    mres = GBP.gh_squash_merge("COPUR/daily-ev-news-agent", 11, "sha11", runner=_fake_run)
+    assert mres["merge_sha"] == "sha11"
+    assert any("--squash" in c and "--match-head-commit" in c and "sha11" in c for c in cmds)
+
+    # 2. GATE-B-AUDIT parser enforces trusted_auditors + non-author/non-chief + exact SHA
+    comments = [
+        {
+            "author": {"login": "untrusted-user"},
+            "body": '[GATE-B-AUDIT] {"sha":"sha11","verdict":"PASS","bundle_cov":90.0,"min_module_cov":88.0,"integrity_ok":true,"open_blockers":0}',
+        },
+        {
+            "author": {"login": "independent-auditor"},
+            "body": '[GATE-B-AUDIT] {"sha":"sha11","verdict":"PASS","bundle_cov":90.0,"min_module_cov":88.0,"integrity_ok":true,"open_blockers":0}',
+        },
+    ]
+    parsed_bad = GBP.parse_gate_b_audit_comment(
+        comments[:1], head_sha="sha11", author="chief-den", owning_chief="DEN", trusted_auditors={"independent-auditor"}
+    )
+    assert parsed_bad["marker"] is False
+    parsed_ok = GBP.parse_gate_b_audit_comment(
+        comments, head_sha="sha11", author="chief-den", owning_chief="DEN", trusted_auditors={"independent-auditor"}
+    )
+    assert parsed_ok["marker"] is True and parsed_ok["auditor"] == "independent-auditor"
+
+    # 3. collect_pr_gate_inputs checks deps vs docs/adoption and missing CI -> pending
+    raw_pr = {
+        "number": 11,
+        "headRefOid": "sha11",
+        "author": {"login": "chief-den"},
+        "mergeable": "MERGEABLE",
+        "files": [{"path": "requirements.txt"}, {"path": "tests/acceptance/features/plt/x.feature"}],
+        "statusCheckRollup": [{"conclusion": "SUCCESS", "status": "COMPLETED"}],
+        "comments": comments,
+    }
+    inp_no_adopt = GBP.collect_pr_gate_inputs(
+        "COPUR/chief-orchestrator", raw_pr, owning_chief="PLT", trusted_auditors={"independent-auditor"}
+    )
+    assert inp_no_adopt["dep_adoption_ok"] is False
+    raw_pr["files"].append({"path": "docs/adoption/new-dep.md"})
+    inp_ok = GBP.collect_pr_gate_inputs(
+        "COPUR/chief-orchestrator", raw_pr, owning_chief="PLT", trusted_auditors={"independent-auditor"}
+    )
+    assert inp_ok["dep_adoption_ok"] is True and inp_ok["gherkin_ok"] is True and inp_ok["ci_status"] == "green"
+
+
+def test_r1_re_eval_blocked_dedupe_comments_held_store_main_ci_revert_window_telemetry_and_boot_retry(tmp_path):
+    from orchestrator import gate_b_prod as GBP
+
+    ledger = GBP.GateBProductionLedger(tmp_path / "gate-b.jsonl")
+    store = GBP.GateBDecisionStore(tmp_path / "decisions.json")
+
+    # 1. Held PR is stored in decision store AND commented once (deduped on replay)
+    held_comments: list[str] = []
+    held_pr = {"repo": "COPUR/chief-orchestrator", "pr_number": 146, "head_sha": "h146", "card_key": "PLT-146", "owning_chief": "PLT", "author": "bot"}
+    h1 = GBP.evaluate_and_merge_pr_prod(
+        pr=held_pr, held_prs={"COPUR/chief-orchestrator#146"}, store=store, ledger=ledger,
+        head_sha_fetcher=lambda r, n: "h146", merger=lambda r, n, s: {"merge_sha": s},
+        pr_commenter=lambda r, n, b: held_comments.append(b),
+    )
+    h2 = GBP.evaluate_and_merge_pr_prod(
+        pr=held_pr, held_prs={"COPUR/chief-orchestrator#146"}, store=store, ledger=ledger,
+        head_sha_fetcher=lambda r, n: "h146", merger=lambda r, n, s: {"merge_sha": s},
+        pr_commenter=lambda r, n, b: held_comments.append(b),
+    )
+    assert h1["status"] == "held" and h2["status"] == "idempotent_replay"
+    assert store.get("COPUR/chief-orchestrator", 146, "h146") is not None
+    assert len(held_comments) == 1
+
+    # 2. Blocked PR is RE-EVALUATED on next tick (not replayed as blocked), comments deduped while same reasons, and merges once fixed
+    blk_comments: list[str] = []
+    pr_fixable = {
+        "repo": "COPUR/daily-ev-news-agent", "repo_language": "typescript", "pr_number": 220, "head_sha": "sha220",
+        "card_key": "DEN-220", "owning_chief": "DEN", "author": "chief-den", "ci_status": "pending",
+        "audit": {"marker": True, "sha": "sha220", "verdict": "PASS", "auditor": "independent-auditor", "coverage_ok": True, "integrity_ok": True},
+        "coverage_bundle_pct": 90.0, "coverage_modules": {"m": 90.0}, "manifest_intact": True, "gherkin_ok": True,
+        "java_25_ok": True, "dep_adoption_ok": True, "open_blockers": 0, "mergeable": True,
+    }
+    b1 = GBP.evaluate_and_merge_pr_prod(
+        pr=pr_fixable, held_prs=set(), store=store, ledger=ledger,
+        head_sha_fetcher=lambda r, n: "sha220", merger=lambda r, n, s: {"merge_sha": s},
+        pr_commenter=lambda r, n, b: blk_comments.append(b),
+    )
+    b2 = GBP.evaluate_and_merge_pr_prod(
+        pr=pr_fixable, held_prs=set(), store=store, ledger=ledger,
+        head_sha_fetcher=lambda r, n: "sha220", merger=lambda r, n, s: {"merge_sha": s},
+        pr_commenter=lambda r, n, b: blk_comments.append(b),
+    )
+    assert b1["status"] == "blocked" and b2["status"] == "blocked"
+    assert len(blk_comments) == 1  # deduped identical blocked comment
+    pr_fixed = {**pr_fixable, "ci_status": "green"}
+    m1 = GBP.evaluate_and_merge_pr_prod(
+        pr=pr_fixed, held_prs=set(), store=store, ledger=ledger,
+        head_sha_fetcher=lambda r, n: "sha220", merger=lambda r, n, s: {"merge_sha": "m220"},
+        pr_commenter=lambda r, n, b: blk_comments.append(b),
+    )
+    assert m1["status"] == "merged" and m1["merge_sha"] == "m220"
+
+    # 3. Boot schedule ensure retries transient errors
+    attempts = {"n": 0}
+
+    class _FlakyClient:
+        async def create_schedule(self, sid: str, sched: object):
+            attempts["n"] += 1
+            if attempts["n"] < 2:
+                raise ConnectionError("transient temporal blip")
+
+    r_boot = asyncio.run(GBP.ensure_gate_b_merge_schedule_with_retry(_FlakyClient(), max_attempts=3, backoff_s=0.0))
+    assert r_boot["schedule_id"] == "gate-b-merge" and attempts["n"] == 2
+
+    # 4. Windowed telemetry + deploy/vm/status-report/gate_b_status.py
+    sr_path = ROOT / "deploy/vm/status-report/gate_b_status.py"
+    assert sr_path.is_file()
+    spec = importlib.util.spec_from_file_location("gate_b_status", sr_path)
+    sr_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sr_mod)
+    out_w = sr_mod.render_gate_b_window_status(ledger_path=tmp_path / "gate-b.jsonl", schedule_paused=False, window_minutes=15)
+    assert "production" in out_w.lower() and "15m" in out_w
