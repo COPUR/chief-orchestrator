@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from typing import Any, Callable
 
@@ -94,6 +95,28 @@ class SubprocessProviderAdapter:
         except json.JSONDecodeError:
             return False
         return bool(isinstance(payload, dict) and payload.get("fixed") is True)
+
+
+def _parse_provider_json_verdict(raw: str) -> dict[str, Any]:
+    """Parse provider JSON verdict, unwrapping CLI JSON envelopes and fenced ```json blocks; fail closed otherwise."""
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError("empty provider output")
+    for _ in range(3):
+        fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE)
+        if fenced:
+            text = fenced.group(1).strip()
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"provider_invalid_json: {exc}") from exc
+        if isinstance(obj, dict) and "result" in obj and isinstance(obj["result"], str) and "verdict" not in obj:
+            text = obj["result"].strip()
+            continue
+        if isinstance(obj, dict):
+            return obj
+        raise ValueError("provider_invalid_json: payload must be a JSON object")
+    raise ValueError("provider_invalid_json: nested envelope depth exceeded")
 
 
 def build_adapter_registry_from_config(

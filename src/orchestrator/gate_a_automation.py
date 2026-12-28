@@ -356,9 +356,31 @@ class CardDraft:
     card_text: str | None = None
 
 
-def evaluate_checklist_gaps(draft: CardDraft, registry: RepoRegistry | None = None) -> list[str]:
+def _has_embedded_gherkin(card_text: str | None) -> bool:
+    txt = str(card_text or "")
+    return bool(re.search(r"(?m)^\s*Feature:\s+\S", txt) and re.search(r"(?m)^\s*Scenario(?:\s+Outline)?:\s+\S", txt))
+
+
+def _is_valid_repo_relative_feature(feature_path: str) -> bool:
+    fp = str(feature_path or "").strip()
+    if not fp or not fp.endswith(".feature"):
+        return False
+    if fp.startswith("/") or fp.startswith("~") or ".." in Path(fp).parts:
+        return False
+    return True
+
+
+def evaluate_checklist_gaps(
+    draft: CardDraft,
+    registry: RepoRegistry | None = None,
+    *,
+    repo_registry: RepoRegistry | None = None,
+) -> list[str]:
     gaps: list[str] = []
-    if not draft.feature_path or not Path(draft.feature_path).exists():
+    fp = str(draft.feature_path or "").strip()
+    has_local = bool(fp and Path(fp).exists())
+    has_rel_embedded = _is_valid_repo_relative_feature(fp) and _has_embedded_gherkin(draft.card_text)
+    if not has_local and not has_rel_embedded:
         gaps.append("missing_gherkin_feature")
     if draft.aidlc_required and not draft.aidlc_evidence_present:
         gaps.append("missing_aidlc_evidence")
@@ -367,7 +389,7 @@ def evaluate_checklist_gaps(draft: CardDraft, registry: RepoRegistry | None = No
         gaps.append(f"undone_dependencies:{','.join(sorted(undone))}")
     if not draft.mapping_chain_complete:
         gaps.append("incomplete_mapping_chain")
-    reg = registry or RepoRegistry(CANONICAL_REPO_MAP)
+    reg = repo_registry or registry or RepoRegistry(CANONICAL_REPO_MAP)
     ok, _ = reg.validate(draft.card_key, draft.family, draft.target_repo)
     if not ok:
         gaps.append("invalid_target_repo")

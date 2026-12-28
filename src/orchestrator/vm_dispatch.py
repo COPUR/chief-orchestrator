@@ -266,6 +266,7 @@ def dispatch_vm_chief_order(
     attempt_key: str = "",
     conversation_id: str | None = None,
     task_id: str = "",
+    capability_tier: str = "",
     runner: Callable[..., subprocess.CompletedProcess] | None = None,
     kaneo_poster: Callable[..., dict] | None = None,
     legacy_dispatch: Callable[[], dict] | None = None,
@@ -300,8 +301,16 @@ def dispatch_vm_chief_order(
     secret = load_vm_secret(vcfg.get("kaneo_secret_file", ""))
     exec_fn = runner or _default_runner
     ts_tsi = _now_tsi()
+    from . import config as _cfg_mod
+    tier_map = _cfg_mod.chief_feed_env()["tier_effort_map"]
+    norm_tier = str(capability_tier or "").strip().lower()
+    resolved_effort = tier_map.get(norm_tier, "low")
+    dispatch_env = {**os.environ, "AGY_EFFORT": resolved_effort}
+    if norm_tier:
+        dispatch_env["CHIEF_CAPABILITY_TIER"] = norm_tier
 
     import contextlib
+    import inspect as _inspect
     from . import locks as _locks
 
     lcfg = cfg.get("locks") or {}
@@ -313,7 +322,10 @@ def dispatch_vm_chief_order(
                 stack.enter_context(lm.hold(_locks.resources.family_slot(fam), owner))
                 if card_key:
                     stack.enter_context(lm.hold(_locks.resources.worktree(card_key), owner))
-            proc = exec_fn(cmd, timeout=timeout_s)
+            if "env" in _inspect.signature(exec_fn).parameters:
+                proc = exec_fn(cmd, timeout=timeout_s, env=dispatch_env)
+            else:
+                proc = exec_fn(cmd, timeout=timeout_s)
     except subprocess.TimeoutExpired as exc:
         outcome = _redact(
             {
@@ -357,6 +369,8 @@ def dispatch_vm_chief_order(
             "result_path": str(result_path),
             "timestamp_tsi": ts_tsi,
             "idempotent_replay": False,
+            "capability_tier": norm_tier,
+            "effort": resolved_effort,
         },
         secret,
     )

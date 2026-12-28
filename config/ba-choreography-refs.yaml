@@ -1,4 +1,4 @@
-# Canonical Business Architecture choreography and MVP-iteration references per chief family.
+# Canonical Business Architecture choreography, verified refs, and concrete MVP increments per chief family.
 # Loaded exclusively through src/orchestrator/config.py (Twelve-Factor).
 # Strict anonymity: owner and role names only; zero credentials, personal names, hostnames, or local paths.
 version: 1
@@ -12,78 +12,159 @@ workflow_stage_chain:
 gate_a_policy:
   self_approval_allowed: false
   max_pending_per_family: 1
-  unmapped_id_placeholder: "unmapped - Gate A to assign"
   sizing_standard: "COSMIC / ISO 19761"
 families:
   PLT:
     repo: COPUR/chief-orchestrator
     kaneo_project: PLT
+    repo_language: python
     family_namespace: fam-plt
     ba_role: business-architect
-    feature_dir: plt
+    feature_dir: tests/acceptance/features/plt
     choreography_ref: docs/architecture/README.md
     mandate_ref: "Platform orchestrator reliability, governance, and native Temporal automation"
     mvp_track: "Chief orchestrator operational resilience and Gate A/B automation"
+    increments:
+      - slug: feed_schedule_audit_visibility
+        title: "Per-family feed schedule audit visibility and bounded redraft telemetry"
+        use_case_id: UC-PLT-144
+        feature_set_id: PLT-FS-95
+        feature_id: PLT-F194
+        happy_scenario: "Per-family feed schedule status reports active interval, overlap policy, and last tick outcome"
+        negative_scenario: "Missing chief workflow loop reports chief_workflow_not_running without failing the schedule"
+        cosmic_fps:
+          - {name: "Schedule status snapshot", e: 1, r: 2, w: 0, x: 1}
+          - {name: "Missing loop guard reporting", e: 1, r: 1, w: 1, x: 1}
+        story_points: 3
   DEN:
     repo: COPUR/daily-ev-news-agent
     kaneo_project: DEN
+    repo_language: typescript
     family_namespace: fam-den
     ba_role: business-architect
-    feature_dir: den
-    choreography_ref: docs/architecture/README.md
+    feature_dir: nodejs/tests/features/den
+    choreography_ref: docs/README.md
     mandate_ref: "Daily EV news ingestion, curation, guardrails, and publishing choreography"
     mvp_track: "Automated EV news pipeline quality and safe publishing"
+    increments:
+      - slug: ev_news_source_dedup_guard
+        title: "EV news source deduplication and guardrail citation check"
+        use_case_id: UC-DEN-01
+        feature_set_id: DEN-FS-04
+        feature_id: DEN-F14
+        happy_scenario: "Curated EV news digest publishes unique articles with verified source URLs"
+        negative_scenario: "Duplicate or unverified source URL is quarantined before publishing"
+        cosmic_fps:
+          - {name: "Source URL deduplication", e: 1, r: 2, w: 1, x: 1}
+          - {name: "Citation guardrail quarantine", e: 1, r: 1, w: 1, x: 1}
+        story_points: 3
   CON:
     repo: COPUR/EV_PnC_Consent_decision
     kaneo_project: CON
+    repo_language: java
     family_namespace: fam-con
     ba_role: business-architect
-    feature_dir: con
-    choreography_ref: docs/architecture/README.md
+    feature_dir: e2e
+    choreography_ref: README.md
     mandate_ref: "Plug-and-Charge consent decision lifecycle, auditability, and policy enforcement"
     mvp_track: "Consent decision compliance and revocation safety"
+    increments:
+      - slug: pnc_consent_revocation_audit
+        title: "PnC consent revocation idempotency and immutable audit trail"
+        use_case_id: UC-EV-04
+        feature_set_id: CON-FS-04
+        feature_id: CON-F12
+        happy_scenario: "Driver revokes active PnC consent and downstream charging authorization stops immediately"
+        negative_scenario: "Revocation request for an already revoked consent returns idempotent rejection without corrupting audit ledger"
+        cosmic_fps:
+          - {name: "Consent revocation command", e: 1, r: 2, w: 2, x: 1}
+          - {name: "Idempotent revocation rejection", e: 1, r: 1, w: 0, x: 1}
+        story_points: 3
   OPF:
     repo: COPUR/OPF_Agentive_Platform_V4
     kaneo_project: OPF
+    repo_language: java
     family_namespace: fam-opf
     ba_role: business-architect
     feature_dir: opf
-    choreography_ref: docs/architecture/README.md
+    choreography_ref: docs/system_architecture_v4.md
     mandate_ref: "Open Finance agentive platform consent, account, and payment journeys"
     mvp_track: "Open Finance BIAN-aligned service domain delivery"
+    increments:
+      - slug: opf_consent_scope_enforcement
+        title: "Open Finance consent scope validation and fail-closed token enforcement"
+        use_case_id: UC-OPF-03
+        feature_set_id: OPF-FS-03
+        feature_id: OPF-F11
+        happy_scenario: "Authorized TPP reads account balances within granted consent scope and validity window"
+        negative_scenario: "Request exceeding granted consent scope or expired consent is rejected with HTTP 403 and audited"
+        cosmic_fps:
+          - {name: "Consent scope authorization check", e: 1, r: 2, w: 1, x: 1}
+          - {name: "Out-of-scope rejection and audit", e: 1, r: 1, w: 1, x: 1}
+        story_points: 3
   MSF:
     repo: COPUR/MasruFi_Framework
     kaneo_project: MSF
+    repo_language: java
     family_namespace: fam-msf
     ba_role: business-architect
-    feature_dir: msf
+    feature_dir: src/test/resources/features/msf
     choreography_ref: docs/architecture/README.md
     mandate_ref: "Islamic finance framework core domain contracts and compliance workflows"
     mvp_track: "Sharia-compliant financial product orchestration"
+    increments:
+      - slug: murabaha_profit_rate_disclosure
+        title: "Murabaha contract profit-rate disclosure and Sharia compliance gate"
+        use_case_id: UC-MSF-07
+        feature_set_id: MSF-FS-07
+        feature_id: MSF-F19
+        happy_scenario: "Murabaha contract records cost, markup, and total price immutably before customer acceptance"
+        negative_scenario: "Contract with mutable post-acceptance markup or missing asset ownership fails Sharia compliance validation"
+        cosmic_fps:
+          - {name: "Murabaha pricing disclosure persistence", e: 1, r: 1, w: 2, x: 1}
+          - {name: "Sharia compliance violation rejection", e: 1, r: 1, w: 1, x: 1}
+        story_points: 3
   LEND:
     repo: COPUR/enhanced-loan-management
     kaneo_project: ELMS
+    repo_language: java
     family_namespace: fam-lend
     ba_role: business-architect
-    feature_dir: lend
+    feature_dir: src/test/resources/features/lend
     choreography_ref: docs/architecture/README.md
     mandate_ref: "Lending origination, underwriting, disbursement, and servicing choreography"
     mvp_track: "Enhanced loan management MVP domain increments"
-  PLT-BA:
-    repo: COPUR/chief-orchestrator
-    kaneo_project: PLT
-    family_namespace: fam-plt-ba
+    increments:
+      - slug: loan_disbursement_idempotency_guard
+        title: "Loan disbursement idempotency guard and ledger reconciliation"
+        use_case_id: UC-LN-01
+        feature_set_id: LEND-FS-01
+        feature_id: LEND-F08
+        happy_scenario: "Approved loan disburses principal once with idempotency key and balanced double-entry ledger posting"
+        negative_scenario: "Duplicate disbursement request with same idempotency key returns original receipt without double payout"
+        cosmic_fps:
+          - {name: "Idempotent disbursement execution", e: 1, r: 2, w: 2, x: 1}
+          - {name: "Duplicate disbursement replay guard", e: 1, r: 1, w: 0, x: 1}
+        story_points: 3
+  CBDC:
+    repo: COPUR/enterprise-loan-management-system
+    kaneo_project: ELMS
+    repo_language: java
+    family_namespace: fam-cbdc
     ba_role: business-architect
-    feature_dir: plt
+    feature_dir: amanahfi-platform/cbdc-journeys/src/test/resources/features
     choreography_ref: docs/architecture/README.md
-    mandate_ref: "Platform Business Architecture discovery, sizing, and Gherkin specification"
-    mvp_track: "Platform backlog discovery and specification governance"
-  BDAT-BA:
-    repo: COPUR/chief-orchestrator
-    kaneo_project: PLT
-    family_namespace: fam-bdat-ba
-    ba_role: business-architect
-    feature_dir: plt
-    choreography_ref: docs/architecture/README.md
-    mandate_ref: "Business Data Architecture and Analytics discovery and specification"
-    mvp_track: "Data domain backlog discovery and specification governance"
+    mandate_ref: "Digital currency settlement, escrow sweep-back, and liquidity controls"
+    mvp_track: "CBDC settlement and compliance orchestration"
+    increments:
+      - slug: cbdc_settlement_sweep_back
+        title: "CBDC settlement timeout sweep-back and reconciliation"
+        use_case_id: UC-CB-03
+        feature_set_id: CBDC-FS-03
+        feature_id: CBDC-F09
+        happy_scenario: "Cross-border CBDC settlement finalizes atomically within liquidity window and records settlement receipt"
+        negative_scenario: "Timed-out settlement triggers compensating sweep-back to origin wallet without balance drift"
+        cosmic_fps:
+          - {name: "Atomic CBDC settlement posting", e: 1, r: 2, w: 2, x: 1}
+          - {name: "Timeout sweep-back compensation", e: 1, r: 1, w: 2, x: 1}
+        story_points: 5

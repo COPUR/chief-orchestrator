@@ -1155,4 +1155,25 @@ def chief_feed_env(env: dict[str, str] | None = None) -> dict[str, Any]:
             or "/etc/agent-host/kaneo-linux-agent-bot.env"
         ),
         "kaneo_project_map": _parse_kaneo_project_map(source),
+        "active_families": _parse_csv_tokens(
+            source.get("CHIEF_FEED_FAMILIES", ""),
+            ("PLT", "DEN", "CON", "OPF", "MSF", "LEND", "CBDC"),
+        ),
+        "ensure_queue": source.get("CHIEF_FEED_ENSURE_QUEUE", "").strip() or "chief-plt",
+        "initial_paused_families": _parse_csv_tokens(
+            source.get("CHIEF_FEED_INITIAL_PAUSED_FAMILIES", ""),
+            ("CON",),
+        ),
+        "max_ba_redrafts": int(source.get("CHIEF_FEED_MAX_BA_REDRAFTS", "").strip() or "2"),
+        "gate_a_verdicts_path": _abs(
+            source.get("GATE_A_VERDICTS_PATH", "").strip() or "var/gate-a/gate-a-verdicts.json"
+        ),
+        "tier_effort_map": {
+            "low": "low",
+            "standard": "low",
+            "medium": "medium",
+            "elevated": "medium",
+            "high": "high",
+            "max": "high",
+        },
     }

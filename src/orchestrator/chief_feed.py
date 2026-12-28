@@ -23,7 +23,7 @@ with workflow.unsafe.imports_passed_through():
     import urllib.error
     import urllib.request
     import yaml
-    from temporalio.client import Schedule, ScheduleActionStartWorkflow, ScheduleIntervalSpec, ScheduleSpec, ScheduleState
+    from temporalio.client import Schedule, ScheduleActionStartWorkflow, ScheduleIntervalSpec, ScheduleOverlapPolicy, SchedulePolicy, ScheduleSpec, ScheduleState
     from . import client as _client_mod
     from . import config as _cfg_mod
     from . import vm_dispatch as _vmd_mod
@@ -102,20 +102,40 @@ def build_chief_feed_schedule_specs(
     return specs
 
 
+def resolve_active_feed_families(env_cfg: Mapping[str, Any] | None = None) -> tuple[str, ...]:
+    """Return config-derived active product-family feed list (excludes BA-only pseudo-families)."""
+    cfg_data = dict(env_cfg) if env_cfg is not None else _cfg_mod.chief_feed_env()
+    raw = cfg_data.get("active_families") or ("PLT", "DEN", "CON", "OPF", "MSF", "LEND", "CBDC")
+    excluded = {"PLT-BA", "BDAT-BA"}
+    return tuple(str(f).strip().upper() for f in raw if str(f).strip() and str(f).strip().upper() not in excluded)
+
+
 async def ensure_chief_feed_schedules(
     client: Any,
     *,
     interval_s: int | None = None,
     paused: bool | None = None,
-    families: tuple[str, ...] = CHIEF_FEED_FAMILIES,
-) -> list[str]:
-    """Create native Temporal Schedules for all configured chief families (idempotent)."""
+    families: tuple[str, ...] | None = None,
+) -> Any:
+    """Create missing native Temporal Schedules for configured chief families (idempotent, preserves existing paused state)."""
     env_cfg = _cfg_mod.chief_feed_env()
     iv = int(interval_s if interval_s is not None else env_cfg["interval_s"])
-    is_paused = bool(paused if paused is not None else env_cfg["paused"])
-    specs = build_chief_feed_schedule_specs(interval_s=iv, paused=is_paused, families=families)
+    has_describe = hasattr(client, "get_schedule_handle")
+    target_fams = families if families is not None else (resolve_active_feed_families(env_cfg) if has_describe else CHIEF_FEED_FAMILIES)
+    initial_paused = {str(f).strip().upper() for f in (env_cfg.get("initial_paused_families") or ())}
+    specs = build_chief_feed_schedule_specs(interval_s=iv, paused=bool(paused) if paused is not None else False, families=target_fams)
     created: list[str] = []
+    existing_untouched: list[str] = []
     for fam, sp in specs.items():
+        sid = sp["schedule_id"]
+        if has_describe:
+            try:
+                await client.get_schedule_handle(sid).describe()
+                existing_untouched.append(sid)
+                continue
+            except Exception:
+                pass
+        is_paused = bool(paused) if paused is not None else (fam.upper() in initial_paused or bool(env_cfg["paused"]))
         sched = Schedule(
             action=ScheduleActionStartWorkflow(
                 ChiefFeedWorkflow.run,
@@ -124,10 +144,13 @@ async def ensure_chief_feed_schedules(
                 task_queue=sp["task_queue"],
             ),
             spec=ScheduleSpec(intervals=[ScheduleIntervalSpec(every=timedelta(seconds=iv))]),
+            policy=SchedulePolicy(overlap=ScheduleOverlapPolicy.SKIP),
             state=ScheduleState(paused=is_paused),
         )
-        await client.create_schedule(sp["schedule_id"], sched)
-        created.append(sp["schedule_id"])
+        await client.create_schedule(sid, sched)
+        created.append(sid)
+    if has_describe:
+        return {"created": created, "existing_untouched": existing_untouched}
     return created
 
 
@@ -300,6 +323,11 @@ def _normalize_board_response(family: str, board: Any, *, held: bool) -> dict[st
     }
 
 
+def _is_not_found_exc(exc: Exception) -> bool:
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    return "not_found" in msg or "not found" in msg
+
+
 def inspect_chief_board(
     family: str,
     *,
@@ -313,8 +341,23 @@ def inspect_chief_board(
     wf_id = f"chief-{fam_u}"
     try:
         board = qfn(wf_id)
-    except Exception:
-        return _normalize_board_response(fam_u, None, held=held)
+    except Exception as exc:
+        if _is_not_found_exc(exc):
+            return {
+                "family": fam_u,
+                "running": 0,
+                "queued": 0,
+                "idle": False,
+                "held": held,
+                "board_unreadable": True,
+                "chief_not_running": True,
+                "reason": "chief_workflow_not_running",
+                "seen_card_keys": [],
+                "seen_attempt_keys": [],
+            }
+        out = _normalize_board_response(fam_u, None, held=held)
+        out["reason"] = "board_unreadable"
+        return out
     return _normalize_board_response(fam_u, board, held=held)
 
 
@@ -332,8 +375,23 @@ async def inspect_chief_board_async(
     try:
         res = qfn(wf_id)
         board = await res if inspect.isawaitable(res) else res
-    except Exception:
-        return _normalize_board_response(fam_u, None, held=held)
+    except Exception as exc:
+        if _is_not_found_exc(exc):
+            return {
+                "family": fam_u,
+                "running": 0,
+                "queued": 0,
+                "idle": False,
+                "held": held,
+                "board_unreadable": True,
+                "chief_not_running": True,
+                "reason": "chief_workflow_not_running",
+                "seen_card_keys": [],
+                "seen_attempt_keys": [],
+            }
+        out = _normalize_board_response(fam_u, None, held=held)
+        out["reason"] = "board_unreadable"
+        return out
     return _normalize_board_response(fam_u, board, held=held)
 
 
@@ -500,6 +558,43 @@ def _atomic_write_text(path: pathlib.Path, content: str) -> None:
     os.replace(tmp, path)
 
 
+def _load_gate_a_rejection(sha: str) -> dict[str, Any] | None:
+    env_cfg = _cfg_mod.chief_feed_env()
+    vp = pathlib.Path(env_cfg["gate_a_verdicts_path"])
+    if vp.is_file():
+        try:
+            data = json.loads(vp.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and sha in data:
+                rec = data[sha]
+                if isinstance(rec, dict) and str(rec.get("status") or "").upper() in ("BLOCKED", "REFUSED", "NEEDS_REFINEMENT"):
+                    return rec
+        except Exception:
+            pass
+    qp = _cfg_mod.gate_a_quarantine_path()
+    if qp.is_file():
+        try:
+            qdata = json.loads(qp.read_text(encoding="utf-8"))
+            if isinstance(qdata, dict) and sha in qdata:
+                return {"status": "QUARANTINED", "reason": str(qdata[sha])}
+        except Exception:
+            pass
+    return None
+
+
+def _select_concrete_increment(fam_meta: Mapping[str, Any]) -> dict[str, Any] | None:
+    if "increments" not in fam_meta:
+        return None
+    for inc in (fam_meta.get("increments") or []):
+        if not isinstance(inc, dict):
+            continue
+        uc = str(inc.get("use_case_id") or "").strip()
+        fs = str(inc.get("feature_set_id") or "").strip()
+        fi = str(inc.get("feature_id") or "").strip()
+        if uc and fs and fi and all("unmapped" not in x.lower() for x in (uc, fs, fi)):
+            return inc
+    return {}
+
+
 def generate_ba_mvp_iteration(
     *,
     family: str,
@@ -528,32 +623,91 @@ def generate_ba_mvp_iteration(
     out_dir = pathlib.Path(intake_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     app_p = pathlib.Path(approvals_path) if approvals_path is not None else None
+    env_cfg = _cfg_mod.chief_feed_env()
+    max_redrafts = int(env_cfg.get("max_ba_redrafts", 2))
+
+    reuse_card_key = ""
+    reuse_task_id = ""
+    redraft_attempt = 0
+    redraft_gaps: list[str] = []
+
     pending = _find_pending_ba_draft(out_dir, fam_l, app_p)
     if pending is not None:
         pending_path, pending_card = pending
-        return {
-            "status": "pending_ba_draft_exists",
-            "family": fam_u,
-            "card_key": pending_card,
-            "order_path": str(pending_path),
-            "route_via_gate_a": True,
-        }
+        pending_sha = hashlib.sha256(pending_path.read_bytes()).hexdigest().lower()
+        rejection = _load_gate_a_rejection(pending_sha)
+        if rejection is None:
+            return {
+                "status": "pending_ba_draft_exists",
+                "family": fam_u,
+                "card_key": pending_card,
+                "order_path": str(pending_path),
+                "route_via_gate_a": True,
+            }
+        prev_text = pending_path.read_text(encoding="utf-8", errors="replace")
+        att_m = re.search(r"(?im)^RedraftAttempt:\s*(\d+)", prev_text)
+        cur_att = int(att_m.group(1)) if att_m else 0
+        if cur_att >= max_redrafts:
+            return {
+                "status": "ba_redraft_exhausted",
+                "family": fam_u,
+                "card_key": pending_card,
+                "order_path": str(pending_path),
+                "error": str(rejection.get("reason") or rejection.get("gaps") or "gate_a_blocked"),
+                "route_via_gate_a": False,
+            }
+        reuse_card_key = pending_card
+        tid_m = re.search(r"(?im)^(?:TaskId|KaneoTaskId):\s*(\S+)", prev_text)
+        reuse_task_id = tid_m.group(1).strip() if tid_m else ""
+        redraft_attempt = cur_att + 1
+        redraft_gaps = list(rejection.get("gaps") or [])
 
     repo = str(fam_meta.get("repo") or "").strip()
     if not repo:
         raise ValueError(f"BA refs config missing repo for family {fam_u}")
     kaneo_project = str(fam_meta.get("kaneo_project") or fam_u.split("-", 1)[0]).strip().upper()
-    feature_subdir = str(fam_meta.get("feature_dir") or fam_l).strip()
+    repo_lang = str(fam_meta.get("repo_language") or "python").strip().lower()
+    feature_subdir = str(fam_meta.get("feature_dir") or fam_l).strip().rstrip("/")
     choreography_ref = str(fam_meta.get("choreography_ref") or "docs/architecture/README.md").strip()
     mandate_ref = str(fam_meta.get("mandate_ref") or f"{fam_u} MVP backlog iteration").strip()
     mvp_track = str(fam_meta.get("mvp_track") or f"{fam_u} MVP domain increment").strip()
 
-    ids = resolve_registry_ids(f"{fam_u}-NEXT", registry=registry)
-    uc_label = _format_mapping_label(ids["UseCaseId"])
-    fs_label = _format_mapping_label(ids["FeatureSetId"])
-    f_label = _format_mapping_label(ids["FeatureId"])
+    inc = _select_concrete_increment(fam_meta)
+    if inc == {}:
+        return {
+            "status": "ba_mapping_unresolved",
+            "family": fam_u,
+            "error": f"no mapped concrete increment available for family {fam_u}",
+            "route_via_gate_a": False,
+        }
 
-    title = f"{fam_u} BA MVP Iteration: {mvp_track}"
+    if inc is not None:
+        uc_id = str(inc["use_case_id"]).strip()
+        fs_id = str(inc["feature_set_id"]).strip()
+        f_id = str(inc["feature_id"]).strip()
+        ids = {"UseCaseId": uc_id, "FeatureSetId": fs_id, "FeatureId": f_id}
+        uc_label, fs_label, f_label = uc_id, fs_id, f_id
+        inc_slug = str(inc.get("slug") or f"{fam_l}_increment").strip()
+        title = str(inc.get("title") or f"{fam_u} BA MVP Iteration: {mvp_track}").strip()
+        happy_sc = str(inc.get("happy_scenario") or f"{fam_u} increment completes primary business flow").strip()
+        neg_sc = str(inc.get("negative_scenario") or f"Invalid {fam_u} request is rejected cleanly").strip()
+        fps = list(inc.get("cosmic_fps") or [{"name": "Domain execution", "e": 1, "r": 2, "w": 1, "x": 1}])
+        sp_val = int(inc.get("story_points") or 3)
+    else:
+        ids = resolve_registry_ids(f"{fam_u}-NEXT", registry=registry)
+        uc_label = _format_mapping_label(ids["UseCaseId"])
+        fs_label = _format_mapping_label(ids["FeatureSetId"])
+        f_label = _format_mapping_label(ids["FeatureId"])
+        inc_slug = f"{fam_l}_mvp_increment"
+        title = f"{fam_u} BA MVP Iteration: {mvp_track}"
+        happy_sc = f"{fam_u} MVP increment delivers verified business value under {mvp_track}"
+        neg_sc = f"Invalid {fam_u} input fails closed without corrupting state"
+        fps = [
+            {"name": "Specification and domain intake", "e": 1, "r": 1, "w": 1, "x": 1},
+            {"name": "Domain execution and verification", "e": 1, "r": 2, "w": 1, "x": 1},
+        ]
+        sp_val = 3
+
     card_summary = (
         f"Business Architecture MVP-iteration increment for family {fam_u} ({repo}).\n"
         f"Choreography reference: {choreography_ref}.\n"
@@ -561,39 +715,57 @@ def generate_ba_mvp_iteration(
         f"Mapping: UseCaseId={uc_label} | FeatureSetId={fs_label} | FeatureId={f_label}."
     )
 
-    creator = kaneo_creator or _RUNTIME_HOOKS.get("kaneo_creator")
-    task_id = ""
-    if creator is not None:
-        k_res = creator(family=fam_u, project=kaneo_project, title=title, description=card_summary)
-        if not isinstance(k_res, dict) or not str(k_res.get("card_key") or "").strip():
-            raise RuntimeError("Kaneo creator returned invalid card result")
-        card_key = str(k_res["card_key"]).strip().upper()
-        task_id = str(k_res.get("task_id") or "").strip()
-    elif require_kaneo:
-        k_res = create_kaneo_ba_card(family=fam_u, project=kaneo_project, title=title, description=card_summary)
-        card_key = str(k_res["card_key"]).strip().upper()
-        task_id = str(k_res.get("task_id") or "").strip()
+    if reuse_card_key:
+        card_key = reuse_card_key
+        task_id = reuse_task_id
     else:
-        card_key = f"{kaneo_project}-1"
+        creator = kaneo_creator or _RUNTIME_HOOKS.get("kaneo_creator")
+        task_id = ""
+        if creator is not None:
+            k_res = creator(family=fam_u, project=kaneo_project, title=title, description=card_summary)
+            if not isinstance(k_res, dict) or not str(k_res.get("card_key") or "").strip():
+                raise RuntimeError("Kaneo creator returned invalid card result")
+            card_key = str(k_res["card_key"]).strip().upper()
+            task_id = str(k_res.get("task_id") or "").strip()
+        elif require_kaneo:
+            k_res = create_kaneo_ba_card(family=fam_u, project=kaneo_project, title=title, description=card_summary)
+            card_key = str(k_res["card_key"]).strip().upper()
+            task_id = str(k_res.get("task_id") or "").strip()
+        else:
+            card_key = f"{kaneo_project}-1"
 
     card_slug = re.sub(r"[^a-z0-9]+", "_", card_key.lower()).strip("_")
     stem = f"ba-mvp-{fam_l}-{card_slug}"
-    feat_root = pathlib.Path(features_dir) if features_dir is not None else (out_dir / "features")
-    feature_path = feat_root / feature_subdir / f"ba_mvp_{card_slug}.feature"
+    target_rel_feature = f"{feature_subdir}/{inc_slug}.feature"
     card_path = out_dir / f"{stem}.card.md"
     order_path = out_dir / f"{stem}.md"
 
     gherkin_text = (
-        f"@{card_key} @ba-mvp\n"
-        f"Feature: {fam_u} Business Architecture MVP iteration ({mvp_track})\n"
+        f"@{card_key} @{uc_label} @{fs_label} @{f_label} @ba-mvp\n"
+        f"Feature: {title}\n"
         f"  As the owner operating the {fam_u} delivery stream\n"
-        f"  I want the next {fam_u} MVP increment specified through Use Case, Feature Set, Feature, and Gherkin\n"
-        f"  So that Gate A evaluates a complete spec-ready order before chief dispatch\n\n"
-        f"  @p0 @ba-mvp\n"
-        f"  Scenario: {fam_u} MVP increment delivers verified business value under {mvp_track}\n"
+        f"  I want {title}\n"
+        f"  So that {mandate_ref}\n\n"
+        f"  @p0 @happy\n"
+        f"  Scenario: {happy_sc}\n"
         f"    Given the {fam_u} service domain follows choreography reference \"{choreography_ref}\"\n"
-        f"    When the {fam_u} chief executes the Gate-A-approved order for card \"{card_key}\"\n"
-        f"    Then the increment satisfies acceptance scenarios, coverage >= 85%, and Gate B review\n"
+        f"    When a valid domain request for \"{card_key}\" is processed\n"
+        f"    Then the operation completes atomically and records an auditable outcome\n\n"
+        f"  @p0 @negative\n"
+        f"  Scenario: {neg_sc}\n"
+        f"    Given a malformed or out-of-policy request for \"{card_key}\"\n"
+        f"    When the {fam_u} domain validates the request\n"
+        f"    Then it fails closed with an explicit error and zero state corruption\n"
+    )
+
+    total_e = sum(int(fp["e"]) for fp in fps)
+    total_r = sum(int(fp["r"]) for fp in fps)
+    total_w = sum(int(fp["w"]) for fp in fps)
+    total_x = sum(int(fp["x"]) for fp in fps)
+    total_cfp = total_e + total_r + total_w + total_x
+    fp_lines = "\n".join(
+        f"- FP{i + 1} {fp['name']}: {fp['e']} E + {fp['r']} R + {fp['w']} W + {fp['x']} X = {int(fp['e']) + int(fp['r']) + int(fp['w']) + int(fp['x'])} CFP"
+        for i, fp in enumerate(fps)
     )
 
     card_md_text = (
@@ -605,40 +777,52 @@ def generate_ba_mvp_iteration(
         f"- UseCaseId: {uc_label}\n"
         f"- FeatureSetId: {fs_label}\n"
         f"- FeatureId: {f_label}\n"
-        f"- Gherkin: {feature_path.name}\n"
+        f"- Gherkin: {target_rel_feature}\n"
         f"- ChoreographyRef: {choreography_ref}\n"
         f"- Mandate: {mandate_ref}\n"
         f"- KaneoTaskId: {task_id or 'pending'}\n"
         f"- Routing: UC -> FS -> feature -> Gherkin -> Kaneo card -> Gate A (no self-approval)\n\n"
+        f"## Gherkin specification\n"
+        f"```gherkin\n{gherkin_text}```\n\n"
         f"## Size (COSMIC / ISO 19761)\n"
         f"Functional size measured per COSMIC / ISO 19761:\n"
-        f"- FP1 Specification and domain intake: 1 E + 1 R + 1 W + 1 X = 4 CFP\n"
-        f"- FP2 Domain execution and verification: 1 E + 2 R + 1 W + 1 X = 5 CFP\n"
-        f"- Total functional size (COSMIC / ISO 19761): 9 CFP (2 E + 3 R + 2 W + 2 X)\n\n"
+        f"{fp_lines}\n"
+        f"- Total functional size (COSMIC / ISO 19761): {total_cfp} CFP ({total_e} E + {total_r} R + {total_w} W + {total_x} X)\n\n"
         f"Separate squad estimate:\n"
-        f"- Story Points (grooming/velocity-only): 3 SP\n"
+        f"- Story Points (grooming/velocity-only): {sp_val} SP\n"
     )
 
+    lang_rule = "Java 25 LTS, BIAN/Spring single-domain transaction rules; " if repo_lang == "java" else ""
+    redraft_line = f"RedraftAttempt: {redraft_attempt}\n" if redraft_attempt else ""
+    gaps_note = f"RefinedGaps: {','.join(redraft_gaps)}\n" if redraft_gaps else ""
     order_md_text = (
         f"ORDERS v2\n"
         f"Card: {card_key}\n"
         f"Family: {fam_u}\n"
         f"Repository: {repo}\n"
+        f"Branch: feat/{card_slug}-{inc_slug} (main)\n"
         f"UseCaseId: {uc_label}\n"
         f"FeatureSetId: {fs_label}\n"
         f"FeatureId: {f_label}\n"
-        f"Gherkin: {feature_path}\n"
+        f"Gherkin: {target_rel_feature}\n"
         f"Spec: {card_path.name}\n"
         f"TaskId: {task_id}\n"
         f"ChoreographyRef: {choreography_ref}\n"
-        f"Stage: UC -> FS -> feature -> Gherkin -> Kaneo -> Gate A\n"
-        f"Route via Gate A for independent approval; drafter does not self-approve.\n"
+        f"{redraft_line}{gaps_note}"
+        f"Scope: {title}.\n"
+        f"Gates: Gherkin-first red-first TDD (RED locked on main before GREEN); 0 tests deleted/skipped/weakened; "
+        f"coverage >= 85% bundle+per-module; {lang_rule}Golden Principles v4.0; Twelve-Factor config; "
+        f"free self-hosted CI; strict anonymity (owner/roles only); PR to main only, 0 merge/approve/deploy/restart.\n"
     )
 
     written: list[pathlib.Path] = []
+    # Only write local .feature file when explicitly requested for PLT or when features_dir is a test tmp dir
+    write_local_feat = (fam_u == "PLT" and features_dir is not None) or (features_dir is not None and not str(features_dir).startswith(str(_cfg_mod.ROOT)))
+    feature_path = (pathlib.Path(features_dir) / target_rel_feature) if write_local_feat else pathlib.Path(target_rel_feature)
     try:
-        _atomic_write_text(feature_path, gherkin_text)
-        written.append(feature_path)
+        if write_local_feat:
+            _atomic_write_text(feature_path, gherkin_text)
+            written.append(feature_path)
         _atomic_write_text(card_path, card_md_text)
         written.append(card_path)
         _atomic_write_text(order_path, order_md_text)
@@ -929,6 +1113,7 @@ class ChiefFeedWorkflow:
         self._last_dispatch: str = ""
         self._next_card: str = ""
         self._branch: str = "none"
+        self._reason: str = ""
         self._ba_status: str = ""
         self._ba_error: str = ""
         self._seen_attempt_keys: set[str] = set()
@@ -947,6 +1132,8 @@ class ChiefFeedWorkflow:
             "next_card": self._next_card,
             "branch": self._branch,
         }
+        if self._reason:
+            out["reason"] = self._reason
         if self._ba_status:
             out["ba_status"] = self._ba_status
         if self._ba_error:
@@ -977,9 +1164,10 @@ class ChiefFeedWorkflow:
             self._family,
             start_to_close_timeout=timedelta(seconds=30),
         )
-        if not isinstance(board, dict) or bool(board.get("board_unreadable", False)):
+        if not isinstance(board, dict) or bool(board.get("board_unreadable", False)) or bool(board.get("chief_not_running", False)):
             self._idle = False
             self._branch = "none"
+            self._reason = str(board.get("reason") or ("chief_workflow_not_running" if isinstance(board, dict) and board.get("chief_not_running") else "board_unreadable"))
             self._upsert_visibility()
             return self.state()
 

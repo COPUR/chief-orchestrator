@@ -160,29 +160,65 @@ def compute_gate_a_activity_timeout_s(cfg_data: dict[str, Any]) -> int:
     return max_t
 
 
-def _resolve_kaneo_task_id(base_url: str, api_key: str, card_key: str, cfg_path: str = "") -> str:
-    proj, _, num_str = card_key.partition("-")
+def _resolve_kaneo_task_id(
+    base_url: str,
+    api_key: str,
+    card_key_or_pid: str,
+    cfg_path_or_card: str = "",
+    *,
+    cfg_path: str = "",
+    task_id: str = "",
+    getter: Callable[[str], tuple[int, dict[str, Any]]] | None = None,
+) -> str:
+    """Resolve Kaneo task ID via explicit TaskId or project tasks (top-level/wrapped columns, plannedTasks, archivedTasks)."""
+    # Support both (base_url, api_key, card_key, cfg_path=...) and (base_url, api_key, project_id, card_key, ...)
+    if "-" in card_key_or_pid and not cfg_path_or_card.count("-"):
+        card_key = card_key_or_pid
+        effective_cfg = cfg_path or cfg_path_or_card
+        proj, _, num_str = card_key.partition("-")
+        pid = _project_id_from_config(effective_cfg, proj) if effective_cfg else ""
+    else:
+        pid = card_key_or_pid
+        card_key = cfg_path_or_card
+        proj, _, num_str = card_key.partition("-")
+
     headers = {"x-api-key": api_key} if api_key else {}
-    pid = _project_id_from_config(cfg_path, proj) if cfg_path else ""
+
+    def _http_get(url: str) -> tuple[int, dict[str, Any]]:
+        if getter is not None:
+            return getter(url)
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return int(getattr(resp, "status", 200)), json.loads(resp.read().decode("utf-8"))
+
+    if task_id:
+        try:
+            st, obj = _http_get(f"{base_url.rstrip('/')}/api/task/{task_id}")
+            if st == 200 and isinstance(obj, dict) and str(obj.get("number", "")) == num_str:
+                return str(obj.get("id") or task_id)
+        except Exception:
+            pass
+
     if not pid:
         raise UnknownProjectError(f"project {proj!r} is not configured in kaneo.expected_owners (no 404 fallback)")
     try:
         page = 1
         total_pages = 1
         while page <= total_pages:
-            req = urllib.request.Request(
-                f"{base_url.rstrip('/')}/api/task/tasks/{pid}?page={page}",
-                headers=headers,
-                method="GET",
-            )
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            cols = ((data.get("data") or {}).get("columns") or []) if isinstance(data, dict) else []
-            for col in cols:
-                for t in (col.get("tasks") or []) if isinstance(col, dict) else []:
-                    if isinstance(t, dict) and str(t.get("number", "")) == num_str and t.get("id"):
-                        return str(t["id"])
-            pag = (data.get("pagination") or {}) if isinstance(data, dict) else {}
+            _, data = _http_get(f"{base_url.rstrip('/')}/api/task/tasks/{pid}?page={page}&limit=100")
+            root_obj = data.get("data", data) if isinstance(data, dict) else {}
+            if not isinstance(root_obj, dict):
+                root_obj = {}
+            candidates: list[dict[str, Any]] = []
+            for col in (root_obj.get("columns") or []):
+                if isinstance(col, dict):
+                    candidates.extend(t for t in (col.get("tasks") or []) if isinstance(t, dict))
+            for bucket in ("plannedTasks", "archivedTasks"):
+                candidates.extend(t for t in (root_obj.get(bucket) or []) if isinstance(t, dict))
+            for t in candidates:
+                if str(t.get("number", "")) == num_str and t.get("id"):
+                    return str(t["id"])
+            pag = (data.get("pagination") or root_obj.get("pagination") or {}) if isinstance(data, dict) else {}
             try:
                 total_pages = max(1, int(pag.get("totalPages") or 1))
             except (TypeError, ValueError):
@@ -289,11 +325,17 @@ def _parse_draft_file(draft_path: pathlib.Path, sha: str) -> CardDraft | None:
         raise UnparseableCardIdError(f"missing valid Card: line in {draft_path.name}")
     card_key = validate_card_key(card_line_m.group(1))
 
-    family = card_key.split("-", 1)[0]
+    fam_m = re.search(r"(?im)^Family:\s*(\S+)", text)
+    family = fam_m.group(1).strip().upper() if fam_m else card_key.split("-", 1)[0]
     repo_m = re.search(r"(?im)^Repository:\s*(\S+)", text)
     target_repo = repo_m.group(1).strip() if repo_m else "COPUR/chief-orchestrator"
     feat_m = re.search(r"(?im)^(?:Feature file|Gherkin):\s*(\S+)", text)
     feature_path = feat_m.group(1).strip() if feat_m else ""
+    mapping_ok = True
+    for fld in ("UseCaseId", "FeatureSetId", "FeatureId"):
+        fm = re.search(rf"(?im)^{fld}:\s*(.+)$", text)
+        if fm and "unmapped" in fm.group(1).strip().lower():
+            mapping_ok = False
     companion_card = draft_path.with_suffix(".card.md")
     try:
         card_text = companion_card.read_text(encoding="utf-8") if companion_card.is_file() else ""
@@ -310,7 +352,7 @@ def _parse_draft_file(draft_path: pathlib.Path, sha: str) -> CardDraft | None:
         aidlc_evidence_present=False,
         dependencies=[],
         done_dependencies=[],
-        mapping_chain_complete=True,
+        mapping_chain_complete=mapping_ok,
         card_text=card_text,
     )
 

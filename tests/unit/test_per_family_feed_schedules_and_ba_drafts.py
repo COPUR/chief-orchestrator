@@ -276,7 +276,7 @@ def test_capability_tier_propagates_to_vm_dispatch_agy_effort(tmp_path):
     def _runner(cmd, timeout=60, env=None):
         if env:
             seen_env.update(env)
-        return subprocess.CompletedProcess(cmd, 0, stdout=f"RESULT_FILE={res_file}\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout=f"{res_file}\n", stderr="")
 
     cfg = {
         "vm_dispatch": {
