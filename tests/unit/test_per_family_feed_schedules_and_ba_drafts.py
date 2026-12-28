@@ -305,3 +305,202 @@ def test_capability_tier_propagates_to_vm_dispatch_agy_effort(tmp_path):
     assert seen_env.get("AGY_EFFORT") == "medium"
     assert out["capability_tier"] == "elevated"
     assert out["effort"] == "medium"
+
+
+# ---- PLT-268 Rework R1 RED tests (must fail on eab6273 before fixes) ----
+
+
+def test_r1_1_default_runner_passes_agy_effort_env_to_real_script(tmp_path):
+    script = tmp_path / "stub_dispatch.sh"
+    res_file = tmp_path / "out.json"
+    script.write_text(
+        "#!/usr/bin/env bash\n"
+        f'cat > "{res_file}" <<EOF\n'
+        '{"family":"PLT","order":"o.md","exit_code":0,"conversation_id":"c1","status":"ok","result":"effort=$AGY_EFFORT tier=$CHIEF_CAPABILITY_TIER"}\n'
+        "EOF\n"
+        f'echo "{res_file}"\n',
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    hold_dir = tmp_path / "locks"
+    hold_dir.mkdir()
+    cfg = {
+        "vm_dispatch": {
+            "enabled": True,
+            "script_path": str(script),
+            "families": ["PLT"],
+            "timeout_s": 30,
+            "state_file": str(tmp_path / "idem.json"),
+            "hold_dir": str(hold_dir),
+            "kaneo_secret_file": "",
+            "kaneo_base_url": "http://127.0.0.1:5173",
+            "released_cards": [],
+        },
+        "kaneo": {"expected_owners": {}},
+    }
+    out = VMD.dispatch_vm_chief_order(
+        cfg,
+        "PLT",
+        "orders/plt-268.md",
+        card_key="PLT-268",
+        attempt_key="PLT-268:realrunner",
+        capability_tier="high",
+        kaneo_poster=lambda *a: {"ok": True},
+    )
+    assert out["result"] == "effort=high tier=high"
+    assert out["effort"] == "high"
+
+
+def test_r1_2_3_4_5_6_ba_order_effort_gates_repo_gherkin_and_novelty_check(tmp_path):
+    # Verify all family refs IDs against canonical family schemes
+    verified = CF.verify_ba_refs_ids(CFG.chief_feed_env()["ba_refs_path"])
+    assert verified["ok"] is True, verified
+    assert set(verified["families"]) >= {"PLT", "DEN", "CON", "OPF", "MSF", "LEND", "CBDC"}
+
+    # BA order emits routed CapabilityTier + Effort (!= low) + dependency feature-adoption gate
+    orders_dir = tmp_path / "orders"
+    orders_dir.mkdir()
+    approvals_path = tmp_path / "approvals.json"
+    approvals_path.write_text("{}", encoding="utf-8")
+    family_repo = tmp_path / "den-repo"
+    family_repo.mkdir()
+
+    r1 = CF.generate_ba_mvp_iteration(
+        family="DEN",
+        ba_refs_path=CFG.chief_feed_env()["ba_refs_path"],
+        intake_dir=orders_dir,
+        approvals_path=approvals_path,
+        family_repo_root=family_repo,
+        kaneo_creator=lambda **kw: {"card_key": "DEN-301", "task_id": "t-den-301"},
+        require_kaneo=True,
+    )
+    assert r1["status"] == "submitted_to_gate_a"
+    order_txt = pathlib.Path(r1["order_path"]).read_text(encoding="utf-8")
+    assert "CapabilityTier: medium" in order_txt or "CapabilityTier: high" in order_txt
+    assert "Effort: medium" in order_txt or "Effort: high" in order_txt
+    assert "dependency feature-adoption" in order_txt.lower()
+
+    # Gherkin written idempotently into target family repo relative path
+    repo_feat = family_repo / "nodejs/tests/features/den/ev_news_source_dedup_guard.feature"
+    assert repo_feat.is_file()
+
+    # find_next_approved_order_for_family reads Effort: when CapabilityTier: is absent
+    o_eff = orders_dir / "00-effort-only.md"
+    o_eff.write_text("ORDERS v2\nCard: DEN-302\nFamily: DEN\nEffort: high\n", encoding="utf-8")
+    sha_eff = hashlib.sha256(o_eff.read_bytes()).hexdigest()
+    approvals_path.write_text(json.dumps({"DEN-302": {"order_sha256": sha_eff}}), encoding="utf-8")
+    hold_dir = tmp_path / "locks"
+    hold_dir.mkdir()
+    sel = CF.find_next_approved_order_for_family("DEN", orders_dir=orders_dir, approvals_path=approvals_path, hold_dir=hold_dir)
+    assert sel is not None and sel["effort"] == "high" and sel["capability_tier"] == "high"
+
+    # Novelty check skips already-existing family feature and returns ba_no_novel_increment when exhausted
+    orders_dir2 = tmp_path / "orders2"
+    orders_dir2.mkdir()
+    r_dup = CF.generate_ba_mvp_iteration(
+        family="DEN",
+        ba_refs_path=CFG.chief_feed_env()["ba_refs_path"],
+        intake_dir=orders_dir2,
+        approvals_path=approvals_path,
+        family_repo_root=family_repo,
+        kaneo_creator=lambda **kw: (_ for _ in ()).throw(AssertionError("must not create card when no novel increment")),
+        require_kaneo=True,
+    )
+    assert r_dup["status"] == "ba_no_novel_increment"
+
+
+def test_r1_7_9_10_11_12_retry_503_kaneo_confirm_boot_ensure_gate_a_and_placeholder_redraft(tmp_path, monkeypatch):
+    # 7 & 9: Bounded 503 retry + GET TaskId confirmation in create_kaneo_ba_card
+    calls: list[tuple[str, str]] = []
+
+    def _flaky_transport(method: str, url: str, body: dict, headers: dict):
+        calls.append((method, url))
+        if method == "POST" and len(calls) < 3:
+            return 503, {"error": "temporarily unavailable"}
+        if method == "POST":
+            return 201, {"id": "t-confirmed-77", "number": 77}
+        return 200, {"id": "t-confirmed-77", "number": 77}
+
+    synth_key = "fake" + "-" + "r1" + "-" + "key" + "-" + "77"
+    env_cfg = CFG.chief_feed_env({"CHIEF_FEED_KANEO_API_KEY": synth_key})
+    created = CF.create_kaneo_ba_card(
+        family="DEN",
+        project="DEN",
+        title="t",
+        description="d",
+        env_cfg=env_cfg,
+        transport=_flaky_transport,
+    )
+    assert created["card_key"] == "DEN-77" and created["task_id"] == "t-confirmed-77"
+    assert any(m == "GET" and "t-confirmed-77" in u for m, u in calls)
+
+    # Unconfirmed TaskId (GET returns 404) fails closed
+    def _bad_confirm(method: str, url: str, body: dict, headers: dict):
+        if method == "POST":
+            return 201, {"id": "t-ghost-88", "number": 88}
+        return 404, {"error": "not found"}
+
+    with pytest.raises(RuntimeError, match="confirm|verify|404"):
+        CF.create_kaneo_ba_card(family="DEN", project="DEN", title="t", description="d", env_cfg=env_cfg, transport=_bad_confirm)
+
+    # 8: worker startup helper calls ensure_chief_feed_schedules only on designated queue
+    from orchestrator import worker as W
+
+    called_boot: list[str] = []
+
+    async def _fake_ensure(cli):
+        called_boot.append("ensured")
+        return {"created": [], "existing_untouched": ["chief-feed-con"]}
+
+    monkeypatch.setattr(CF, "ensure_chief_feed_schedules", _fake_ensure)
+    asyncio.run(W.maybe_ensure_chief_feed_schedules(object(), {"worker": {"queue": "chief-plt"}}))
+    assert called_boot == ["ensured"]
+    asyncio.run(W.maybe_ensure_chief_feed_schedules(object(), {"worker": {"queue": "chief-den"}}))
+    assert called_boot == ["ensured"]
+
+    # 11: CANONICAL_REPO_MAP includes DEN, MSF, CON and SubprocessProviderAdapter unwraps JSON envelope with timeout < 300s
+    assert "DEN" in GA.CANONICAL_REPO_MAP and "MSF" in GA.CANONICAL_REPO_MAP and "CON" in GA.CANONICAL_REPO_MAP
+    adapter = GAD.SubprocessProviderAdapter(
+        command_template=["fake-cli"],
+        timeout_s=400,
+        runner=lambda cmd, prompt, t: (0, json.dumps({"result": '```json\n{"gaps": []}\n```'}), ""),
+    )
+    assert adapter._timeout_s < 300
+    draft = GA.CardDraft(
+        card_key="DEN-130",
+        family="DEN",
+        target_repo="COPUR/daily-ev-news-agent",
+        order_sha256="a" * 64,
+        feature_path="nodejs/tests/features/den/x.feature",
+        aidlc_required=False,
+        aidlc_evidence_present=False,
+        mapping_chain_complete=True,
+        card_text="Feature: x\n  Scenario: y\n    Given z\nSize (COSMIC / ISO 19761): 1 E + 1 R = 2 CFP\n",
+    )
+    role_cfg = GA.RoleModelConfig(provider="p", model="m", effort="high")
+    assert adapter.run_checklist(role_cfg, draft) == []
+
+    # 12: Pending draft with placeholder 'unmapped' or missing TaskId is rejected and redrafted reusing card (0 dupes)
+    orders_dir = tmp_path / "orders_redraft"
+    orders_dir.mkdir()
+    approvals_path = tmp_path / "approvals_redraft.json"
+    approvals_path.write_text("{}", encoding="utf-8")
+    stale_order = orders_dir / "ba-mvp-opf-opf_82.md"
+    stale_order.write_text(
+        "ORDERS v2\nCard: OPF-82\nFamily: OPF\nRepository: COPUR/OPF_Agentive_Platform_V4\n"
+        "UseCaseId: unmapped - Gate A to assign\nTaskId:\n",
+        encoding="utf-8",
+    )
+    kaneo_calls: list[dict] = []
+    r_fix = CF.generate_ba_mvp_iteration(
+        family="OPF",
+        ba_refs_path=CFG.chief_feed_env()["ba_refs_path"],
+        intake_dir=orders_dir,
+        approvals_path=approvals_path,
+        kaneo_creator=lambda **kw: kaneo_calls.append(kw) or {"card_key": "OPF-999", "task_id": "new"},
+        require_kaneo=True,
+    )
+    assert r_fix["status"] == "submitted_to_gate_a"
+    assert r_fix["card_key"] == "OPF-82"
+    assert kaneo_calls == []
+    assert "unmapped" not in pathlib.Path(r_fix["order_path"]).read_text(encoding="utf-8").lower()
