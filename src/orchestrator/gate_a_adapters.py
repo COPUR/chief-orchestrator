@@ -43,12 +43,14 @@ class SubprocessProviderAdapter:
         command_template: list[str],
         timeout_s: int = 120,
         runner: CommandRunner | None = None,
+        repo_registry: Any = None,
     ) -> None:
         if not command_template:
             raise ValueError("command_template must be configured")
         self._cmd_template = list(command_template)
-        self._timeout_s = timeout_s
+        self._timeout_s = min(int(timeout_s), 240)
         self._runner = runner or _default_subprocess_runner
+        self._repo_registry = repo_registry
 
     def _build_cmd(self, role_cfg: RoleModelConfig) -> list[str]:
         return [
@@ -59,9 +61,11 @@ class SubprocessProviderAdapter:
         ]
 
     def run_checklist(self, role_cfg: RoleModelConfig, draft: CardDraft) -> list[str]:
-        gaps = evaluate_checklist_gaps(draft)
+        gaps = evaluate_checklist_gaps(draft, repo_registry=self._repo_registry)
+        card_ctx = (draft.card_text or "")[:1500]
         prompt = (
             f"Role: gate_a_checker. Evaluate card {draft.card_key} ({draft.target_repo}). "
+            f"Context: {card_ctx} "
             'Return strict JSON: {"gaps": ["..."]}.'
         )
         rc, stdout, _ = self._runner(self._build_cmd(role_cfg), prompt, self._timeout_s)
@@ -70,8 +74,8 @@ class SubprocessProviderAdapter:
         if rc != 0:
             return gaps + [f"provider_exit_{rc}"]
         try:
-            payload: Any = json.loads(stdout.strip())
-        except json.JSONDecodeError:
+            payload: Any = _parse_provider_json_verdict(stdout)
+        except ValueError:
             return gaps + ["provider_invalid_json"]
         if not isinstance(payload, dict) or not isinstance(payload.get("gaps"), list):
             return gaps + ["provider_invalid_json"]
@@ -91,8 +95,8 @@ class SubprocessProviderAdapter:
         if rc != 0:
             return False
         try:
-            payload: Any = json.loads(stdout.strip())
-        except json.JSONDecodeError:
+            payload: Any = _parse_provider_json_verdict(stdout)
+        except ValueError:
             return False
         return bool(isinstance(payload, dict) and payload.get("fixed") is True)
 

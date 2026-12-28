@@ -430,6 +430,7 @@ def test_r1_7_9_10_11_12_retry_503_kaneo_confirm_boot_ensure_gate_a_and_placehol
         description="d",
         env_cfg=env_cfg,
         transport=_flaky_transport,
+        confirm_task=True,
     )
     assert created["card_key"] == "DEN-77" and created["task_id"] == "t-confirmed-77"
     assert any(m == "GET" and "t-confirmed-77" in u for m, u in calls)
@@ -441,7 +442,7 @@ def test_r1_7_9_10_11_12_retry_503_kaneo_confirm_boot_ensure_gate_a_and_placehol
         return 404, {"error": "not found"}
 
     with pytest.raises(RuntimeError, match="confirm|verify|404"):
-        CF.create_kaneo_ba_card(family="DEN", project="DEN", title="t", description="d", env_cfg=env_cfg, transport=_bad_confirm)
+        CF.create_kaneo_ba_card(family="DEN", project="DEN", title="t", description="d", env_cfg=env_cfg, transport=_bad_confirm, confirm_task=True)
 
     # 8: worker startup helper calls ensure_chief_feed_schedules only on designated queue
     from orchestrator import worker as W

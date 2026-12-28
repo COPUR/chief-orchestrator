@@ -200,9 +200,12 @@ def order_drafting_topological(
 CANONICAL_REPO_MAP: dict[str, set[str]] = {
     "LP": {"COPUR/LoanPayment_POC"},
     "LEND": {"COPUR/enhanced-loan-management"},
-    "ELMS": {"COPUR/enhanced-loan-management"},
+    "ELMS": {"COPUR/enhanced-loan-management", "COPUR/enterprise-loan-management-system"},
     "CBDC": {"COPUR/enterprise-loan-management-system"},
     "OPF": {"COPUR/OPF_Agentive_Platform_V4"},
+    "DEN": {"COPUR/daily-ev-news-agent"},
+    "MSF": {"COPUR/MasruFi_Framework"},
+    "CON": {"COPUR/EV_PnC_Consent_decision"},
     "PLT": {"COPUR/chief-orchestrator", "COPUR/EV_PNC_docs"},
 }
 

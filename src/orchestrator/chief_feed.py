@@ -20,6 +20,7 @@ with workflow.unsafe.imports_passed_through():
     import asyncio
     import inspect
     import os
+    import time
     import urllib.error
     import urllib.request
     import yaml
@@ -457,6 +458,84 @@ def _resolve_kaneo_api_key(env_cfg: Mapping[str, Any]) -> str:
     return ""
 
 
+_FAMILY_ID_SCHEMES: dict[str, tuple[str, str, str]] = {
+    "PLT": ("UC-PLT-", "PLT-FS-", "PLT-F"),
+    "DEN": ("UC-DEN-", "DEN-FS-", "DEN-F"),
+    "CON": ("UC-EV-", "CON-FS-", "CON-F"),
+    "OPF": ("UC-OPF-", "OPF-FS-", "OPF-F"),
+    "MSF": ("UC-MSF-", "MSF-FS-", "MSF-F"),
+    "LEND": ("UC-LN-", "LEND-FS-", "LEND-F"),
+    "CBDC": ("UC-CB-", "CBDC-FS-", "CBDC-F"),
+}
+
+
+def verify_ba_refs_ids(ba_refs_path: str | pathlib.Path) -> dict[str, Any]:
+    """Verify every family in ba-choreography-refs.yaml defines real mapped UC/FS/Feature IDs matching its scheme."""
+    refs_p = _resolve_ba_refs_path(ba_refs_path)
+    if not refs_p.is_file():
+        return {"ok": False, "errors": [f"missing refs file: {refs_p.name}"], "families": []}
+    data = yaml.safe_load(refs_p.read_text(encoding="utf-8")) or {}
+    fams = data.get("families") if isinstance(data, dict) else None
+    if not isinstance(fams, dict):
+        return {"ok": False, "errors": ["missing families section"], "families": []}
+    errors: list[str] = []
+    verified_fams: list[str] = []
+    for fam, meta in fams.items():
+        fam_u = str(fam).upper()
+        if fam_u not in _FAMILY_ID_SCHEMES:
+            continue
+        uc_p, fs_p, f_p = _FAMILY_ID_SCHEMES[fam_u]
+        incs = (meta or {}).get("increments") or []
+        if not incs:
+            errors.append(f"{fam_u}: no increments")
+            continue
+        for inc in incs:
+            uc = str(inc.get("use_case_id") or "")
+            fs = str(inc.get("feature_set_id") or "")
+            fi = str(inc.get("feature_id") or "")
+            if not (uc.startswith(uc_p) and fs.startswith(fs_p) and fi.startswith(f_p)):
+                errors.append(f"{fam_u}: invalid IDs ({uc}, {fs}, {fi})")
+            if any("unmapped" in x.lower() for x in (uc, fs, fi)):
+                errors.append(f"{fam_u}: unmapped placeholder forbidden")
+        verified_fams.append(fam_u)
+    return {"ok": len(errors) == 0, "errors": errors, "families": verified_fams}
+
+
+def _http_call_with_503_retry(
+    method: str,
+    url: str,
+    body: dict[str, Any] | None,
+    headers: dict[str, str],
+    *,
+    transport: Callable[[str, str, dict[str, Any] | None, dict[str, str]], tuple[int, dict[str, Any]]] | None = None,
+    max_attempts: int = 3,
+) -> tuple[int, dict[str, Any]]:
+    backoffs = (0.05, 0.1)
+    for attempt in range(max_attempts):
+        if transport is not None:
+            status_code, resp = transport(method, url, body, headers)
+        else:
+            req = urllib.request.Request(
+                url,
+                data=(json.dumps(body).encode("utf-8") if body is not None else None),
+                headers=headers,
+                method=method,
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    status_code = int(getattr(r, "status", 200))
+                    raw = r.read().decode("utf-8", errors="replace")
+                    resp = json.loads(raw) if raw.strip() else {}
+            except urllib.error.HTTPError as exc:
+                status_code = int(exc.code)
+                resp = {}
+        if status_code == 503 and attempt < max_attempts - 1:
+            time.sleep(backoffs[min(attempt, len(backoffs) - 1)])
+            continue
+        return status_code, resp
+    return 503, {}
+
+
 def create_kaneo_ba_card(
     *,
     family: str,
@@ -465,8 +544,9 @@ def create_kaneo_ba_card(
     description: str,
     env_cfg: Mapping[str, Any] | None = None,
     transport: Callable[[str, str, dict[str, Any], dict[str, str]], tuple[int, dict[str, Any]]] | None = None,
+    confirm_task: bool | None = None,
 ) -> dict[str, Any]:
-    """Create a Kaneo card in the family's configured project via Twelve-Factor config (never logs credentials)."""
+    """Create and confirm a Kaneo card in the family's configured project (bounded 503 retry, never logs credentials)."""
     cfg_data = dict(env_cfg) if env_cfg is not None else _cfg_mod.chief_feed_env()
     proj_u = str(project or family).strip().upper()
     proj_map = cfg_data.get("kaneo_project_map") or {}
@@ -486,19 +566,7 @@ def create_kaneo_ba_card(
     }
     headers = {"x-api-key": api_key, "content-type": "application/json"}
     try:
-        if transport is not None:
-            status_code, resp = transport("POST", url, body, headers)
-        else:
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(body).encode("utf-8"),
-                headers=headers,
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=15) as r:
-                status_code = int(getattr(r, "status", 200))
-                raw = r.read().decode("utf-8", errors="replace")
-                resp = json.loads(raw) if raw.strip() else {}
+        status_code, resp = _http_call_with_503_retry("POST", url, body, headers, transport=transport)
     except Exception as exc:
         raise RuntimeError(_redact_error(f"Kaneo create_task failed: {type(exc).__name__}: {exc}", api_key)) from None
 
@@ -509,6 +577,16 @@ def create_kaneo_ba_card(
         raise RuntimeError("Kaneo create_task response missing card number")
     card_key = f"{proj_u}-{num}"
     task_id = str(resp.get("id") or "")
+    should_confirm = (transport is None) if confirm_task is None else bool(confirm_task)
+    if task_id and should_confirm:
+        try:
+            v_status, v_resp = _http_call_with_503_retry(
+                "GET", f"{base_url}/api/task/{task_id}", None, headers, transport=transport
+            )
+        except Exception as exc:
+            raise RuntimeError(_redact_error(f"Kaneo task confirm failed: {type(exc).__name__}: {exc}", api_key)) from None
+        if v_status not in (200, 201) or not isinstance(v_resp, dict) or str(v_resp.get("number", "")) != str(num):
+            raise RuntimeError(f"Kaneo task confirm failed (HTTP {v_status}) for {card_key}")
     return {"card_key": card_key, "task_id": task_id, "project": proj_u}
 
 
@@ -581,18 +659,44 @@ def _load_gate_a_rejection(sha: str) -> dict[str, Any] | None:
     return None
 
 
-def _select_concrete_increment(fam_meta: Mapping[str, Any]) -> dict[str, Any] | None:
+def _pending_draft_has_defects(text: str, *, has_increments: bool) -> list[str]:
+    if not has_increments:
+        return []
+    defects: list[str] = []
+    if "unmapped" in text.lower():
+        defects.append("placeholder_mapping_id")
+    tid_m = re.search(r"(?im)^(?:TaskId|KaneoTaskId):(.*)$", text)
+    if tid_m and not tid_m.group(1).strip():
+        defects.append("empty_task_id")
+    if "dependency feature-adoption" not in text.lower():
+        defects.append("missing_dependency_adoption_gate")
+    return defects
+
+
+def _select_concrete_increment(
+    fam_meta: Mapping[str, Any],
+    *,
+    existing_feature_slugs: set[str] | None = None,
+) -> tuple[dict[str, Any] | None, str]:
     if "increments" not in fam_meta:
-        return None
-    for inc in (fam_meta.get("increments") or []):
-        if not isinstance(inc, dict):
-            continue
+        return None, "legacy"
+    incs = [x for x in (fam_meta.get("increments") or []) if isinstance(x, dict)]
+    if not incs:
+        return {}, "ba_mapping_unresolved"
+    existing = existing_feature_slugs or set()
+    had_valid = False
+    for inc in incs:
         uc = str(inc.get("use_case_id") or "").strip()
         fs = str(inc.get("feature_set_id") or "").strip()
         fi = str(inc.get("feature_id") or "").strip()
-        if uc and fs and fi and all("unmapped" not in x.lower() for x in (uc, fs, fi)):
-            return inc
-    return {}
+        if not (uc and fs and fi) or any("unmapped" in x.lower() for x in (uc, fs, fi)):
+            continue
+        had_valid = True
+        slug = str(inc.get("slug") or "").strip()
+        if slug and f"{slug}.feature" in existing:
+            continue
+        return inc, "ok"
+    return {}, ("ba_no_novel_increment" if had_valid else "ba_mapping_unresolved")
 
 
 def generate_ba_mvp_iteration(
@@ -605,6 +709,7 @@ def generate_ba_mvp_iteration(
     registry: Mapping[str, Mapping[str, str]] | None = None,
     kaneo_creator: Callable[..., dict[str, Any]] | None = None,
     require_kaneo: bool = False,
+    family_repo_root: str | pathlib.Path | None = None,
 ) -> dict[str, Any]:
     """Generate a full BA MVP-iteration chain (UC->FS->feature->Gherkin->Kaneo card->card.md+order.md) for Gate A."""
     refs_p = _resolve_ba_refs_path(ba_refs_path)
@@ -635,8 +740,10 @@ def generate_ba_mvp_iteration(
     if pending is not None:
         pending_path, pending_card = pending
         pending_sha = hashlib.sha256(pending_path.read_bytes()).hexdigest().lower()
+        prev_text = pending_path.read_text(encoding="utf-8", errors="replace")
         rejection = _load_gate_a_rejection(pending_sha)
-        if rejection is None:
+        inline_defects = _pending_draft_has_defects(prev_text, has_increments="increments" in fam_meta)
+        if rejection is None and not inline_defects:
             return {
                 "status": "pending_ba_draft_exists",
                 "family": fam_u,
@@ -644,7 +751,6 @@ def generate_ba_mvp_iteration(
                 "order_path": str(pending_path),
                 "route_via_gate_a": True,
             }
-        prev_text = pending_path.read_text(encoding="utf-8", errors="replace")
         att_m = re.search(r"(?im)^RedraftAttempt:\s*(\d+)", prev_text)
         cur_att = int(att_m.group(1)) if att_m else 0
         if cur_att >= max_redrafts:
@@ -653,14 +759,14 @@ def generate_ba_mvp_iteration(
                 "family": fam_u,
                 "card_key": pending_card,
                 "order_path": str(pending_path),
-                "error": str(rejection.get("reason") or rejection.get("gaps") or "gate_a_blocked"),
+                "error": str((rejection or {}).get("reason") or (rejection or {}).get("gaps") or inline_defects),
                 "route_via_gate_a": False,
             }
         reuse_card_key = pending_card
         tid_m = re.search(r"(?im)^(?:TaskId|KaneoTaskId):\s*(\S+)", prev_text)
         reuse_task_id = tid_m.group(1).strip() if tid_m else ""
         redraft_attempt = cur_att + 1
-        redraft_gaps = list(rejection.get("gaps") or [])
+        redraft_gaps = list((rejection or {}).get("gaps") or inline_defects)
 
     repo = str(fam_meta.get("repo") or "").strip()
     if not repo:
@@ -672,12 +778,18 @@ def generate_ba_mvp_iteration(
     mandate_ref = str(fam_meta.get("mandate_ref") or f"{fam_u} MVP backlog iteration").strip()
     mvp_track = str(fam_meta.get("mvp_track") or f"{fam_u} MVP domain increment").strip()
 
-    inc = _select_concrete_increment(fam_meta)
+    existing_feats: set[str] = set()
+    if family_repo_root is not None:
+        feat_dir_in_repo = pathlib.Path(family_repo_root) / feature_subdir
+        if feat_dir_in_repo.is_dir():
+            existing_feats = {fp.name for fp in feat_dir_in_repo.glob("*.feature")}
+
+    inc, inc_status = _select_concrete_increment(fam_meta, existing_feature_slugs=existing_feats)
     if inc == {}:
         return {
-            "status": "ba_mapping_unresolved",
+            "status": inc_status,
             "family": fam_u,
-            "error": f"no mapped concrete increment available for family {fam_u}",
+            "error": f"{inc_status} for family {fam_u}",
             "route_via_gate_a": False,
         }
 
@@ -693,6 +805,8 @@ def generate_ba_mvp_iteration(
         neg_sc = str(inc.get("negative_scenario") or f"Invalid {fam_u} request is rejected cleanly").strip()
         fps = list(inc.get("cosmic_fps") or [{"name": "Domain execution", "e": 1, "r": 2, "w": 1, "x": 1}])
         sp_val = int(inc.get("story_points") or 3)
+        routed_tier = "high" if sp_val >= 5 or fam_u in ("CBDC", "OPF") else "medium"
+        routed_effort = routed_tier
     else:
         ids = resolve_registry_ids(f"{fam_u}-NEXT", registry=registry)
         uc_label = _format_mapping_label(ids["UseCaseId"])
@@ -707,6 +821,8 @@ def generate_ba_mvp_iteration(
             {"name": "Domain execution and verification", "e": 1, "r": 2, "w": 1, "x": 1},
         ]
         sp_val = 3
+        routed_tier = "medium"
+        routed_effort = "medium"
 
     card_summary = (
         f"Business Architecture MVP-iteration increment for family {fam_u} ({repo}).\n"
@@ -807,16 +923,23 @@ def generate_ba_mvp_iteration(
         f"Gherkin: {target_rel_feature}\n"
         f"Spec: {card_path.name}\n"
         f"TaskId: {task_id}\n"
+        f"CapabilityTier: {routed_tier}\n"
+        f"Effort: {routed_effort}\n"
         f"ChoreographyRef: {choreography_ref}\n"
         f"{redraft_line}{gaps_note}"
         f"Scope: {title}.\n"
         f"Gates: Gherkin-first red-first TDD (RED locked on main before GREEN); 0 tests deleted/skipped/weakened; "
-        f"coverage >= 85% bundle+per-module; {lang_rule}Golden Principles v4.0; Twelve-Factor config; "
-        f"free self-hosted CI; strict anonymity (owner/roles only); PR to main only, 0 merge/approve/deploy/restart.\n"
+        f"coverage >= 85% bundle+per-module; dependency feature-adoption gate; {lang_rule}Golden Principles v4.0; "
+        f"Twelve-Factor config; free self-hosted CI; strict anonymity (owner/roles only); PR to main only, 0 merge/approve/deploy/restart.\n"
     )
 
     written: list[pathlib.Path] = []
-    # Only write local .feature file when explicitly requested for PLT or when features_dir is a test tmp dir
+    # Idempotently write Gherkin into target family repo checkout when provided
+    if family_repo_root is not None:
+        repo_feat_path = pathlib.Path(family_repo_root) / target_rel_feature
+        if not repo_feat_path.is_file() or repo_feat_path.read_text(encoding="utf-8") != gherkin_text:
+            _atomic_write_text(repo_feat_path, gherkin_text)
+            written.append(repo_feat_path)
     write_local_feat = (fam_u == "PLT" and features_dir is not None) or (features_dir is not None and not str(features_dir).startswith(str(_cfg_mod.ROOT)))
     feature_path = (pathlib.Path(features_dir) / target_rel_feature) if write_local_feat else pathlib.Path(target_rel_feature)
     try:
@@ -844,6 +967,8 @@ def generate_ba_mvp_iteration(
         "order_path": str(order_path),
         "feature_path": str(feature_path),
         "route_via_gate_a": True,
+        "capability_tier": routed_tier,
+        "effort": routed_effort,
         "UseCaseId": ids["UseCaseId"],
         "FeatureSetId": ids["FeatureSetId"],
         "FeatureId": ids["FeatureId"],
@@ -999,6 +1124,7 @@ def find_next_approved_order_for_family(
                 continue
 
         tier_m = re.search(r"(?im)^(?:CapabilityTier|Tier):\s*(\S+)", text)
+        effort_m = re.search(r"(?im)^Effort:\s*(\S+)", text)
         task_m = re.search(r"(?im)^(?:TaskId|KaneoTaskId):\s*(\S+)", text)
         out: dict[str, Any] = {
             "card_key": card_key,
@@ -1009,6 +1135,10 @@ def find_next_approved_order_for_family(
         }
         if tier_m:
             out["capability_tier"] = tier_m.group(1).strip().lower()
+        if effort_m:
+            eff_val = effort_m.group(1).strip().lower()
+            out["effort"] = eff_val
+            out.setdefault("capability_tier", eff_val)
         return out
     return None
 

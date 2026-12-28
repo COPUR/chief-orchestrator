@@ -45,12 +45,28 @@ async def _intake_bridge_poller(client, c):
         await asyncio.sleep(interval)
 
 
+async def maybe_ensure_chief_feed_schedules(client, c):
+    """Idempotently ensure per-family chief feed schedules at startup on the designated queue (preserves CON/BA paused)."""
+    from . import config
+    env_cfg = config.chief_feed_env()
+    target_q = str(env_cfg.get("ensure_queue") or "").strip()
+    cur_q = str((c.get("worker") or {}).get("queue") or "").strip()
+    if not target_q or cur_q != target_q:
+        return None
+    try:
+        return await CF.ensure_chief_feed_schedules(client)
+    except Exception as exc:
+        logging.getLogger("orchestrator.worker").warning("chief feed schedule ensure skipped: %s", exc)
+        return None
+
+
 async def main():
     rot = WB.boot()
     try:
         from . import config
         c_ = config.load()
         c = await WB.connect_with_retry()
+        await maybe_ensure_chief_feed_schedules(c, c_)
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
             tasks = [w.run() for w in build_workers(c, c_, ex)]
             if c_["intake"].get("colocate_on") == c_["worker"]["queue"]:

@@ -150,8 +150,8 @@ def build_dispatch_command(
     return cmd
 
 
-def _default_runner(cmd: list[str], *, timeout: int) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, shell=False, text=True, capture_output=True, timeout=timeout)
+def _default_runner(cmd: list[str], *, timeout: int, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, shell=False, text=True, capture_output=True, timeout=timeout, env=dict(env) if env is not None else None)
 
 
 def _load_idempotency_store(state_file: pathlib.Path) -> dict:

@@ -185,11 +185,28 @@ def _resolve_kaneo_task_id(
     headers = {"x-api-key": api_key} if api_key else {}
 
     def _http_get(url: str) -> tuple[int, dict[str, Any]]:
-        if getter is not None:
-            return getter(url)
-        req = urllib.request.Request(url, headers=headers, method="GET")
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return int(getattr(resp, "status", 200)), json.loads(resp.read().decode("utf-8"))
+        import time as _time
+        backoffs = (0.05, 0.1)
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                if getter is not None:
+                    st, payload = getter(url)
+                else:
+                    req = urllib.request.Request(url, headers=headers, method="GET")
+                    with urllib.request.urlopen(req, timeout=15) as resp:
+                        st, payload = int(getattr(resp, "status", 200)), json.loads(resp.read().decode("utf-8"))
+                if st == 503 and attempt < 2:
+                    _time.sleep(backoffs[attempt])
+                    continue
+                return st, payload
+            except urllib.error.HTTPError as exc:
+                if exc.code == 503 and attempt < 2:
+                    last_exc = exc
+                    _time.sleep(backoffs[attempt])
+                    continue
+                raise
+        raise RuntimeError(f"Kaneo HTTP 503 exhausted retries: {last_exc}")
 
     if task_id:
         try:
