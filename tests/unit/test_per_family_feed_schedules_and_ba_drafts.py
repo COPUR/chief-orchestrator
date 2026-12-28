@@ -363,7 +363,8 @@ def test_r1_2_3_4_5_6_ba_order_effort_gates_repo_gherkin_and_novelty_check(tmp_p
     approvals_path = tmp_path / "approvals.json"
     approvals_path.write_text("{}", encoding="utf-8")
     family_repo = tmp_path / "den-repo"
-    family_repo.mkdir()
+    (family_repo / "docs").mkdir(parents=True)
+    (family_repo / "docs/README.md").write_text("# DEN\nUC-NEWS-02\n", encoding="utf-8")
 
     r1 = CF.generate_ba_mvp_iteration(
         family="DEN",
@@ -489,7 +490,7 @@ def test_r1_7_9_10_11_12_retry_503_kaneo_confirm_boot_ensure_gate_a_and_placehol
     stale_order = orders_dir / "ba-mvp-opf-opf_82.md"
     stale_order.write_text(
         "ORDERS v2\nCard: OPF-82\nFamily: OPF\nRepository: COPUR/OPF_Agentive_Platform_V4\n"
-        "UseCaseId: unmapped - Gate A to assign\nTaskId:\n",
+        "UseCaseId: unmapped - Gate A to assign\nTaskId: t-opf-82\n",
         encoding="utf-8",
     )
     kaneo_calls: list[dict] = []
@@ -623,6 +624,43 @@ def test_r2_4_require_kaneo_fails_closed_on_empty_or_unconfirmed_task_id_create_
     )
     assert res_empty["status"] == "ba_kaneo_task_unconfirmed"
 
+    # (c) Redraft reuse with non-empty but unconfirmed TaskId (404 / number mismatch) fails closed
+    stale.write_text(
+        "ORDERS v2\nCard: OPF-82\nFamily: OPF\nRepository: COPUR/OPF_Agentive_Platform_V4\n"
+        "UseCaseId: unmapped - Gate A to assign\nTaskId: ghost-tid-82\n",
+        encoding="utf-8",
+    )
+    env_cfg = CFG.chief_feed_env(
+        {
+            "CHIEF_FEED_KANEO_BASE_URL": "http://127.0.0.1:5173",
+            "CHIEF_FEED_KANEO_API_KEY": "synth" + "-" + "key" + "-" + "r24",
+            "CHIEF_FEED_KANEO_PROJECT_MAP": "OPF=proj-opf",
+        }
+    )
+    res_unconf = CF.generate_ba_mvp_iteration(
+        family="OPF",
+        ba_refs_path=CFG.chief_feed_env()["ba_refs_path"],
+        intake_dir=orders_dir,
+        approvals_path=approvals_path,
+        require_kaneo=True,
+        kaneo_confirmer=lambda tid, ck: CF.confirm_kaneo_task(
+            tid, ck, env_cfg=env_cfg, transport=lambda *a: (404, {})
+        ),
+    )
+    assert res_unconf["status"] == "ba_kaneo_task_unconfirmed"
+
+    # (d) create_kaneo_ba_card itself rejects empty TaskId from POST
+    with pytest.raises(RuntimeError, match="missing TaskId"):
+        CF.create_kaneo_ba_card(
+            family="OPF",
+            project="OPF",
+            title="t",
+            description="d",
+            env_cfg=env_cfg,
+            transport=lambda *a: (201, {"id": "", "number": 82}),
+            confirm_task=True,
+        )
+
 
 def test_r2_5_vm_dispatch_fails_closed_without_routed_tier_no_silent_low(tmp_path):
     hold_dir = tmp_path / "locks"
@@ -694,6 +732,7 @@ def test_r2_6_autonomous_gate_a_end_to_end_draft_to_approval_zero_manual(tmp_pat
     )
     reg = GA.AdapterRegistry(allow_stub=False)
     reg.register("checker-prov", adapter)
+    reg.register("worker-prov", adapter)
     roles = GA.RolesConfig(
         drafter=GA.RoleModelConfig(provider="drafter-prov", model="m-draft", effort="medium"),
         gate_a_checker=GA.RoleModelConfig(provider="checker-prov", model="m-check", effort="high"),

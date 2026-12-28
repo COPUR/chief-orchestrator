@@ -458,19 +458,38 @@ def _resolve_kaneo_api_key(env_cfg: Mapping[str, Any]) -> str:
     return ""
 
 
-_FAMILY_ID_SCHEMES: dict[str, tuple[str, str, str]] = {
-    "PLT": ("UC-PLT-", "PLT-FS-", "PLT-F"),
-    "DEN": ("UC-DEN-", "DEN-FS-", "DEN-F"),
-    "CON": ("UC-EV-", "CON-FS-", "CON-F"),
-    "OPF": ("UC-OPF-", "OPF-FS-", "OPF-F"),
-    "MSF": ("UC-MSF-", "MSF-FS-", "MSF-F"),
-    "LEND": ("UC-LN-", "LEND-FS-", "LEND-F"),
-    "CBDC": ("UC-CB-", "CBDC-FS-", "CBDC-F"),
+_FAMILY_ID_SCHEMES: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = {
+    "PLT": (("UC-PLT-",), ("PLT-FS-",), ("PLT-F",)),
+    "DEN": (("UC-NEWS-", "UC-DEN-"), ("DEN-FS-",), ("DEN-F",)),
+    "CON": (("UC-EV-",), ("CON-FS-",), ("CON-F",)),
+    "OPF": (("UC-OPF-",), ("OPF-FS-",), ("OPF-F",)),
+    "MSF": (("UC-MSF-", "UC-LN-"), ("MSF-FS-",), ("MSF-F",)),
+    "LEND": (("UC-LN-", "UC-ELMS-"), ("LEND-FS-", "ELMS-FS-"), ("LEND-F", "ELMS-F")),
+    "CBDC": (("UC-CB-", "UC-ELMS-"), ("CBDC-FS-", "ELMS-FS-"), ("CBDC-F", "ELMS-F")),
 }
 
 
-def verify_ba_refs_ids(ba_refs_path: str | pathlib.Path) -> dict[str, Any]:
-    """Verify every family in ba-choreography-refs.yaml defines real mapped UC/FS/Feature IDs matching its scheme."""
+def _scan_repo_spec_ids(repo_root: pathlib.Path) -> set[str]:
+    found: set[str] = set()
+    id_re = re.compile(r"\b(?:UC-[A-Z]+-\d+|[A-Z]+-FS-\d+|[A-Z]+-F\d+)\b")
+    for pattern in ("*.feature", "*.md"):
+        for fp in repo_root.rglob(pattern):
+            if ".git" in fp.parts or "node_modules" in fp.parts:
+                continue
+            try:
+                found.update(id_re.findall(fp.read_text(encoding="utf-8", errors="ignore")))
+            except OSError:
+                continue
+    return found
+
+
+def verify_ba_refs_ids(
+    ba_refs_path: str | pathlib.Path,
+    *,
+    family_repo_roots: Mapping[str, str | pathlib.Path] | None = None,
+    family: str | None = None,
+) -> dict[str, Any]:
+    """Verify every family in ba-choreography-refs.yaml defines real mapped UC/FS/Feature IDs against scheme and family specs."""
     refs_p = _resolve_ba_refs_path(ba_refs_path)
     if not refs_p.is_file():
         return {"ok": False, "errors": [f"missing refs file: {refs_p.name}"], "families": []}
@@ -478,25 +497,33 @@ def verify_ba_refs_ids(ba_refs_path: str | pathlib.Path) -> dict[str, Any]:
     fams = data.get("families") if isinstance(data, dict) else None
     if not isinstance(fams, dict):
         return {"ok": False, "errors": ["missing families section"], "families": []}
+    roots = {str(k).upper(): pathlib.Path(v) for k, v in (family_repo_roots or {}).items() if v}
     errors: list[str] = []
     verified_fams: list[str] = []
     for fam, meta in fams.items():
         fam_u = str(fam).upper()
+        if family is not None and fam_u != str(family).strip().upper():
+            continue
         if fam_u not in _FAMILY_ID_SCHEMES:
             continue
-        uc_p, fs_p, f_p = _FAMILY_ID_SCHEMES[fam_u]
+        uc_ps, fs_ps, f_ps = _FAMILY_ID_SCHEMES[fam_u]
         incs = (meta or {}).get("increments") or []
         if not incs:
             errors.append(f"{fam_u}: no increments")
             continue
+        repo_spec_ids: set[str] | None = None
+        if fam_u in roots and roots[fam_u].is_dir():
+            repo_spec_ids = _scan_repo_spec_ids(roots[fam_u])
         for inc in incs:
             uc = str(inc.get("use_case_id") or "")
             fs = str(inc.get("feature_set_id") or "")
             fi = str(inc.get("feature_id") or "")
-            if not (uc.startswith(uc_p) and fs.startswith(fs_p) and fi.startswith(f_p)):
+            if not (uc.startswith(uc_ps) and fs.startswith(fs_ps) and fi.startswith(f_ps)):
                 errors.append(f"{fam_u}: invalid IDs ({uc}, {fs}, {fi})")
             if any("unmapped" in x.lower() for x in (uc, fs, fi)):
                 errors.append(f"{fam_u}: unmapped placeholder forbidden")
+            if repo_spec_ids is not None and uc not in repo_spec_ids:
+                errors.append(f"{fam_u}: use_case_id {uc} not found in family specs")
         verified_fams.append(fam_u)
     return {"ok": len(errors) == 0, "errors": errors, "families": verified_fams}
 
@@ -534,6 +561,36 @@ def _http_call_with_503_retry(
             continue
         return status_code, resp
     return 503, {}
+
+
+def confirm_kaneo_task(
+    task_id: str,
+    card_key: str,
+    *,
+    env_cfg: Mapping[str, Any] | None = None,
+    transport: Callable[[str, str, dict[str, Any] | None, dict[str, str]], tuple[int, dict[str, Any]]] | None = None,
+) -> None:
+    """Confirm a Kaneo TaskId exists via HTTP 200 and matches card_key's number; fail closed otherwise."""
+    tid = str(task_id or "").strip()
+    if not tid:
+        raise RuntimeError(f"Kaneo task confirm failed: empty TaskId for {card_key}")
+    expected_num = str(card_key).rsplit("-", 1)[-1].strip()
+    if not expected_num.isdigit():
+        raise RuntimeError(f"Kaneo task confirm failed: invalid card key {card_key}")
+    cfg_data = dict(env_cfg) if env_cfg is not None else _cfg_mod.chief_feed_env()
+    api_key = _resolve_kaneo_api_key(cfg_data)
+    if not api_key:
+        raise RuntimeError("Kaneo API credentials not configured")
+    base_url = str(cfg_data.get("kaneo_base_url") or "http://127.0.0.1:5173").rstrip("/")
+    headers = {"x-api-key": api_key, "content-type": "application/json"}
+    try:
+        v_status, v_resp = _http_call_with_503_retry(
+            "GET", f"{base_url}/api/task/{tid}", None, headers, transport=transport
+        )
+    except Exception as exc:
+        raise RuntimeError(_redact_error(f"Kaneo task confirm failed: {type(exc).__name__}: {exc}", api_key)) from None
+    if v_status not in (200, 201) or not isinstance(v_resp, dict) or str(v_resp.get("number", "")) != expected_num:
+        raise RuntimeError(f"Kaneo task confirm failed (HTTP {v_status}) for {card_key}")
 
 
 def create_kaneo_ba_card(
@@ -576,17 +633,12 @@ def create_kaneo_ba_card(
     if num is None or str(num).strip() == "":
         raise RuntimeError("Kaneo create_task response missing card number")
     card_key = f"{proj_u}-{num}"
-    task_id = str(resp.get("id") or "")
+    task_id = str(resp.get("id") or "").strip()
+    if not task_id:
+        raise RuntimeError(f"Kaneo create_task response missing TaskId for {card_key}")
     should_confirm = (transport is None) if confirm_task is None else bool(confirm_task)
-    if task_id and should_confirm:
-        try:
-            v_status, v_resp = _http_call_with_503_retry(
-                "GET", f"{base_url}/api/task/{task_id}", None, headers, transport=transport
-            )
-        except Exception as exc:
-            raise RuntimeError(_redact_error(f"Kaneo task confirm failed: {type(exc).__name__}: {exc}", api_key)) from None
-        if v_status not in (200, 201) or not isinstance(v_resp, dict) or str(v_resp.get("number", "")) != str(num):
-            raise RuntimeError(f"Kaneo task confirm failed (HTTP {v_status}) for {card_key}")
+    if should_confirm:
+        confirm_kaneo_task(task_id, card_key, env_cfg=cfg_data, transport=transport)
     return {"card_key": card_key, "task_id": task_id, "project": proj_u}
 
 
@@ -708,6 +760,7 @@ def generate_ba_mvp_iteration(
     approvals_path: str | pathlib.Path | None = None,
     registry: Mapping[str, Mapping[str, str]] | None = None,
     kaneo_creator: Callable[..., dict[str, Any]] | None = None,
+    kaneo_confirmer: Callable[[str, str], None] | None = None,
     require_kaneo: bool = False,
     family_repo_root: str | pathlib.Path | None = None,
 ) -> dict[str, Any]:
@@ -780,9 +833,19 @@ def generate_ba_mvp_iteration(
 
     existing_feats: set[str] = set()
     if family_repo_root is not None:
-        feat_dir_in_repo = pathlib.Path(family_repo_root) / feature_subdir
-        if feat_dir_in_repo.is_dir():
-            existing_feats = {fp.name for fp in feat_dir_in_repo.glob("*.feature")}
+        fam_root_p = pathlib.Path(family_repo_root)
+        if fam_root_p.is_dir():
+            spec_check = verify_ba_refs_ids(refs_p, family_repo_roots={fam_u: fam_root_p}, family=fam_u)
+            if not spec_check["ok"]:
+                return {
+                    "status": "ba_spec_id_unverified",
+                    "family": fam_u,
+                    "error": "; ".join(spec_check["errors"]),
+                    "route_via_gate_a": False,
+                }
+            feat_dir_in_repo = fam_root_p / feature_subdir
+            if feat_dir_in_repo.is_dir():
+                existing_feats = {fp.name for fp in feat_dir_in_repo.glob("*.feature")}
 
     inc, inc_status = _select_concrete_increment(fam_meta, existing_feature_slugs=existing_feats)
     if inc == {}:
@@ -834,6 +897,26 @@ def generate_ba_mvp_iteration(
     if reuse_card_key:
         card_key = reuse_card_key
         task_id = reuse_task_id
+        if require_kaneo and not task_id:
+            return {
+                "status": "ba_kaneo_task_unconfirmed",
+                "family": fam_u,
+                "card_key": card_key,
+                "error": f"cannot redraft {card_key} without confirmed Kaneo TaskId",
+                "route_via_gate_a": False,
+            }
+        if require_kaneo and (kaneo_confirmer is not None or (kaneo_creator is None and _RUNTIME_HOOKS.get("kaneo_creator") is None)):
+            confirmer = kaneo_confirmer or confirm_kaneo_task
+            try:
+                confirmer(task_id, card_key)
+            except Exception as exc:
+                return {
+                    "status": "ba_kaneo_task_unconfirmed",
+                    "family": fam_u,
+                    "card_key": card_key,
+                    "error": str(exc),
+                    "route_via_gate_a": False,
+                }
     else:
         creator = kaneo_creator or _RUNTIME_HOOKS.get("kaneo_creator")
         task_id = ""
@@ -843,10 +926,14 @@ def generate_ba_mvp_iteration(
                 raise RuntimeError("Kaneo creator returned invalid card result")
             card_key = str(k_res["card_key"]).strip().upper()
             task_id = str(k_res.get("task_id") or "").strip()
+            if require_kaneo and not task_id:
+                raise RuntimeError(f"Kaneo card {card_key} missing confirmed TaskId")
         elif require_kaneo:
             k_res = create_kaneo_ba_card(family=fam_u, project=kaneo_project, title=title, description=card_summary)
             card_key = str(k_res["card_key"]).strip().upper()
             task_id = str(k_res.get("task_id") or "").strip()
+            if not task_id:
+                raise RuntimeError(f"Kaneo card {card_key} missing confirmed TaskId")
         else:
             card_key = f"{kaneo_project}-1"
 
@@ -934,18 +1021,19 @@ def generate_ba_mvp_iteration(
     )
 
     written: list[pathlib.Path] = []
-    # Idempotently write Gherkin into target family repo checkout when provided
+    # Idempotently write Gherkin into target family repo checkout when provided (never doubling feature_dir or writing non-PLT to orchestrator)
     if family_repo_root is not None:
-        repo_feat_path = pathlib.Path(family_repo_root) / target_rel_feature
-        if not repo_feat_path.is_file() or repo_feat_path.read_text(encoding="utf-8") != gherkin_text:
-            _atomic_write_text(repo_feat_path, gherkin_text)
-            written.append(repo_feat_path)
-    write_local_feat = (fam_u == "PLT" and features_dir is not None) or (features_dir is not None and not str(features_dir).startswith(str(_cfg_mod.ROOT)))
-    feature_path = (pathlib.Path(features_dir) / target_rel_feature) if write_local_feat else pathlib.Path(target_rel_feature)
-    try:
+        feature_path = pathlib.Path(family_repo_root) / target_rel_feature
+        if not feature_path.is_file() or feature_path.read_text(encoding="utf-8") != gherkin_text:
+            _atomic_write_text(feature_path, gherkin_text)
+            written.append(feature_path)
+    else:
+        write_local_feat = features_dir is not None and not str(features_dir).startswith(str(_cfg_mod.ROOT))
+        feature_path = (pathlib.Path(features_dir) / pathlib.Path(target_rel_feature).name) if write_local_feat else pathlib.Path(target_rel_feature)
         if write_local_feat:
             _atomic_write_text(feature_path, gherkin_text)
             written.append(feature_path)
+    try:
         _atomic_write_text(card_path, card_md_text)
         written.append(card_path)
         _atomic_write_text(order_path, order_md_text)
@@ -1195,6 +1283,7 @@ def ba_mvp_iteration_generate(payload: dict[str, Any]) -> dict[str, Any]:
     env_cfg = _cfg_mod.chief_feed_env()
     fam_u = str(payload.get("family") or "").strip().upper()
     refs_path = str(payload.get("ba_refs_path") or "").strip() or env_cfg["ba_refs_path"]
+    fam_repo_root = payload.get("family_repo_root") or (env_cfg.get("family_repo_roots") or {}).get(fam_u)
     try:
         return generate_ba_mvp_iteration(
             family=fam_u,
@@ -1203,6 +1292,7 @@ def ba_mvp_iteration_generate(payload: dict[str, Any]) -> dict[str, Any]:
             features_dir=env_cfg["ba_features_dir"],
             approvals_path=env_cfg["approvals_path"],
             require_kaneo=True,
+            family_repo_root=fam_repo_root,
         )
     except Exception as exc:
         secret = _resolve_kaneo_api_key(env_cfg)

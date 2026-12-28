@@ -1111,6 +1111,28 @@ def _parse_kaneo_project_map(env: dict[str, str]) -> dict[str, str]:
     return mapping
 
 
+def _parse_family_repo_roots(env: dict[str, str]) -> dict[str, str]:
+    """Parse optional FAMILY=path mapping from CHIEF_FEED_FAMILY_REPO_ROOTS."""
+    out: dict[str, str] = {}
+    raw = str(env.get("CHIEF_FEED_FAMILY_REPO_ROOTS", "")).strip()
+    if not raw:
+        return out
+    if raw.startswith("{"):
+        import json as _json
+        parsed = _json.loads(raw)
+        if isinstance(parsed, dict):
+            for k, v in parsed.items():
+                if str(k).strip() and str(v).strip():
+                    out[str(k).strip().upper()] = _abs(str(v).strip())
+    else:
+        for item in raw.split(","):
+            if "=" in item:
+                k, v = item.split("=", 1)
+                if k.strip() and v.strip():
+                    out[k.strip().upper()] = _abs(v.strip())
+    return out
+
+
 def chief_feed_env(env: dict[str, str] | None = None) -> dict[str, Any]:
     """Return Twelve-Factor ChiefFeedWorkflow settings via single config loader."""
     source = os.environ if env is None else env
@@ -1168,6 +1190,7 @@ def chief_feed_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "gate_a_verdicts_path": _abs(
             source.get("GATE_A_VERDICTS_PATH", "").strip() or "var/gate-a/gate-a-verdicts.json"
         ),
+        "family_repo_roots": _parse_family_repo_roots(source),
         "tier_effort_map": {
             "low": "low",
             "standard": "low",

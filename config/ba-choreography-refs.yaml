@@ -27,9 +27,9 @@ families:
     increments:
       - slug: feed_schedule_audit_visibility
         title: "Per-family feed schedule audit visibility and bounded redraft telemetry"
-        use_case_id: UC-PLT-144
-        feature_set_id: PLT-FS-95
-        feature_id: PLT-F194
+        use_case_id: UC-PLT-143
+        feature_set_id: PLT-FS-94
+        feature_id: PLT-F193
         happy_scenario: "Per-family feed schedule status reports active interval, overlap policy, and last tick outcome"
         negative_scenario: "Missing chief workflow loop reports chief_workflow_not_running without failing the schedule"
         cosmic_fps:
@@ -49,9 +49,9 @@ families:
     increments:
       - slug: ev_news_source_dedup_guard
         title: "EV news source deduplication and guardrail citation check"
-        use_case_id: UC-DEN-01
-        feature_set_id: DEN-FS-04
-        feature_id: DEN-F14
+        use_case_id: UC-NEWS-02
+        feature_set_id: DEN-FS-02
+        feature_id: DEN-F02
         happy_scenario: "Curated EV news digest publishes unique articles with verified source URLs"
         negative_scenario: "Duplicate or unverified source URL is quarantined before publishing"
         cosmic_fps:
@@ -117,7 +117,7 @@ families:
         title: "Murabaha contract profit-rate disclosure and Sharia compliance gate"
         use_case_id: UC-MSF-07
         feature_set_id: MSF-FS-07
-        feature_id: MSF-F19
+        feature_id: MSF-F08
         happy_scenario: "Murabaha contract records cost, markup, and total price immutably before customer acceptance"
         negative_scenario: "Contract with mutable post-acceptance markup or missing asset ownership fails Sharia compliance validation"
         cosmic_fps:
@@ -160,8 +160,8 @@ families:
       - slug: cbdc_settlement_sweep_back
         title: "CBDC settlement timeout sweep-back and reconciliation"
         use_case_id: UC-CB-03
-        feature_set_id: CBDC-FS-03
-        feature_id: CBDC-F09
+        feature_set_id: ELMS-FS-23
+        feature_id: ELMS-F23
         happy_scenario: "Cross-border CBDC settlement finalizes atomically within liquidity window and records settlement receipt"
         negative_scenario: "Timed-out settlement triggers compensating sweep-back to origin wallet without balance drift"
         cosmic_fps:
