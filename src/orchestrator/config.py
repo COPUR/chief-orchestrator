@@ -1155,4 +1155,7 @@ def chief_feed_env(env: dict[str, str] | None = None) -> dict[str, Any]:
             or "/etc/agent-host/kaneo-linux-agent-bot.env"
         ),
         "kaneo_project_map": _parse_kaneo_project_map(source),
+        "lock_ttl_s": int(source.get("CHIEF_FEED_LOCK_TTL_S", "").strip() or "300"),
+        "quarantine_dir": _abs(source.get("CHIEF_FEED_QUARANTINE_DIR", "").strip() or "var/chief-feed/quarantine"),
+        "outbox_path": _abs(source.get("CHIEF_FEED_OUTBOX_PATH", "").strip() or "var/chief-feed/outbox.jsonl"),
     }

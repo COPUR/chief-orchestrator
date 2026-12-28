@@ -20,6 +20,8 @@ with workflow.unsafe.imports_passed_through():
     import asyncio
     import inspect
     import os
+    import shutil
+    import time
     import urllib.error
     import urllib.request
     import yaml
@@ -166,6 +168,86 @@ def _is_family_held(hold_dir: pathlib.Path, family: str) -> bool:
     fam = str(family or "").strip().upper()
     markers = {f"{fam}.hold", f"{fam}.stop", "GLOBAL.hold", "GLOBAL.stop", "halt", "stop"}
     return bool(entries & markers)
+
+
+def reclaim_stale_feed_lock(
+    lock_dir: str | pathlib.Path,
+    family: str,
+    *,
+    ttl_s: int = 300,
+    now: float | None = None,
+    owner: str = "chief-feed",
+) -> dict[str, Any]:
+    """Recover a stale per-family feed execution lock when its lease age exceeds ttl_s (>300s default)."""
+    fam_u = str(family or "").strip().upper()
+    fam_l = fam_u.lower()
+    base = pathlib.Path(lock_dir)
+    base.mkdir(parents=True, exist_ok=True)
+    lease_path = base / f"chief-feed-{fam_l}.lease.json"
+    ts_now = float(time.time() if now is None else now)
+
+    if lease_path.is_file():
+        try:
+            cur = json.loads(lease_path.read_text(encoding="utf-8"))
+        except Exception:
+            cur = {}
+        acquired_at = float(cur.get("acquired_at") or 0.0) if isinstance(cur, dict) else 0.0
+        eff_ttl = int(cur.get("ttl_s") or ttl_s) if isinstance(cur, dict) else int(ttl_s)
+        age_s = max(0.0, ts_now - acquired_at)
+        if age_s <= eff_ttl:
+            return {"family": fam_u, "reclaimed": False, "active_lock": True, "stale_age_s": age_s}
+        new_lease = {"family": fam_u, "owner": owner, "acquired_at": ts_now, "ttl_s": int(ttl_s)}
+        _atomic_write_text(lease_path, json.dumps(new_lease, indent=1, sort_keys=True))
+        return {"family": fam_u, "reclaimed": True, "active_lock": False, "stale_age_s": age_s}
+
+    new_lease = {"family": fam_u, "owner": owner, "acquired_at": ts_now, "ttl_s": int(ttl_s)}
+    _atomic_write_text(lease_path, json.dumps(new_lease, indent=1, sort_keys=True))
+    return {"family": fam_u, "reclaimed": False, "active_lock": False, "stale_age_s": 0.0}
+
+
+def quarantine_malformed_spec(
+    spec_path: str | pathlib.Path,
+    *,
+    family: str,
+    quarantine_dir: str | pathlib.Path,
+    outbox_path: str | pathlib.Path,
+    reason: str = "SPEC_PARSE_FAILURE",
+    detail: str = "",
+) -> dict[str, Any]:
+    """Move a malformed/unparseable family spec to dead-letter quarantine and emit evt.plt.feed.spec_quarantined.v1."""
+    src = pathlib.Path(spec_path)
+    fam_u = str(family or "").strip().upper()
+    fam_l = fam_u.lower()
+    raw = src.read_bytes()
+    sha = hashlib.sha256(raw).hexdigest().lower()
+
+    q_dir = pathlib.Path(quarantine_dir) / fam_l
+    q_dir.mkdir(parents=True, exist_ok=True)
+    dst = q_dir / src.name
+    shutil.move(str(src), str(dst))
+
+    meta = {
+        "family": fam_u,
+        "filename": src.name,
+        "sha256": sha,
+        "reason": reason,
+        "detail": _mask_text(detail),
+    }
+    _atomic_write_text(q_dir / f"{src.name}.quarantine.json", json.dumps(meta, indent=1, sort_keys=True))
+
+    evt = {
+        "event_type": "evt.plt.feed.spec_quarantined.v1",
+        "family": fam_u,
+        "filename": src.name,
+        "sha256": sha,
+        "reason": reason,
+        "quarantine_file": dst.name,
+    }
+    ob = pathlib.Path(outbox_path)
+    ob.parent.mkdir(parents=True, exist_ok=True)
+    with ob.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(evt, sort_keys=True) + "\n")
+    return evt
 
 
 class DurableFeedLedger:
@@ -749,6 +831,8 @@ def find_next_approved_order_for_family(
     approval_hold_phrases: tuple[str, ...] | None = None,
     held_cards: tuple[str, ...] | None = None,
     released_cards: tuple[str, ...] | None = None,
+    quarantine_dir: str | pathlib.Path | None = None,
+    outbox_path: str | pathlib.Path | None = None,
 ) -> dict[str, Any] | None:
     """Return the next spec-ready, Gate-A-approved, unheld order for a family (1/card, preserving capability_tier)."""
     if hold_dir is not None and _is_family_held(pathlib.Path(hold_dir), family):
@@ -792,10 +876,31 @@ def find_next_approved_order_for_family(
         sha = hashlib.sha256(raw_bytes).hexdigest().lower()
         if sha not in approved_shas:
             continue
-        text = raw_bytes.decode("utf-8", errors="replace")
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            if quarantine_dir is not None and outbox_path is not None:
+                quarantine_malformed_spec(
+                    p,
+                    family=fam_u,
+                    quarantine_dir=quarantine_dir,
+                    outbox_path=outbox_path,
+                    reason="SPEC_PARSE_FAILURE",
+                    detail=str(exc),
+                )
+            continue
         fam_m = re.search(r"(?im)^Family:\s*(\S+)", text)
         card_m = re.search(r"(?im)^Card:\s*(\S+)", text)
         if not card_m:
+            if quarantine_dir is not None and outbox_path is not None:
+                quarantine_malformed_spec(
+                    p,
+                    family=fam_u,
+                    quarantine_dir=quarantine_dir,
+                    outbox_path=outbox_path,
+                    reason="SPEC_PARSE_FAILURE",
+                    detail="missing Card: header",
+                )
             continue
         card_key = card_m.group(1).strip()
         card_u = card_key.upper()
@@ -832,6 +937,9 @@ def find_next_approved_order_for_family(
 @activity.defn(name="chief_feed_inspect_board")
 async def chief_feed_inspect_board(family: str) -> dict[str, Any]:
     env_cfg = _cfg_mod.chief_feed_env()
+    hold_p = pathlib.Path(env_cfg["hold_dir"])
+    if hold_p.is_dir():
+        reclaim_stale_feed_lock(hold_p, family, ttl_s=int(env_cfg.get("lock_ttl_s", 300)))
     return await inspect_chief_board_async(family, hold_dir=env_cfg["hold_dir"])
 
 
