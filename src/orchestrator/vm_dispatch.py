@@ -58,6 +58,10 @@ class VmDispatchFailure(VmDispatchError):
     """Raised when agy_dispatch.sh exits non-zero or reports status != ok."""
 
 
+class MissingCapabilityTierError(VmDispatchError):
+    """Raised fail-closed when dispatch has no routed capability_tier or Effort (no silent low fallback)."""
+
+
 def _now_tsi() -> str:
     return dt.datetime.now(TSI_TZ).isoformat(timespec="seconds")
 
@@ -150,8 +154,8 @@ def build_dispatch_command(
     return cmd
 
 
-def _default_runner(cmd: list[str], *, timeout: int) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, shell=False, text=True, capture_output=True, timeout=timeout)
+def _default_runner(cmd: list[str], *, timeout: int, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, shell=False, text=True, capture_output=True, timeout=timeout, env=dict(env) if env is not None else None)
 
 
 def _load_idempotency_store(state_file: pathlib.Path) -> dict:
@@ -266,6 +270,7 @@ def dispatch_vm_chief_order(
     attempt_key: str = "",
     conversation_id: str | None = None,
     task_id: str = "",
+    capability_tier: str = "",
     runner: Callable[..., subprocess.CompletedProcess] | None = None,
     kaneo_poster: Callable[..., dict] | None = None,
     legacy_dispatch: Callable[[], dict] | None = None,
@@ -300,9 +305,32 @@ def dispatch_vm_chief_order(
     secret = load_vm_secret(vcfg.get("kaneo_secret_file", ""))
     exec_fn = runner or _default_runner
     ts_tsi = _now_tsi()
-
+    from . import config as _cfg_mod
     import contextlib
+    import inspect as _inspect
+    import re as _re
     from . import locks as _locks
+
+    tier_map = _cfg_mod.chief_feed_env()["tier_effort_map"]
+    norm_tier = str(capability_tier or "").strip().lower()
+    if not norm_tier and order_path:
+        op = pathlib.Path(os.path.expanduser(str(order_path)))
+        if op.is_file():
+            otxt = op.read_text(encoding="utf-8", errors="replace")
+            tm = _re.search(r"(?im)^(?:CapabilityTier|Tier|Effort):\s*(\S+)", otxt)
+            if tm:
+                norm_tier = tm.group(1).strip().lower()
+    resolved_effort = tier_map.get(norm_tier, "")
+    runner_accepts_env = (runner is None) or ("env" in _inspect.signature(exec_fn).parameters)
+    if not resolved_effort and (runner_accepts_env or bool(vcfg.get("require_routed_tier"))):
+        raise MissingCapabilityTierError(
+            f"missing or unknown routed capability_tier {capability_tier!r} for {card_key or fam}; refusing silent low fallback"
+        )
+    dispatch_env = {**os.environ}
+    if resolved_effort:
+        dispatch_env["AGY_EFFORT"] = resolved_effort
+    if norm_tier:
+        dispatch_env["CHIEF_CAPABILITY_TIER"] = norm_tier
 
     lcfg = cfg.get("locks") or {}
     try:
@@ -313,7 +341,10 @@ def dispatch_vm_chief_order(
                 stack.enter_context(lm.hold(_locks.resources.family_slot(fam), owner))
                 if card_key:
                     stack.enter_context(lm.hold(_locks.resources.worktree(card_key), owner))
-            proc = exec_fn(cmd, timeout=timeout_s)
+            if runner_accepts_env:
+                proc = exec_fn(cmd, timeout=timeout_s, env=dispatch_env)
+            else:
+                proc = exec_fn(cmd, timeout=timeout_s)
     except subprocess.TimeoutExpired as exc:
         outcome = _redact(
             {
@@ -357,6 +388,8 @@ def dispatch_vm_chief_order(
             "result_path": str(result_path),
             "timestamp_tsi": ts_tsi,
             "idempotent_replay": False,
+            "capability_tier": norm_tier,
+            "effort": resolved_effort,
         },
         secret,
     )
