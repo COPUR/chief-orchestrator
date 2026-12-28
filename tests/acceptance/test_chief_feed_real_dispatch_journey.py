@@ -45,8 +45,8 @@ def _write_order(orders_dir: pathlib.Path, approvals: dict, filename: str, conte
     return p, sha
 
 
-def test_feature_205_parses_all_six_scenarios():
-    assert len(scenarios()) == 6
+def test_feature_205_parses_all_seven_scenarios():
+    assert len(scenarios()) == 7
 
 
 @pytest.mark.parametrize("scenario", scenarios())
@@ -191,37 +191,68 @@ def test_chief_feed_real_dispatch_gherkin_scenario(scenario, tmp_path, monkeypat
             CF.clear_chief_feed_runtime_hooks()
         return
 
-    if "once per pending family item" in name:
-        approvals_path.write_text("{}", encoding="utf-8")
-        created: list[dict] = []
-        CF.set_chief_feed_runtime_hooks(kaneo_creator=lambda **kw: created.append(kw) or {"card_key": f"LEND-{len(created)}", "task_id": f"t-{len(created)}"})
-        try:
-            async def _run():
-                async with await WorkflowEnvironment.start_time_skipping() as env:
-                    monkeypatch.setattr(CF._client_mod, "connect", lambda: asyncio.sleep(0, result=env.client))
-                    ex = concurrent.futures.ThreadPoolExecutor(max_workers=4)
-                    async with Worker(
-                        env.client,
-                        task_queue="acc-205-ba",
-                        workflows=[WF.ChiefWorkflow, CF.ChiefFeedWorkflow, CF.BaMvpIterationWorkflow],
-                        activities=[CF.chief_feed_inspect_board, CF.chief_feed_next_approved_order, CF.chief_feed_enqueue_order, CF.ba_mvp_iteration_generate],
-                        activity_executor=ex,
-                    ):
-                        ch = await env.client.start_workflow(WF.ChiefWorkflow.run, {"chief": "LEND", "wip": 1, "vm_dispatch_cfg": {"vm_dispatch": {"enabled": True}}}, id="chief-LEND", task_queue="acc-205-ba")
-                        r1 = await env.client.execute_workflow(CF.ChiefFeedWorkflow.run, {"family": "LEND", "paused": False}, id="/plt/orchestrator/chief-feed/v01/LEND-acc5a", task_queue="acc-205-ba")
-                        r2 = await env.client.execute_workflow(CF.ChiefFeedWorkflow.run, {"family": "LEND", "paused": False}, id="/plt/orchestrator/chief-feed/v01/LEND-acc5b", task_queue="acc-205-ba")
-                        assert r1["branch"] == "ba-iteration" and r2["branch"] == "ba-iteration"
-                        assert len(created) == 1
-                        order_files = [p for p in orders_dir.glob("*.md") if not p.name.endswith(".card.md")]
-                        assert len(order_files) == 1
-                        draft = GAW._parse_draft_file(order_files[0], hashlib.sha256(order_files[0].read_bytes()).hexdigest())
-                        assert draft is not None and draft.card_key == "LEND-1"
-                        assert len(list(features_dir.rglob("*.feature"))) == 1
-                        await ch.cancel()
+    if "once per pending item" in name:
+        from orchestrator import config as CFG
 
-            asyncio.run(_run())
-        finally:
-            CF.clear_chief_feed_runtime_hooks()
+        approvals_path.write_text("{}", encoding="utf-8")
+        synth_key = "fake" + "-" + "acc" + "-" + "key" + "-" + "205"
+        monkeypatch.setenv("CHIEF_FEED_KANEO_API_KEY", synth_key)
+        monkeypatch.delenv("CHIEF_FEED_KANEO_PROJECT_MAP", raising=False)
+        created_urls: list[str] = []
+
+        def _fake_transport(method: str, url: str, body: dict, headers: dict) -> tuple[int, dict]:
+            created_urls.append(url)
+            return 201, {"id": f"t-elms-{len(created_urls)}", "number": 100 + len(created_urls)}
+
+        orig_create = CF.create_kaneo_ba_card
+        monkeypatch.setattr(CF, "create_kaneo_ba_card", lambda **kw: orig_create(**kw, transport=_fake_transport))
+        elms_pid = CFG.chief_feed_env()["kaneo_project_map"]["ELMS"]
+
+        async def _run():
+            async with await WorkflowEnvironment.start_time_skipping() as env:
+                monkeypatch.setattr(CF._client_mod, "connect", lambda: asyncio.sleep(0, result=env.client))
+                ex = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+                async with Worker(
+                    env.client,
+                    task_queue="acc-205-ba",
+                    workflows=[WF.ChiefWorkflow, CF.ChiefFeedWorkflow, CF.BaMvpIterationWorkflow],
+                    activities=[CF.chief_feed_inspect_board, CF.chief_feed_next_approved_order, CF.chief_feed_enqueue_order, CF.ba_mvp_iteration_generate],
+                    activity_executor=ex,
+                ):
+                    ch = await env.client.start_workflow(WF.ChiefWorkflow.run, {"chief": "LEND", "wip": 1, "vm_dispatch_cfg": {"vm_dispatch": {"enabled": True}}}, id="chief-LEND", task_queue="acc-205-ba")
+                    r1 = await env.client.execute_workflow(CF.ChiefFeedWorkflow.run, {"family": "LEND", "paused": False}, id="/plt/orchestrator/chief-feed/v01/LEND-acc5a", task_queue="acc-205-ba")
+                    r2 = await env.client.execute_workflow(CF.ChiefFeedWorkflow.run, {"family": "LEND", "paused": False}, id="/plt/orchestrator/chief-feed/v01/LEND-acc5b", task_queue="acc-205-ba")
+                    assert r1["branch"] == "ba-iteration" and r1["ba_status"] == "submitted_to_gate_a"
+                    assert r2["branch"] == "ba-iteration" and r2["ba_status"] == "pending_ba_draft_exists"
+                    assert len(created_urls) == 1 and created_urls[0].endswith(f"/api/task/{elms_pid}")
+                    order_files = [p for p in orders_dir.glob("*.md") if not p.name.endswith(".card.md")]
+                    assert len(order_files) == 1
+                    order_text = order_files[0].read_text(encoding="utf-8")
+                    assert "Family: LEND" in order_text
+                    draft = GAW._parse_draft_file(order_files[0], hashlib.sha256(order_files[0].read_bytes()).hexdigest())
+                    assert draft is not None and draft.card_key == "ELMS-101"
+                    assert len(list(features_dir.rglob("*.feature"))) == 1
+                    assert json.loads(approvals_path.read_text(encoding="utf-8")) == {}
+                    await ch.cancel()
+
+        asyncio.run(_run())
+        return
+
+    if "resolves to a configured Kaneo project" in name:
+        import yaml
+        from orchestrator import config as CFG
+
+        monkeypatch.delenv("CHIEF_FEED_KANEO_PROJECT_MAP", raising=False)
+        env_cfg = CFG.chief_feed_env()
+        refs = yaml.safe_load(pathlib.Path(env_cfg["ba_refs_path"]).read_text(encoding="utf-8"))
+        pmap = env_cfg["kaneo_project_map"]
+        for fam, meta in refs["families"].items():
+            proj = str(meta["kaneo_project"]).strip().upper()
+            assert pmap.get(proj), f"family {fam} kaneo_project {proj} missing from kaneo_project_map"
+        override_cfg = CFG.chief_feed_env({"CHIEF_FEED_KANEO_PROJECT_MAP": "ELMS=proj-override-01"})
+        assert override_cfg["kaneo_project_map"]["ELMS"] == "proj-override-01"
+        with pytest.raises(ValueError, match="not configured"):
+            CF.create_kaneo_ba_card(family="UNCONF", project="UNCONF", title="t", description="d", env_cfg=env_cfg)
         return
 
     if "Failure in any BA fallback step" in name:

@@ -35,12 +35,20 @@ Feature: ChiefFeedWorkflow real dispatch, board-history dedupe, fail-closed boar
     When ChiefFeedWorkflow executes a feed tick for family "OPF"
     Then ChiefFeedWorkflow records idle false and branch "none" and sends zero "enqueue" signals and launches zero BA iterations
 
-  @p0 @ba-fallback @idempotency @regression
-  Scenario: Empty selectable backlog generates Gherkin, Kaneo card, and Gate A order with Card line once per pending family item
-    Given family "LEND" has an idle "chief-LEND" board, zero selectable approved orders, shipped BA choreography refs resolved via config, and a fake Kaneo tracker adapter
+  @p0 @ba-fallback @idempotency @lend @regression
+  Scenario: Empty selectable backlog for LEND resolves the configured lending Kaneo project and generates Gate A artifacts once per pending item
+    Given family "LEND" has an idle "chief-LEND" board, zero selectable approved orders, shipped BA choreography refs resolved via production config, and a fake Kaneo transport
     When ChiefFeedWorkflow executes two consecutive feed ticks for family "LEND" before Gate A evaluates the generated item
-    Then the first tick creates a Gherkin feature file, a Kaneo card in project "LEND", a companion card spec, and an ORDERS v2 intake order with a standalone "Card:" line routed to Gate A without self-approval
-    And the second tick detects the pending BA item for "LEND" and creates no duplicate Gherkin file, order, or Kaneo card
+    Then the first tick resolves family "LEND" to the configured lending Kaneo project "ELMS" without hardcoded logic
+    And creates a Kaneo card in project "ELMS", a Gherkin feature file, a companion card spec, and an ORDERS v2 intake order with a standalone "Card:" line and Family "LEND" routed to Gate A without self-approval
+    And reports status "submitted_to_gate_a" on the first tick while the second tick detects the pending BA item for "LEND" and creates no duplicate Gherkin file, order, or Kaneo card
+
+  @p0 @ba-fallback @config-resolution @regression
+  Scenario: Every feed family declared in BA choreography refs resolves to a configured Kaneo project via Twelve-Factor config
+    Given the shipped BA choreography refs file and default production ChiefFeed configuration
+    When Kaneo project resolution is evaluated for every configured feed family
+    Then each family resolves to a configured Kaneo project ID and supports environment-variable override without code changes
+    And an unconfigured project slug still fails explicitly without claiming Gate A submission
 
   @p0 @ba-fallback @error-handling @negative
   Scenario: Failure in any BA fallback step reports explicit failure status without claiming Gate A submission

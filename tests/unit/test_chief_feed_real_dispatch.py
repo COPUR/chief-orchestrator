@@ -883,3 +883,76 @@ def test_config_driven_hold_release_missing_hold_dir_and_board_history_variants(
     # Pipe-separated config parsing
     c_pipe = CFG.chief_feed_env({"CHIEF_FEED_ORDER_HOLD_PREFIXES": "Do not start until|HOLD:"})
     assert c_pipe["order_hold_prefixes"] == ("Do not start until", "HOLD:")
+
+
+def test_lend_ba_fallback_via_prod_config_resolves_elms_and_writes_gate_a_artifacts(tmp_path, monkeypatch):
+    from orchestrator import config as CFG, gate_a_automation as GA, gate_a_worker as GAW
+
+    orders_dir = tmp_path / "orders"
+    orders_dir.mkdir()
+    features_dir = tmp_path / "features"
+    features_dir.mkdir()
+    approvals_path = tmp_path / "approvals.json"
+    approvals_path.write_text("{}", encoding="utf-8")
+
+    synth_key = "fake" + "-" + "prod" + "-" + "kaneo" + "-" + "002"
+    monkeypatch.delenv("CHIEF_FEED_BA_REFS_PATH", raising=False)
+    monkeypatch.delenv("CHIEF_FEED_KANEO_PROJECT_MAP", raising=False)
+    monkeypatch.setenv("CHIEF_FEED_ORDERS_DIR", str(orders_dir))
+    monkeypatch.setenv("CHIEF_FEED_APPROVALS_PATH", str(approvals_path))
+    monkeypatch.setenv("CHIEF_FEED_BA_FEATURES_DIR", str(features_dir))
+    monkeypatch.setenv("CHIEF_FEED_KANEO_API_KEY", synth_key)
+
+    requests_seen: list[tuple[str, str, dict]] = []
+
+    def _fake_transport(method: str, url: str, body: dict, headers: dict) -> tuple[int, dict]:
+        requests_seen.append((method, url, body))
+        return 201, {"id": "task-elms-201", "number": 201}
+
+    orig_create = CF.create_kaneo_ba_card
+    monkeypatch.setattr(CF, "create_kaneo_ba_card", lambda **kw: orig_create(**kw, transport=_fake_transport))
+
+    elms_pid = CFG.chief_feed_env()["kaneo_project_map"]["ELMS"]
+    r1 = CF.ba_mvp_iteration_generate({"family": "LEND"})
+    assert r1["status"] == "submitted_to_gate_a", r1
+    assert r1["route_via_gate_a"] is True
+    assert r1["card_key"] == "ELMS-201"
+    assert len(requests_seen) == 1
+    assert requests_seen[0][1].endswith(f"/api/task/{elms_pid}")
+
+    order_path = pathlib.Path(r1["order_path"])
+    card_path = pathlib.Path(r1["card_path"])
+    feat_path = pathlib.Path(r1["feature_path"])
+    assert order_path.is_file() and card_path.is_file() and feat_path.is_file()
+    assert "Family: LEND" in order_path.read_text(encoding="utf-8")
+    draft = GAW._parse_draft_file(order_path, hashlib.sha256(order_path.read_bytes()).hexdigest())
+    assert draft is not None and draft.card_key == "ELMS-201"
+    assert GA.check_card_sizing_estimate(draft.card_text)["ok"] is True
+    assert json.loads(approvals_path.read_text(encoding="utf-8")) == {}
+
+    # Second tick before Gate A evaluates -> pending_ba_draft_exists, 0 duplicate Kaneo calls
+    r2 = CF.ba_mvp_iteration_generate({"family": "LEND"})
+    assert r2["status"] == "pending_ba_draft_exists"
+    assert len(requests_seen) == 1
+
+    # Env override remaps ELMS project ID without code changes
+    monkeypatch.setenv("CHIEF_FEED_KANEO_PROJECT_MAP", "ELMS=custom-elms-proj-99")
+    assert CFG.chief_feed_env()["kaneo_project_map"]["ELMS"] == "custom-elms-proj-99"
+
+
+def test_all_ba_choreography_families_resolve_to_configured_kaneo_project(monkeypatch):
+    import yaml
+    from orchestrator import config as CFG
+
+    monkeypatch.delenv("CHIEF_FEED_BA_REFS_PATH", raising=False)
+    monkeypatch.delenv("CHIEF_FEED_KANEO_PROJECT_MAP", raising=False)
+    env_cfg = CFG.chief_feed_env()
+    refs = yaml.safe_load(pathlib.Path(env_cfg["ba_refs_path"]).read_text(encoding="utf-8"))
+    pmap = env_cfg["kaneo_project_map"]
+    assert refs.get("families")
+    for fam, meta in refs["families"].items():
+        proj = str(meta.get("kaneo_project") or "").strip().upper()
+        assert proj and pmap.get(proj), f"family {fam} kaneo_project {proj!r} not in configured kaneo_project_map"
+
+    with pytest.raises(ValueError, match="not configured"):
+        CF.create_kaneo_ba_card(family="UNCONF", project="UNCONF", title="t", description="d", env_cfg=env_cfg)
