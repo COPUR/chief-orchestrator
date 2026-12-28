@@ -615,9 +615,9 @@ def test_workflow_empty_backlog_generates_real_ba_gherkin_kaneo_and_gate_a_once_
                         task_queue="chief-lend-ba",
                     )
                     assert r1["branch"] == "ba-iteration"
-                    assert r1["next_card"] == "LEND-101"
+                    assert r1["next_card"] == "ELMS-101"
                     assert len(created_kaneo) == 1
-                    assert created_kaneo[0]["project"] == "LEND"
+                    assert created_kaneo[0]["project"] == "ELMS"
 
                     order_files = [p for p in orders_dir.glob("*.md") if not p.name.endswith(".card.md")]
                     card_files = list(orders_dir.glob("*.card.md"))
@@ -629,7 +629,7 @@ def test_workflow_empty_backlog_generates_real_ba_gherkin_kaneo_and_gate_a_once_
                     # Generated order must parse cleanly in Gate A and pass COSMIC sizing check
                     order_sha = hashlib.sha256(order_files[0].read_bytes()).hexdigest()
                     draft = GAW._parse_draft_file(order_files[0], order_sha)
-                    assert draft is not None and draft.card_key == "LEND-101"
+                    assert draft is not None and draft.card_key == "ELMS-101"
                     sizing = GA.check_card_sizing_estimate(draft.card_text)
                     assert sizing["ok"] is True, sizing
                     assert "unmapped - Gate A to assign" in order_files[0].read_text(encoding="utf-8")

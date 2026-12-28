@@ -62,7 +62,7 @@ families:
     mvp_track: "Sharia-compliant financial product orchestration"
   LEND:
     repo: COPUR/enhanced-loan-management
-    kaneo_project: LEND
+    kaneo_project: ELMS
     family_namespace: fam-lend
     ba_role: business-architect
     feature_dir: lend
