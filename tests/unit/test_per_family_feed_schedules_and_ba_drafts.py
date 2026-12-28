@@ -505,3 +505,210 @@ def test_r1_7_9_10_11_12_retry_503_kaneo_confirm_boot_ensure_gate_a_and_placehol
     assert r_fix["card_key"] == "OPF-82"
     assert kaneo_calls == []
     assert "unmapped" not in pathlib.Path(r_fix["order_path"]).read_text(encoding="utf-8").lower()
+
+
+# ---- PLT-268 Rework R2 RED tests (must fail on 8431155 before fixes) ----
+
+
+def test_r2_1_and_2_prod_activity_resolves_family_repo_root_writes_gherkin_no_doubling_and_checks_novelty(tmp_path, monkeypatch):
+    orders_dir = tmp_path / "orders"
+    orders_dir.mkdir()
+    approvals_path = tmp_path / "approvals.json"
+    approvals_path.write_text("{}", encoding="utf-8")
+    den_repo = tmp_path / "den-repo"
+    (den_repo / "docs").mkdir(parents=True)
+    (den_repo / "docs/README.md").write_text("# DEN\n- UC-NEWS-02 / DEN-FS-02 / DEN-F02\n", encoding="utf-8")
+
+    monkeypatch.delenv("CHIEF_FEED_BA_REFS_PATH", raising=False)
+    monkeypatch.setenv("CHIEF_FEED_ORDERS_DIR", str(orders_dir))
+    monkeypatch.setenv("CHIEF_FEED_APPROVALS_PATH", str(approvals_path))
+    monkeypatch.setenv("CHIEF_FEED_FAMILY_REPO_ROOTS", f"DEN={den_repo}")
+
+    kaneo_calls: list[dict] = []
+    CF.set_chief_feed_runtime_hooks(
+        kaneo_creator=lambda **kw: kaneo_calls.append(kw) or {"card_key": "DEN-401", "task_id": "t-den-401"}
+    )
+    try:
+        r1 = CF.ba_mvp_iteration_generate({"family": "DEN"})
+        assert r1["status"] == "submitted_to_gate_a", r1
+        # Written into family repo relative path (no doubled feature_dir, no orchestrator copy)
+        expected_feat = den_repo / "nodejs/tests/features/den/ev_news_source_dedup_guard.feature"
+        assert expected_feat.is_file()
+        assert not (ROOT / "tests/acceptance/features/den").exists()
+        assert "nodejs/tests/features/den/nodejs/tests/features/den" not in r1["feature_path"]
+
+        # Second prod-path call with fresh intake dir detects existing feature via resolved family_repo_root
+        orders_dir2 = tmp_path / "orders2"
+        orders_dir2.mkdir()
+        monkeypatch.setenv("CHIEF_FEED_ORDERS_DIR", str(orders_dir2))
+        r2 = CF.ba_mvp_iteration_generate({"family": "DEN"})
+        assert r2["status"] == "ba_no_novel_increment", r2
+        assert len(kaneo_calls) == 1
+    finally:
+        CF.clear_chief_feed_runtime_hooks()
+
+
+def test_r2_3_verify_ba_refs_ids_checks_real_family_specs_and_fails_closed(tmp_path):
+    # Real DEN spec contains UC-NEWS-02 (not fake UC-DEN-01); MSF contains UC-MSF-07 / MSF-FS-07 / MSF-F08
+    den_repo = tmp_path / "den-repo"
+    (den_repo / "docs").mkdir(parents=True)
+    (den_repo / "docs/spec.md").write_text("UC-NEWS-02\n", encoding="utf-8")
+    msf_repo = tmp_path / "msf-repo"
+    (msf_repo / "docs").mkdir(parents=True)
+    (msf_repo / "docs/spec.md").write_text("UC-MSF-07 MSF-FS-07 MSF-F08\n", encoding="utf-8")
+
+    ok = CF.verify_ba_refs_ids(
+        CFG.chief_feed_env()["ba_refs_path"],
+        family_repo_roots={"DEN": den_repo, "MSF": msf_repo},
+    )
+    assert ok["ok"] is True, ok
+
+    # Repo missing the configured UC ID must fail closed (0 Kaneo cards, 0 drafts, visible ba_status)
+    empty_den = tmp_path / "empty-den"
+    (empty_den / "docs").mkdir(parents=True)
+    (empty_den / "docs/spec.md").write_text("UC-NEWS-99\n", encoding="utf-8")
+    bad = CF.verify_ba_refs_ids(
+        CFG.chief_feed_env()["ba_refs_path"],
+        family_repo_roots={"DEN": empty_den},
+    )
+    assert bad["ok"] is False
+
+    orders_dir = tmp_path / "orders"
+    orders_dir.mkdir()
+    kaneo_calls: list[dict] = []
+    res = CF.generate_ba_mvp_iteration(
+        family="DEN",
+        ba_refs_path=CFG.chief_feed_env()["ba_refs_path"],
+        intake_dir=orders_dir,
+        family_repo_root=empty_den,
+        kaneo_creator=lambda **kw: kaneo_calls.append(kw) or {"card_key": "DEN-500", "task_id": "t-500"},
+        require_kaneo=True,
+    )
+    assert res["status"] == "ba_spec_id_unverified"
+    assert kaneo_calls == []
+    assert list(orders_dir.glob("*.md")) == []
+
+
+def test_r2_4_require_kaneo_fails_closed_on_empty_or_unconfirmed_task_id_create_and_redraft(tmp_path):
+    orders_dir = tmp_path / "orders"
+    orders_dir.mkdir()
+    approvals_path = tmp_path / "approvals.json"
+    approvals_path.write_text("{}", encoding="utf-8")
+
+    # (a) Create returning empty task_id under require_kaneo=True must fail closed
+    with pytest.raises(RuntimeError, match="TaskId|task_id|confirm"):
+        CF.generate_ba_mvp_iteration(
+            family="DEN",
+            ba_refs_path=CFG.chief_feed_env()["ba_refs_path"],
+            intake_dir=orders_dir,
+            approvals_path=approvals_path,
+            kaneo_creator=lambda **kw: {"card_key": "DEN-601", "task_id": ""},
+            require_kaneo=True,
+        )
+    assert list(orders_dir.glob("*.md")) == []
+
+    # (b) Redraft reuse with empty TaskId under require_kaneo=True must fail closed
+    stale = orders_dir / "ba-mvp-opf-opf_82.md"
+    stale.write_text(
+        "ORDERS v2\nCard: OPF-82\nFamily: OPF\nRepository: COPUR/OPF_Agentive_Platform_V4\n"
+        "UseCaseId: unmapped - Gate A to assign\nTaskId:\n",
+        encoding="utf-8",
+    )
+    res_empty = CF.generate_ba_mvp_iteration(
+        family="OPF",
+        ba_refs_path=CFG.chief_feed_env()["ba_refs_path"],
+        intake_dir=orders_dir,
+        approvals_path=approvals_path,
+        require_kaneo=True,
+    )
+    assert res_empty["status"] == "ba_kaneo_task_unconfirmed"
+
+
+def test_r2_5_vm_dispatch_fails_closed_without_routed_tier_no_silent_low(tmp_path):
+    hold_dir = tmp_path / "locks"
+    hold_dir.mkdir()
+    cfg = {
+        "vm_dispatch": {
+            "enabled": True,
+            "script_path": "/opt/agent-host/bin/agy_dispatch.sh",
+            "families": ["PLT"],
+            "timeout_s": 30,
+            "state_file": str(tmp_path / "idem.json"),
+            "hold_dir": str(hold_dir),
+            "kaneo_secret_file": "",
+            "kaneo_base_url": "http://127.0.0.1:5173",
+            "released_cards": [],
+        },
+        "kaneo": {"expected_owners": {}},
+    }
+    called = {"n": 0}
+
+    def _env_runner(cmd, timeout=30, env=None):
+        called["n"] += 1
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with pytest.raises(VMD.MissingCapabilityTierError):
+        VMD.dispatch_vm_chief_order(
+            cfg,
+            "PLT",
+            "orders/plt-268.md",
+            card_key="PLT-268",
+            attempt_key="PLT-268:notier",
+            runner=_env_runner,
+            kaneo_poster=lambda *a: {"ok": True},
+        )
+    assert called["n"] == 0
+
+
+def test_r2_6_autonomous_gate_a_end_to_end_draft_to_approval_zero_manual(tmp_path):
+    orders_dir = tmp_path / "orders"
+    orders_dir.mkdir()
+    approvals_path = tmp_path / "approvals.json"
+    approvals_path.write_text("{}", encoding="utf-8")
+    den_repo = tmp_path / "den-repo"
+    (den_repo / "docs").mkdir(parents=True)
+    (den_repo / "docs/README.md").write_text("# DEN\nUC-NEWS-02\n", encoding="utf-8")
+
+    ba_res = CF.generate_ba_mvp_iteration(
+        family="DEN",
+        ba_refs_path=CFG.chief_feed_env()["ba_refs_path"],
+        intake_dir=orders_dir,
+        approvals_path=approvals_path,
+        family_repo_root=den_repo,
+        kaneo_creator=lambda **kw: {"card_key": "DEN-701", "task_id": "t-den-701"},
+        require_kaneo=True,
+    )
+    assert ba_res["status"] == "submitted_to_gate_a"
+
+    order_path = pathlib.Path(ba_res["order_path"])
+    sha = hashlib.sha256(order_path.read_bytes()).hexdigest()
+    draft = GAW._parse_draft_file(order_path, sha)
+    assert draft is not None and draft.card_key == "DEN-701" and draft.family == "DEN"
+
+    repo_reg = GA.RepoRegistry.from_orchestrator_yaml(ROOT / "config/orchestrator.yaml")
+    adapter = GAD.SubprocessProviderAdapter(
+        command_template=["fake-checker"],
+        timeout_s=120,
+        runner=lambda cmd, prompt, t: (0, json.dumps({"result": '{"gaps": []}'}), ""),
+        repo_registry=repo_reg,
+    )
+    reg = GA.AdapterRegistry(allow_stub=False)
+    reg.register("checker-prov", adapter)
+    roles = GA.RolesConfig(
+        drafter=GA.RoleModelConfig(provider="drafter-prov", model="m-draft", effort="medium"),
+        gate_a_checker=GA.RoleModelConfig(provider="checker-prov", model="m-check", effort="high"),
+        subagent_worker=GA.RoleModelConfig(provider="worker-prov", model="m-work", effort="medium"),
+    )
+    comments: list[tuple[str, str]] = []
+    out = asyncio.run(
+        GA.execute_gate_a(
+            GA.GateAChecklistInput(draft=draft, roles=roles, approvals_path=str(approvals_path)),
+            registry=reg,
+            kaneo_comment=lambda ck, body: comments.append((ck, body)),
+        )
+    )
+    assert out["status"] == "APPROVED", out
+    saved = json.loads(approvals_path.read_text(encoding="utf-8"))
+    assert saved["DEN-701"]["approved_by"] == GA.APPROVED_BY_GATE_A
+    assert saved["DEN-701"]["order_sha256"] == sha
+    assert len(comments) == 1 and comments[0][0] == "DEN-701"
