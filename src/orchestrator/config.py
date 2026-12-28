@@ -1155,4 +1155,9 @@ def chief_feed_env(env: dict[str, str] | None = None) -> dict[str, Any]:
             or "/etc/agent-host/kaneo-linux-agent-bot.env"
         ),
         "kaneo_project_map": _parse_kaneo_project_map(source),
+        "max_concurrent_dispatches": int(source.get("CHIEF_FEED_MAX_CONCURRENT_DISPATCHES", "").strip() or "3"),
+        "throttle_state_path": _abs(
+            source.get("CHIEF_FEED_THROTTLE_STATE_PATH", "").strip() or "var/chief-feed/concurrency-queue.json"
+        ),
+        "outbox_path": _abs(source.get("CHIEF_FEED_OUTBOX_PATH", "").strip() or "var/chief-feed/outbox.jsonl"),
     }

@@ -168,6 +168,88 @@ def _is_family_held(hold_dir: pathlib.Path, family: str) -> bool:
     return bool(entries & markers)
 
 
+class FamilyConcurrencyThrottler:
+    """Enforces max active workflow dispatches per family (default 3) with fair FIFO backlog queueing."""
+
+    def __init__(self, state_path: str | pathlib.Path, *, max_active: int = 3) -> None:
+        self.state_path = pathlib.Path(state_path)
+        self.max_active = int(max_active)
+        self._queues: dict[str, list[dict[str, Any]]] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if not self.state_path.is_file():
+            return
+        try:
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                self._queues = {str(k).upper(): list(v) for k, v in data.items() if isinstance(v, list)}
+        except Exception:
+            return
+
+    def _save(self) -> None:
+        _atomic_write_text(self.state_path, json.dumps(self._queues, indent=1, sort_keys=True))
+
+    def submit_dispatch(
+        self,
+        family: str,
+        order: dict[str, Any],
+        *,
+        active_count: int,
+        outbox_path: str | pathlib.Path | None = None,
+    ) -> dict[str, Any]:
+        fam_u = str(family or "").strip().upper()
+        card_key = str(order.get("card_key") or "").strip().upper()
+        if int(active_count) >= self.max_active:
+            q = self._queues.setdefault(fam_u, [])
+            if not any(str(x.get("card_key") or "").strip().upper() == card_key for x in q):
+                q.append({**order, "state": "QUEUED"})
+                self._save()
+            evt = {
+                "event_type": "evt.plt.feed.concurrency_throttled.v1",
+                "family": fam_u,
+                "card_key": card_key,
+                "active_count": int(active_count),
+                "max_active": self.max_active,
+                "queued_depth": len(q),
+            }
+            if outbox_path is not None:
+                ob = pathlib.Path(outbox_path)
+                ob.parent.mkdir(parents=True, exist_ok=True)
+                with ob.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(evt, sort_keys=True) + "\n")
+            return {
+                "status": "QUEUED",
+                "throttled": True,
+                "launched": False,
+                "family": fam_u,
+                "card_key": card_key,
+                "active_count": int(active_count),
+                "max_active": self.max_active,
+                "queued_depth": len(q),
+            }
+        return {
+            "status": "LAUNCHED",
+            "throttled": False,
+            "launched": True,
+            "family": fam_u,
+            "card_key": card_key,
+            "active_count": int(active_count),
+            "max_active": self.max_active,
+        }
+
+    def drain_next_queued(self, family: str, *, active_count: int) -> dict[str, Any] | None:
+        fam_u = str(family or "").strip().upper()
+        if int(active_count) >= self.max_active:
+            return None
+        q = self._queues.get(fam_u) or []
+        if not q:
+            return None
+        nxt = q.pop(0)
+        self._save()
+        return nxt
+
+
 class DurableFeedLedger:
     """Durable on-VM JSON ledger deduplicating chief feed dispatches by attempt_key and card_key across restarts."""
 
