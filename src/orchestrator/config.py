@@ -1155,4 +1155,10 @@ def chief_feed_env(env: dict[str, str] | None = None) -> dict[str, Any]:
             or "/etc/agent-host/kaneo-linux-agent-bot.env"
         ),
         "kaneo_project_map": _parse_kaneo_project_map(source),
+        "heartbeat_timeout_s": int(source.get("CHIEF_FEED_HEARTBEAT_TIMEOUT_S", "").strip() or "60"),
+        "heartbeat_miss_threshold": int(source.get("CHIEF_FEED_HEARTBEAT_MISS_THRESHOLD", "").strip() or "3"),
+        "heartbeat_state_path": _abs(
+            source.get("CHIEF_FEED_HEARTBEAT_STATE_PATH", "").strip() or "var/chief-feed/worker-heartbeats.json"
+        ),
+        "outbox_path": _abs(source.get("CHIEF_FEED_OUTBOX_PATH", "").strip() or "var/chief-feed/outbox.jsonl"),
     }

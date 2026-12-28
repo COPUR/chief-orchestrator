@@ -20,6 +20,7 @@ with workflow.unsafe.imports_passed_through():
     import asyncio
     import inspect
     import os
+    import time
     import urllib.error
     import urllib.request
     import yaml
@@ -166,6 +167,106 @@ def _is_family_held(hold_dir: pathlib.Path, family: str) -> bool:
     fam = str(family or "").strip().upper()
     markers = {f"{fam}.hold", f"{fam}.stop", "GLOBAL.hold", "GLOBAL.stop", "halt", "stop"}
     return bool(entries & markers)
+
+
+class WorkerHeartbeatMonitor:
+    """Tracks per-family chief worker heartbeats (60s timeout) and promotes standby after 3 missed heartbeats."""
+
+    def __init__(self, state_path: str | pathlib.Path, *, timeout_s: int = 60, miss_threshold: int = 3) -> None:
+        self.state_path = pathlib.Path(state_path)
+        self.timeout_s = int(timeout_s)
+        self.miss_threshold = int(miss_threshold)
+        self._state: dict[str, dict[str, Any]] = {}
+        self._load()
+
+    def _load(self) -> None:
+        if not self.state_path.is_file():
+            return
+        try:
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                self._state = {str(k).upper(): dict(v) for k, v in data.items() if isinstance(v, dict)}
+        except Exception:
+            return
+
+    def _save(self) -> None:
+        _atomic_write_text(self.state_path, json.dumps(self._state, indent=1, sort_keys=True))
+
+    def record_heartbeat(
+        self,
+        family: str,
+        worker_id: str,
+        *,
+        role: str = "primary",
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        fam_u = str(family or "").strip().upper()
+        ts = float(time.time() if now is None else now)
+        entry = self._state.setdefault(fam_u, {"primary": "", "standby": "", "active": "", "primary_status": "HEALTHY", "last_heartbeat_at": ts})
+        if role == "primary":
+            entry["primary"] = str(worker_id)
+            entry["active"] = str(worker_id)
+            entry["primary_status"] = "HEALTHY"
+            entry["last_heartbeat_at"] = ts
+        else:
+            entry["standby"] = str(worker_id)
+        self._save()
+        return dict(entry)
+
+    def register_standby(self, family: str, worker_id: str) -> dict[str, Any]:
+        return self.record_heartbeat(family, worker_id, role="standby")
+
+    def check_cluster_health(
+        self,
+        family: str,
+        *,
+        now: float | None = None,
+        outbox_path: str | pathlib.Path | None = None,
+    ) -> dict[str, Any]:
+        fam_u = str(family or "").strip().upper()
+        entry = self._state.get(fam_u)
+        if not entry or not entry.get("primary"):
+            return {"family": fam_u, "failover_triggered": False, "primary_status": "HEALTHY", "active_worker": ""}
+
+        ts = float(time.time() if now is None else now)
+        last_hb = float(entry.get("last_heartbeat_at") or ts)
+        elapsed = max(0.0, ts - last_hb)
+        missed = int(elapsed // max(1, self.timeout_s))
+        primary_id = str(entry.get("primary") or "")
+        standby_id = str(entry.get("standby") or "")
+
+        if missed >= self.miss_threshold and standby_id and entry.get("active") != standby_id:
+            entry["primary_status"] = "UNHEALTHY"
+            entry["active"] = standby_id
+            self._save()
+            evt = {
+                "event_type": "evt.plt.feed.worker_failover_triggered.v1",
+                "family": fam_u,
+                "failed_worker": primary_id,
+                "promoted_worker": standby_id,
+                "missed_heartbeats": missed,
+            }
+            if outbox_path is not None:
+                ob = pathlib.Path(outbox_path)
+                ob.parent.mkdir(parents=True, exist_ok=True)
+                with ob.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(evt, sort_keys=True) + "\n")
+            return {
+                "family": fam_u,
+                "failover_triggered": True,
+                "primary_status": "UNHEALTHY",
+                "active_worker": standby_id,
+                "failed_worker": primary_id,
+                "missed_heartbeats": missed,
+            }
+
+        return {
+            "family": fam_u,
+            "failover_triggered": False,
+            "primary_status": str(entry.get("primary_status") or "HEALTHY"),
+            "active_worker": str(entry.get("active") or primary_id),
+            "missed_heartbeats": missed,
+        }
 
 
 class DurableFeedLedger:
@@ -832,6 +933,14 @@ def find_next_approved_order_for_family(
 @activity.defn(name="chief_feed_inspect_board")
 async def chief_feed_inspect_board(family: str) -> dict[str, Any]:
     env_cfg = _cfg_mod.chief_feed_env()
+    hb_path = pathlib.Path(env_cfg["heartbeat_state_path"])
+    if hb_path.is_file():
+        mon = WorkerHeartbeatMonitor(
+            hb_path,
+            timeout_s=int(env_cfg.get("heartbeat_timeout_s", 60)),
+            miss_threshold=int(env_cfg.get("heartbeat_miss_threshold", 3)),
+        )
+        mon.check_cluster_health(family, outbox_path=env_cfg["outbox_path"])
     return await inspect_chief_board_async(family, hold_dir=env_cfg["hold_dir"])
 
 
