@@ -53,7 +53,7 @@ async def main():
         c_ = config.load()
         c = await WB.connect_with_retry()
         try:
-            await GBP.ensure_gate_b_merge_schedule(c)
+            await GBP.ensure_gate_b_merge_schedule_with_retry(c)
         except Exception as exc:
             logging.getLogger("orchestrator.worker").warning("gate-b-merge schedule ensure failed: %s", exc)
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:

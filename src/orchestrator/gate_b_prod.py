@@ -7,9 +7,13 @@ Production is the only active mode (config paused=True -> paused, never dry-run)
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 import json
+import logging
 import pathlib
+import re
+import subprocess
 from typing import Any, Callable, Mapping
 
 from temporalio import activity, workflow
@@ -31,6 +35,171 @@ with workflow.unsafe.imports_passed_through():
 ORCHESTRATOR_REPO = "COPUR/chief-orchestrator"
 WORKFLOW_ID_PATTERN = "/plt/gate-b-merge/orchestrator/v01/{activity}"
 _GATE_B_HOOKS: dict[str, Any] = {}
+_LOGGER = logging.getLogger("orchestrator.gate_b_prod")
+_DEP_MANIFEST_NAMES = frozenset({"requirements.txt", "requirements-dev.txt", "pyproject.toml", "package.json", "pom.xml", "Cargo.toml", "go.mod"})
+
+
+def _default_gh_runner(cmd: list[str], *, timeout: int = 30) -> tuple[int, str, str]:
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, shell=False, check=False)
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def gh_list_open_prs(
+    repo: str,
+    *,
+    gh_app_bin: str | None = None,
+    runner: Callable[..., tuple[int, str, str]] | None = None,
+) -> list[dict[str, Any]]:
+    """List open non-draft PRs for repo via the GitHub App helper."""
+    gh_bin = gh_app_bin or _cfg_mod.gate_b_prod_env()["gh_app_bin"]
+    run_fn = runner or _default_gh_runner
+    cmd = [
+        gh_bin, "pr", "list", "--repo", repo, "--state", "open",
+        "--json", "number,headRefOid,isDraft,author,mergeable,title,body,files,statusCheckRollup,comments",
+    ]
+    rc, stdout, stderr = run_fn(cmd, timeout=30)
+    if rc != 0:
+        raise RuntimeError(_mask(f"gh_list_open_prs failed for {repo} (rc={rc}): {stderr}"))
+    raw = json.loads(stdout) if stdout.strip() else []
+    return filter_scannable_prs(raw if isinstance(raw, list) else [])
+
+
+def gh_fetch_head_sha(
+    repo: str,
+    pr_number: int,
+    *,
+    gh_app_bin: str | None = None,
+    runner: Callable[..., tuple[int, str, str]] | None = None,
+) -> str:
+    """Fetch live PR head SHA immediately before squash-merge."""
+    gh_bin = gh_app_bin or _cfg_mod.gate_b_prod_env()["gh_app_bin"]
+    run_fn = runner or _default_gh_runner
+    rc, stdout, stderr = run_fn([gh_bin, "pr", "view", str(pr_number), "--repo", repo, "--json", "headRefOid"], timeout=30)
+    if rc != 0:
+        raise RuntimeError(_mask(f"gh_fetch_head_sha failed for {repo}#{pr_number}: {stderr}"))
+    obj = json.loads(stdout) if stdout.strip() else {}
+    return str(obj.get("headRefOid") or "").strip()
+
+
+def gh_squash_merge(
+    repo: str,
+    pr_number: int,
+    head_sha: str,
+    *,
+    gh_app_bin: str | None = None,
+    runner: Callable[..., tuple[int, str, str]] | None = None,
+) -> dict[str, Any]:
+    """Squash-merge PR via GitHub App helper pinned to exact head_sha (--match-head-commit)."""
+    gh_bin = gh_app_bin or _cfg_mod.gate_b_prod_env()["gh_app_bin"]
+    run_fn = runner or _default_gh_runner
+    cmd = [gh_bin, "pr", "merge", str(pr_number), "--repo", repo, "--squash", "--match-head-commit", head_sha]
+    rc, stdout, stderr = run_fn(cmd, timeout=60)
+    if rc != 0:
+        raise RuntimeError(_mask(f"gh_squash_merge failed for {repo}#{pr_number}: {stderr}"))
+    return {"merge_sha": head_sha, "output": _mask(stdout.strip())}
+
+
+def parse_gate_b_audit_comment(
+    comments: list[Mapping[str, Any]],
+    *,
+    head_sha: str,
+    author: str,
+    owning_chief: str,
+    trusted_auditors: set[str],
+) -> dict[str, Any]:
+    """Parse latest trusted non-author/non-chief GATE-B-AUDIT comment matching exact head_sha."""
+    trusted_low = {a.strip().lower() for a in trusted_auditors if a.strip()}
+    author_low = str(author or "").strip().lower()
+    chief_low = str(owning_chief or "").strip().lower()
+    for c in reversed(comments or []):
+        body = str(c.get("body") or "")
+        if "[GATE-B-AUDIT]" not in body and "gate-b-audit" not in body.lower():
+            continue
+        raw_auth = c.get("author")
+        auditor = str(raw_auth.get("login") if isinstance(raw_auth, Mapping) else raw_auth or "").strip().lower()
+        if not auditor or (trusted_low and auditor not in trusted_low):
+            continue
+        if auditor == author_low or (chief_low and auditor in (chief_low, f"chief-{chief_low}")):
+            continue
+        m = re.search(r"(\{.*\})", body, flags=re.DOTALL)
+        if not m:
+            continue
+        try:
+            payload = json.loads(m.group(1))
+        except json.JSONDecodeError:
+            continue
+        if str(payload.get("sha") or "").strip() != head_sha:
+            continue
+        b_cov = float(payload.get("bundle_cov") or 0.0)
+        m_cov = float(payload.get("min_module_cov") or 0.0)
+        return {
+            "marker": True,
+            "sha": head_sha,
+            "verdict": str(payload.get("verdict") or "").strip().upper(),
+            "auditor": auditor,
+            "coverage_ok": b_cov >= 85.0 and m_cov >= 85.0,
+            "bundle_cov": b_cov,
+            "min_module_cov": m_cov,
+            "integrity_ok": bool(payload.get("integrity_ok")),
+            "open_blockers": int(payload.get("open_blockers") or 0),
+        }
+    return {"marker": False, "sha": "", "verdict": "", "auditor": "", "coverage_ok": False, "integrity_ok": False}
+
+
+def collect_pr_gate_inputs(
+    repo: str,
+    raw_pr: Mapping[str, Any],
+    *,
+    owning_chief: str,
+    repo_language: str = "python",
+    trusted_auditors: set[str] | None = None,
+) -> dict[str, Any]:
+    """Derive exact-SHA Gate B inputs from raw GitHub App PR payload (missing inputs fail closed)."""
+    head_sha = str(raw_pr.get("headRefOid") or raw_pr.get("head_sha") or "").strip()
+    raw_auth = raw_pr.get("author")
+    author = str(raw_auth.get("login") if isinstance(raw_auth, Mapping) else raw_auth or "").strip()
+    checks = list(raw_pr.get("statusCheckRollup") or [])
+    if not checks:
+        ci_status = "pending"
+    elif any(str(ch.get("status") or "").upper() in ("QUEUED", "IN_PROGRESS", "PENDING") for ch in checks):
+        ci_status = "pending"
+    elif all(str(ch.get("conclusion") or "").upper() in ("SUCCESS", "NEUTRAL", "SKIPPED") for ch in checks):
+        ci_status = "green"
+    else:
+        ci_status = "failed"
+
+    files = [str(f.get("path") if isinstance(f, Mapping) else f) for f in (raw_pr.get("files") or [])]
+    gherkin_ok = any(fp.endswith(".feature") for fp in files)
+    dep_changed = any(pathlib.Path(fp).name in _DEP_MANIFEST_NAMES for fp in files)
+    dep_adoption_ok = (not dep_changed) or any("docs/adoption/" in fp for fp in files)
+
+    trusted = trusted_auditors if trusted_auditors is not None else _cfg_mod.gate_b_prod_env()["trusted_auditors"]
+    audit = parse_gate_b_audit_comment(
+        list(raw_pr.get("comments") or []),
+        head_sha=head_sha,
+        author=author,
+        owning_chief=owning_chief,
+        trusted_auditors=trusted,
+    )
+    return {
+        "repo": repo,
+        "repo_language": repo_language,
+        "pr_number": int(raw_pr.get("number") or 0),
+        "head_sha": head_sha,
+        "card_key": str(raw_pr.get("card_key") or ""),
+        "owning_chief": owning_chief,
+        "author": author,
+        "ci_status": ci_status,
+        "audit": audit,
+        "coverage_bundle_pct": float(audit.get("bundle_cov") or 0.0),
+        "coverage_modules": {"min_module": float(audit.get("min_module_cov") or 0.0)},
+        "manifest_intact": bool(audit.get("integrity_ok")),
+        "gherkin_ok": gherkin_ok,
+        "java_25_ok": True if repo_language != "java" else bool(audit.get("integrity_ok")),
+        "dep_adoption_ok": dep_adoption_ok,
+        "open_blockers": int(audit.get("open_blockers", 1) if audit.get("marker") else 1),
+        "mergeable": str(raw_pr.get("mergeable") or "").upper() == "MERGEABLE",
+    }
 
 
 def _now_utc() -> str:
@@ -105,6 +274,28 @@ async def ensure_gate_b_merge_schedule(client: Any, *, env_cfg: Mapping[str, Any
         if "already exists" in str(exc).lower():
             return {"schedule_id": sid, "interval_s": iv, "overlap_policy": "SKIP", "already_exists": True}
         raise
+
+
+async def ensure_gate_b_merge_schedule_with_retry(
+    client: Any,
+    *,
+    env_cfg: Mapping[str, Any] | None = None,
+    max_attempts: int = 3,
+    backoff_s: float = 0.25,
+) -> dict[str, Any]:
+    """Ensure gate-b-merge schedule at boot with bounded retry and redacted logging."""
+    last_exc: Exception | None = None
+    for attempt in range(max_attempts):
+        try:
+            res = await ensure_gate_b_merge_schedule(client, env_cfg=env_cfg)
+            _LOGGER.info("gate-b-merge schedule ensured: %s", res)
+            return res
+        except Exception as exc:
+            last_exc = exc
+            _LOGGER.warning("gate-b-merge schedule ensure attempt %d failed: %s", attempt + 1, _mask(str(exc)))
+            if attempt < max_attempts - 1 and backoff_s > 0:
+                await asyncio.sleep(backoff_s * (attempt + 1))
+    raise RuntimeError(_mask(f"gate-b-merge schedule ensure failed after {max_attempts} attempts: {last_exc}"))
 
 
 def _check_independent_audit(pr: Mapping[str, Any]) -> tuple[bool, str]:
@@ -208,7 +399,7 @@ def evaluate_and_merge_pr_prod(
     pr_ref = f"{repo}#{pr_num}"
 
     existing = store.get(repo, pr_num, head_sha)
-    if existing is not None:
+    if existing is not None and existing.get("status") in ("merged", "held"):
         return {**existing, "status": "idempotent_replay"}
 
     if pr_ref in held_prs:
@@ -222,11 +413,22 @@ def evaluate_and_merge_pr_prod(
             "gates": {},
             "reasons": ["held_pr"],
         }
+        store.put(repo, pr_num, head_sha, rec)
         ledger.append(rec)
+        msg = _mask(f"[GATE-B HELD] repo={repo} pr=#{pr_num} sha={head_sha} reasons=['held_pr']")
+        if pr_commenter is not None:
+            pr_commenter(repo, pr_num, msg)
+        if kaneo_commenter is not None and card_key:
+            kaneo_commenter(card_key, msg)
         return rec
 
     gates, reasons = evaluate_pr_gates(pr)
     if reasons:
+        same_blocked = (
+            existing is not None
+            and existing.get("status") == "blocked"
+            and list(existing.get("reasons") or []) == list(reasons)
+        )
         rec = {
             "status": "blocked",
             "mode": "production",
@@ -239,11 +441,12 @@ def evaluate_and_merge_pr_prod(
         }
         store.put(repo, pr_num, head_sha, rec)
         ledger.append(rec)
-        msg = _mask(f"[GATE-B BLOCKED] repo={repo} pr=#{pr_num} sha={head_sha} reasons={reasons}")
-        if pr_commenter is not None:
-            pr_commenter(repo, pr_num, msg)
-        if kaneo_commenter is not None and card_key:
-            kaneo_commenter(card_key, msg)
+        if not same_blocked:
+            msg = _mask(f"[GATE-B BLOCKED] repo={repo} pr=#{pr_num} sha={head_sha} reasons={reasons}")
+            if pr_commenter is not None:
+                pr_commenter(repo, pr_num, msg)
+            if kaneo_commenter is not None and card_key:
+                kaneo_commenter(card_key, msg)
         if rework_escalator is not None:
             rework_escalator(owning_chief, rec)
         return rec
@@ -359,8 +562,9 @@ class GateBProductionMergeWorkflow:
 
     @workflow.run
     async def run(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        timeout_s = max(180, int(cfg.get("activity_timeout_s") or 300))
         return await workflow.execute_activity(
             "gate_b_production_sweep_activity",
             cfg,
-            start_to_close_timeout=timedelta(seconds=120),
+            start_to_close_timeout=timedelta(seconds=timeout_s),
         )

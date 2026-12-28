@@ -1172,6 +1172,14 @@ def gate_b_prod_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "COPUR/chief-orchestrator#153",
     )
     held_prs = set(_parse_csv_tokens(source.get("GATE_B_HELD_PRS", ""), default_holds))
+    raw_act_to = int(source.get("GATE_B_ACTIVITY_TIMEOUT_S", "").strip() or "300")
+    activity_timeout_s = max(180, raw_act_to)
+    trusted_auditors = set(
+        _parse_csv_tokens(
+            source.get("GATE_B_TRUSTED_AUDITORS", ""),
+            ("independent-auditor", "engineering-lead", "gate-b-auditor"),
+        )
+    )
     return {
         "mode": "production",
         "paused": source.get("GATE_B_MERGE_PAUSED", "").strip().lower() in ("1", "true", "yes"),
@@ -1179,6 +1187,9 @@ def gate_b_prod_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "interval_s": interval_s,
         "overlap_policy": (source.get("GATE_B_MERGE_OVERLAP_POLICY", "").strip() or "SKIP").upper(),
         "namespace": source.get("TEMPORAL_NAMESPACE", "").strip() or "agentops",
+        "activity_timeout_s": activity_timeout_s,
+        "gh_app_bin": source.get("GATE_B_GH_APP_BIN", "").strip() or "/opt/agent-host/bin/gh-app",
+        "trusted_auditors": trusted_auditors,
         "ledger_path": _abs(source.get("GATE_B_LEDGER_PATH", "").strip() or "var/gate-b/gate-b-decisions.jsonl"),
         "decision_store_path": _abs(source.get("GATE_B_DECISION_STORE_PATH", "").strip() or "var/gate-b/decisions.json"),
         "held_prs": held_prs,
