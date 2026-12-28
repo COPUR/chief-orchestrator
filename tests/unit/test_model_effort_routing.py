@@ -305,3 +305,124 @@ def test_golden_principles_rule_gov_05_and_dec_16_present_add_only():
     rules = idx.get("rules", idx) if isinstance(idx, dict) else idx
     found = [r for r in rules if isinstance(r, dict) and r.get("id") == "RULE-GOV-05"]
     assert len(found) == 1 and found[0]["severity"] == "BLOCKER"
+
+
+def test_addendum_no_default_effort_model_thinking_in_dispatch_paths_and_agy_dispatch_exits_nonzero(tmp_path):
+    import os
+    import subprocess
+    from orchestrator.intake import bridge as IB
+
+    # 1. agy_dispatch.sh MUST exit non-zero when AGY_EFFORT is unset and order has no Effort: line
+    order_f = tmp_path / "order-no-effort.md"
+    order_f.write_text("ORDERS v2\nCard: PLT-999\nFamily: PLT\n", encoding="utf-8")
+    clean_env = {k: v for k, v in os.environ.items() if k not in ("AGY_EFFORT", "AGY_MODEL")}
+    clean_env["GROK_HANDOVER"] = str(tmp_path / "gh")
+    clean_env["AGY_RESULT_DIR"] = str(tmp_path / "res")
+    proc = subprocess.run(
+        ["bash", str(ROOT / "deploy/vm/agy_dispatch.sh"), "PLT", str(order_f)],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode != 0
+    assert "effort" in (proc.stderr + proc.stdout).lower()
+
+    # 2. intake/bridge.py validate_effort must fail closed when unset (no default "low")
+    with pytest.raises(ValueError):
+        IB.validate_effort(None)
+    with pytest.raises(ValueError):
+        IB.validate_effort("")
+
+    # 3. Static grep guard: no silent effort-default literals in dispatch paths
+    agy_txt = (ROOT / "deploy/vm/agy_dispatch.sh").read_text(encoding="utf-8")
+    assert "${EFFORT:-low}" not in agy_txt and "${AGY_EFFORT:-low}" not in agy_txt
+    mr_txt = (ROOT / "src/orchestrator/model_routing.py").read_text(encoding="utf-8")
+    for forbidden in ('or "T1"', 'or "S2"', 'or "low"', 'or "unknown"', "or 'off'"):
+        assert forbidden not in mr_txt, f"silent default {forbidden} found in model_routing.py"
+
+
+def test_addendum_vm_dispatch_requires_routing_decision_and_passes_model_effort_thinking(tmp_path):
+    import subprocess
+    from orchestrator import model_routing as MR
+    from orchestrator import vm_dispatch as VMD
+
+    hold_dir = tmp_path / "locks"
+    hold_dir.mkdir()
+    order_f = tmp_path / "plt-920.md"
+    order_f.write_text("ORDERS v2\nCard: PLT-920\nFamily: PLT\n", encoding="utf-8")
+    cfg = {
+        "vm_dispatch": {
+            "enabled": True,
+            "script_path": str(ROOT / "deploy/vm/agy_dispatch.sh"),
+            "families": ["PLT"],
+            "timeout_s": 30,
+            "state_file": str(tmp_path / "idem.json"),
+            "hold_dir": str(hold_dir),
+            "kaneo_secret_file": "",
+            "kaneo_base_url": "http://127.0.0.1:5173",
+            "released_cards": [],
+        },
+        "kaneo": {"expected_owners": {}},
+    }
+
+    # Unrouted dispatch -> refused fail-closed, 0 subprocess calls
+    vis = _FakeVisibilityStore()
+    called = {"n": 0}
+    with pytest.raises(MR.MissingRoutingDecisionError):
+        VMD.dispatch_vm_chief_order(
+            cfg,
+            "PLT",
+            str(order_f),
+            card_key="PLT-920",
+            attempt_key="PLT-920:1",
+            visibility_store=vis,
+            runner=lambda cmd, timeout=30, env=None: (called.__setitem__("n", called["n"] + 1) or subprocess.CompletedProcess(cmd, 0, "", "")),
+        )
+    assert called["n"] == 0
+
+    # Routed dispatch -> passes AGY_MODEL, AGY_EFFORT, AGY_THINKING_MODE, AGY_THINKING_BUDGET
+    ledger = MR.AgentEconomicsLedger(tmp_path / "econ.jsonl")
+    dec = MR.compute_routing_decision(
+        card_key="PLT-920",
+        family="PLT",
+        role="implementer",
+        band="S3",
+        risk_flags=["security"],
+        visibility_store=vis,
+        ledger=ledger,
+    )
+    res_file = tmp_path / "res.json"
+    res_file.write_text('{"family":"PLT","order":"x","exit_code":0,"status":"ok","conversation_id":"c1"}', encoding="utf-8")
+    seen_env: dict[str, str] = {}
+
+    def _capture_runner(cmd, timeout=30, env=None):
+        seen_env.update(env or {})
+        return subprocess.CompletedProcess(cmd, 0, stdout=str(res_file) + "\n", stderr="")
+
+    out = VMD.dispatch_vm_chief_order(
+        cfg,
+        "PLT",
+        str(order_f),
+        card_key="PLT-920",
+        attempt_key="PLT-920:2",
+        visibility_store=vis,
+        runner=_capture_runner,
+        kaneo_poster=lambda *a: {"ok": True},
+    )
+    assert out["status"] == "ok"
+    assert seen_env["AGY_MODEL"] == dec["model"]
+    assert seen_env["AGY_EFFORT"] == dec["effort"]
+    assert seen_env["AGY_THINKING_MODE"] == dec["thinking_mode"]
+    assert seen_env["AGY_THINKING_BUDGET"] == str(dec["thinking_budget"])
+
+
+def test_addendum_model_routing_fails_closed_on_missing_band_role_or_invalid_sa_record(tmp_path):
+    from orchestrator import model_routing as MR
+
+    with pytest.raises(MR.InvalidRoutingAttributeError):
+        MR.compute_routing_decision(card_key="PLT-921", family="PLT", role="implementer", band="")
+    with pytest.raises(MR.InvalidRoutingAttributeError):
+        MR.compute_routing_decision(card_key="PLT-922", family="PLT", role="", band="S2")
+    with pytest.raises(MR.InvalidRoutingAttributeError):
+        MR._upsert_routing_search_attributes({"card_key": "PLT-923"})
