@@ -1170,5 +1170,4 @@ def model_routing_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "namespace": source.get("ROUTING_TEMPORAL_NAMESPACE", "").strip() or "agentops",
         "min_recal_samples": int(source.get("ROUTING_RECAL_MIN_SAMPLES", "").strip() or "20"),
         "drift_threshold_pct": float(source.get("ROUTING_DRIFT_THRESHOLD_PCT", "").strip() or "15.0"),
-        "redis_ttl_s": int(source.get("ROUTING_REDIS_TTL_S", "").strip() or "86400"),
     }

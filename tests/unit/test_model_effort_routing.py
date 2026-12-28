@@ -149,7 +149,12 @@ def test_rework_escalation_and_green_de_escalation_in_temporal_workflow(tmp_path
                         id="/plt/orchestrator/routing-decision/v01/PLT-906",
                         task_queue="routing-lifecycle",
                     )
-                    d0 = await handle.query(MR.RoutingDecisionWorkflow.current_routing)
+                    d0: dict = {}
+                    for _ in range(40):
+                        d0 = await handle.query(MR.RoutingDecisionWorkflow.current_routing)
+                        if d0.get("card_key") == "PLT-906":
+                            break
+                        await asyncio.sleep(0.05)
                     assert d0["card_key"] == "PLT-906"
                     assert d0["effort"] in ("low", "medium", "high")
 

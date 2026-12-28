@@ -1,9 +1,10 @@
 """Autonomous fail-closed model & effort routing engine (PLT-274 / RULE-GOV-05 / DEC-16).
 
-Evaluates the full model-attribute set, persists task-lifetime routing state in Redis `routing:<card>`,
-logs append-only metadata (`prompt_sha256`, zero prompt body/PII) to `agent_economics`, enforces
-Temporal pre-dispatch + 15m `SKIP` `routing-reconcile` schedule, runs nightly recalibration, and
-renders Turkish Telegram telemetry strictly from Redis + ledger.
+Evaluates the full model-attribute set, persists task-lifetime routing state in Temporal workflow
+state, memo, and visibility search attributes (RoutingTier, RoutingModel, RoutingBand,
+RoutingEffort, RoutingThinking) plus the append-only `agent_economics` ledger (`prompt_sha256`,
+zero prompt body/PII), enforces 15m `SKIP` `routing-reconcile` schedule, runs nightly
+recalibration, and renders Turkish Telegram telemetry strictly from Temporal visibility + ledger.
 """
 
 from __future__ import annotations
@@ -18,7 +19,6 @@ from temporalio import activity, workflow
 from temporalio.common import SearchAttributeKey
 
 with workflow.unsafe.imports_passed_through():
-    import os
     import yaml
     from temporalio.client import (
         Schedule,
@@ -35,6 +35,8 @@ with workflow.unsafe.imports_passed_through():
 ROUTING_TIER_SA = SearchAttributeKey.for_keyword("RoutingTier")
 ROUTING_MODEL_SA = SearchAttributeKey.for_keyword("RoutingModel")
 ROUTING_BAND_SA = SearchAttributeKey.for_keyword("RoutingBand")
+ROUTING_EFFORT_SA = SearchAttributeKey.for_keyword("RoutingEffort")
+ROUTING_THINKING_SA = SearchAttributeKey.for_keyword("RoutingThinking")
 
 TIER_ORDER: tuple[str, ...] = ("T1", "T2", "T3", "T4")
 REQUIRED_ROUTING_ATTRS: tuple[str, ...] = (
@@ -69,13 +71,13 @@ class InvalidRoutingAttributeError(ValueError):
     """Raised fail-closed when a required routing attribute is missing or invalid."""
 
 
-class RoutingRedisUnavailableError(RuntimeError):
-    """Raised fail-closed when Redis routing state cannot be read or written."""
+class RoutingVisibilityUnavailableError(RuntimeError):
+    """Raised fail-closed when Temporal routing visibility/state cannot be read or written."""
 
 
-def set_routing_runtime_hooks(*, redis_client: Any = None, ledger: Any = None) -> dict[str, Any]:
-    if redis_client is not None:
-        _ROUTING_HOOKS["redis_client"] = redis_client
+def set_routing_runtime_hooks(*, visibility_store: Any = None, ledger: Any = None) -> dict[str, Any]:
+    if visibility_store is not None:
+        _ROUTING_HOOKS["visibility_store"] = visibility_store
     if ledger is not None:
         _ROUTING_HOOKS["ledger"] = ledger
     return dict(_ROUTING_HOOKS)
@@ -141,6 +143,28 @@ def validate_routing_decision(decision: Mapping[str, Any]) -> dict[str, Any]:
     return dict(decision)
 
 
+def build_routing_memo(decision: Mapping[str, Any]) -> dict[str, Any]:
+    """Build a validated Temporal workflow memo payload for child workflows and continue-as-new."""
+    valid = validate_routing_decision(decision)
+    return {
+        "card_key": valid["card_key"],
+        "tier": valid["tier"],
+        "model": valid["model"],
+        "provider": valid["provider"],
+        "effort": valid["effort"],
+        "band": str(valid.get("band") or "S2"),
+        "thinking_mode": valid["thinking_mode"],
+        "thinking_budget": valid["thinking_budget"],
+        "temperature": valid["temperature"],
+        "max_output_tokens": valid["max_output_tokens"],
+        "context_window": valid["context_window"],
+        "Q": valid["Q"],
+        "floor": valid["floor"],
+        "estimated_cost_per_step": valid["estimated_cost_per_step"],
+        "rationale": valid["rationale"],
+    }
+
+
 class AgentEconomicsLedger:
     """Append-only JSONL ledger storing routing metadata + prompt_sha256 (zero prompt body or PII)."""
 
@@ -167,31 +191,22 @@ class AgentEconomicsLedger:
         return out
 
 
-def _redis_key(card_key: str) -> str:
-    return f"routing:{str(card_key).strip().upper()}"
-
-
-def require_routing_decision(card_key: str, *, redis_client: Any) -> dict[str, Any]:
-    """Fail closed if Redis is unreachable or no valid routing decision exists for card_key."""
+def require_routing_decision(card_key: str, *, visibility_store: Any) -> dict[str, Any]:
+    """Fail closed if Temporal visibility is unreachable or no valid routing decision exists for card_key."""
     try:
-        raw = redis_client.get(_redis_key(card_key))
+        record = visibility_store.get(str(card_key).strip().upper())
     except Exception as exc:
-        raise RoutingRedisUnavailableError(f"Redis unavailable reading routing state: {type(exc).__name__}") from exc
-    if not raw:
-        raise MissingRoutingDecisionError(f"no routing decision found in Redis for {card_key}")
-    try:
-        parsed = json.loads(raw)
-    except Exception as exc:
-        raise InvalidRoutingAttributeError(f"corrupt routing JSON for {card_key}") from exc
-    return validate_routing_decision(parsed)
-
-
-def complete_routing_lifecycle(card_key: str, *, redis_client: Any) -> None:
-    """Delete routing:<card> on task completion (fail closed if Redis is down)."""
-    try:
-        redis_client.delete(_redis_key(card_key))
-    except Exception as exc:
-        raise RoutingRedisUnavailableError(f"Redis unavailable cleaning up routing state: {type(exc).__name__}") from exc
+        raise RoutingVisibilityUnavailableError(
+            f"Temporal visibility unavailable reading routing state: {type(exc).__name__}"
+        ) from exc
+    if not record:
+        raise MissingRoutingDecisionError(f"no routing decision found in Temporal state for {card_key}")
+    if isinstance(record, str):
+        try:
+            record = json.loads(record)
+        except Exception as exc:
+            raise InvalidRoutingAttributeError(f"corrupt routing JSON for {card_key}") from exc
+    return validate_routing_decision(record)
 
 
 def compute_routing_decision(
@@ -207,10 +222,10 @@ def compute_routing_decision(
     request_changes: int = 0,
     input_spec_sound: bool = True,
     routing_table_path: str | pathlib.Path | None = None,
-    redis_client: Any = None,
+    visibility_store: Any = None,
     ledger: AgentEconomicsLedger | None = None,
 ) -> dict[str, Any]:
-    """Compute autonomous fail-closed routing decision, persist to Redis routing:<card> and agent_economics ledger."""
+    """Compute autonomous fail-closed routing decision, persist to Temporal visibility/state and agent_economics ledger."""
     table = load_routing_table(routing_table_path)
     band_u = str(band or "S2").strip().upper()
     role_l = str(role or "implementer").strip().lower()
@@ -232,18 +247,15 @@ def compute_routing_decision(
             candidates.append((ratio, prof, q))
 
     if not candidates:
-        # Pick highest-quality available profile if floor exceeds all
-        avail = [( _compute_quality_score(p), p) for p in table["profiles"] if p.get("provider_available", False)]
+        avail = [(_compute_quality_score(p), p) for p in table["profiles"] if p.get("provider_available", False)]
         if not avail:
             raise InvalidRoutingAttributeError("no available provider profile in routing table")
         avail.sort(key=lambda x: x[0], reverse=True)
         chosen_q, chosen = avail[0]
     else:
-        # Maximize Q / cost_per_step among profiles clearing quality_floor
         candidates.sort(key=lambda x: x[0], reverse=True)
         _, chosen, chosen_q = candidates[0]
 
-    # Rework escalation (+1 tier on 2 failed sound-input rounds, grader hash mismatch, or 2 REQUEST_CHANGES)
     escalate = input_spec_sound and (failed_rounds >= 2 or grader_hash_mismatch or request_changes >= 2)
     rework_round = max(failed_rounds, request_changes)
     if escalate:
@@ -289,12 +301,13 @@ def compute_routing_decision(
     }
     validate_routing_decision(decision)
 
-    if redis_client is not None:
+    if visibility_store is not None:
         try:
-            ttl_s = int(_cfg_mod.model_routing_env()["redis_ttl_s"])
-            redis_client.set(_redis_key(card_key), json.dumps(decision, sort_keys=True), ex=ttl_s)
+            visibility_store.put(decision["card_key"], decision)
         except Exception as exc:
-            raise RoutingRedisUnavailableError(f"Redis unavailable persisting routing state: {type(exc).__name__}") from exc
+            raise RoutingVisibilityUnavailableError(
+                f"Temporal visibility unavailable persisting routing state: {type(exc).__name__}"
+            ) from exc
 
     if ledger is not None:
         ledger.append(decision)
@@ -327,30 +340,29 @@ async def ensure_routing_reconcile_schedule(client: Any, *, env_cfg: Mapping[str
 def reconcile_routing_tasks(
     tasks: list[Mapping[str, Any]],
     *,
-    redis_client: Any,
+    visibility_store: Any,
     ledger: AgentEconomicsLedger | None = None,
 ) -> dict[str, int]:
-    """Idempotently assign missing routing decisions and escalate running tasks on rework."""
+    """Idempotently assign missing routing decisions and escalate running tasks via Temporal visibility + ledger."""
     assigned = 0
     escalated = 0
     for t in tasks:
         ck = str(t.get("card_key") or "").strip().upper()
         if not ck:
             continue
-        raw = redis_client.get(_redis_key(ck))
-        if not raw:
+        cur = visibility_store.get(ck)
+        if not cur:
             compute_routing_decision(
                 card_key=ck,
                 family=str(t.get("family") or "PLT"),
                 role=str(t.get("role") or "implementer"),
                 band=str(t.get("band") or "S2"),
                 risk_flags=list(t.get("risk_flags") or []),
-                redis_client=redis_client,
+                visibility_store=visibility_store,
                 ledger=ledger,
             )
             assigned += 1
         else:
-            cur = json.loads(raw)
             req_chg = int(t.get("request_changes") or 0)
             fails = int(t.get("failed_rounds") or 0)
             if (req_chg >= 2 or fails >= 2) and not cur.get("escalated"):
@@ -362,7 +374,7 @@ def reconcile_routing_tasks(
                     risk_flags=list(cur.get("flags") or []),
                     failed_rounds=fails,
                     request_changes=req_chg,
-                    redis_client=redis_client,
+                    visibility_store=visibility_store,
                     ledger=ledger,
                 )
                 escalated += 1
@@ -407,20 +419,19 @@ def run_nightly_recalibration(
 
 def render_turkish_routing_telemetry(
     *,
-    redis_client: Any,
+    visibility_records: list[Mapping[str, Any]],
     ledger: AgentEconomicsLedger,
     refused_count: int = 0,
     slot: str = "15m",
 ) -> str:
-    """Render top summary + per-run detail lines strictly from Redis routing:<card> and agent_economics ledger."""
+    """Render top summary + per-run detail lines strictly from Temporal visibility records and agent_economics ledger."""
     runs: list[dict[str, Any]] = []
     seen_cards: set[str] = set()
-    for k in redis_client.keys("routing:*"):
-        raw = redis_client.get(k)
-        if raw:
-            obj = json.loads(raw)
-            runs.append(obj)
-            seen_cards.add(str(obj.get("card_key") or ""))
+    for obj in visibility_records:
+        if isinstance(obj, Mapping):
+            rec = dict(obj)
+            runs.append(rec)
+            seen_cards.add(str(rec.get("card_key") or ""))
     for rec in ledger.read_all():
         if str(rec.get("card_key") or "") not in seen_cards:
             runs.append(rec)
@@ -459,7 +470,7 @@ def render_turkish_routing_telemetry(
 @activity.defn(name="routing_compute_decision")
 def routing_compute_decision(payload: dict[str, Any]) -> dict[str, Any]:
     env_cfg = _cfg_mod.model_routing_env()
-    redis_cli = _ROUTING_HOOKS.get("redis_client")
+    vis = _ROUTING_HOOKS.get("visibility_store")
     ledger = _ROUTING_HOOKS.get("ledger") or AgentEconomicsLedger(env_cfg["ledger_path"])
     return compute_routing_decision(
         card_key=str(payload.get("card_key") or ""),
@@ -469,28 +480,79 @@ def routing_compute_decision(payload: dict[str, Any]) -> dict[str, Any]:
         risk_flags=list(payload.get("risk_flags") or []),
         prompt_text=str(payload.get("prompt_text") or ""),
         failed_rounds=int(payload.get("failed_rounds") or 0),
+        grader_hash_mismatch=bool(payload.get("grader_hash_mismatch", False)),
         request_changes=int(payload.get("request_changes") or 0),
-        redis_client=redis_cli,
+        input_spec_sound=bool(payload.get("input_spec_sound", True)),
+        visibility_store=vis,
         ledger=ledger,
+    )
+
+
+def _upsert_routing_search_attributes(decision: Mapping[str, Any]) -> None:
+    thinking_val = f"{decision.get('thinking_mode', 'off')}:{decision.get('thinking_budget', 0)}"
+    workflow.upsert_search_attributes(
+        [
+            ROUTING_TIER_SA.value_set(str(decision.get("tier") or "T1")),
+            ROUTING_MODEL_SA.value_set(str(decision.get("model") or "unknown")),
+            ROUTING_BAND_SA.value_set(str(decision.get("band") or "S2")),
+            ROUTING_EFFORT_SA.value_set(str(decision.get("effort") or "low")),
+            ROUTING_THINKING_SA.value_set(thinking_val),
+        ]
     )
 
 
 @workflow.defn(name="RoutingDecisionWorkflow")
 class RoutingDecisionWorkflow:
-    """Native Temporal pre-dispatch routing workflow updating RoutingTier/RoutingModel/RoutingBand."""
+    """Native Temporal pre-dispatch routing workflow with query, signal/update escalation, and search attributes."""
+
+    def __init__(self) -> None:
+        self._cfg: dict[str, Any] = {}
+        self._decision: dict[str, Any] = {}
+        self._completed: bool = False
+
+    @workflow.query
+    def current_routing(self) -> dict[str, Any]:
+        return dict(self._decision)
+
+    @workflow.signal
+    async def escalate(self, payload: dict[str, Any]) -> None:
+        await self.apply_escalation(payload)
+
+    @workflow.update
+    async def apply_escalation(self, payload: dict[str, Any]) -> dict[str, Any]:
+        merged = {
+            **self._cfg,
+            "failed_rounds": int(payload.get("failed_rounds") or 0),
+            "grader_hash_mismatch": bool(payload.get("grader_hash_mismatch", False)),
+            "request_changes": int(payload.get("request_changes") or 0),
+            "input_spec_sound": bool(payload.get("input_spec_sound", True)),
+        }
+        res = await workflow.execute_activity(
+            "routing_compute_decision",
+            merged,
+            start_to_close_timeout=timedelta(seconds=30),
+        )
+        self._decision = dict(res)
+        _upsert_routing_search_attributes(self._decision)
+        return dict(self._decision)
+
+    @workflow.signal
+    async def complete_green(self) -> None:
+        self._decision["status"] = "finished"
+        self._decision["escalated"] = False
+        _upsert_routing_search_attributes(self._decision)
+        self._completed = True
 
     @workflow.run
     async def run(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        self._cfg = dict(cfg)
         res = await workflow.execute_activity(
             "routing_compute_decision",
-            cfg,
+            self._cfg,
             start_to_close_timeout=timedelta(seconds=30),
         )
-        workflow.upsert_search_attributes(
-            [
-                ROUTING_TIER_SA.value_set(str(res.get("tier") or "T1")),
-                ROUTING_MODEL_SA.value_set(str(res.get("model") or "unknown")),
-                ROUTING_BAND_SA.value_set(str(res.get("band") or "S2")),
-            ]
-        )
-        return res
+        self._decision = dict(res)
+        _upsert_routing_search_attributes(self._decision)
+        if bool(self._cfg.get("wait_for_signals", False)):
+            await workflow.wait_condition(lambda: self._completed)
+        return dict(self._decision)
