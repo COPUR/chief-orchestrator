@@ -1156,3 +1156,40 @@ def chief_feed_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         ),
         "kaneo_project_map": _parse_kaneo_project_map(source),
     }
+
+
+def exception_handler_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor reactive exception-handler settings via single config loader."""
+    source = os.environ if env is None else env
+    state_dir = source.get("EXCEPTION_HANDLER_STATE_DIR", "").strip() or "var/exception-handler"
+    family_repos = {
+        "PLT": "COPUR/chief-orchestrator",
+        "DEN": "COPUR/daily-ev-news-agent",
+        "CON": "COPUR/EV_PnC_Consent_decision",
+        "OPF": "COPUR/OPF_Agentive_Platform_V4",
+        "MSF": "COPUR/MasruFi_Framework",
+        "LEND": "COPUR/enhanced-loan-management",
+        "CBDC": "COPUR/enterprise-loan-management-system",
+    }
+    raw_repos = source.get("EXCEPTION_HANDLER_FAMILY_REPOS", "").strip()
+    if raw_repos:
+        for item in raw_repos.split(","):
+            if "=" in item:
+                k, v = item.split("=", 1)
+                if k.strip() and v.strip():
+                    family_repos[k.strip().upper()] = v.strip()
+    return {
+        "schedule_id": source.get("EXCEPTION_HANDLER_SCHEDULE_ID", "").strip() or "exception-handler-15m",
+        "interval_s": int(source.get("EXCEPTION_HANDLER_INTERVAL_S", "").strip() or "900"),
+        "overlap_policy": (source.get("EXCEPTION_HANDLER_OVERLAP_POLICY", "").strip() or "SKIP").upper(),
+        "namespace": source.get("EXCEPTION_HANDLER_NAMESPACE", "").strip() or "agentops",
+        "state_dir": _abs(state_dir),
+        "issue_label": source.get("EXCEPTION_HANDLER_ISSUE_LABEL", "").strip() or "exception-proposal",
+        "drafter_role": source.get("EXCEPTION_HANDLER_DRAFTER_ROLE", "").strip() or "business-architect-drafter",
+        "approver_role": source.get("EXCEPTION_HANDLER_APPROVER_ROLE", "").strip() or "engineering-lead",
+        "escalated_role": source.get("EXCEPTION_HANDLER_ESCALATED_ROLE", "").strip() or "senior-implementer",
+        "heartbeat_timeout_s": int(source.get("EXCEPTION_HANDLER_HEARTBEAT_TIMEOUT_S", "").strip() or "60"),
+        "max_code_retries": int(source.get("EXCEPTION_HANDLER_MAX_CODE_RETRIES", "").strip() or "2"),
+        "max_transient_retries": int(source.get("EXCEPTION_HANDLER_MAX_TRANSIENT_RETRIES", "").strip() or "4"),
+        "family_repos": family_repos,
+    }
