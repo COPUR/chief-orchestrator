@@ -215,15 +215,21 @@ class RepoRegistry:
         self._mapping = {k.upper(): set(v) for k, v in mapping.items()}
 
     @classmethod
-    def from_orchestrator_yaml(cls, config_path: str | Path) -> "RepoRegistry":
+    def from_config_dict(cls, data: dict[str, Any] | None) -> "RepoRegistry":
         mapping: dict[str, set[str]] = {k: set(v) for k, v in CANONICAL_REPO_MAP.items()}
-        data = yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}
-        for entry in data.get("repos") or []:
+        for entry in (data or {}).get("repos") or []:
+            if not isinstance(entry, dict):
+                continue
             chief = str(entry.get("chief", "")).upper().strip()
             repo = str(entry.get("repo", "")).strip()
             if chief and repo:
                 mapping.setdefault(chief, set()).add(repo)
         return cls(mapping)
+
+    @classmethod
+    def from_orchestrator_yaml(cls, config_path: str | Path) -> "RepoRegistry":
+        data = yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}
+        return cls.from_config_dict(data if isinstance(data, dict) else {})
 
     def validate(self, card_key: str, family: str, target_repo: str) -> tuple[bool, str]:
         prefix = card_key.split("-", 1)[0].upper() if "-" in card_key else ""
@@ -640,7 +646,7 @@ async def run_gate_a_activity(inp: GateAChecklistInput) -> dict[str, Any]:
 class GateAAutomationWorkflow:
     @workflow.run
     async def run(self, inp: GateAChecklistInput) -> dict[str, Any]:
-        timeout_s = max(60, int(getattr(inp, "activity_timeout_s", 300) or 300))
+        timeout_s = max(300, int(getattr(inp, "activity_timeout_s", 300) or 300))
         return await workflow.execute_activity(
             run_gate_a_activity,
             inp,

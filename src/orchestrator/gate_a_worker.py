@@ -147,7 +147,7 @@ def _project_id_from_config(cfg_path: str, family_slug: str) -> str:
 
 
 def compute_gate_a_activity_timeout_s(cfg_data: dict[str, Any]) -> int:
-    """Compute activity start_to_close_timeout >= max configured provider timeout_s."""
+    """Compute max configured provider timeout_s (floor 60s)."""
     gate_a = cfg_data.get("gate_a") or {}
     providers = gate_a.get("providers") or {}
     max_t = 60
@@ -158,6 +158,36 @@ def compute_gate_a_activity_timeout_s(cfg_data: dict[str, Any]) -> int:
             except (TypeError, ValueError):
                 pass
     return max_t
+
+
+def effective_gate_a_activity_timeout_s(cfg_data: dict[str, Any]) -> int:
+    """Compute Temporal activity start_to_close_timeout with headroom above provider timeout_s (300s..900s)."""
+    provider_t = compute_gate_a_activity_timeout_s(cfg_data)
+    return min(900, max(300, provider_t * 2 + 60))
+
+
+_TRANSIENT_TIMEOUT_MARKERS = (
+    "timeouterror",
+    "timed out",
+    "starttoclose",
+    "scheduletoclose",
+    "provider_timeout",
+    "deadlineexceeded",
+)
+
+
+def _is_transient_timeout_error(exc_or_reason: BaseException | str) -> bool:
+    if isinstance(exc_or_reason, (TimeoutError, asyncio.TimeoutError)):
+        return True
+    cur: BaseException | None = exc_or_reason if isinstance(exc_or_reason, BaseException) else None
+    while cur is not None:
+        if isinstance(cur, (TimeoutError, asyncio.TimeoutError)):
+            return True
+        if any(m in f"{type(cur).__name__}: {cur}".lower() for m in _TRANSIENT_TIMEOUT_MARKERS):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    text = str(exc_or_reason or "").lower()
+    return any(m in text for m in _TRANSIENT_TIMEOUT_MARKERS)
 
 
 def _resolve_kaneo_task_id(
@@ -437,13 +467,16 @@ async def process_intake_once(
     cfg_data = (yaml.safe_load(cfg_p.read_text(encoding="utf-8")) or {}) if (cfg_p and cfg_p.exists()) else {}
     expected_owners = (cfg_data.get("kaneo") or {}).get("expected_owners") or {}
     roles = load_roles_config_from_yaml(cfg_p) if cfg_p else {}
-    activity_timeout_s = compute_gate_a_activity_timeout_s(cfg_data)
+    activity_timeout_s = effective_gate_a_activity_timeout_s(cfg_data)
 
     orders_dir = pathlib.Path(intake_dir)
     app_path = pathlib.Path(approvals_path)
     q_path = pathlib.Path(quarantine_path) if quarantine_path else None
     approved = _approved_shas(app_path)
-    quarantined = _load_quarantine(q_path)
+    raw_quarantined = _load_quarantine(q_path)
+    quarantined = {k: v for k, v in raw_quarantined.items() if not _is_transient_timeout_error(str(v))}
+    if len(quarantined) != len(raw_quarantined):
+        _save_quarantine(q_path, quarantined)
     results: list[dict[str, Any]] = []
     quarantined_count = 0
 
@@ -500,6 +533,10 @@ async def process_intake_once(
             results.append({"workflow_id": sha, "card_key": ck, "status": "already_started"})
         except Exception as exc:
             reason = _mask_secret(f"{type(exc).__name__}: {exc}")
+            if _is_transient_timeout_error(exc):
+                logging.getLogger("gate_a_worker").warning("transient timeout for %s (not quarantining): %s", ck, reason)
+                results.append({"workflow_id": sha, "card_key": ck, "status": "transient_timeout", "reason": reason})
+                continue
             logging.getLogger("gate_a_worker").warning("quarantining %s: %s", ck, reason)
             quarantined[sha] = reason
             _save_quarantine(q_path, quarantined)

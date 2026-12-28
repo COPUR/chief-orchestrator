@@ -10,6 +10,7 @@ from typing import Any, Callable
 from orchestrator.gate_a_automation import (
     AdapterRegistry,
     CardDraft,
+    RepoRegistry,
     RoleModelConfig,
     StubProviderAdapter,
     evaluate_checklist_gaps,
@@ -133,11 +134,20 @@ def build_adapter_registry_from_config(
     allow_stub = bool(gate_a.get("allow_stub", False))
     reg = AdapterRegistry(allow_stub=allow_stub)
     providers_cfg = gate_a.get("providers") or {}
+    repo_reg = RepoRegistry.from_config_dict(cfg_data if isinstance(cfg_data, dict) else {})
     for name, pcfg in providers_cfg.items():
         if not isinstance(pcfg, dict):
             continue
         cmd = pcfg.get("command")
         if isinstance(cmd, list) and cmd:
             timeout_s = int(pcfg.get("timeout_s", 120))
-            reg.register(str(name), SubprocessProviderAdapter(command_template=[str(x) for x in cmd], timeout_s=timeout_s, runner=runner))
+            reg.register(
+                str(name),
+                SubprocessProviderAdapter(
+                    command_template=[str(x) for x in cmd],
+                    timeout_s=timeout_s,
+                    runner=runner,
+                    repo_registry=repo_reg,
+                ),
+            )
     return reg

@@ -469,15 +469,28 @@ _FAMILY_ID_SCHEMES: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str,
 }
 
 
-def _scan_repo_spec_ids(repo_root: pathlib.Path) -> set[str]:
-    found: set[str] = set()
-    id_re = re.compile(r"\b(?:UC-[A-Z]+-\d+|[A-Z]+-FS-\d+|[A-Z]+-F\d+)\b")
+_PLACEHOLDER_ID_TOKENS: tuple[str, ...] = ("unmapped", "tbd", "todo", "placeholder")
+
+
+def _is_placeholder_id(val: str) -> bool:
+    low = str(val or "").strip().lower()
+    return (not low) or low == "none" or any(tok in low for tok in _PLACEHOLDER_ID_TOKENS)
+
+
+def _scan_repo_spec_ids(repo_root: pathlib.Path) -> dict[str, set[str]]:
+    uc_re = re.compile(r"\bUC-[A-Z]+-\d+\b")
+    fs_re = re.compile(r"\b[A-Z]+-FS-\d+\b")
+    f_re = re.compile(r"\b[A-Z]+-F\d+\b")
+    found: dict[str, set[str]] = {"uc": set(), "fs": set(), "f": set()}
     for pattern in ("*.feature", "*.md"):
         for fp in repo_root.rglob(pattern):
             if ".git" in fp.parts or "node_modules" in fp.parts:
                 continue
             try:
-                found.update(id_re.findall(fp.read_text(encoding="utf-8", errors="ignore")))
+                txt = fp.read_text(encoding="utf-8", errors="ignore")
+                found["uc"].update(uc_re.findall(txt))
+                found["fs"].update(fs_re.findall(txt))
+                found["f"].update(f_re.findall(txt))
             except OSError:
                 continue
     return found
@@ -511,19 +524,28 @@ def verify_ba_refs_ids(
         if not incs:
             errors.append(f"{fam_u}: no increments")
             continue
-        repo_spec_ids: set[str] | None = None
-        if fam_u in roots and roots[fam_u].is_dir():
+        repo_spec_ids: dict[str, set[str]] | None = None
+        if fam_u in roots:
+            if not roots[fam_u].is_dir():
+                errors.append(f"{fam_u}: family repo checkout missing")
+                continue
             repo_spec_ids = _scan_repo_spec_ids(roots[fam_u])
         for inc in incs:
-            uc = str(inc.get("use_case_id") or "")
-            fs = str(inc.get("feature_set_id") or "")
-            fi = str(inc.get("feature_id") or "")
+            uc = str(inc.get("use_case_id") or "").strip()
+            fs = str(inc.get("feature_set_id") or "").strip()
+            fi = str(inc.get("feature_id") or "").strip()
+            if any(_is_placeholder_id(x) for x in (uc, fs, fi)):
+                errors.append(f"{fam_u}: placeholder ID forbidden ({uc}, {fs}, {fi})")
+                continue
             if not (uc.startswith(uc_ps) and fs.startswith(fs_ps) and fi.startswith(f_ps)):
                 errors.append(f"{fam_u}: invalid IDs ({uc}, {fs}, {fi})")
-            if any("unmapped" in x.lower() for x in (uc, fs, fi)):
-                errors.append(f"{fam_u}: unmapped placeholder forbidden")
-            if repo_spec_ids is not None and uc not in repo_spec_ids:
-                errors.append(f"{fam_u}: use_case_id {uc} not found in family specs")
+            if repo_spec_ids is not None:
+                if uc not in repo_spec_ids["uc"]:
+                    errors.append(f"{fam_u}: use_case_id {uc} not found in family specs")
+                if repo_spec_ids["fs"] and fs not in repo_spec_ids["fs"]:
+                    errors.append(f"{fam_u}: feature_set_id {fs} not found in family specs")
+                if repo_spec_ids["f"] and fi not in repo_spec_ids["f"]:
+                    errors.append(f"{fam_u}: feature_id {fi} not found in family specs")
         verified_fams.append(fam_u)
     return {"ok": len(errors) == 0, "errors": errors, "families": verified_fams}
 
@@ -763,6 +785,7 @@ def generate_ba_mvp_iteration(
     kaneo_confirmer: Callable[[str, str], None] | None = None,
     require_kaneo: bool = False,
     family_repo_root: str | pathlib.Path | None = None,
+    require_family_checkout: bool = False,
 ) -> dict[str, Any]:
     """Generate a full BA MVP-iteration chain (UC->FS->feature->Gherkin->Kaneo card->card.md+order.md) for Gate A."""
     refs_p = _resolve_ba_refs_path(ba_refs_path)
@@ -784,6 +807,38 @@ def generate_ba_mvp_iteration(
     env_cfg = _cfg_mod.chief_feed_env()
     max_redrafts = int(env_cfg.get("max_ba_redrafts", 2))
 
+    repo = str(fam_meta.get("repo") or "").strip()
+    if not repo:
+        raise ValueError(f"BA refs config missing repo for family {fam_u}")
+    kaneo_project = str(fam_meta.get("kaneo_project") or fam_u.split("-", 1)[0]).strip().upper()
+    repo_lang = str(fam_meta.get("repo_language") or "python").strip().lower()
+    feature_subdir = str(fam_meta.get("feature_dir") or fam_l).strip().rstrip("/")
+    choreography_ref = str(fam_meta.get("choreography_ref") or "docs/architecture/README.md").strip()
+    mandate_ref = str(fam_meta.get("mandate_ref") or f"{fam_u} MVP backlog iteration").strip()
+    mvp_track = str(fam_meta.get("mvp_track") or f"{fam_u} MVP domain increment").strip()
+
+    existing_feats: set[str] = set()
+    resolved_fam_root: pathlib.Path | None = pathlib.Path(family_repo_root) if family_repo_root is not None else None
+    if require_family_checkout and (resolved_fam_root is None or not resolved_fam_root.is_dir()):
+        return {
+            "status": "ba_family_repo_unresolved",
+            "family": fam_u,
+            "error": f"family checkout unresolved for {fam_u}",
+            "route_via_gate_a": False,
+        }
+    if resolved_fam_root is not None and resolved_fam_root.is_dir():
+        spec_check = verify_ba_refs_ids(refs_p, family_repo_roots={fam_u: resolved_fam_root}, family=fam_u)
+        if not spec_check["ok"]:
+            return {
+                "status": "ba_spec_id_unverified",
+                "family": fam_u,
+                "error": "; ".join(spec_check["errors"]),
+                "route_via_gate_a": False,
+            }
+        feat_dir_in_repo = resolved_fam_root / feature_subdir
+        if feat_dir_in_repo.is_dir():
+            existing_feats = {fp.name for fp in feat_dir_in_repo.glob("*.feature")}
+
     reuse_card_key = ""
     reuse_task_id = ""
     redraft_attempt = 0
@@ -795,7 +850,7 @@ def generate_ba_mvp_iteration(
         pending_sha = hashlib.sha256(pending_path.read_bytes()).hexdigest().lower()
         prev_text = pending_path.read_text(encoding="utf-8", errors="replace")
         rejection = _load_gate_a_rejection(pending_sha)
-        inline_defects = _pending_draft_has_defects(prev_text, has_increments="increments" in fam_meta)
+        inline_defects = _pending_draft_has_defects(prev_text, has_increments=("increments" in fam_meta or require_kaneo))
         if rejection is None and not inline_defects:
             return {
                 "status": "pending_ba_draft_exists",
@@ -821,38 +876,13 @@ def generate_ba_mvp_iteration(
         redraft_attempt = cur_att + 1
         redraft_gaps = list((rejection or {}).get("gaps") or inline_defects)
 
-    repo = str(fam_meta.get("repo") or "").strip()
-    if not repo:
-        raise ValueError(f"BA refs config missing repo for family {fam_u}")
-    kaneo_project = str(fam_meta.get("kaneo_project") or fam_u.split("-", 1)[0]).strip().upper()
-    repo_lang = str(fam_meta.get("repo_language") or "python").strip().lower()
-    feature_subdir = str(fam_meta.get("feature_dir") or fam_l).strip().rstrip("/")
-    choreography_ref = str(fam_meta.get("choreography_ref") or "docs/architecture/README.md").strip()
-    mandate_ref = str(fam_meta.get("mandate_ref") or f"{fam_u} MVP backlog iteration").strip()
-    mvp_track = str(fam_meta.get("mvp_track") or f"{fam_u} MVP domain increment").strip()
-
-    existing_feats: set[str] = set()
-    if family_repo_root is not None:
-        fam_root_p = pathlib.Path(family_repo_root)
-        if fam_root_p.is_dir():
-            spec_check = verify_ba_refs_ids(refs_p, family_repo_roots={fam_u: fam_root_p}, family=fam_u)
-            if not spec_check["ok"]:
-                return {
-                    "status": "ba_spec_id_unverified",
-                    "family": fam_u,
-                    "error": "; ".join(spec_check["errors"]),
-                    "route_via_gate_a": False,
-                }
-            feat_dir_in_repo = fam_root_p / feature_subdir
-            if feat_dir_in_repo.is_dir():
-                existing_feats = {fp.name for fp in feat_dir_in_repo.glob("*.feature")}
-
     inc, inc_status = _select_concrete_increment(fam_meta, existing_feature_slugs=existing_feats)
-    if inc == {}:
+    if inc == {} or (inc is None and (require_kaneo or require_family_checkout)):
+        fail_st = inc_status if inc == {} else "ba_mapping_unresolved"
         return {
-            "status": inc_status,
+            "status": fail_st,
             "family": fam_u,
-            "error": f"{inc_status} for family {fam_u}",
+            "error": f"{fail_st} for family {fam_u}",
             "route_via_gate_a": False,
         }
 
@@ -1022,8 +1052,8 @@ def generate_ba_mvp_iteration(
 
     written: list[pathlib.Path] = []
     # Idempotently write Gherkin into target family repo checkout when provided (never doubling feature_dir or writing non-PLT to orchestrator)
-    if family_repo_root is not None:
-        feature_path = pathlib.Path(family_repo_root) / target_rel_feature
+    if resolved_fam_root is not None:
+        feature_path = resolved_fam_root / target_rel_feature
         if not feature_path.is_file() or feature_path.read_text(encoding="utf-8") != gherkin_text:
             _atomic_write_text(feature_path, gherkin_text)
             written.append(feature_path)
@@ -1033,6 +1063,37 @@ def generate_ba_mvp_iteration(
         if write_local_feat:
             _atomic_write_text(feature_path, gherkin_text)
             written.append(feature_path)
+
+    # Fail-closed pre-emit gate: never emit order/card unless TaskId, 3 IDs, family Gherkin, and required gates are all verified
+    if require_kaneo or require_family_checkout:
+        missing_checks: list[str] = []
+        if require_kaneo and not str(task_id or "").strip():
+            missing_checks.append("unconfirmed_kaneo_task_id")
+        if any(_is_placeholder_id(x) for x in (uc_label, fs_label, f_label)):
+            missing_checks.append("placeholder_mapping_id")
+        if (require_family_checkout or resolved_fam_root is not None) and (
+            not feature_path.is_file() or not feature_path.read_text(encoding="utf-8").strip()
+        ):
+            missing_checks.append("missing_family_gherkin")
+        low_order = order_md_text.lower()
+        for req_tok in ("red-first tdd", ">= 85%", "dependency feature-adoption", "golden principles v4.0", "strict anonymity"):
+            if req_tok not in low_order:
+                missing_checks.append(f"missing_gate:{req_tok}")
+        if repo_lang == "java" and ("java 25" not in low_order or "bian/spring" not in low_order):
+            missing_checks.append("missing_java_bian_gate")
+        if missing_checks:
+            for wp in written:
+                try:
+                    wp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return {
+                "status": "ba_draft_incomplete",
+                "family": fam_u,
+                "error": ", ".join(missing_checks),
+                "route_via_gate_a": False,
+            }
+
     try:
         _atomic_write_text(card_path, card_md_text)
         written.append(card_path)
@@ -1283,7 +1344,10 @@ def ba_mvp_iteration_generate(payload: dict[str, Any]) -> dict[str, Any]:
     env_cfg = _cfg_mod.chief_feed_env()
     fam_u = str(payload.get("family") or "").strip().upper()
     refs_path = str(payload.get("ba_refs_path") or "").strip() or env_cfg["ba_refs_path"]
-    fam_repo_root = payload.get("family_repo_root") or (env_cfg.get("family_repo_roots") or {}).get(fam_u)
+    explicit_roots = env_cfg.get("explicit_family_repo_roots") or {}
+    sandbox_features_mode = bool(env_cfg.get("ba_features_dir_overridden")) and not payload.get("family_repo_root") and fam_u not in explicit_roots
+    fam_repo_root = None if sandbox_features_mode else (payload.get("family_repo_root") or (env_cfg.get("family_repo_roots") or {}).get(fam_u))
+    require_checkout = not sandbox_features_mode
     try:
         return generate_ba_mvp_iteration(
             family=fam_u,
@@ -1293,6 +1357,7 @@ def ba_mvp_iteration_generate(payload: dict[str, Any]) -> dict[str, Any]:
             approvals_path=env_cfg["approvals_path"],
             require_kaneo=True,
             family_repo_root=fam_repo_root,
+            require_family_checkout=require_checkout,
         )
     except Exception as exc:
         secret = _resolve_kaneo_api_key(env_cfg)

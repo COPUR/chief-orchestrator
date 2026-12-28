@@ -1111,6 +1111,31 @@ def _parse_kaneo_project_map(env: dict[str, str]) -> dict[str, str]:
     return mapping
 
 
+def _default_family_repo_roots(ba_refs_path: str, workspace_root: str, *, workspace_overridden: bool) -> dict[str, str]:
+    """Derive default per-family checkout paths from workspace_root + workspace_rel in ba-choreography-refs.yaml."""
+    out: dict[str, str] = {}
+    ws = pathlib.Path(workspace_root)
+    refs_p = pathlib.Path(ba_refs_path)
+    if refs_p.is_file():
+        try:
+            data = yaml.safe_load(refs_p.read_text(encoding="utf-8")) or {}
+            fams = data.get("families") if isinstance(data, dict) else None
+            if isinstance(fams, dict):
+                for fam, meta in fams.items():
+                    if not isinstance(meta, dict):
+                        continue
+                    fam_u = str(fam).strip().upper()
+                    rel = str(meta.get("workspace_rel") or "").strip()
+                    if rel:
+                        cand = ws / rel
+                        if fam_u == "PLT" and not workspace_overridden and (ROOT / "tests/acceptance/features/plt").is_dir():
+                            cand = ROOT
+                        out[fam_u] = str(cand)
+        except Exception:
+            pass
+    return out
+
+
 def _parse_family_repo_roots(env: dict[str, str]) -> dict[str, str]:
     """Parse optional FAMILY=path mapping from CHIEF_FEED_FAMILY_REPO_ROOTS."""
     out: dict[str, str] = {}
@@ -1138,8 +1163,19 @@ def chief_feed_env(env: dict[str, str] | None = None) -> dict[str, Any]:
     source = os.environ if env is None else env
     raw_ba_refs = source.get("CHIEF_FEED_BA_REFS_PATH", "").strip() or "config/ba-choreography-refs.yaml"
     ba_refs_resolved = _abs(raw_ba_refs)
-    raw_ba_features = source.get("CHIEF_FEED_BA_FEATURES_DIR", "").strip() or "tests/acceptance/features"
+    raw_ba_features_env = source.get("CHIEF_FEED_BA_FEATURES_DIR", "").strip()
+    raw_ba_features = raw_ba_features_env or "tests/acceptance/features"
     ba_features_resolved = _abs(raw_ba_features)
+    ba_features_dir_overridden = bool(raw_ba_features_env) and not ba_features_resolved.startswith(str(ROOT))
+    raw_ws_env = source.get("CHIEF_FEED_WORKSPACE_ROOT", "").strip()
+    workspace_root = _abs(raw_ws_env) if raw_ws_env else str(pathlib.Path("~/agent-work").expanduser())
+    explicit_family_repo_roots = _parse_family_repo_roots(source)
+    family_repo_roots = _default_family_repo_roots(
+        ba_refs_resolved,
+        workspace_root,
+        workspace_overridden=bool(raw_ws_env),
+    )
+    family_repo_roots.update(explicit_family_repo_roots)
     hold_dir = source.get("CHIEF_FEED_HOLD_DIR", "").strip() or str(pathlib.Path("~/grok-handover/locks").expanduser())
     ledger_path = source.get("CHIEF_FEED_LEDGER_PATH", "").strip() or str(pathlib.Path(hold_dir) / "chief-feed-ledger.json")
     return {
@@ -1147,6 +1183,8 @@ def chief_feed_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "paused": source.get("CHIEF_FEED_PAUSED", "").strip().lower() in ("1", "true", "yes"),
         "ba_refs_path": ba_refs_resolved,
         "ba_features_dir": ba_features_resolved,
+        "ba_features_dir_overridden": ba_features_dir_overridden,
+        "workspace_root": workspace_root,
         "orders_dir": source.get("CHIEF_FEED_ORDERS_DIR", "").strip() or str(pathlib.Path("~/grok-handover/orders/intake").expanduser()),
         "approvals_path": source.get("CHIEF_FEED_APPROVALS_PATH", "").strip() or "/etc/agent-host-agents/order-approvals.json",
         "hold_dir": hold_dir,
@@ -1190,7 +1228,8 @@ def chief_feed_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "gate_a_verdicts_path": _abs(
             source.get("GATE_A_VERDICTS_PATH", "").strip() or "var/gate-a/gate-a-verdicts.json"
         ),
-        "family_repo_roots": _parse_family_repo_roots(source),
+        "family_repo_roots": family_repo_roots,
+        "explicit_family_repo_roots": explicit_family_repo_roots,
         "tier_effort_map": {
             "low": "low",
             "standard": "low",

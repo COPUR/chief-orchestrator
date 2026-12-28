@@ -16,6 +16,7 @@ gate_a_policy:
 families:
   PLT:
     repo: COPUR/chief-orchestrator
+    workspace_rel: PLT/chief-orchestrator
     kaneo_project: PLT
     repo_language: python
     family_namespace: fam-plt
@@ -27,9 +28,9 @@ families:
     increments:
       - slug: feed_schedule_audit_visibility
         title: "Per-family feed schedule audit visibility and bounded redraft telemetry"
-        use_case_id: UC-PLT-143
-        feature_set_id: PLT-FS-94
-        feature_id: PLT-F193
+        use_case_id: UC-PLT-139
+        feature_set_id: PLT-FS-90
+        feature_id: PLT-F189
         happy_scenario: "Per-family feed schedule status reports active interval, overlap policy, and last tick outcome"
         negative_scenario: "Missing chief workflow loop reports chief_workflow_not_running without failing the schedule"
         cosmic_fps:
@@ -38,6 +39,7 @@ families:
         story_points: 3
   DEN:
     repo: COPUR/daily-ev-news-agent
+    workspace_rel: DEN/daily-ev-news-agent
     kaneo_project: DEN
     repo_language: typescript
     family_namespace: fam-den
@@ -60,6 +62,7 @@ families:
         story_points: 3
   CON:
     repo: COPUR/EV_PnC_Consent_decision
+    workspace_rel: CON/EV_PnC_Consent_decision
     kaneo_project: CON
     repo_language: java
     family_namespace: fam-con
@@ -82,6 +85,7 @@ families:
         story_points: 3
   OPF:
     repo: COPUR/OPF_Agentive_Platform_V4
+    workspace_rel: OPF/OPF_Agentive_Platform_V4
     kaneo_project: OPF
     repo_language: java
     family_namespace: fam-opf
@@ -104,6 +108,7 @@ families:
         story_points: 3
   MSF:
     repo: COPUR/MasruFi_Framework
+    workspace_rel: MSF/MasruFi_Framework
     kaneo_project: MSF
     repo_language: java
     family_namespace: fam-msf
@@ -126,6 +131,7 @@ families:
         story_points: 3
   LEND:
     repo: COPUR/enhanced-loan-management
+    workspace_rel: LEND/enhanced-loan-management
     kaneo_project: ELMS
     repo_language: java
     family_namespace: fam-lend
@@ -148,6 +154,7 @@ families:
         story_points: 3
   CBDC:
     repo: COPUR/enterprise-loan-management-system
+    workspace_rel: LEND/enterprise-loan-management-system
     kaneo_project: ELMS
     repo_language: java
     family_namespace: fam-cbdc
