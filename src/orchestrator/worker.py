@@ -1,16 +1,17 @@
 import asyncio, concurrent.futures, os, logging
 from temporalio.worker import Worker
 from .client import connect
-from . import activities as A, chief_feed as CF, release_wf as RW, telegram_colab_llm as TLLM, vm_dispatch as VMD, workerboot as WB
+from . import activities as A, chief_feed as CF, gate_b_prod as GBP, release_wf as RW, telegram_colab_llm as TLLM, vm_dispatch as VMD, workerboot as WB
 from .workflows import CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, PolicyProgram, SweepWorkflow, PrGateWorkflow
 
 ACTS = [A.mac_guard, A.kaneo_card, A.render_spec, A.dispatch, VMD.dispatch_vm_chief_order, A.pr_snapshot, A.evaluate_ci, A.evaluate_approvals,
         A.tdd_gate, A.policy_gate, A.security_scan, A.zerosec_scan, A.merge_decision, A.kaneo_done, A.nudge, A.escalate, A.list_open_prs, A.record_sweep,
         TLLM.start_colab_llm_session, TLLM.stop_colab_llm_session,
-        CF.chief_feed_inspect_board, CF.chief_feed_next_approved_order, CF.chief_feed_enqueue_order, CF.ba_mvp_iteration_generate] + RW.ACTIVITIES + A.LIVE_ACTIVITIES
+        CF.chief_feed_inspect_board, CF.chief_feed_next_approved_order, CF.chief_feed_enqueue_order, CF.ba_mvp_iteration_generate,
+        GBP.gate_b_production_sweep_activity] + RW.ACTIVITIES + A.LIVE_ACTIVITIES
 
 
-WORKFLOWS = [CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, PolicyProgram, SweepWorkflow, PrGateWorkflow, TLLM.ColabLLMSessionWorkflow, CF.ChiefFeedWorkflow, CF.BaMvpIterationWorkflow] + RW.WORKFLOWS
+WORKFLOWS = [CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, PolicyProgram, SweepWorkflow, PrGateWorkflow, TLLM.ColabLLMSessionWorkflow, CF.ChiefFeedWorkflow, CF.BaMvpIterationWorkflow, GBP.GateBProductionMergeWorkflow] + RW.WORKFLOWS
 
 
 def build_workers(client, c, ex=None):
@@ -51,6 +52,10 @@ async def main():
         from . import config
         c_ = config.load()
         c = await WB.connect_with_retry()
+        try:
+            await GBP.ensure_gate_b_merge_schedule(c)
+        except Exception as exc:
+            logging.getLogger("orchestrator.worker").warning("gate-b-merge schedule ensure failed: %s", exc)
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
             tasks = [w.run() for w in build_workers(c, c_, ex)]
             if c_["intake"].get("colocate_on") == c_["worker"]["queue"]:

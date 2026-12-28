@@ -1156,3 +1156,30 @@ def chief_feed_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         ),
         "kaneo_project_map": _parse_kaneo_project_map(source),
     }
+
+
+def gate_b_prod_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor Gate B production merge settings (production default, never dry-run)."""
+    source = os.environ if env is None else env
+    raw_iv = int(source.get("GATE_B_MERGE_INTERVAL_S", "").strip() or "900")
+    interval_s = min(900, max(600, raw_iv))
+    default_holds = (
+        "COPUR/chief-orchestrator#146",
+        "COPUR/chief-orchestrator#147",
+        "COPUR/chief-orchestrator#148",
+        "COPUR/chief-orchestrator#149",
+        "COPUR/chief-orchestrator#152",
+        "COPUR/chief-orchestrator#153",
+    )
+    held_prs = set(_parse_csv_tokens(source.get("GATE_B_HELD_PRS", ""), default_holds))
+    return {
+        "mode": "production",
+        "paused": source.get("GATE_B_MERGE_PAUSED", "").strip().lower() in ("1", "true", "yes"),
+        "schedule_id": source.get("GATE_B_MERGE_SCHEDULE_ID", "").strip() or "gate-b-merge",
+        "interval_s": interval_s,
+        "overlap_policy": (source.get("GATE_B_MERGE_OVERLAP_POLICY", "").strip() or "SKIP").upper(),
+        "namespace": source.get("TEMPORAL_NAMESPACE", "").strip() or "agentops",
+        "ledger_path": _abs(source.get("GATE_B_LEDGER_PATH", "").strip() or "var/gate-b/gate-b-decisions.jsonl"),
+        "decision_store_path": _abs(source.get("GATE_B_DECISION_STORE_PATH", "").strip() or "var/gate-b/decisions.json"),
+        "held_prs": held_prs,
+    }
