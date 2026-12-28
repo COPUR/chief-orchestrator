@@ -1078,15 +1078,81 @@ def gate_a_runtime_env(env: dict[str, str] | None = None) -> dict[str, str]:
     }
 
 
+def _parse_csv_tokens(raw: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    s = str(raw or "").strip()
+    if not s:
+        return default
+    sep = "|" if "|" in s else ","
+    return tuple(tok.strip() for tok in s.split(sep) if tok.strip())
+
+
+def _parse_kaneo_project_map(env: dict[str, str]) -> dict[str, str]:
+    """Build project-slug -> Kaneo projectId map from config defaults + optional env override."""
+    mapping: dict[str, str] = {}
+    owners = (DEFAULTS.get("kaneo") or {}).get("expected_owners") or {}
+    for pid, meta in owners.items():
+        if isinstance(meta, dict) and meta.get("project"):
+            mapping[str(meta["project"]).strip().upper()] = str(pid).strip()
+    raw = str(env.get("CHIEF_FEED_KANEO_PROJECT_MAP", "")).strip()
+    if raw:
+        if raw.startswith("{"):
+            import json as _json
+            parsed = _json.loads(raw)
+            if isinstance(parsed, dict):
+                for k, v in parsed.items():
+                    if str(k).strip() and str(v).strip():
+                        mapping[str(k).strip().upper()] = str(v).strip()
+        else:
+            for item in raw.split(","):
+                if "=" in item:
+                    k, v = item.split("=", 1)
+                    if k.strip() and v.strip():
+                        mapping[k.strip().upper()] = v.strip()
+    return mapping
+
+
 def chief_feed_env(env: dict[str, str] | None = None) -> dict[str, Any]:
     """Return Twelve-Factor ChiefFeedWorkflow settings via single config loader."""
     source = os.environ if env is None else env
+    raw_ba_refs = source.get("CHIEF_FEED_BA_REFS_PATH", "").strip() or "config/ba-choreography-refs.yaml"
+    ba_refs_resolved = _abs(raw_ba_refs)
+    raw_ba_features = source.get("CHIEF_FEED_BA_FEATURES_DIR", "").strip() or "tests/acceptance/features"
+    ba_features_resolved = _abs(raw_ba_features)
+    hold_dir = source.get("CHIEF_FEED_HOLD_DIR", "").strip() or str(pathlib.Path("~/grok-handover/locks").expanduser())
+    ledger_path = source.get("CHIEF_FEED_LEDGER_PATH", "").strip() or str(pathlib.Path(hold_dir) / "chief-feed-ledger.json")
     return {
         "interval_s": int(source.get("CHIEF_FEED_INTERVAL_S", "").strip() or "300"),
         "paused": source.get("CHIEF_FEED_PAUSED", "").strip().lower() in ("1", "true", "yes"),
-        "ba_refs_path": source.get("CHIEF_FEED_BA_REFS_PATH", "").strip() or "config/ba-choreography-refs.yaml",
+        "ba_refs_path": ba_refs_resolved,
+        "ba_features_dir": ba_features_resolved,
         "orders_dir": source.get("CHIEF_FEED_ORDERS_DIR", "").strip() or str(pathlib.Path("~/grok-handover/orders/intake").expanduser()),
         "approvals_path": source.get("CHIEF_FEED_APPROVALS_PATH", "").strip() or "/etc/agent-host-agents/order-approvals.json",
-        "hold_dir": source.get("CHIEF_FEED_HOLD_DIR", "").strip() or str(pathlib.Path("~/grok-handover/locks").expanduser()),
+        "hold_dir": hold_dir,
+        "ledger_path": ledger_path,
         "temporal_namespace": source.get("TEMPORAL_NAMESPACE", "").strip() or "agentops",
+        "order_hold_prefixes": _parse_csv_tokens(
+            source.get("CHIEF_FEED_ORDER_HOLD_PREFIXES", ""),
+            ("Do not start until",),
+        ),
+        "approval_hold_phrases": _parse_csv_tokens(
+            source.get("CHIEF_FEED_APPROVAL_HOLD_PHRASES", ""),
+            ("not dispatched", "waits for", "waiting for", "held", "do not start"),
+        ),
+        "held_cards": _parse_csv_tokens(source.get("CHIEF_FEED_HELD_CARDS", ""), ()),
+        "released_cards": _parse_csv_tokens(source.get("CHIEF_FEED_RELEASED_CARDS", ""), ()),
+        "kaneo_base_url": (
+            source.get("CHIEF_FEED_KANEO_BASE_URL", "").strip()
+            or source.get("KANEO_API_URL", "").strip()
+            or "http://127.0.0.1:5173"
+        ).rstrip("/"),
+        "kaneo_api_key": (
+            source.get("CHIEF_FEED_KANEO_API_KEY", "").strip()
+            or source.get("KANEO_API_KEY", "").strip()
+        ),
+        "kaneo_env_file": (
+            source.get("CHIEF_FEED_KANEO_ENV_FILE", "").strip()
+            or source.get("KANEO_ENV_FILE", "").strip()
+            or "/etc/agent-host/kaneo-linux-agent-bot.env"
+        ),
+        "kaneo_project_map": _parse_kaneo_project_map(source),
     }

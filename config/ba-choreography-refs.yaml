@@ -1,0 +1,89 @@
+# Canonical Business Architecture choreography and MVP-iteration references per chief family.
+# Loaded exclusively through src/orchestrator/config.py (Twelve-Factor).
+# Strict anonymity: owner and role names only; zero credentials, personal names, hostnames, or local paths.
+version: 1
+workflow_stage_chain:
+  - use-case
+  - feature-set
+  - feature
+  - gherkin
+  - kaneo-card
+  - gate-a-order
+gate_a_policy:
+  self_approval_allowed: false
+  max_pending_per_family: 1
+  unmapped_id_placeholder: "unmapped - Gate A to assign"
+  sizing_standard: "COSMIC / ISO 19761"
+families:
+  PLT:
+    repo: COPUR/chief-orchestrator
+    kaneo_project: PLT
+    family_namespace: fam-plt
+    ba_role: business-architect
+    feature_dir: plt
+    choreography_ref: docs/architecture/README.md
+    mandate_ref: "Platform orchestrator reliability, governance, and native Temporal automation"
+    mvp_track: "Chief orchestrator operational resilience and Gate A/B automation"
+  DEN:
+    repo: COPUR/daily-ev-news-agent
+    kaneo_project: DEN
+    family_namespace: fam-den
+    ba_role: business-architect
+    feature_dir: den
+    choreography_ref: docs/architecture/README.md
+    mandate_ref: "Daily EV news ingestion, curation, guardrails, and publishing choreography"
+    mvp_track: "Automated EV news pipeline quality and safe publishing"
+  CON:
+    repo: COPUR/EV_PnC_Consent_decision
+    kaneo_project: CON
+    family_namespace: fam-con
+    ba_role: business-architect
+    feature_dir: con
+    choreography_ref: docs/architecture/README.md
+    mandate_ref: "Plug-and-Charge consent decision lifecycle, auditability, and policy enforcement"
+    mvp_track: "Consent decision compliance and revocation safety"
+  OPF:
+    repo: COPUR/OPF_Agentive_Platform_V4
+    kaneo_project: OPF
+    family_namespace: fam-opf
+    ba_role: business-architect
+    feature_dir: opf
+    choreography_ref: docs/architecture/README.md
+    mandate_ref: "Open Finance agentive platform consent, account, and payment journeys"
+    mvp_track: "Open Finance BIAN-aligned service domain delivery"
+  MSF:
+    repo: COPUR/MasruFi_Framework
+    kaneo_project: MSF
+    family_namespace: fam-msf
+    ba_role: business-architect
+    feature_dir: msf
+    choreography_ref: docs/architecture/README.md
+    mandate_ref: "Islamic finance framework core domain contracts and compliance workflows"
+    mvp_track: "Sharia-compliant financial product orchestration"
+  LEND:
+    repo: COPUR/enhanced-loan-management
+    kaneo_project: ELMS
+    family_namespace: fam-lend
+    ba_role: business-architect
+    feature_dir: lend
+    choreography_ref: docs/architecture/README.md
+    mandate_ref: "Lending origination, underwriting, disbursement, and servicing choreography"
+    mvp_track: "Enhanced loan management MVP domain increments"
+  PLT-BA:
+    repo: COPUR/chief-orchestrator
+    kaneo_project: PLT
+    family_namespace: fam-plt-ba
+    ba_role: business-architect
+    feature_dir: plt
+    choreography_ref: docs/architecture/README.md
+    mandate_ref: "Platform Business Architecture discovery, sizing, and Gherkin specification"
+    mvp_track: "Platform backlog discovery and specification governance"
+  BDAT-BA:
+    repo: COPUR/chief-orchestrator
+    kaneo_project: PLT
+    family_namespace: fam-bdat-ba
+    ba_role: business-architect
+    feature_dir: plt
+    choreography_ref: docs/architecture/README.md
+    mandate_ref: "Business Data Architecture and Analytics discovery and specification"
+    mvp_track: "Data domain backlog discovery and specification governance"
