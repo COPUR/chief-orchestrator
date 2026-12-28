@@ -1,43 +1,49 @@
 @PLT-267
-Feature: ChiefFeedWorkflow real ChiefWorkflow dispatch, board query, durable dedupe, and BA backlog generation
+Feature: ChiefFeedWorkflow real dispatch, board-history dedupe, fail-closed board guard, held-order filtering, and BA Gate A backlog generation
   As the owner operating the platform orchestrator
-  I want ChiefFeedWorkflow to query the real chief-<FAMILY> board, signal real ChiefWorkflow enqueue, dedupe durably across restarts, and generate real BA intake artifacts
-  So that idle chiefs automatically receive approved work without duplicate dispatches or stubbed no-ops
+  I want ChiefFeedWorkflow to honour fail-closed board reads, skip finished board dispatches and held orders on every tick, signal ChiefWorkflow enqueue for spec-ready work, and generate complete Gate-A-routed BA backlog items when starved
+  So that idle chiefs execute only ready approved orders without duplicate dispatches, fail-open runs, or broken BA fallbacks
 
-  @p0 @enqueue
-  Scenario: chief_feed_enqueue_order signals chief-<FAMILY> ChiefWorkflow enqueue and returns enqueued=true only after success
-    Given a Gate-A-approved order for family "PLT"
-    When chief_feed_enqueue_order runs against the Temporal client
-    Then it signals workflow "chief-PLT" with "enqueue" and payload {card_key, order_path, attempt_key, task_id}
-    And returns enqueued=true only after the signal succeeds and raises on signal failure
+  @p0 @dispatch @workflow @regression
+  Scenario: Idle family ChiefFeedWorkflow signals ChiefWorkflow enqueue with the selected spec-ready order
+    Given family "PLT" has an idle running ChiefWorkflow "chief-PLT" with running=0 and queued=0 and no active holds
+    And intake contains a Gate-A-approved spec-ready order for card "PLT-266"
+    When ChiefFeedWorkflow executes a feed tick for family "PLT"
+    Then ChiefWorkflow "chief-PLT" receives the "enqueue" signal containing card_key "PLT-266", order_path, attempt_key, and task_id
+    And ChiefWorkflow "chief-PLT" records the dispatch for "PLT-266" on its board
+    And ChiefFeedWorkflow reports branch "dispatch" and next_card "PLT-266" only after the signal succeeds
 
-  @p0 @board
-  Scenario: chief_feed_inspect_board queries real chief-<FAMILY> board and fails closed if unreadable
-    Given a running chief-PLT workflow reporting running=0 and queued=0
-    When chief_feed_inspect_board runs
-    Then it returns running=0, queued=0, and idle=true
-    And if the board query fails or is unreadable it fails closed with idle=false
+  @p0 @dedupe @board-history @regression
+  Scenario: Separate ChiefFeedWorkflow run skips orders already in chief board vm_dispatches even when the durable ledger is empty
+    Given family "DEN" has an idle ChiefWorkflow "chief-DEN" whose board vm_dispatches already records finished card "DEN-128"
+    And the durable feed dispatch ledger is empty on first deploy while "DEN-128" remains approved in intake
+    When a new ChiefFeedWorkflow execution runs for family "DEN"
+    Then ChiefFeedWorkflow skips "DEN-128" and sends zero "enqueue" signals for "DEN-128"
 
-  @p0 @dedupe
-  Scenario: Cross-run and restart deduplication skips finished cards and selects the next approved order
-    Given PLT-265 is already recorded in board vm_dispatches or the durable feed ledger and PLT-266 is approved
-    When find_next_approved_order_for_family runs
-    Then it skips PLT-265 by attempt_key and card_key and selects PLT-266
+  @p0 @selection @held-orders @regression
+  Scenario: Finished board dispatches and approved-but-held orders are skipped so selection dispatches the next spec-ready order
+    Given family "PLT" has an idle ChiefWorkflow "chief-PLT" with historically finished dispatches recorded on its board
+    And intake contains approved orders "AOUI-7", "AOUI-8", and "AOUI-9" marked with "Do not start until" or approval hold notes waiting on blockers
+    And intake also contains Gate-A-approved spec-ready never-dispatched order "PLT-266"
+    When ChiefFeedWorkflow executes a feed tick for family "PLT"
+    Then ChiefFeedWorkflow skips the finished and held orders without hardcoded card IDs and signals "chief-PLT" enqueue for "PLT-266"
 
-  @p0 @ba-backlog
-  Scenario: Empty selectable backlog generates a BA card and order draft for Gate A without self-approval
-    Given no selectable approved order exists for family "PLT" and valid 12-Factor BA refs config exists
-    When ba_mvp_iteration_generate runs
-    Then it writes a card and order draft to the intake folder with registry or "unmapped" IDs and never writes to order-approvals.json
-    And enforces at most 1 pending BA draft per family
+  @p0 @board @fail-closed @negative
+  Scenario: Unreadable chief board fails closed in ChiefFeedWorkflow with zero dispatches and zero BA iterations
+    Given querying the "chief-OPF" board fails and inspect returns board_unreadable true with running=0, queued=0, and idle false
+    And intake contains a Gate-A-approved spec-ready order for family "OPF"
+    When ChiefFeedWorkflow executes a feed tick for family "OPF"
+    Then ChiefFeedWorkflow records idle false and branch "none" and sends zero "enqueue" signals and launches zero BA iterations
 
-  @p0 @ba-error
-  Scenario: Missing or unreadable BA refs config fails explicitly
-    Given the configured BA refs path does not exist
-    When ba_mvp_iteration_generate runs
-    Then it raises an explicit error without silently succeeding
+  @p0 @ba-fallback @idempotency @regression
+  Scenario: Empty selectable backlog generates Gherkin, Kaneo card, and Gate A order with Card line once per pending family item
+    Given family "LEND" has an idle "chief-LEND" board, zero selectable approved orders, shipped BA choreography refs resolved via config, and a fake Kaneo tracker adapter
+    When ChiefFeedWorkflow executes two consecutive feed ticks for family "LEND" before Gate A evaluates the generated item
+    Then the first tick creates a Gherkin feature file, a Kaneo card in project "LEND", a companion card spec, and an ORDERS v2 intake order with a standalone "Card:" line routed to Gate A without self-approval
+    And the second tick detects the pending BA item for "LEND" and creates no duplicate Gherkin file, order, or Kaneo card
 
-  @p0 @visibility @pause
-  Scenario: Existing FeedBranch, FeedNextCard, FeedIdle search attributes and pause flag remain unchanged
-    Given ChiefFeedWorkflow runs with paused=true or after a dispatch
-    Then it uses only FeedIdle, FeedNextCard, and FeedBranch with zero new search attributes
+  @p0 @ba-fallback @error-handling @negative
+  Scenario: Failure in any BA fallback step reports explicit failure status without claiming Gate A submission
+    Given family "CON" has an idle "chief-CON" board, zero selectable approved orders, and a failing BA refs load or failing fake Kaneo tracker call
+    When ChiefFeedWorkflow runs the empty-backlog BA fallback for family "CON"
+    Then the BA fallback reports an explicit failure status rather than "submitted_to_gate_a" and leaves no unapproved partial order without a Card line

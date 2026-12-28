@@ -142,3 +142,595 @@ def test_ba_mvp_iteration_writes_card_and_order_for_gate_a_no_self_approve_and_1
             ba_refs_path=tmp_path / "missing-ba-refs.yaml",
             intake_dir=intake_dir,
         )
+
+
+# ---- Rework 1: Workflow-level Temporal time-skipping regression tests (never live agentops / never live Kaneo) ----
+
+
+def _write_approved_order(orders_dir: pathlib.Path, approvals: dict, filename: str, content: str, *, approval_meta: dict | None = None) -> tuple[pathlib.Path, str]:
+    p = orders_dir / filename
+    p.write_text(content, encoding="utf-8")
+    sha = hashlib.sha256(p.read_bytes()).hexdigest()
+    meta = {"order_sha256": sha}
+    if approval_meta:
+        meta.update(approval_meta)
+    approvals[filename] = meta
+    return p, sha
+
+
+def test_workflow_signals_chief_workflow_enqueue_and_records_on_board(tmp_path, monkeypatch):
+    import asyncio
+    import concurrent.futures
+    from temporalio import activity
+    from temporalio.testing import WorkflowEnvironment
+    from temporalio.worker import Worker
+    from orchestrator import workflows as WF
+
+    orders_dir = tmp_path / "orders"
+    orders_dir.mkdir()
+    hold_dir = tmp_path / "locks"
+    hold_dir.mkdir()
+    approvals_path = tmp_path / "approvals.json"
+    approvals: dict = {}
+    order_path, sha = _write_approved_order(
+        orders_dir,
+        approvals,
+        "01-plt-266.md",
+        "ORDERS v2\nCard: PLT-266\nFamily: PLT\nRepository: COPUR/chief-orchestrator\nTaskId: task-266\n",
+    )
+    approvals_path.write_text(json.dumps(approvals), encoding="utf-8")
+
+    monkeypatch.setenv("CHIEF_FEED_ORDERS_DIR", str(orders_dir))
+    monkeypatch.setenv("CHIEF_FEED_APPROVALS_PATH", str(approvals_path))
+    monkeypatch.setenv("CHIEF_FEED_HOLD_DIR", str(hold_dir))
+    monkeypatch.setattr(CF.workflow, "upsert_search_attributes", lambda *a, **kw: None)
+    monkeypatch.setattr(WF.workflow, "upsert_search_attributes", lambda *a, **kw: None)
+
+    dispatched: list[dict] = []
+
+    @activity.defn(name="dispatch_vm_chief_order")
+    def _fake_vm_dispatch(cfg, family, order_p, card_key="", attempt_key="", conversation_id=None, task_id="") -> dict:
+        rec = {
+            "mode": "vm_dispatch",
+            "family": family,
+            "order": order_p,
+            "card_key": card_key,
+            "attempt_key": attempt_key,
+            "task_id": task_id,
+            "status": "ok",
+        }
+        dispatched.append(rec)
+        return rec
+
+    async def _run():
+        async with await WorkflowEnvironment.start_time_skipping() as env:
+            async def _connect():
+                return env.client
+
+            monkeypatch.setattr(CF._client_mod, "connect", _connect)
+            ex = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+            async with Worker(
+                env.client,
+                task_queue="chief-plt-rework",
+                workflows=[WF.ChiefWorkflow, CF.ChiefFeedWorkflow, CF.BaMvpIterationWorkflow],
+                activities=[
+                    CF.chief_feed_inspect_board,
+                    CF.chief_feed_next_approved_order,
+                    CF.chief_feed_enqueue_order,
+                    CF.ba_mvp_iteration_generate,
+                    _fake_vm_dispatch,
+                ],
+                activity_executor=ex,
+            ):
+                chief_handle = await env.client.start_workflow(
+                    WF.ChiefWorkflow.run,
+                    {"chief": "PLT", "wip": 1, "vm_dispatch_cfg": {"vm_dispatch": {"enabled": True}}},
+                    id="chief-PLT",
+                    task_queue="chief-plt-rework",
+                )
+                res = await env.client.execute_workflow(
+                    CF.ChiefFeedWorkflow.run,
+                    {"family": "PLT", "paused": False},
+                    id="/plt/orchestrator/chief-feed/v01/PLT-w1",
+                    task_queue="chief-plt-rework",
+                )
+                assert res["branch"] == "dispatch"
+                assert res["idle"] is True
+                assert res["next_card"] == "PLT-266"
+                assert res["last_dispatch"] == f"PLT-266:{sha[:12]}"
+
+                # Wait briefly for ChiefWorkflow to process the enqueued signal and record vm_dispatches
+                for _ in range(30):
+                    board = await chief_handle.query("board")
+                    if board["vm_dispatches"]:
+                        break
+                    await asyncio.sleep(0.05)
+
+                board = await chief_handle.query("board")
+                assert len(board["vm_dispatches"]) == 1
+                assert board["vm_dispatches"][0]["card_key"] == "PLT-266"
+                assert board["vm_dispatches"][0]["order"] == str(order_path)
+                assert board["vm_dispatches"][0]["attempt_key"] == f"PLT-266:{sha[:12]}"
+                assert board["vm_dispatches"][0]["task_id"] == "task-266"
+                await chief_handle.cancel()
+
+    asyncio.run(_run())
+
+
+def test_workflow_skips_board_vm_dispatches_across_runs_even_with_empty_ledger(tmp_path, monkeypatch):
+    import asyncio
+    import concurrent.futures
+    from temporalio import activity
+    from temporalio.testing import WorkflowEnvironment
+    from temporalio.worker import Worker
+    from orchestrator import workflows as WF
+
+    orders_dir = tmp_path / "orders"
+    orders_dir.mkdir()
+    hold_dir = tmp_path / "locks"
+    hold_dir.mkdir()
+    features_dir = tmp_path / "features"
+    features_dir.mkdir()
+    approvals_path = tmp_path / "approvals.json"
+    approvals: dict = {}
+    o_den, sha_den = _write_approved_order(
+        orders_dir,
+        approvals,
+        "01-den-128.md",
+        "ORDERS v2\nCard: DEN-128\nFamily: DEN\nRepository: COPUR/daily-ev-news-agent\n",
+    )
+    approvals_path.write_text(json.dumps(approvals), encoding="utf-8")
+
+    monkeypatch.setenv("CHIEF_FEED_ORDERS_DIR", str(orders_dir))
+    monkeypatch.setenv("CHIEF_FEED_APPROVALS_PATH", str(approvals_path))
+    monkeypatch.setenv("CHIEF_FEED_HOLD_DIR", str(hold_dir))
+    monkeypatch.setenv("CHIEF_FEED_BA_FEATURES_DIR", str(features_dir))
+    monkeypatch.setattr(CF.workflow, "upsert_search_attributes", lambda *a, **kw: None)
+    monkeypatch.setattr(WF.workflow, "upsert_search_attributes", lambda *a, **kw: None)
+
+    dispatches: list[str] = []
+    ba_kaneo_calls: list[dict] = []
+
+    @activity.defn(name="dispatch_vm_chief_order")
+    def _fake_vm_dispatch(cfg, family, order_p, card_key="", attempt_key="", conversation_id=None, task_id="") -> dict:
+        dispatches.append(card_key)
+        return {"mode": "vm_dispatch", "family": family, "order": order_p, "card_key": card_key, "attempt_key": attempt_key, "status": "ok"}
+
+    def _fake_kaneo(family: str, project: str, title: str, description: str) -> dict:
+        ba_kaneo_calls.append({"family": family, "project": project})
+        return {"card_key": f"{project}-901", "task_id": "t-den-901"}
+
+    CF.set_chief_feed_runtime_hooks(kaneo_creator=_fake_kaneo)
+    try:
+        async def _run():
+            async with await WorkflowEnvironment.start_time_skipping() as env:
+                async def _connect():
+                    return env.client
+
+                monkeypatch.setattr(CF._client_mod, "connect", _connect)
+                ex = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+                async with Worker(
+                    env.client,
+                    task_queue="chief-den-rework",
+                    workflows=[WF.ChiefWorkflow, CF.ChiefFeedWorkflow, CF.BaMvpIterationWorkflow],
+                    activities=[
+                        CF.chief_feed_inspect_board,
+                        CF.chief_feed_next_approved_order,
+                        CF.chief_feed_enqueue_order,
+                        CF.ba_mvp_iteration_generate,
+                        _fake_vm_dispatch,
+                    ],
+                    activity_executor=ex,
+                ):
+                    chief_handle = await env.client.start_workflow(
+                        WF.ChiefWorkflow.run,
+                        {"chief": "DEN", "wip": 1, "vm_dispatch_cfg": {"vm_dispatch": {"enabled": True}}},
+                        id="chief-DEN",
+                        task_queue="chief-den-rework",
+                    )
+                    # Seed board vm_dispatches via a prior dispatch of DEN-128
+                    await chief_handle.signal(
+                        "enqueue",
+                        {"card_key": "DEN-128", "order_path": str(o_den), "attempt_key": f"DEN-128:{sha_den[:12]}", "task_id": ""},
+                    )
+                    for _ in range(30):
+                        b = await chief_handle.query("board")
+                        if b["vm_dispatches"] and b["running"] == 0 and not b["queued"]:
+                            break
+                        await asyncio.sleep(0.05)
+
+                    # Durable ledger file does NOT exist (empty on first deploy)
+                    assert not (hold_dir / "chief-feed-ledger.json").exists()
+                    assert dispatches == ["DEN-128"]
+
+                    # New ChiefFeedWorkflow run must skip DEN-128 from board vm_dispatches (0 new dispatches)
+                    res = await env.client.execute_workflow(
+                        CF.ChiefFeedWorkflow.run,
+                        {"family": "DEN", "paused": False},
+                        id="/plt/orchestrator/chief-feed/v01/DEN-empty-ledger",
+                        task_queue="chief-den-rework",
+                    )
+                    assert res["next_card"] != "DEN-128"
+                    assert dispatches == ["DEN-128"]
+                    await chief_handle.cancel()
+
+        asyncio.run(_run())
+    finally:
+        CF.clear_chief_feed_runtime_hooks()
+
+
+def test_workflow_skips_finished_and_config_held_orders_to_dispatch_plt_266(tmp_path, monkeypatch):
+    import asyncio
+    import concurrent.futures
+    from temporalio import activity
+    from temporalio.testing import WorkflowEnvironment
+    from temporalio.worker import Worker
+    from orchestrator import workflows as WF
+
+    orders_dir = tmp_path / "orders"
+    orders_dir.mkdir()
+    hold_dir = tmp_path / "locks"
+    hold_dir.mkdir()
+    approvals_path = tmp_path / "approvals.json"
+    approvals: dict = {}
+
+    o_fin, sha_fin = _write_approved_order(
+        orders_dir,
+        approvals,
+        "00-plt-264.md",
+        "ORDERS v2\nCard: PLT-264\nFamily: PLT\nRepository: COPUR/chief-orchestrator\n",
+    )
+    _write_approved_order(
+        orders_dir,
+        approvals,
+        "01-aoui-7.md",
+        "Do not start until the spec PR and blockers are merged.\n\nORDERS v2\nCard: AOUI-7\nFamily: PLT\n",
+    )
+    _write_approved_order(
+        orders_dir,
+        approvals,
+        "02-aoui-8.md",
+        "ORDERS v2\nCard: AOUI-8\nFamily: PLT\n",
+        approval_meta={"note": "Approved, not dispatched: waits for the spec PR and blockers"},
+    )
+    _write_approved_order(
+        orders_dir,
+        approvals,
+        "03-aoui-9.md",
+        "ORDERS v2\nCard: AOUI-9\nFamily: PLT\n",
+    )
+    _write_approved_order(
+        orders_dir,
+        approvals,
+        "04-plt-266.md",
+        "ORDERS v2\nCard: PLT-266\nFamily: PLT\nRepository: COPUR/chief-orchestrator\n",
+    )
+    approvals_path.write_text(json.dumps(approvals), encoding="utf-8")
+
+    monkeypatch.setenv("CHIEF_FEED_ORDERS_DIR", str(orders_dir))
+    monkeypatch.setenv("CHIEF_FEED_APPROVALS_PATH", str(approvals_path))
+    monkeypatch.setenv("CHIEF_FEED_HOLD_DIR", str(hold_dir))
+    monkeypatch.setenv("CHIEF_FEED_HELD_CARDS", "AOUI-9")
+    monkeypatch.setattr(CF.workflow, "upsert_search_attributes", lambda *a, **kw: None)
+    monkeypatch.setattr(WF.workflow, "upsert_search_attributes", lambda *a, **kw: None)
+
+    dispatches: list[str] = []
+
+    @activity.defn(name="dispatch_vm_chief_order")
+    def _fake_vm_dispatch(cfg, family, order_p, card_key="", attempt_key="", conversation_id=None, task_id="") -> dict:
+        dispatches.append(card_key)
+        return {"mode": "vm_dispatch", "family": family, "order": order_p, "card_key": card_key, "attempt_key": attempt_key, "status": "ok"}
+
+    async def _run():
+        async with await WorkflowEnvironment.start_time_skipping() as env:
+            async def _connect():
+                return env.client
+
+            monkeypatch.setattr(CF._client_mod, "connect", _connect)
+            ex = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+            async with Worker(
+                env.client,
+                task_queue="chief-plt-held",
+                workflows=[WF.ChiefWorkflow, CF.ChiefFeedWorkflow, CF.BaMvpIterationWorkflow],
+                activities=[
+                    CF.chief_feed_inspect_board,
+                    CF.chief_feed_next_approved_order,
+                    CF.chief_feed_enqueue_order,
+                    CF.ba_mvp_iteration_generate,
+                    _fake_vm_dispatch,
+                ],
+                activity_executor=ex,
+            ):
+                chief_handle = await env.client.start_workflow(
+                    WF.ChiefWorkflow.run,
+                    {"chief": "PLT", "wip": 1, "vm_dispatch_cfg": {"vm_dispatch": {"enabled": True}}},
+                    id="chief-PLT",
+                    task_queue="chief-plt-held",
+                )
+                # Record PLT-264 as already finished on board
+                await chief_handle.signal(
+                    "enqueue",
+                    {"card_key": "PLT-264", "order_path": str(o_fin), "attempt_key": f"PLT-264:{sha_fin[:12]}", "task_id": ""},
+                )
+                for _ in range(30):
+                    b = await chief_handle.query("board")
+                    if b["vm_dispatches"] and b["running"] == 0 and not b["queued"]:
+                        break
+                    await asyncio.sleep(0.05)
+
+                res = await env.client.execute_workflow(
+                    CF.ChiefFeedWorkflow.run,
+                    {"family": "PLT", "paused": False},
+                    id="/plt/orchestrator/chief-feed/v01/PLT-held",
+                    task_queue="chief-plt-held",
+                )
+                assert res["branch"] == "dispatch"
+                assert res["next_card"] == "PLT-266"
+
+                for _ in range(30):
+                    b = await chief_handle.query("board")
+                    if len(b["vm_dispatches"]) >= 2:
+                        break
+                    await asyncio.sleep(0.05)
+                assert dispatches == ["PLT-264", "PLT-266"]
+                await chief_handle.cancel()
+
+    asyncio.run(_run())
+
+
+def test_workflow_unreadable_board_fails_closed_with_zero_dispatches_and_zero_ba(tmp_path, monkeypatch):
+    import asyncio
+    import concurrent.futures
+    from temporalio.testing import WorkflowEnvironment
+    from temporalio.worker import Worker
+
+    orders_dir = tmp_path / "orders"
+    orders_dir.mkdir()
+    hold_dir = tmp_path / "locks"
+    hold_dir.mkdir()
+    approvals_path = tmp_path / "approvals.json"
+    approvals: dict = {}
+    _write_approved_order(
+        orders_dir,
+        approvals,
+        "01-opf-60.md",
+        "ORDERS v2\nCard: OPF-60\nFamily: OPF\nRepository: COPUR/OPF_Agentive_Platform_V4\n",
+    )
+    approvals_path.write_text(json.dumps(approvals), encoding="utf-8")
+
+    monkeypatch.setenv("CHIEF_FEED_ORDERS_DIR", str(orders_dir))
+    monkeypatch.setenv("CHIEF_FEED_APPROVALS_PATH", str(approvals_path))
+    monkeypatch.setenv("CHIEF_FEED_HOLD_DIR", str(hold_dir))
+    monkeypatch.setattr(CF.workflow, "upsert_search_attributes", lambda *a, **kw: None)
+
+    enqueue_calls: list[dict] = []
+    ba_calls: list[dict] = []
+
+    def _broken_board_querier(wf_id: str) -> dict:
+        raise RuntimeError(f"chief workflow unreachable: {wf_id}")
+
+    CF.set_chief_feed_runtime_hooks(
+        board_querier=_broken_board_querier,
+        signaller=lambda wf, sig, pl: enqueue_calls.append(pl),
+        kaneo_creator=lambda **kw: ba_calls.append(kw) or {"card_key": "OPF-999", "task_id": "t"},
+    )
+    try:
+        async def _run():
+            async with await WorkflowEnvironment.start_time_skipping() as env:
+                ex = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+                async with Worker(
+                    env.client,
+                    task_queue="chief-opf-unreadable",
+                    workflows=[CF.ChiefFeedWorkflow, CF.BaMvpIterationWorkflow],
+                    activities=[
+                        CF.chief_feed_inspect_board,
+                        CF.chief_feed_next_approved_order,
+                        CF.chief_feed_enqueue_order,
+                        CF.ba_mvp_iteration_generate,
+                    ],
+                    activity_executor=ex,
+                ):
+                    res = await env.client.execute_workflow(
+                        CF.ChiefFeedWorkflow.run,
+                        {"family": "OPF", "paused": False},
+                        id="/plt/orchestrator/chief-feed/v01/OPF-unreadable",
+                        task_queue="chief-opf-unreadable",
+                    )
+                    assert res["idle"] is False
+                    assert res["branch"] == "none"
+                    assert res["next_card"] == ""
+                    assert enqueue_calls == []
+                    assert ba_calls == []
+
+        asyncio.run(_run())
+    finally:
+        CF.clear_chief_feed_runtime_hooks()
+
+
+def test_workflow_empty_backlog_generates_real_ba_gherkin_kaneo_and_gate_a_once_per_family(tmp_path, monkeypatch):
+    import asyncio
+    import concurrent.futures
+    from temporalio.testing import WorkflowEnvironment
+    from temporalio.worker import Worker
+    from orchestrator import gate_a_automation as GA, gate_a_worker as GAW, workflows as WF
+
+    orders_dir = tmp_path / "orders"
+    orders_dir.mkdir()
+    hold_dir = tmp_path / "locks"
+    hold_dir.mkdir()
+    features_dir = tmp_path / "features"
+    features_dir.mkdir()
+    approvals_path = tmp_path / "approvals.json"
+    approvals_path.write_text("{}", encoding="utf-8")
+
+    # Intentionally chdir outside repo root to verify config/ba-choreography-refs.yaml resolves via config.py
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CHIEF_FEED_BA_REFS_PATH", raising=False)
+    monkeypatch.setenv("CHIEF_FEED_ORDERS_DIR", str(orders_dir))
+    monkeypatch.setenv("CHIEF_FEED_APPROVALS_PATH", str(approvals_path))
+    monkeypatch.setenv("CHIEF_FEED_HOLD_DIR", str(hold_dir))
+    monkeypatch.setenv("CHIEF_FEED_BA_FEATURES_DIR", str(features_dir))
+    monkeypatch.setattr(CF.workflow, "upsert_search_attributes", lambda *a, **kw: None)
+    monkeypatch.setattr(WF.workflow, "upsert_search_attributes", lambda *a, **kw: None)
+
+    created_kaneo: list[dict] = []
+
+    def _fake_kaneo(family: str, project: str, title: str, description: str) -> dict:
+        created_kaneo.append({"family": family, "project": project, "title": title})
+        return {"card_key": f"{project}-{100 + len(created_kaneo)}", "task_id": f"task-lend-{len(created_kaneo)}"}
+
+    CF.set_chief_feed_runtime_hooks(kaneo_creator=_fake_kaneo)
+    try:
+        async def _run():
+            async with await WorkflowEnvironment.start_time_skipping() as env:
+                async def _connect():
+                    return env.client
+
+                monkeypatch.setattr(CF._client_mod, "connect", _connect)
+                ex = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+                async with Worker(
+                    env.client,
+                    task_queue="chief-lend-ba",
+                    workflows=[WF.ChiefWorkflow, CF.ChiefFeedWorkflow, CF.BaMvpIterationWorkflow],
+                    activities=[
+                        CF.chief_feed_inspect_board,
+                        CF.chief_feed_next_approved_order,
+                        CF.chief_feed_enqueue_order,
+                        CF.ba_mvp_iteration_generate,
+                    ],
+                    activity_executor=ex,
+                ):
+                    chief_handle = await env.client.start_workflow(
+                        WF.ChiefWorkflow.run,
+                        {"chief": "LEND", "wip": 1, "vm_dispatch_cfg": {"vm_dispatch": {"enabled": True}}},
+                        id="chief-LEND",
+                        task_queue="chief-lend-ba",
+                    )
+
+                    # Tick 1: generates Gherkin feature, Kaneo card, companion card.md, and ORDERS v2 order with Card: line
+                    r1 = await env.client.execute_workflow(
+                        CF.ChiefFeedWorkflow.run,
+                        {"family": "LEND", "paused": False},
+                        id="/plt/orchestrator/chief-feed/v01/LEND-ba-1",
+                        task_queue="chief-lend-ba",
+                    )
+                    assert r1["branch"] == "ba-iteration"
+                    assert r1["next_card"] == "LEND-101"
+                    assert len(created_kaneo) == 1
+                    assert created_kaneo[0]["project"] == "LEND"
+
+                    order_files = [p for p in orders_dir.glob("*.md") if not p.name.endswith(".card.md")]
+                    card_files = list(orders_dir.glob("*.card.md"))
+                    feature_files = list(features_dir.rglob("*.feature"))
+                    assert len(order_files) == 1
+                    assert len(card_files) == 1
+                    assert len(feature_files) == 1
+
+                    # Generated order must parse cleanly in Gate A and pass COSMIC sizing check
+                    order_sha = hashlib.sha256(order_files[0].read_bytes()).hexdigest()
+                    draft = GAW._parse_draft_file(order_files[0], order_sha)
+                    assert draft is not None and draft.card_key == "LEND-101"
+                    sizing = GA.check_card_sizing_estimate(draft.card_text)
+                    assert sizing["ok"] is True, sizing
+                    assert "unmapped - Gate A to assign" in order_files[0].read_text(encoding="utf-8")
+                    # Never self-approve
+                    assert json.loads(approvals_path.read_text(encoding="utf-8")) == {}
+
+                    # Tick 2 before Gate A evaluates: detects pending item, creates 0 duplicates
+                    r2 = await env.client.execute_workflow(
+                        CF.ChiefFeedWorkflow.run,
+                        {"family": "LEND", "paused": False},
+                        id="/plt/orchestrator/chief-feed/v01/LEND-ba-2",
+                        task_queue="chief-lend-ba",
+                    )
+                    assert r2["branch"] == "ba-iteration"
+                    assert len(created_kaneo) == 1
+                    assert len([p for p in orders_dir.glob("*.md") if not p.name.endswith(".card.md")]) == 1
+                    assert len(list(features_dir.rglob("*.feature"))) == 1
+                    await chief_handle.cancel()
+
+        asyncio.run(_run())
+    finally:
+        CF.clear_chief_feed_runtime_hooks()
+
+
+def test_workflow_ba_fallback_failure_reports_explicit_failure_and_leaves_no_partial_order(tmp_path, monkeypatch):
+    import asyncio
+    import concurrent.futures
+    from temporalio.testing import WorkflowEnvironment
+    from temporalio.worker import Worker
+    from orchestrator import workflows as WF
+
+    orders_dir = tmp_path / "orders"
+    orders_dir.mkdir()
+    hold_dir = tmp_path / "locks"
+    hold_dir.mkdir()
+    features_dir = tmp_path / "features"
+    features_dir.mkdir()
+    approvals_path = tmp_path / "approvals.json"
+    approvals_path.write_text("{}", encoding="utf-8")
+
+    monkeypatch.setenv("CHIEF_FEED_ORDERS_DIR", str(orders_dir))
+    monkeypatch.setenv("CHIEF_FEED_APPROVALS_PATH", str(approvals_path))
+    monkeypatch.setenv("CHIEF_FEED_HOLD_DIR", str(hold_dir))
+    monkeypatch.setenv("CHIEF_FEED_BA_FEATURES_DIR", str(features_dir))
+    monkeypatch.setattr(CF.workflow, "upsert_search_attributes", lambda *a, **kw: None)
+    monkeypatch.setattr(WF.workflow, "upsert_search_attributes", lambda *a, **kw: None)
+
+    def _failing_kaneo(family: str, project: str, title: str, description: str) -> dict:
+        raise RuntimeError("kaneo create_task HTTP 503")
+
+    CF.set_chief_feed_runtime_hooks(kaneo_creator=_failing_kaneo)
+    try:
+        async def _run():
+            async with await WorkflowEnvironment.start_time_skipping() as env:
+                async def _connect():
+                    return env.client
+
+                monkeypatch.setattr(CF._client_mod, "connect", _connect)
+                ex = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+                async with Worker(
+                    env.client,
+                    task_queue="chief-con-ba-fail",
+                    workflows=[WF.ChiefWorkflow, CF.ChiefFeedWorkflow, CF.BaMvpIterationWorkflow],
+                    activities=[
+                        CF.chief_feed_inspect_board,
+                        CF.chief_feed_next_approved_order,
+                        CF.chief_feed_enqueue_order,
+                        CF.ba_mvp_iteration_generate,
+                    ],
+                    activity_executor=ex,
+                ):
+                    chief_handle = await env.client.start_workflow(
+                        WF.ChiefWorkflow.run,
+                        {"chief": "CON", "wip": 1, "vm_dispatch_cfg": {"vm_dispatch": {"enabled": True}}},
+                        id="chief-CON",
+                        task_queue="chief-con-ba-fail",
+                    )
+
+                    # Case 1: Failing fake Kaneo tracker call
+                    r1 = await env.client.execute_workflow(
+                        CF.ChiefFeedWorkflow.run,
+                        {"family": "CON", "paused": False},
+                        id="/plt/orchestrator/chief-feed/v01/CON-fail-kaneo",
+                        task_queue="chief-con-ba-fail",
+                    )
+                    assert r1["ba_status"] == "failed"
+                    assert r1["branch"] != "ba-iteration"
+                    assert list(orders_dir.glob("*.md")) == []
+
+                    # Case 2: Missing BA refs file
+                    r2 = await env.client.execute_workflow(
+                        CF.ChiefFeedWorkflow.run,
+                        {"family": "CON", "paused": False, "ba_refs_path": str(tmp_path / "does-not-exist.yaml")},
+                        id="/plt/orchestrator/chief-feed/v01/CON-fail-refs",
+                        task_queue="chief-con-ba-fail",
+                    )
+                    assert r2["ba_status"] == "failed"
+                    assert r2["branch"] != "ba-iteration"
+                    assert list(orders_dir.glob("*.md")) == []
+                    await chief_handle.cancel()
+
+        asyncio.run(_run())
+    finally:
+        CF.clear_chief_feed_runtime_hooks()
