@@ -734,3 +734,152 @@ def test_workflow_ba_fallback_failure_reports_explicit_failure_and_leaves_no_par
         asyncio.run(_run())
     finally:
         CF.clear_chief_feed_runtime_hooks()
+
+
+def test_create_kaneo_ba_card_config_driven_and_secret_redacted(tmp_path, monkeypatch):
+    from orchestrator import config as CFG
+
+    # Synthetic credential built at runtime via concatenation (no literal secret pattern)
+    synth_key = "fake" + "-" + "kaneo" + "-" + "cred" + "-" + "001"
+    env_file = tmp_path / "kaneo.env"
+    env_file.write_text(f"KANEO_API_KEY={synth_key}\n", encoding="utf-8")
+
+    env_cfg = CFG.chief_feed_env(
+        {
+            "CHIEF_FEED_KANEO_BASE_URL": "http://127.0.0.1:5173/",
+            "CHIEF_FEED_KANEO_ENV_FILE": str(env_file),
+            "CHIEF_FEED_KANEO_PROJECT_MAP": "LEND=proj-lend-01,CON=proj-con-01",
+        }
+    )
+    assert env_cfg["kaneo_project_map"]["LEND"] == "proj-lend-01"
+    # Also verify JSON format project map override
+    env_cfg_json = CFG.chief_feed_env({"CHIEF_FEED_KANEO_PROJECT_MAP": '{"LEND": "proj-lend-json"}'})
+    assert env_cfg_json["kaneo_project_map"]["LEND"] == "proj-lend-json"
+
+    captured: list[tuple[str, str, dict, dict]] = []
+
+    def _ok_transport(method: str, url: str, body: dict, headers: dict) -> tuple[int, dict]:
+        captured.append((method, url, body, headers))
+        return 201, {"id": "task-42", "number": 42}
+
+    created = CF.create_kaneo_ba_card(
+        family="LEND",
+        project="LEND",
+        title="LEND BA MVP Iteration",
+        description="Spec chain",
+        env_cfg=env_cfg,
+        transport=_ok_transport,
+    )
+    assert created == {"card_key": "LEND-42", "task_id": "task-42", "project": "LEND"}
+    assert captured[0][0] == "POST"
+    assert captured[0][1] == "http://127.0.0.1:5173/api/task/proj-lend-01"
+    assert captured[0][3]["x-api-key"] == synth_key
+
+    # Error redaction: secret must NEVER appear in exception message
+    def _leaking_transport(method: str, url: str, body: dict, headers: dict) -> tuple[int, dict]:
+        raise RuntimeError(f"upstream failed with key {synth_key}")
+
+    with pytest.raises(RuntimeError) as exc_info:
+        CF.create_kaneo_ba_card(
+            family="LEND",
+            project="LEND",
+            title="t",
+            description="d",
+            env_cfg=env_cfg,
+            transport=_leaking_transport,
+        )
+    assert synth_key not in str(exc_info.value)
+    assert "[REDACTED]" in str(exc_info.value)
+
+    # Missing project id -> ValueError
+    with pytest.raises(ValueError, match="not configured"):
+        CF.create_kaneo_ba_card(family="UNKNOWN", project="UNKNOWN", title="t", description="d", env_cfg=env_cfg, transport=_ok_transport)
+
+    # Missing API credentials -> RuntimeError
+    no_cred_cfg = {**env_cfg, "kaneo_api_key": "", "kaneo_env_file": str(tmp_path / "missing.env")}
+    with pytest.raises(RuntimeError, match="credentials"):
+        CF.create_kaneo_ba_card(family="LEND", project="LEND", title="t", description="d", env_cfg=no_cred_cfg, transport=_ok_transport)
+
+    # Non-200 HTTP status and missing card number -> RuntimeError
+    with pytest.raises(RuntimeError, match="HTTP 500"):
+        CF.create_kaneo_ba_card(family="LEND", project="LEND", title="t", description="d", env_cfg=env_cfg, transport=lambda *a: (500, {}))
+    with pytest.raises(RuntimeError, match="missing card number"):
+        CF.create_kaneo_ba_card(family="LEND", project="LEND", title="t", description="d", env_cfg=env_cfg, transport=lambda *a: (200, {"id": "x"}))
+
+
+def test_config_driven_hold_release_missing_hold_dir_and_board_history_variants(tmp_path, monkeypatch):
+    import asyncio
+    from orchestrator import config as CFG
+
+    # Missing hold_dir fails closed as held
+    missing_hold = tmp_path / "missing-locks"
+    b_missing = CF.inspect_chief_board("PLT", board_querier=lambda wf: {"running": 0, "queued": []}, hold_dir=missing_hold)
+    assert b_missing["held"] is True
+    assert b_missing["idle"] is False
+
+    # Board normalization handles dict entries in queued/running and attempt_key fallback
+    hold_dir = tmp_path / "locks"
+    hold_dir.mkdir()
+    b_rich = CF.inspect_chief_board(
+        "OPF",
+        board_querier=lambda wf: {
+            "running": [{"card_key": "OPF-58"}],
+            "queued": [{"attempt_key": "OPF-59:deadbeef1234"}],
+            "vm_dispatches": [{"card": "MSF-38", "status": "failed"}, {"attempt_key": "OPF-57:111122223333"}],
+        },
+        hold_dir=hold_dir,
+    )
+    assert b_rich["idle"] is False
+    assert {"OPF-58", "OPF-59", "MSF-38", "OPF-57"} <= set(b_rich["seen_card_keys"])
+    assert "OPF-59:deadbeef1234" in b_rich["seen_attempt_keys"]
+
+    # Explicit released_cards overrides config holds (no hardcoded IDs)
+    orders_dir = tmp_path / "orders"
+    orders_dir.mkdir()
+    approvals_path = tmp_path / "approvals.json"
+    approvals: dict = {}
+    _write_approved_order(
+        orders_dir,
+        approvals,
+        "01-custom-1.md",
+        "> - Do not start until blockers land\nORDERS v2\nCard: CUSTOM-1\nFamily: PLT\n",
+        approval_meta={"held": True, "note": "waits for dependency"},
+    )
+    approvals_path.write_text(json.dumps(approvals), encoding="utf-8")
+
+    # Held by default
+    assert (
+        CF.find_next_approved_order_for_family(
+            "PLT",
+            orders_dir=orders_dir,
+            approvals_path=approvals_path,
+            hold_dir=hold_dir,
+        )
+        is None
+    )
+    # Released via config
+    released = CF.find_next_approved_order_for_family(
+        "PLT",
+        orders_dir=orders_dir,
+        approvals_path=approvals_path,
+        hold_dir=hold_dir,
+        released_cards=("CUSTOM-1",),
+    )
+    assert released is not None and released["card_key"] == "CUSTOM-1"
+
+    # Runtime hooks getter + 1-arg chief_feed_next_approved_order fallback queries board directly
+    monkeypatch.setenv("CHIEF_FEED_ORDERS_DIR", str(orders_dir))
+    monkeypatch.setenv("CHIEF_FEED_APPROVALS_PATH", str(approvals_path))
+    monkeypatch.setenv("CHIEF_FEED_HOLD_DIR", str(hold_dir))
+    monkeypatch.setenv("CHIEF_FEED_RELEASED_CARDS", "CUSTOM-1")
+    CF.set_chief_feed_runtime_hooks(board_querier=lambda wf: {"running": 0, "queued": [], "vm_dispatches": [{"card_key": "CUSTOM-1", "status": "ok"}]})
+    try:
+        assert "board_querier" in CF.get_chief_feed_runtime_hooks()
+        # Because CUSTOM-1 is in board vm_dispatches, 1-arg activity fallback skips it even with empty ledger
+        assert asyncio.run(CF.chief_feed_next_approved_order("PLT")) is None
+    finally:
+        CF.clear_chief_feed_runtime_hooks()
+
+    # Pipe-separated config parsing
+    c_pipe = CFG.chief_feed_env({"CHIEF_FEED_ORDER_HOLD_PREFIXES": "Do not start until|HOLD:"})
+    assert c_pipe["order_hold_prefixes"] == ("Do not start until", "HOLD:")
