@@ -102,25 +102,63 @@ class SubprocessProviderAdapter:
         return bool(isinstance(payload, dict) and payload.get("fixed") is True)
 
 
+def _is_verdict(obj: Any) -> bool:
+    return isinstance(obj, dict) and ("gaps" in obj or "fixed" in obj or "verdict" in obj)
+
+
 def _parse_provider_json_verdict(raw: str) -> dict[str, Any]:
-    """Parse provider JSON verdict, unwrapping CLI JSON envelopes and fenced ```json blocks; fail closed otherwise."""
+    """Parse provider JSON verdict, unwrapping CLI JSON envelopes and fenced JSON blocks; fail closed otherwise."""
     text = str(raw or "").strip()
     if not text:
         raise ValueError("empty provider output")
-    for _ in range(3):
-        fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE)
-        if fenced:
-            text = fenced.group(1).strip()
+    allow_embedded = False
+    for _ in range(4):
         try:
             obj = json.loads(text)
         except json.JSONDecodeError as exc:
+            fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE)
+            if fenced:
+                text = fenced.group(1).strip()
+                continue
+            if allow_embedded:
+                # agy may precede its final verdict with explanatory text. Accept exactly one verdict.
+                found: list[dict[str, Any]] = []
+                dec = json.JSONDecoder()
+                idx = 0
+                while idx < len(text):
+                    pos = text.find("{", idx)
+                    if pos < 0:
+                        break
+                    try:
+                        candidate, end = dec.raw_decode(text, pos)
+                    except json.JSONDecodeError:
+                        idx = pos + 1
+                        continue
+                    if _is_verdict(candidate):
+                        found.append(candidate)
+                    idx = end
+                if len(found) == 1:
+                    return found[0]
             raise ValueError(f"provider_invalid_json: {exc}") from exc
-        if isinstance(obj, dict) and "result" in obj and isinstance(obj["result"], str) and "verdict" not in obj:
+        if not isinstance(obj, dict):
+            raise ValueError("provider_invalid_json: payload must be a JSON object")
+        if "result" in obj and isinstance(obj["result"], str) and "verdict" not in obj:
             text = obj["result"].strip()
             continue
-        if isinstance(obj, dict):
-            return obj
-        raise ValueError("provider_invalid_json: payload must be a JSON object")
+        if not _is_verdict(obj) and ("response" in obj or "structured_output" in obj):
+            status = obj.get("status")
+            if status is not None and str(status).upper() != "SUCCESS":
+                raise ValueError(f"provider_invalid_json: provider status {status}")
+            structured = obj.get("structured_output")
+            if _is_verdict(structured):
+                return structured
+            response = obj.get("response")
+            if isinstance(response, str) and response.strip():
+                text = response.strip()
+                allow_embedded = True
+                continue
+            raise ValueError("provider_invalid_json: empty provider response")
+        return obj
     raise ValueError("provider_invalid_json: nested envelope depth exceeded")
 
 
