@@ -48,10 +48,11 @@ def test_chief_feed_next_approved_order_skips_unscored_legacy_order_when_debt_ex
     modern = orders_dir / "plt-280-modern.md"
     modern.write_text("ORDERS v2 | Family: chief-plt | Repository: COPUR/chief-orchestrator | Card: PLT-280\nCard: PLT-280\nBand: S3\nDeliver: modern\n", encoding="utf-8")
 
+    import hashlib
     approvals = tmp_path / "approvals.json"
     approvals.write_text(json.dumps({
-        legacy.name: {"approved": True, "family": "PLT", "card_key": "PLT-187"},
-        modern.name: {"approved": True, "family": "PLT", "card_key": "PLT-280"},
+        "PLT-187": {"card_key": "PLT-187", "approved_by": "Engineering Lead", "approved_at": "2026-12-29T20:00:00+03:00", "order_path": str(legacy), "order_sha256": hashlib.sha256(legacy.read_bytes()).hexdigest(), "verdict": "approved"},
+        "PLT-280": {"card_key": "PLT-280", "approved_by": "Engineering Lead", "approved_at": "2026-12-29T20:05:00+03:00", "order_path": str(modern), "order_sha256": hashlib.sha256(modern.read_bytes()).hexdigest(), "verdict": "approved"},
     }), encoding="utf-8")
 
     debt_store = de.DebtLedgerStore(tmp_path / "debt.jsonl")
