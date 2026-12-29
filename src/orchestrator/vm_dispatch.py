@@ -361,9 +361,16 @@ def dispatch_vm_chief_order(
     if routed is not None:
         resolved_effort = str(routed["effort"])
         norm_tier = norm_tier or str(routed["tier"]).lower()
+        try:
+            concrete_model = _mr.resolve_adapter_model(str(routed["model"]), resolved_effort)
+        except _mr.InvalidRoutingAttributeError as exc:
+            _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=str(exc), ledger=refusal_ledger)
+            raise
+        routed = {**routed, "concrete_model": concrete_model}
         dispatch_env.update(
             {
-                "AGY_MODEL": str(routed["model"]),
+                "AGY_MODEL": concrete_model,
+                "AGY_LOGICAL_MODEL": str(routed["model"]),
                 "AGY_EFFORT": resolved_effort,
                 "AGY_THINKING_MODE": str(routed["thinking_mode"]),
                 "AGY_THINKING_BUDGET": str(routed["thinking_budget"]),

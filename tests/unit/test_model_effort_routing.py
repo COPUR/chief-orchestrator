@@ -43,7 +43,7 @@ class _FakeVisibilityStore:
 def test_feature_207_routing_parses_all_ten_scenarios():
     doc = Parser().parse(TokenScanner(FEATURE.read_text(encoding="utf-8")))
     scenarios = [ch["scenario"] for ch in doc["feature"]["children"] if ch.get("scenario")]
-    assert len(scenarios) == 10
+    assert len(scenarios) == 11
     assert "redis" not in FEATURE.read_text(encoding="utf-8").lower().replace("without redis", "")
 
 
@@ -533,6 +533,12 @@ def test_provider_adapter_maps_logical_profiles_to_concrete_agy_models_and_fails
         MR.resolve_adapter_model("role-tier-2-balanced", "low")
     with pytest.raises(MR.InvalidRoutingAttributeError):
         MR.resolve_adapter_model("role-tier-3-strong", "")
+    with pytest.raises(MR.InvalidRoutingAttributeError):
+        MR.resolve_adapter_model("", "high")
+    with pytest.raises(MR.InvalidRoutingAttributeError):
+        MR.resolve_adapter_model("p1", "high", table={"profiles": [{"model": "p1", "concrete_model": "", "supported_efforts": ["high"]}]})
+    with pytest.raises(MR.InvalidRoutingAttributeError):
+        MR.resolve_adapter_model("p1", "high", table={"profiles": [{"model": "p1", "concrete_model": "gemini-4-neon-high", "supported_efforts": []}]})
 
     # 3. compute_routing_decision + build_routing_memo retain logical model and include concrete_model
     dec = MR.compute_routing_decision(

@@ -113,6 +113,40 @@ def load_routing_table(path: str | pathlib.Path | None = None) -> dict[str, Any]
     return data
 
 
+
+def resolve_adapter_model(
+    logical_model: str,
+    effort: str,
+    *,
+    routing_table_path: str | pathlib.Path | None = None,
+    table: Mapping[str, Any] | None = None,
+) -> str:
+    """Resolve logical model profile to concrete agy model ID and validate effort fail-closed."""
+    logical = str(logical_model or "").strip()
+    eff = str(effort or "").strip().lower()
+    if not logical:
+        raise InvalidRoutingAttributeError("logical model profile is required")
+    if not eff:
+        raise InvalidRoutingAttributeError("effort is required (no default effort)")
+    tbl = dict(table) if table is not None else load_routing_table(routing_table_path)
+    for prof in tbl.get("profiles") or []:
+        if str(prof.get("model") or "").strip() == logical:
+            concrete = str(prof.get("concrete_model") or "").strip()
+            if not concrete:
+                raise InvalidRoutingAttributeError(f"missing concrete_model for profile: {logical}")
+            supported = prof.get("supported_efforts")
+            if not isinstance(supported, list) or not supported:
+                raise InvalidRoutingAttributeError(f"missing supported_efforts for profile: {logical}")
+            norm_supported = [str(e).strip().lower() for e in supported if str(e).strip()]
+            if eff not in norm_supported:
+                raise InvalidRoutingAttributeError(
+                    f"effort {eff!r} is not supported for model {logical!r} "
+                    f"(concrete={concrete!r}, supported={norm_supported})"
+                )
+            return concrete
+    raise InvalidRoutingAttributeError(f"unmapped logical model profile: {logical!r}")
+
+
 def _shrunk_pillar_score(pillar: Mapping[str, Any]) -> float:
     norm = float(pillar["norm"])
     baseline = float(pillar["baseline"])
@@ -161,6 +195,7 @@ def build_routing_memo(decision: Mapping[str, Any]) -> dict[str, Any]:
         "card_key": valid["card_key"],
         "tier": valid["tier"],
         "model": valid["model"],
+        "concrete_model": valid.get("concrete_model") or "",
         "provider": valid["provider"],
         "effort": valid["effort"],
         "band": str(valid["band"]),
@@ -283,6 +318,7 @@ def compute_routing_decision(
                     chosen_q = _compute_quality_score(prof)
                     break
 
+    concrete_model = resolve_adapter_model(str(chosen["model"]), str(chosen["effort"]), table=table)
     now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
     prompt_sha = hashlib.sha256(str(prompt_text or card_key).encode("utf-8")).hexdigest()
     decision: dict[str, Any] = {
@@ -293,6 +329,7 @@ def compute_routing_decision(
         "flags": flags,
         "tier": str(chosen["tier"]),
         "model": str(chosen["model"]),
+        "concrete_model": concrete_model,
         "provider": str(chosen["provider"]),
         "effort": str(chosen["effort"]),
         "thinking_mode": str(chosen["thinking_mode"]),
