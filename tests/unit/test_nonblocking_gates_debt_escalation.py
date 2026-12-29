@@ -260,3 +260,242 @@ def test_req4_gate_a_offloads_sync_calls_via_asyncio_to_thread_and_emits_heartbe
     assert out["status"] == "APPROVED"
     assert checklist_tids and checklist_tids[0] != main_tid, "run_checklist must run off event-loop thread via asyncio.to_thread"
     assert len(heartbeats) >= 2, f"expected activity.heartbeat calls, got {heartbeats}"
+
+
+def test_r2_1_journey_chief_workflow_dispatch_failure_invalid_model_recovers_escalates_and_re_dispatches(tmp_path, monkeypatch):
+    from temporalio import activity as _act
+    from orchestrator import debt_escalation as DE
+    from orchestrator import workflows as WF
+
+    monkeypatch.setattr(WF.workflow, "upsert_search_attributes", lambda *a, **kw: None)
+    calls: list[dict] = []
+
+    @_act.defn(name="dispatch_vm_chief_order")
+    def _flaky_dispatch(cfg, family, order_path, card_key="", attempt_key="", conversation_id=None, task_id="", capability_tier="") -> dict:
+        vcfg = (cfg or {}).get("vm_dispatch") or {}
+        routed = vcfg.get("routing_decision")
+        calls.append({"attempt_key": attempt_key, "capability_tier": capability_tier, "routing_decision": routed})
+        if len(calls) == 1:
+            raise RuntimeError("invalid model selection: unmapped logical profile")
+        assert routed is not None and routed["tier"] in ("T3", "T4")
+        assert routed["thinking_mode"] == "on" and routed["concrete_model"]
+        return {"status": "ok", "card_key": card_key, "attempt_key": attempt_key, "routing_decision": routed}
+
+    async def _run():
+        async with await WorkflowEnvironment.start_time_skipping() as env:
+            ex = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+            async with Worker(
+                env.client,
+                task_queue="plt275-r2-journey",
+                workflows=[WF.ChiefWorkflow, DE.FailureRecoveryWorkflow, DE.DebtEscalationChildWorkflow],
+                activities=[_flaky_dispatch, DE.escalate_tier_activity, DE.redraft_bad_input_activity],
+                activity_executor=ex,
+            ):
+                handle = await env.client.start_workflow(
+                    WF.ChiefWorkflow.run,
+                    {"chief": "PLT", "wip": 1, "vm_dispatch_cfg": {"vm_dispatch": {"enabled": True}}},
+                    id="chief-PLT-r2-recovery",
+                    task_queue="plt275-r2-journey",
+                )
+                await handle.signal(
+                    WF.ChiefWorkflow.enqueue,
+                    {"card_key": "PLT-801", "order_path": "orders/plt-801.md", "attempt_key": "PLT-801:1", "capability_tier": "medium"},
+                )
+                board: dict = {}
+                for _ in range(60):
+                    board = await handle.query(WF.ChiefWorkflow.board)
+                    if board.get("done", 0) >= 1 and board.get("running", 0) == 0:
+                        break
+                    await asyncio.sleep(0.05)
+                assert len(calls) == 2, f"expected failed attempt 1 + recovered attempt 2, got {calls}"
+                assert board["done"] == 1
+                assert len(board.get("recoveries") or []) == 1
+                assert board["recoveries"][0]["action"] == "escalated_tier"
+                await handle.cancel()
+
+    asyncio.run(_run())
+
+
+def test_r2_2_pg_debt_store_uses_parameterized_psql_and_optional_kaneo_persistence():
+    from orchestrator import debt_escalation as DE
+
+    sql_calls: list[tuple[list[str], str]] = []
+    kaneo_notes: list[dict] = []
+    rows_state: dict[str, dict] = {}
+
+    def _fake_psql(args: list[str], sql: str) -> str:
+        sql_calls.append((list(args), sql))
+        vars_map: dict[str, str] = {}
+        i = 0
+        while i < len(args):
+            if args[i] == "-v" and i + 1 < len(args) and "=" in args[i + 1]:
+                k, v = args[i + 1].split("=", 1)
+                vars_map[k] = v
+                i += 2
+            else:
+                i += 1
+        low = sql.lower()
+        if "insert into" in low:
+            rows_state[vars_map["debt_id"]] = {**vars_map, "status": "open", "created_at": "2026-12-29T20:00:00+00:00"}
+            return vars_map["debt_id"]
+        if "update " in low and "status = 'cleared'" in low:
+            if vars_map["debt_id"] in rows_state:
+                rows_state[vars_map["debt_id"]]["status"] = "cleared"
+            return vars_map["debt_id"]
+        if "select " in low:
+            lines = []
+            for r in rows_state.values():
+                if r["status"] == "open" and r["family"] == vars_map.get("family"):
+                    if not vars_map.get("repo") or r["repo"] == vars_map.get("repo"):
+                        lines.append("\x1f".join([r["debt_id"], r["family"], r["repo"], r["card_key"], r["gate"], r["finding"], r["severity"], r["src_ref"], r["status"], r["created_at"]]))
+            return "\n".join(lines)
+        return ""
+
+    pg = DE.PgDebtStore(
+        {"release": {"pg_container": "agent-squads-postgres-1", "pg_db": "temporal", "pg_user": "temporal_orch", "schema": "chief_release"}},
+        psql_runner=_fake_psql,
+        kaneo_debt_recorder=lambda rec: kaneo_notes.append(rec),
+    )
+    pg.ensure_schema()
+    d = pg.record_debt(
+        family="DEN",
+        repo="COPUR/daily-ev-news-agent",
+        card_key="DEN-810",
+        gate="gate_b",
+        finding="missing test; drop table users;--",
+        severity="major",
+        src_ref="PR#810",
+    )
+    # Parameterized psql variables: SQL text must never interpolate finding directly
+    insert_sql = [s for _, s in sql_calls if "insert into" in s.lower()][0]
+    assert "drop table users" not in insert_sql
+    assert ":'finding'" in insert_sql
+    assert len(kaneo_notes) == 1 and kaneo_notes[0]["debt_id"] == d["debt_id"]
+
+    opened = pg.open_debt_for(family="DEN", repo="COPUR/daily-ev-news-agent")
+    assert len(opened) == 1 and opened[0]["debt_id"] == d["debt_id"]
+    pg.mark_cleared(d["debt_id"], pr_ref="PR#811")
+    assert pg.open_debt_for(family="DEN", repo="COPUR/daily-ev-news-agent") == []
+
+
+def test_r2_3_chief_feed_attaches_open_debt_to_next_order_and_routes_with_debt_escalation(tmp_path):
+    from orchestrator import chief_feed as CF
+    from orchestrator import config as CFG
+    from orchestrator import debt_escalation as DE
+
+    orders_dir = tmp_path / "orders"
+    orders_dir.mkdir()
+    approvals_path = tmp_path / "approvals.json"
+    approvals_path.write_text("{}", encoding="utf-8")
+    den_repo = tmp_path / "den-repo"
+    (den_repo / "docs").mkdir(parents=True)
+    (den_repo / "docs/README.md").write_text("# DEN\nUC-NEWS-02\n", encoding="utf-8")
+
+    debt_store = DE.DebtLedgerStore(tmp_path / "debt.jsonl")
+    d1 = debt_store.record_debt(
+        family="DEN",
+        repo="COPUR/daily-ev-news-agent",
+        card_key="DEN-820",
+        gate="gate_b",
+        finding="coverage gap on parser",
+        severity="major",
+        src_ref="PR#820",
+    )
+
+    res = CF.generate_ba_mvp_iteration(
+        family="DEN",
+        ba_refs_path=CFG.chief_feed_env()["ba_refs_path"],
+        intake_dir=orders_dir,
+        approvals_path=approvals_path,
+        family_repo_root=den_repo,
+        kaneo_creator=lambda **kw: {"card_key": "DEN-821", "task_id": "t-den-821"},
+        require_kaneo=True,
+        debt_store=debt_store,
+    )
+    assert res["status"] == "submitted_to_gate_a", res
+    order_txt = pathlib.Path(res["order_path"]).read_text(encoding="utf-8")
+    assert "Debt to clear:" in order_txt and d1["debt_id"] in order_txt
+    assert res["debt_ids"] == [d1["debt_id"]]
+    routed = res["routing_decision"]
+    assert routed["debt_escalation"] is True
+    assert routed["tier_uplift"] >= 1
+    assert routed["thinking_mode"] == "on"
+    assert routed["effort"] != "low"
+    assert routed["concrete_model"]
+
+
+def test_r2_4_live_gate_b_production_sweep_nonblocking_records_debt_and_only_security_blocker_refuses_merge(tmp_path):
+    from orchestrator import debt_escalation as DE
+    from orchestrator import gate_b_prod as GBP
+
+    debt_store = DE.DebtLedgerStore(tmp_path / "debt.jsonl")
+    ledger = GBP.GateBProductionLedger(tmp_path / "gate-b.jsonl")
+    store = GBP.GateBDecisionStore(tmp_path / "decisions.json")
+    merges: list[tuple] = []
+    p0s: list[dict] = []
+
+    pr_nonsec = {
+        "repo": "COPUR/daily-ev-news-agent",
+        "repo_language": "typescript",
+        "pr_number": 301,
+        "head_sha": "sha301",
+        "card_key": "DEN-301",
+        "owning_chief": "DEN",
+        "author": "chief-den",
+        "ci_status": "green",
+        "audit": {"marker": False, "sha": "", "verdict": "", "auditor": "", "coverage_ok": False, "integrity_ok": False},
+        "coverage_bundle_pct": 80.0,
+        "coverage_modules": {"m": 78.0},
+        "manifest_intact": False,
+        "gherkin_ok": False,
+        "java_25_ok": True,
+        "dep_adoption_ok": False,
+        "open_blockers": 1,
+        "mergeable": True,
+    }
+    pr_sec = {
+        "repo": "COPUR/daily-ev-news-agent",
+        "repo_language": "typescript",
+        "pr_number": 302,
+        "head_sha": "sha302",
+        "card_key": "DEN-302",
+        "owning_chief": "DEN",
+        "author": "chief-den",
+        "ci_status": "green",
+        "security_blockers": [{"code": "secrets_detected", "severity": "BLOCKER", "security": True}],
+        "audit": {"marker": True, "sha": "sha302", "verdict": "PASS", "auditor": "independent-auditor", "coverage_ok": True, "integrity_ok": True},
+        "coverage_bundle_pct": 90.0,
+        "coverage_modules": {"m": 90.0},
+        "manifest_intact": True,
+        "gherkin_ok": True,
+        "java_25_ok": True,
+        "dep_adoption_ok": True,
+        "open_blockers": 0,
+        "mergeable": True,
+    }
+
+    sweep = GBP.run_gate_b_production_sweep(
+        prs=[pr_nonsec, pr_sec],
+        paused=False,
+        store=store,
+        ledger=ledger,
+        head_sha_fetcher=lambda r, n: f"sha{n}",
+        merger=lambda r, n, s: (merges.append((r, n, s)) or {"merge_sha": f"m_{s}"}),
+        held_prs=set(),
+        debt_store=debt_store,
+        p0_router=lambda item: p0s.append(item),
+    )
+    by_pr = {r["pr_number"]: r for r in sweep["results"]}
+    # Non-security gate findings record DEBT and DO NOT block merge or idle family
+    assert by_pr[301]["status"] == "merged"
+    assert by_pr[301]["family_blocked"] is False
+    assert len(by_pr[301]["debt_recorded"]) >= 1
+    assert len(debt_store.open_debt_for(family="DEN", repo="COPUR/daily-ev-news-agent")) >= 1
+    assert ("COPUR/daily-ev-news-agent", 301, "sha301") in merges
+
+    # Security BLOCKER refuses merge to main and routes P0 fix while family stays unblocked
+    assert by_pr[302]["status"] == "security_blocked"
+    assert by_pr[302]["allow_main_merge"] is False
+    assert by_pr[302]["family_blocked"] is False
+    assert by_pr[302]["p0_routed"] is True and len(p0s) == 1
+    assert all(n != 302 for _, n, _ in merges)
