@@ -452,7 +452,16 @@ def _save_quarantine(qpath: pathlib.Path | None, data: dict[str, str]) -> None:
         _LOGGER.warning("quarantine write failed: %s", redact_log_text(f"{type(exc).__name__}: {exc}"))
 
 
-async def _existing_gate_a_decision(client: Any, draft: CardDraft, sha: str) -> str | None:
+def _can_reconsider_as_debt(verdict: Any) -> bool:
+    if not isinstance(verdict, dict) or str(verdict.get("status") or "").upper() != "BLOCKED":
+        return False
+    gaps = verdict.get("gaps") or []
+    return not (isinstance(gaps, list) and "invalid_target_repo" in gaps)
+
+
+async def _existing_gate_a_decision(
+    client: Any, draft: CardDraft, sha: str, *, nonblocking: bool = False
+) -> str | None:
     """Reconcile the latest Temporal review; return a skip status, or None when a review should start."""
     from temporalio.service import RPCError, RPCStatusCode
     from .gate_a_automation import (
@@ -464,7 +473,8 @@ async def _existing_gate_a_decision(client: Any, draft: CardDraft, sha: str) -> 
 
     recorded = load_gate_a_verdicts().get(sha)
     if isinstance(recorded, dict) and str(recorded.get("status") or "").upper() in GATE_A_NEGATIVE_STATUSES:
-        return "recorded_rejection"
+        if not (nonblocking and _can_reconsider_as_debt(recorded)):
+            return "recorded_rejection"
 
     handle = client.get_workflow_handle(sha)
     try:
@@ -485,6 +495,22 @@ async def _existing_gate_a_decision(client: Any, draft: CardDraft, sha: str) -> 
             return "already_reviewed"
         if verdict not in GATE_A_NEGATIVE_STATUSES:
             result = {"status": "needs_refinement", "reason": f"unexpected Gate A status {verdict}"}
+        if nonblocking:
+            retrying = isinstance(recorded, dict) and recorded.get("status") == "REVIEW_RETRY_NONBLOCKING"
+            if retrying:
+                return None
+            if _can_reconsider_as_debt(result):
+                _update_gate_a_verdict(
+                    sha,
+                    lambda old: {
+                        "card_key": draft.card_key,
+                        "status": "REVIEW_RETRY_NONBLOCKING",
+                        "previous_status": verdict,
+                    },
+                )
+                return None
+            await asyncio.to_thread(record_gate_a_rejection, draft, result)
+            return "recorded_rejection"
         gaps = result.get("gaps") or []
         legacy_provider_failure = (
             verdict == "BLOCKED"
@@ -499,6 +525,17 @@ async def _existing_gate_a_decision(client: Any, draft: CardDraft, sha: str) -> 
         await asyncio.to_thread(record_gate_a_rejection, draft, result)
         return "recorded_rejection"
     if status in ("FAILED", "TIMED_OUT", "CANCELED", "TERMINATED"):
+        if nonblocking and status in ("FAILED", "TIMED_OUT"):
+            _update_gate_a_verdict(
+                sha,
+                lambda old: {
+                    "card_key": draft.card_key,
+                    "status": "REVIEW_RETRY_NONBLOCKING",
+                    "previous_status": status,
+                    "classification": "infra",
+                },
+            )
+            return None
         await asyncio.to_thread(
             record_gate_a_rejection,
             draft,
@@ -565,6 +602,27 @@ async def process_intake_once(
                 return 0.0
         # Files written together are newest; among those, preserve name order within each minute.
         paths.sort(key=lambda path: (-int(_mtime(path) // 60), path.name))
+    latest_drafts: dict[str, str] = {}
+    if reconcile:
+        # Approvals are keyed by card; an older revision must never overwrite a newer one.
+        latest_meta: dict[str, tuple[float, str]] = {}
+        for candidate in paths:
+            if candidate.name.endswith(".card.md") or candidate.name.startswith("._"):
+                continue
+            try:
+                csha = compute_draft_sha256(candidate)
+                cdraft = _parse_draft_file(candidate, csha)
+                if cdraft is None or isinstance(cdraft, dict):
+                    continue
+                ckey = str(cdraft.card_key).upper()
+                ctime = candidate.stat().st_mtime
+            except (OSError, UnparseableCardIdError, UnicodeError):
+                continue
+            previous = latest_meta.get(ckey)
+            if previous is None or ctime > previous[0]:
+                latest_meta[ckey] = (ctime, csha)
+        latest_drafts = {k: v[1] for k, v in latest_meta.items()}
+
     for path in paths:
         if path.name.endswith(".card.md") or path.name.startswith("._"):
             continue
@@ -599,8 +657,12 @@ async def process_intake_once(
             continue
 
         if reconcile:
+            latest = latest_drafts.get(str(ck).upper())
+            if latest is not None and latest != sha:
+                results.append({"workflow_id": sha, "card_key": ck, "status": "superseded"})
+                continue
             try:
-                existing = await _existing_gate_a_decision(client, draft, sha)
+                existing = await _existing_gate_a_decision(client, draft, sha, nonblocking=True)
             except Exception as exc:
                 # Never quarantine a draft because Temporal or the debt store was temporarily unavailable.
                 logging.getLogger("gate_a_worker").warning(
@@ -617,6 +679,7 @@ async def process_intake_once(
             roles=roles,
             approvals_path=str(app_path),
             activity_timeout_s=activity_timeout_s,
+            nonblocking=reconcile,
         )
         try:
             if wait:
