@@ -521,7 +521,7 @@ def test_provider_adapter_maps_logical_profiles_to_concrete_agy_models_and_fails
         ("role-tier-1-fast", "low"): "gemini-4-carbon-low",
         ("role-tier-2-balanced", "medium"): "gemini-4-neon-medium",
         ("role-tier-3-strong", "high"): "gemini-4-neon-high",
-        ("role-tier-4-max", "high"): "claude-opus-5-5-high",
+        ("role-tier-4-max", "xhigh"): "gemini-4-neon-xhigh",
     }
     for (logical, eff), concrete in expected.items():
         assert MR.resolve_adapter_model(logical, eff) == concrete

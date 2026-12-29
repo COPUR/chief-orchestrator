@@ -178,3 +178,51 @@ def test_gate_b_never_merges_unmergeable_or_failing_pr_records_debt_and_continue
     assert res_race["family_blocked"] is False
     assert len(res_race["debt_recorded"]) >= 1
     assert len(reworks) == 1
+
+
+def test_routing_table_concrete_models_are_gemini_neon_or_carbon_only_and_t4_is_xhigh():
+    from orchestrator import model_routing as MR
+
+    table = MR.load_routing_table(ROOT / "config" / "routing-table.yaml")
+    profiles = table.get("profiles") or []
+    assert len(profiles) >= 4
+    for prof in profiles:
+        cm = str(prof.get("concrete_model") or "")
+        assert cm.startswith(("gemini-4-neon-", "gemini-4-carbon-")), (
+            f"profile {prof.get('tier')}/{prof.get('model')} has disallowed concrete_model={cm!r}"
+        )
+
+    t4 = next(p for p in profiles if p.get("tier") == "T4")
+    assert t4["model"] == "role-tier-4-max"
+    assert t4["concrete_model"] == "gemini-4-neon-xhigh"
+    assert t4["effort"] == "xhigh"
+    assert t4["supported_efforts"] == ["xhigh"]
+
+    assert MR.resolve_adapter_model("role-tier-4-max", "xhigh", table=table) == "gemini-4-neon-xhigh"
+    with pytest.raises(MR.InvalidRoutingAttributeError, match="not supported"):
+        MR.resolve_adapter_model("role-tier-4-max", "high", table=table)
+
+    # Non-Gemini concrete model must fail closed
+    bad_table = {"profiles": [{"model": "role-tier-4-max", "concrete_model": "claude-opus-5-5-high", "supported_efforts": ["high"]}]}
+    with pytest.raises(MR.InvalidRoutingAttributeError, match="gemini-4-"):
+        MR.resolve_adapter_model("role-tier-4-max", "high", table=bad_table)
+
+    # Escalated T4 decision must emit gemini-4-neon-xhigh + xhigh
+    dec = MR.compute_routing_decision(
+        card_key="PLT-999",
+        family="PLT",
+        role="implementer",
+        band="S3",
+        risk_flags=[],
+        prompt_text="rework with open debt",
+        debt_ids=["DEBT-PLT-1"],
+        table=table,
+    )
+    assert dec["tier"] == "T4"
+    assert dec["concrete_model"] == "gemini-4-neon-xhigh"
+    assert dec["effort"] == "xhigh"
+
+    # agy_dispatch.sh must allow xhigh and reject non-Gemini models
+    disp_txt = (ROOT / "deploy" / "vm" / "agy_dispatch.sh").read_text(encoding="utf-8")
+    assert "low|medium|high|xhigh" in disp_txt
+    assert "gemini-4-neon-*|gemini-4-carbon-*" in disp_txt

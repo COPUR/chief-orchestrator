@@ -963,7 +963,7 @@ def test_r4_1_e2e_escalated_routing_decision_t4_claude_opus_reaches_agy_model_wi
         band="S3",
         debt_ids=[d1["debt_id"]],
     )
-    assert t4_full["tier"] == "T4" and t4_full["concrete_model"] == "claude-opus-5-5-high"
+    assert t4_full["tier"] == "T4" and t4_full["concrete_model"] == "gemini-4-neon-xhigh"
     t4_memo = MR.build_routing_memo(t4_full)
 
     order_file_2 = orders_dir / "02-plt-962.md"
@@ -1013,12 +1013,12 @@ def test_r4_1_e2e_escalated_routing_decision_t4_claude_opus_reaches_agy_model_wi
                     await asyncio.sleep(0.05)
 
                 assert len(captured_runs) == 1
-                assert captured_runs[0]["env"]["AGY_MODEL"] == "claude-opus-5-5-high"
+                assert captured_runs[0]["env"]["AGY_MODEL"] == "gemini-4-neon-xhigh"
                 assert captured_runs[0]["env"]["AGY_EFFORT"] == "high"
                 assert captured_runs[0]["env"]["AGY_THINKING_MODE"] == "on"
                 assert d1["debt_id"] in pathlib.Path(captured_runs[0]["cmd"][2]).read_text(encoding="utf-8")
 
-                # 2. Direct enqueue with memo-form T4 routing_decision + capability_tier="high" must also win -> claude-opus-5-5-high
+                # 2. Direct enqueue with memo-form T4 routing_decision + capability_tier="high" must also win -> gemini-4-neon-xhigh
                 await chief_handle.signal(
                     WF.ChiefWorkflow.enqueue,
                     {
@@ -1037,7 +1037,7 @@ def test_r4_1_e2e_escalated_routing_decision_t4_claude_opus_reaches_agy_model_wi
 
                 assert len(captured_runs) == 2, f"expected memo routing_decision dispatch to succeed, board={board}"
                 assert board.get("recoveries") == [], f"direct T4 routing_decision must succeed on attempt 1 without failing into recovery: {board}"
-                assert captured_runs[1]["env"]["AGY_MODEL"] == "claude-opus-5-5-high"
+                assert captured_runs[1]["env"]["AGY_MODEL"] == "gemini-4-neon-xhigh"
                 assert captured_runs[1]["env"]["AGY_EFFORT"] == "high"
                 await chief_handle.cancel()
 
@@ -1074,7 +1074,7 @@ def test_r4_1_e2e_escalated_routing_decision_t4_claude_opus_reaches_agy_model_wi
         signaller=lambda wf, sig, payload, q: bridged.append((wf, sig, payload, q)),
     )
     assert b_res["action"] == "enqueued" and len(bridged) == 1
-    assert bridged[0][2].get("routing_decision", {}).get("concrete_model") == "claude-opus-5-5-high"
+    assert bridged[0][2].get("routing_decision", {}).get("concrete_model") == "gemini-4-neon-xhigh"
 
 
 def test_r4_2_non_den_worker_resolves_live_vm_postgres_container_and_fails_closed_when_absent_no_jsonl_fallback(tmp_path, monkeypatch):
@@ -1222,7 +1222,7 @@ def test_r4_3_debt_routing_refuses_without_scored_band_in_approved_order_and_ba_
             debt_store=debt_store,
         )
 
-    # 3. BA generation WITH scored band S3 + open debt uses S3 and escalates to T4 claude-opus-5-5-high
+    # 3. BA generation WITH scored band S3 + open debt uses S3 and escalates to T4 gemini-4-neon-xhigh
     refs_scored = tmp_path / "ba-refs-scored.yaml"
     refs_scored.write_text(
         yaml.safe_dump(
@@ -1263,5 +1263,5 @@ def test_r4_3_debt_routing_refuses_without_scored_band_in_approved_order_and_ba_
     assert res_ok["status"] == "submitted_to_gate_a"
     assert res_ok["routing_decision"]["band"] == "S3"
     assert res_ok["routing_decision"]["tier"] == "T4"
-    assert res_ok["routing_decision"]["concrete_model"] == "claude-opus-5-5-high"
+    assert res_ok["routing_decision"]["concrete_model"] == "gemini-4-neon-xhigh"
     assert d1["debt_id"] in pathlib.Path(res_ok["order_path"]).read_text(encoding="utf-8")
