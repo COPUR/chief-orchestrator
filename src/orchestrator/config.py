@@ -1269,7 +1269,7 @@ def chief_feed_env(env: dict[str, str] | None = None) -> dict[str, Any]:
             "medium": "medium",
             "elevated": "medium",
             "high": "high",
-            "max": "high",
+            "max": "xhigh",
         },
     }
 

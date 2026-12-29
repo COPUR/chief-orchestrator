@@ -1462,21 +1462,35 @@ async def chief_feed_next_approved_order(
         board_cards = {str(c).strip().upper() for c in (board_seen_card_keys or []) if c}
         board_attempts = {str(a).strip() for a in (board_seen_attempt_keys or []) if a}
 
-    nxt = find_next_approved_order_for_family(
-        family,
-        orders_dir=env_cfg["orders_dir"],
-        approvals_path=env_cfg["approvals_path"],
-        hold_dir=env_cfg["hold_dir"],
-        seen_attempt_keys=ledger.seen_attempt_keys() | board_attempts,
-        seen_card_keys=ledger.seen_card_keys() | board_cards,
-        order_hold_prefixes=tuple(env_cfg["order_hold_prefixes"]),
-        approval_hold_phrases=tuple(env_cfg["approval_hold_phrases"]),
-        held_cards=tuple(env_cfg["held_cards"]),
-        released_cards=tuple(env_cfg["released_cards"]),
-    )
-    if nxt is not None:
-        nxt = attach_open_debt_to_approved_order(family, nxt)
-    return nxt
+    from . import model_routing as _mr
+
+    skipped_attempts: set[str] = set()
+    skipped_cards: set[str] = set()
+    for _ in range(50):
+        nxt = find_next_approved_order_for_family(
+            family,
+            orders_dir=env_cfg["orders_dir"],
+            approvals_path=env_cfg["approvals_path"],
+            hold_dir=env_cfg["hold_dir"],
+            seen_attempt_keys=ledger.seen_attempt_keys() | board_attempts | skipped_attempts,
+            seen_card_keys=ledger.seen_card_keys() | board_cards | skipped_cards,
+            order_hold_prefixes=tuple(env_cfg["order_hold_prefixes"]),
+            approval_hold_phrases=tuple(env_cfg["approval_hold_phrases"]),
+            held_cards=tuple(env_cfg["held_cards"]),
+            released_cards=tuple(env_cfg["released_cards"]),
+        )
+        if nxt is None:
+            return None
+        try:
+            return attach_open_debt_to_approved_order(family, nxt)
+        except _mr.MissingRoutingDecisionError as exc:
+            import logging as _logging
+            _logging.getLogger(__name__).warning("skipping unroutable legacy order for %s (%s): %s", family, nxt.get("card_key"), exc)
+            if nxt.get("attempt_key"):
+                skipped_attempts.add(str(nxt["attempt_key"]))
+            if nxt.get("card_key"):
+                skipped_cards.add(str(nxt["card_key"]).strip().upper())
+    return None
 
 
 @activity.defn(name="chief_feed_enqueue_order")
