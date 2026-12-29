@@ -216,7 +216,6 @@ def test_routing_table_concrete_models_are_gemini_neon_or_carbon_only_and_t4_is_
         risk_flags=[],
         prompt_text="rework with open debt",
         debt_ids=["DEBT-PLT-1"],
-        table=table,
     )
     assert dec["tier"] == "T4"
     assert dec["concrete_model"] == "gemini-4-neon-xhigh"

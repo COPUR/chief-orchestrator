@@ -93,10 +93,10 @@ profiles:
       speed: {norm: 0.72, baseline: 0.65, c: 1.0, source_url: "https://benchmarks.example.invalid/speed", date: "2026-12-01"}
   - tier: T4
     model: role-tier-4-max
-    concrete_model: claude-opus-5-5-high
+    concrete_model: gemini-4-neon-xhigh
     provider: provider-b
-    effort: high
-    supported_efforts: [high]
+    effort: xhigh
+    supported_efforts: [xhigh]
     thinking_mode: "on"
     thinking_budget: 16384
     temperature: 0.1

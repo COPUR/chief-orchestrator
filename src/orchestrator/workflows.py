@@ -291,7 +291,7 @@ class ChiefWorkflow:
 
     async def _run_card(self, c, chief):
         # self.running is incremented by the caller BEFORE this task is scheduled, so the WIP cap cannot race.
-        use_recovery_v1 = workflow.patched("chief-workflow-failure-recovery-v1")
+        use_recovery_v1 = workflow.patched("chief-workflow-failure-recovery-v1") if workflow.in_workflow() else True
         completed_ok = False
         vm_cfg = self._vm_cfg if self._vm_cfg is not None else _config.cfg()
         vm_enabled = bool((vm_cfg.get("vm_dispatch") or {}).get("enabled"))

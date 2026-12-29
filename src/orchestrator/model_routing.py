@@ -71,6 +71,7 @@ _CAPABILITY_TIER_TO_BAND: dict[str, str] = {
     "medium": "S2",
     "elevated": "S2",
     "high": "S3",
+    "xhigh": "S4",
     "max": "S4",
 }
 
@@ -135,6 +136,11 @@ def resolve_adapter_model(
             concrete = str(prof.get("concrete_model") or "").strip()
             if not concrete:
                 raise InvalidRoutingAttributeError(f"missing concrete_model for profile: {logical}")
+            if not concrete.startswith(("gemini-4-neon-", "gemini-4-carbon-")):
+                raise InvalidRoutingAttributeError(
+                    f"disallowed concrete_model {concrete!r} for profile {logical!r}: "
+                    "only gemini-4-neon-* and gemini-4-carbon-* models are permitted"
+                )
             supported = prof.get("supported_efforts")
             if not isinstance(supported, list) or not supported:
                 raise InvalidRoutingAttributeError(f"missing supported_efforts for profile: {logical}")

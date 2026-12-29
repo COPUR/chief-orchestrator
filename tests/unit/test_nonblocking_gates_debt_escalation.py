@@ -1014,7 +1014,7 @@ def test_r4_1_e2e_escalated_routing_decision_t4_claude_opus_reaches_agy_model_wi
 
                 assert len(captured_runs) == 1
                 assert captured_runs[0]["env"]["AGY_MODEL"] == "gemini-4-neon-xhigh"
-                assert captured_runs[0]["env"]["AGY_EFFORT"] == "high"
+                assert captured_runs[0]["env"]["AGY_EFFORT"] == "xhigh"
                 assert captured_runs[0]["env"]["AGY_THINKING_MODE"] == "on"
                 assert d1["debt_id"] in pathlib.Path(captured_runs[0]["cmd"][2]).read_text(encoding="utf-8")
 
@@ -1038,7 +1038,7 @@ def test_r4_1_e2e_escalated_routing_decision_t4_claude_opus_reaches_agy_model_wi
                 assert len(captured_runs) == 2, f"expected memo routing_decision dispatch to succeed, board={board}"
                 assert board.get("recoveries") == [], f"direct T4 routing_decision must succeed on attempt 1 without failing into recovery: {board}"
                 assert captured_runs[1]["env"]["AGY_MODEL"] == "gemini-4-neon-xhigh"
-                assert captured_runs[1]["env"]["AGY_EFFORT"] == "high"
+                assert captured_runs[1]["env"]["AGY_EFFORT"] == "xhigh"
                 await chief_handle.cancel()
 
     asyncio.run(_run())
