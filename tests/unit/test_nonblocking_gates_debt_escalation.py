@@ -486,12 +486,13 @@ def test_r2_4_live_gate_b_production_sweep_nonblocking_records_debt_and_only_sec
         p0_router=lambda item: p0s.append(item),
     )
     by_pr = {r["pr_number"]: r for r in sweep["results"]}
-    # Non-security gate findings record DEBT and DO NOT block merge or idle family
-    assert by_pr[301]["status"] == "merged"
+    # Non-security gate findings record DEBT, DO NOT idle family, and DO NOT merge while gates fail
+    assert by_pr[301]["status"] == "debt_recorded"
+    assert by_pr[301]["allow_main_merge"] is False
     assert by_pr[301]["family_blocked"] is False
     assert len(by_pr[301]["debt_recorded"]) >= 1
     assert len(debt_store.open_debt_for(family="DEN", repo="COPUR/daily-ev-news-agent")) >= 1
-    assert ("COPUR/daily-ev-news-agent", 301, "sha301") in merges
+    assert all(n != 301 for _, n, _ in merges)
 
     # Security BLOCKER refuses merge to main and routes P0 fix while family stays unblocked
     assert by_pr[302]["status"] == "security_blocked"
