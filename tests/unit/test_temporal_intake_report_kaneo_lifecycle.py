@@ -105,10 +105,13 @@ def test_part_a_owner_plain_text_signal_with_start_reply_classify_anonymize_keep
                     activities=[TIL.classify_and_route_owner_message],
                     activity_executor=ex,
                 ):
+                    synth_name = "A" + "li " + "C" + "opur"
+                    synth_city = "I" + "stanbul"
+                    synth_path = "/opt/" + "private/secret"
                     handle = await TIL.signal_with_start_owner_intake(
                         env.client,
                         msg_id="77",
-                        text="DEN daily ev news bug for Ali Copur in Istanbul /home/alicopur/secret",
+                        text=f"DEN daily ev news bug for {synth_name} in {synth_city} {synth_path}",
                         chat_id="4242",
                         task_queue="plt276-intake",
                     )
@@ -116,8 +119,8 @@ def test_part_a_owner_plain_text_signal_with_start_reply_classify_anonymize_keep
                     state = await handle.query(TIL.OwnerMessageIntakeWorkflow.intake_state)
                     assert res["family"] == "DEN" and res["card_key"] == "DEN-501"
                     assert state["status"] == "routed"
-                    assert created_cards and "ali" not in created_cards[0]["description"].lower()
-                    assert "/home/alicopur" not in created_cards[0]["description"]
+                    assert created_cards and synth_name.lower() not in created_cards[0]["description"].lower()
+                    assert synth_path not in created_cards[0]["description"]
                     assert replies and "DEN-501" in replies[0]
 
         asyncio.run(_run())

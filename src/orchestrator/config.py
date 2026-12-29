@@ -1239,3 +1239,22 @@ def chief_feed_env(env: dict[str, str] | None = None) -> dict[str, Any]:
             "max": "high",
         },
     }
+
+
+def plt276_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for PLT-276 Temporal intake, truthful report, and Kaneo lifecycle."""
+    source = os.environ if env is None else env
+    return {
+        "namespace": source.get("TEMPORAL_NAMESPACE", "").strip() or "agentops",
+        "task_queue": source.get("PLT276_TASK_QUEUE", "").strip() or "chief-plt",
+        "report_schedule_id": source.get("TRUTHFUL_REPORT_SCHEDULE_ID", "").strip() or "truthful-status-report-15m",
+        "report_interval_s": int(source.get("TRUTHFUL_REPORT_INTERVAL_S", "").strip() or "900"),
+        "kaneo_schedule_id": source.get("KANEO_LIFECYCLE_SCHEDULE_ID", "").strip() or "kaneo-lifecycle-sweep",
+        "kaneo_interval_s": int(source.get("KANEO_LIFECYCLE_INTERVAL_S", "").strip() or "900"),
+        "stale_hours": int(source.get("KANEO_STALE_HOURS", "").strip() or "24"),
+        "config_merge_mode": (
+            "paused"
+            if source.get("GATE_B_MERGE_PAUSED", "").strip().lower() in ("1", "true", "yes")
+            else (source.get("GATE_B_MERGE_MODE", "").strip().lower() or "production")
+        ),
+    }

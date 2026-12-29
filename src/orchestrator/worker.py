@@ -1,16 +1,17 @@
 import asyncio, concurrent.futures, os, logging
 from temporalio.worker import Worker
 from .client import connect
-from . import activities as A, chief_feed as CF, release_wf as RW, telegram_colab_llm as TLLM, vm_dispatch as VMD, workerboot as WB
+from . import activities as A, chief_feed as CF, release_wf as RW, telegram_colab_llm as TLLM, temporal_intake_lifecycle as TIL, vm_dispatch as VMD, workerboot as WB
 from .workflows import CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, PolicyProgram, SweepWorkflow, PrGateWorkflow
 
 ACTS = [A.mac_guard, A.kaneo_card, A.render_spec, A.dispatch, VMD.dispatch_vm_chief_order, A.pr_snapshot, A.evaluate_ci, A.evaluate_approvals,
         A.tdd_gate, A.policy_gate, A.security_scan, A.zerosec_scan, A.merge_decision, A.kaneo_done, A.nudge, A.escalate, A.list_open_prs, A.record_sweep,
         TLLM.start_colab_llm_session, TLLM.stop_colab_llm_session,
-        CF.chief_feed_inspect_board, CF.chief_feed_next_approved_order, CF.chief_feed_enqueue_order, CF.ba_mvp_iteration_generate] + RW.ACTIVITIES + A.LIVE_ACTIVITIES
+        CF.chief_feed_inspect_board, CF.chief_feed_next_approved_order, CF.chief_feed_enqueue_order, CF.ba_mvp_iteration_generate,
+        TIL.classify_and_route_owner_message, TIL.collect_and_render_truthful_report, TIL.sweep_kaneo_lifecycle_activity] + RW.ACTIVITIES + A.LIVE_ACTIVITIES
 
 
-WORKFLOWS = [CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, PolicyProgram, SweepWorkflow, PrGateWorkflow, TLLM.ColabLLMSessionWorkflow, CF.ChiefFeedWorkflow, CF.BaMvpIterationWorkflow] + RW.WORKFLOWS
+WORKFLOWS = [CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, PolicyProgram, SweepWorkflow, PrGateWorkflow, TLLM.ColabLLMSessionWorkflow, CF.ChiefFeedWorkflow, CF.BaMvpIterationWorkflow, TIL.OwnerMessageIntakeWorkflow, TIL.TruthfulStatusReportWorkflow, TIL.TruthfulStatusReportChildWorkflow, TIL.KaneoLifecycleWorkflow, TIL.KaneoLifecycleSweepChildWorkflow] + RW.WORKFLOWS
 
 
 def build_workers(client, c, ex=None):
@@ -54,7 +55,10 @@ async def maybe_ensure_chief_feed_schedules(client, c):
     if not target_q or cur_q != target_q:
         return None
     try:
-        return await CF.ensure_chief_feed_schedules(client)
+        res = await CF.ensure_chief_feed_schedules(client)
+        await TIL.ensure_truthful_report_schedule(client)
+        await TIL.ensure_kaneo_lifecycle_schedule(client)
+        return res
     except Exception as exc:
         logging.getLogger("orchestrator.worker").warning("chief feed schedule ensure skipped: %s", exc)
         return None
