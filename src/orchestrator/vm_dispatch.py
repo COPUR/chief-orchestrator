@@ -322,9 +322,10 @@ def dispatch_vm_chief_order(
     norm_tier = str(capability_tier or "").strip().lower()
     resolved_effort = ""
 
-    if routing_decision is not None:
+    effective_routing = routing_decision if routing_decision is not None else vcfg.get("routing_decision")
+    if effective_routing is not None:
         try:
-            routed = _mr.validate_routing_decision(routing_decision)
+            routed = _mr.validate_routing_decision(effective_routing)
         except (_mr.InvalidRoutingAttributeError, _mr.MissingRoutingDecisionError) as exc:
             _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=str(exc), ledger=refusal_ledger)
             raise
@@ -366,6 +367,13 @@ def dispatch_vm_chief_order(
         except _mr.InvalidRoutingAttributeError as exc:
             _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=str(exc), ledger=refusal_ledger)
             raise
+        declared_concrete = str(routed.get("concrete_model") or "").strip()
+        if declared_concrete and declared_concrete != concrete_model:
+            err = _mr.InvalidRoutingAttributeError(
+                f"routing_decision concrete_model {declared_concrete!r} disagrees with adapter resolution {concrete_model!r}"
+            )
+            _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=str(err), ledger=refusal_ledger)
+            raise err
         routed = {**routed, "concrete_model": concrete_model}
         dispatch_env.update(
             {

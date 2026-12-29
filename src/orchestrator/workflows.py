@@ -11,6 +11,7 @@ from temporalio.exceptions import ApplicationError
 with workflow.unsafe.imports_passed_through():
     from . import activities as A
     from . import config as _config
+    from . import debt_escalation as DE
     from . import mergegates as MG
     from . import vm_dispatch as VMD
     from .sweep import select_prs, is_report_only, merge_report_only, findings_summary
@@ -31,10 +32,10 @@ RETRY = RetryPolicy(initial_interval=timedelta(seconds=2), backoff_coefficient=2
                     maximum_interval=timedelta(minutes=1), maximum_attempts=4)
 
 
-def act(fn, *args, minutes=10, heartbeat=None):
+def act(fn, *args, minutes=10, heartbeat=None, retry_policy=None):
     return workflow.execute_activity(fn, args=list(args), start_to_close_timeout=timedelta(minutes=minutes),
                                      heartbeat_timeout=timedelta(seconds=heartbeat) if heartbeat else None,
-                                     retry_policy=RETRY)
+                                     retry_policy=retry_policy or RETRY)
 
 
 async def _program(name: str, fn, args, heartbeat=None):
@@ -276,7 +277,7 @@ class CardWorkflow:
 class ChiefWorkflow:
     """Long-lived per-chief loop: WIP-capped child CardWorkflows; continue-as-new keeps history small."""
     def __init__(self):
-        self.queue, self.running, self.done, self.vm_dispatches = [], 0, 0, []
+        self.queue, self.running, self.done, self.vm_dispatches, self.recoveries = [], 0, 0, [], []
         self._vm_cfg = None
 
     @workflow.signal
@@ -286,15 +287,23 @@ class ChiefWorkflow:
     @workflow.query
     def board(self) -> dict:
         return {"queued": [c["card_key"] for c in self.queue], "running": self.running, "done": self.done,
-                "vm_dispatches": list(self.vm_dispatches)}
+                "vm_dispatches": list(self.vm_dispatches), "recoveries": list(self.recoveries)}
 
     async def _run_card(self, c, chief):
         # self.running is incremented by the caller BEFORE this task is scheduled, so the WIP cap cannot race.
+        completed_ok = False
+        vm_cfg = self._vm_cfg if self._vm_cfg is not None else _config.cfg()
+        vm_enabled = bool((vm_cfg.get("vm_dispatch") or {}).get("enabled"))
         try:
-            vm_cfg = self._vm_cfg if self._vm_cfg is not None else _config.cfg()
-            if bool((vm_cfg.get("vm_dispatch") or {}).get("enabled")):
+            if vm_enabled:
+                call_cfg = vm_cfg
+                if c.get("routing_decision") is not None:
+                    call_cfg = {
+                        **vm_cfg,
+                        "vm_dispatch": {**(vm_cfg.get("vm_dispatch") or {}), "routing_decision": c["routing_decision"]},
+                    }
                 vmd_args = [
-                    vm_cfg,
+                    call_cfg,
                     chief,
                     c["order_path"],
                     c.get("card_key", ""),
@@ -308,12 +317,79 @@ class ChiefWorkflow:
                     VMD.dispatch_vm_chief_order,
                     *vmd_args,
                     minutes=50,
+                    retry_policy=RetryPolicy(maximum_attempts=1),
                 )
+                if isinstance(outcome, dict) and str(outcome.get("status") or "").lower() in ("failed", "timeout", "error"):
+                    raise RuntimeError(f"dispatch_failed:{outcome.get('status')}:{outcome.get('reason', '')}")
                 self.vm_dispatches.append(outcome)
+                completed_ok = True
             else:
                 await workflow.execute_child_workflow(CardWorkflow.run, {**c, "chief": chief}, id=f"card-{c['card_key']}-{workflow.uuid4().hex[:6]}")
+                completed_ok = True
+        except Exception as exc:
+            err_txt = str(exc)
+            recovery_attempt = int(c.get("recovery_attempt") or 0)
+            max_recoveries = int((vm_cfg.get("vm_dispatch") or {}).get("max_recovery_attempts", 2))
+            if vm_enabled and recovery_attempt < max_recoveries:
+                is_bad_input = any(tok in err_txt.lower() for tok in ("unmapped", "invalid_spec", "missing_card", "bad_input"))
+                resolved_band = DE.resolve_recovery_band(c)
+                if not is_bad_input and not resolved_band:
+                    self.recoveries.append(
+                        {
+                            "action": "refused_missing_band",
+                            "family": chief,
+                            "card_key": c.get("card_key", ""),
+                            "reason": "missing scored capability_tier or routing_decision; refusing default band",
+                            "family_idle": False,
+                        }
+                    )
+                    self.vm_dispatches.append(
+                        {
+                            "card_key": c.get("card_key", ""),
+                            "status": "refused",
+                            "reason": "missing_recovery_band",
+                        }
+                    )
+                else:
+                    rec_payload = {
+                        "card_key": c.get("card_key", ""),
+                        "family": chief,
+                        "role": c.get("role") or "implementer",
+                        "input_sound": not is_bad_input,
+                        "failure_reason": err_txt[:240],
+                        "failed_rounds": max(2, recovery_attempt + 2),
+                        "debt_ids": list(c.get("debt_ids") or []),
+                    }
+                    if resolved_band:
+                        rec_payload["band"] = resolved_band
+                    if c.get("capability_tier"):
+                        rec_payload["capability_tier"] = c["capability_tier"]
+                    if isinstance(c.get("routing_decision"), dict):
+                        rec_payload["routing_decision"] = c["routing_decision"]
+                    rec = await workflow.execute_child_workflow(
+                        DE.FailureRecoveryWorkflow.run,
+                        rec_payload,
+                        id=f"recover-{c.get('card_key') or chief}-{recovery_attempt + 1}-{workflow.uuid4().hex[:6]}",
+                    )
+                    self.recoveries.append(rec)
+                    if rec.get("action") == "escalated_tier" and isinstance(rec.get("routing"), dict):
+                        routed = rec["routing"]
+                        self.queue.append(
+                            {
+                                **c,
+                                "recovery_attempt": recovery_attempt + 1,
+                                "attempt_key": f"{c.get('attempt_key') or c.get('card_key')}:recover-{recovery_attempt + 1}",
+                                "band": str(routed["band"]),
+                                "capability_tier": str(routed["effort"]),
+                                "routing_decision": routed,
+                            }
+                        )
+            else:
+                self.vm_dispatches.append({"card_key": c.get("card_key", ""), "status": "failed", "error": err_txt[:200]})
         finally:
-            self.running -= 1; self.done += 1
+            self.running -= 1
+            if completed_ok:
+                self.done += 1
 
     @workflow.run
     async def run(self, a: dict) -> None:

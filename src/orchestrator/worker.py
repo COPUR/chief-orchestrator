@@ -1,17 +1,19 @@
 import asyncio, concurrent.futures, os, logging
 from temporalio.worker import Worker
 from .client import connect
-from . import activities as A, chief_feed as CF, model_routing as MR, release_wf as RW, telegram_colab_llm as TLLM, vm_dispatch as VMD, workerboot as WB
+from . import activities as A, chief_feed as CF, debt_escalation as DE, gate_b_prod as GBP, model_routing as MR, release_wf as RW, telegram_colab_llm as TLLM, vm_dispatch as VMD, workerboot as WB
 from .workflows import CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, PolicyProgram, SweepWorkflow, PrGateWorkflow
 
 ACTS = [A.mac_guard, A.kaneo_card, A.render_spec, A.dispatch, VMD.dispatch_vm_chief_order, A.pr_snapshot, A.evaluate_ci, A.evaluate_approvals,
         A.tdd_gate, A.policy_gate, A.security_scan, A.zerosec_scan, A.merge_decision, A.kaneo_done, A.nudge, A.escalate, A.list_open_prs, A.record_sweep,
         TLLM.start_colab_llm_session, TLLM.stop_colab_llm_session,
         CF.chief_feed_inspect_board, CF.chief_feed_next_approved_order, CF.chief_feed_enqueue_order, CF.ba_mvp_iteration_generate,
+        GBP.gate_b_production_sweep_activity,
+        DE.escalate_tier_activity, DE.redraft_bad_input_activity,
         MR.routing_compute_decision] + RW.ACTIVITIES + A.LIVE_ACTIVITIES
 
 
-WORKFLOWS = [CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, PolicyProgram, SweepWorkflow, PrGateWorkflow, TLLM.ColabLLMSessionWorkflow, CF.ChiefFeedWorkflow, CF.BaMvpIterationWorkflow, MR.RoutingDecisionWorkflow] + RW.WORKFLOWS
+WORKFLOWS = [CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, PolicyProgram, SweepWorkflow, PrGateWorkflow, TLLM.ColabLLMSessionWorkflow, CF.ChiefFeedWorkflow, CF.BaMvpIterationWorkflow, GBP.GateBProductionMergeWorkflow, DE.FailureRecoveryWorkflow, DE.DebtEscalationChildWorkflow, MR.RoutingDecisionWorkflow] + RW.WORKFLOWS
 
 
 def build_workers(client, c, ex=None):
@@ -61,13 +63,28 @@ async def maybe_ensure_chief_feed_schedules(client, c):
         return None
 
 
+def install_runtime_debt_store(c: dict):
+    """Install the configured Postgres/file debt store from orchestrator config onto feed and Gate B activities."""
+    if not isinstance(c.get("release"), dict) or not c["release"]:
+        return None
+    debt_store = DE.open_debt_store(c)
+    CF.set_chief_feed_runtime_hooks(debt_store=debt_store)
+    GBP.set_gate_b_runtime_hooks(debt_store=debt_store)
+    return debt_store
+
+
 async def main():
     rot = WB.boot()
     try:
         from . import config
         c_ = config.load()
+        install_runtime_debt_store(c_)
         c = await WB.connect_with_retry()
         await maybe_ensure_chief_feed_schedules(c, c_)
+        try:
+            await GBP.ensure_gate_b_merge_schedule_with_retry(c)
+        except Exception as exc:
+            logging.getLogger("orchestrator.worker").warning("gate-b-merge schedule ensure failed: %s", exc)
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
             tasks = [w.run() for w in build_workers(c, c_, ex)]
             if c_["intake"].get("colocate_on") == c_["worker"]["queue"]:

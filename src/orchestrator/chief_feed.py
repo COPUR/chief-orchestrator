@@ -54,15 +54,44 @@ def set_chief_feed_runtime_hooks(
     board_querier: Callable[[str], Any] | None = None,
     signaller: Callable[[str, str, dict[str, Any]], Any] | None = None,
     kaneo_creator: Callable[..., dict[str, Any]] | None = None,
+    debt_store: Any = None,
 ) -> dict[str, Any]:
-    """Install optional runtime hooks (used by tests to inject fakes without contacting live services)."""
+    """Install optional runtime hooks (used by worker boot and tests)."""
     if board_querier is not None:
         _RUNTIME_HOOKS["board_querier"] = board_querier
     if signaller is not None:
         _RUNTIME_HOOKS["signaller"] = signaller
     if kaneo_creator is not None:
         _RUNTIME_HOOKS["kaneo_creator"] = kaneo_creator
+    if debt_store is not None:
+        _RUNTIME_HOOKS["debt_store"] = debt_store
     return dict(_RUNTIME_HOOKS)
+
+
+def _resolve_debt_store(debt_store: Any = None) -> tuple[Any, bool]:
+    """Return (debt_store, explicit_flag) from argument, worker-installed hook, or loaded CHIEF_CONFIG."""
+    if debt_store is not None:
+        return debt_store, True
+    if _RUNTIME_HOOKS.get("debt_store") is not None:
+        return _RUNTIME_HOOKS["debt_store"], True
+    from . import debt_escalation as _de
+    return _de.open_debt_store(), False
+
+
+def _read_open_debts(family: str, repo: str | None = None, *, debt_store: Any = None) -> list[dict[str, Any]]:
+    store, explicit = _resolve_debt_store(debt_store)
+    fam_u = str(family or "").strip().upper()
+    repo_s = str(repo or "").strip() or None
+    try:
+        return list(store.open_debt_for(family=fam_u, repo=repo_s))
+    except Exception as exc:
+        if explicit or _cfg_mod.has_explicit_config():
+            raise
+        import logging
+        logging.getLogger("orchestrator.chief_feed").warning(
+            "debt_store read skipped for family=%s: %s", fam_u, _mask_text(str(exc))
+        )
+        return []
 
 
 def get_chief_feed_runtime_hooks() -> dict[str, Any]:
@@ -405,6 +434,12 @@ def _build_enqueue_payload(order: dict[str, Any]) -> dict[str, Any]:
     }
     if order.get("capability_tier"):
         payload["capability_tier"] = str(order["capability_tier"])
+    if order.get("band"):
+        payload["band"] = str(order["band"])
+    if order.get("debt_ids"):
+        payload["debt_ids"] = list(order["debt_ids"])
+    if isinstance(order.get("routing_decision"), dict):
+        payload["routing_decision"] = dict(order["routing_decision"])
     return payload
 
 
@@ -786,6 +821,10 @@ def generate_ba_mvp_iteration(
     require_kaneo: bool = False,
     family_repo_root: str | pathlib.Path | None = None,
     require_family_checkout: bool = False,
+    debt_store: Any = None,
+    band: str | None = None,
+    capability_tier: str | None = None,
+    routing_decision: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Generate a full BA MVP-iteration chain (UC->FS->feature->Gherkin->Kaneo card->card.md+order.md) for Gate A."""
     refs_p = _resolve_ba_refs_path(ba_refs_path)
@@ -1028,6 +1067,45 @@ def generate_ba_mvp_iteration(
     lang_rule = "Java 25 LTS, BIAN/Spring single-domain transaction rules; " if repo_lang == "java" else ""
     redraft_line = f"RedraftAttempt: {redraft_attempt}\n" if redraft_attempt else ""
     gaps_note = f"RefinedGaps: {','.join(redraft_gaps)}\n" if redraft_gaps else ""
+
+    open_debts: list[dict[str, Any]] = _read_open_debts(fam_u, repo, debt_store=debt_store)
+    debt_ids: list[str] = [str(d["debt_id"]) for d in open_debts if d.get("debt_id")]
+    routed_decision: dict[str, Any] | None = None
+    scored_band: str | None = None
+    if debt_ids:
+        from . import debt_escalation as _de
+        from . import model_routing as _mr
+
+        band_source: dict[str, Any] = {
+            "band": (inc or {}).get("band") or band,
+            "capability_tier": (inc or {}).get("capability_tier") or capability_tier,
+            "routing_decision": (inc or {}).get("routing_decision") or routing_decision,
+        }
+        base_band = _de.resolve_recovery_band(band_source)
+        if not base_band:
+            raise _mr.MissingRoutingDecisionError(
+                f"refusing BA debt routing for {card_key}: increment has no scored band, capability_tier, or routing_decision"
+            )
+        scored_band = base_band
+        routed_decision = _mr.compute_routing_decision(
+            card_key=card_key,
+            family=fam_u,
+            role="implementer",
+            band=base_band,
+            debt_ids=debt_ids,
+        )
+        routed_effort = str(routed_decision["effort"])
+        routed_tier = routed_effort
+        debt_header_lines = (
+            f"Band: {base_band}\n"
+            f"Model: {routed_decision['concrete_model']}\n"
+            f"RoutingTier: {routed_decision['tier']}\n"
+            f"DebtEscalation: true\n"
+        )
+    else:
+        inc_band = str((inc or {}).get("band") or band or "").strip().upper()
+        debt_header_lines = f"Band: {inc_band}\n" if inc_band in ("S1", "S2", "S3", "S4") else ""
+
     order_md_text = (
         f"ORDERS v2\n"
         f"Card: {card_key}\n"
@@ -1042,6 +1120,7 @@ def generate_ba_mvp_iteration(
         f"TaskId: {task_id}\n"
         f"CapabilityTier: {routed_tier}\n"
         f"Effort: {routed_effort}\n"
+        f"{debt_header_lines}"
         f"ChoreographyRef: {choreography_ref}\n"
         f"{redraft_line}{gaps_note}"
         f"Scope: {title}.\n"
@@ -1049,6 +1128,10 @@ def generate_ba_mvp_iteration(
         f"coverage >= 85% bundle+per-module; dependency feature-adoption gate; {lang_rule}Golden Principles v4.0; "
         f"Twelve-Factor config; free self-hosted CI; strict anonymity (owner/roles only); PR to main only, 0 merge/approve/deploy/restart.\n"
     )
+    if open_debts:
+        from . import debt_escalation as _de
+
+        order_md_text = _de.attach_debt_to_order(order_md_text, open_debts, max_chars=1500)
 
     written: list[pathlib.Path] = []
     # Idempotently write Gherkin into target family repo checkout when provided (never doubling feature_dir or writing non-PLT to orchestrator)
@@ -1124,6 +1207,8 @@ def generate_ba_mvp_iteration(
         "UseCaseId_label": uc_label,
         "FeatureSetId_label": fs_label,
         "FeatureId_label": f_label,
+        "debt_ids": debt_ids,
+        "routing_decision": routed_decision,
     }
 
 
@@ -1274,6 +1359,8 @@ def find_next_approved_order_for_family(
 
         tier_m = re.search(r"(?im)^(?:CapabilityTier|Tier):\s*(\S+)", text)
         effort_m = re.search(r"(?im)^Effort:\s*(\S+)", text)
+        band_m = re.search(r"(?im)^Band:\s*(\S+)", text)
+        repo_m = re.search(r"(?im)^Repository:\s*(\S+)", text)
         task_m = re.search(r"(?im)^(?:TaskId|KaneoTaskId):\s*(\S+)", text)
         out: dict[str, Any] = {
             "card_key": card_key,
@@ -1282,6 +1369,10 @@ def find_next_approved_order_for_family(
             "attempt_key": attempt_key,
             "task_id": task_m.group(1).strip() if task_m else "",
         }
+        if repo_m:
+            out["repo"] = repo_m.group(1).strip()
+        if band_m:
+            out["band"] = band_m.group(1).strip().upper()
         if tier_m:
             out["capability_tier"] = tier_m.group(1).strip().lower()
         if effort_m:
@@ -1290,6 +1381,59 @@ def find_next_approved_order_for_family(
             out.setdefault("capability_tier", eff_val)
         return out
     return None
+
+
+def attach_open_debt_to_approved_order(
+    family: str,
+    order: dict[str, Any],
+    *,
+    debt_store: Any = None,
+) -> dict[str, Any]:
+    """Attach open family/repo DEBT ('Debt to clear', <=1500c) and debt-escalated routing to an approved order."""
+    fam_u = str(family or "").strip().upper()
+    repo = str(order.get("repo") or "").strip() or None
+    open_debts = _read_open_debts(fam_u, repo, debt_store=debt_store)
+    debt_ids = [str(d["debt_id"]) for d in open_debts if d.get("debt_id")]
+    if not debt_ids:
+        return order
+
+    from . import debt_escalation as _de
+    from . import model_routing as _mr
+
+    orig_path = pathlib.Path(str(order["order_path"]))
+    orig_text = orig_path.read_text(encoding="utf-8", errors="replace")
+    section = _de.format_debt_to_clear_section(open_debts, max_chars=1500)
+    enriched_text = _de.attach_debt_to_order(orig_text, open_debts, max_chars=1500)
+
+    base_band = _de.resolve_recovery_band(order)
+    if not base_band:
+        raise _mr.MissingRoutingDecisionError(
+            f"refusing debt routing for {order.get('card_key') or fam_u}: "
+            "order has no scored band, capability_tier, or routing_decision"
+        )
+    routed = _mr.compute_routing_decision(
+        card_key=str(order.get("card_key") or fam_u),
+        family=fam_u,
+        role="implementer",
+        band=base_band,
+        debt_ids=debt_ids,
+    )
+
+    debt_hash = hashlib.sha256(",".join(debt_ids).encode("utf-8")).hexdigest()[:10]
+    dispatched_path = orig_path.parent / ".debt-dispatched" / f"{orig_path.stem}-{debt_hash}.md"
+    _atomic_write_text(dispatched_path, enriched_text)
+
+    return {
+        **order,
+        "source_order_path": str(orig_path),
+        "order_path": str(dispatched_path),
+        "debt_ids": debt_ids,
+        "debt_to_clear": section,
+        "routing_decision": routed,
+        "capability_tier": str(routed["effort"]),
+        "effort": str(routed["effort"]),
+        "band": str(routed["band"]),
+    }
 
 
 @activity.defn(name="chief_feed_inspect_board")
@@ -1318,7 +1462,7 @@ async def chief_feed_next_approved_order(
         board_cards = {str(c).strip().upper() for c in (board_seen_card_keys or []) if c}
         board_attempts = {str(a).strip() for a in (board_seen_attempt_keys or []) if a}
 
-    return find_next_approved_order_for_family(
+    nxt = find_next_approved_order_for_family(
         family,
         orders_dir=env_cfg["orders_dir"],
         approvals_path=env_cfg["approvals_path"],
@@ -1330,6 +1474,9 @@ async def chief_feed_next_approved_order(
         held_cards=tuple(env_cfg["held_cards"]),
         released_cards=tuple(env_cfg["released_cards"]),
     )
+    if nxt is not None:
+        nxt = attach_open_debt_to_approved_order(family, nxt)
+    return nxt
 
 
 @activity.defn(name="chief_feed_enqueue_order")
