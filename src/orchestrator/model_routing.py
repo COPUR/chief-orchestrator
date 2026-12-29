@@ -12,6 +12,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import logging
 import pathlib
 from typing import Any, Mapping
 
@@ -61,6 +62,16 @@ REQUIRED_ROUTING_ATTRS: tuple[str, ...] = (
 )
 
 _ROUTING_HOOKS: dict[str, Any] = {}
+_LOGGER = logging.getLogger("orchestrator.model_routing")
+
+_CAPABILITY_TIER_TO_BAND: dict[str, str] = {
+    "low": "S1",
+    "standard": "S1",
+    "medium": "S2",
+    "elevated": "S2",
+    "high": "S3",
+    "max": "S4",
+}
 
 
 class MissingRoutingDecisionError(RuntimeError):
@@ -317,6 +328,58 @@ def compute_routing_decision(
         ledger.append(decision)
 
     return decision
+
+
+def resolve_routing_for_capability_tier(
+    *,
+    card_key: str,
+    family: str,
+    capability_tier: str,
+    role: str = "implementer",
+    routing_table_path: str | pathlib.Path | None = None,
+    ledger: AgentEconomicsLedger | None = None,
+) -> dict[str, Any]:
+    """Map an explicitly routed capability_tier to a full scored routing decision with rationale."""
+    norm = str(capability_tier or "").strip().lower()
+    band = _CAPABILITY_TIER_TO_BAND.get(norm)
+    if not band:
+        raise MissingRoutingDecisionError(
+            f"missing or unknown routed capability_tier {capability_tier!r} for {card_key or family}"
+        )
+    return compute_routing_decision(
+        card_key=card_key or family,
+        family=family,
+        role=role,
+        band=band,
+        risk_flags=[],
+        routing_table_path=routing_table_path,
+        ledger=ledger,
+    )
+
+
+def record_routing_refusal(
+    *,
+    card_key: str,
+    family: str,
+    reason: str,
+    ledger: AgentEconomicsLedger | None = None,
+) -> dict[str, Any]:
+    """Log a structured fail-closed routing refusal (zero default effort/model/thinking)."""
+    rec: dict[str, Any] = {
+        "event": "routing_refused",
+        "status": "refused",
+        "card_key": str(card_key or "").strip().upper(),
+        "family": str(family or "").strip().upper(),
+        "reason": _mask_text(str(reason or "missing_routing_decision")),
+        "effort": None,
+        "model": None,
+        "thinking_mode": None,
+        "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    _LOGGER.warning("routing_refused: %s", _mask_text(json.dumps(rec, sort_keys=True)))
+    if ledger is not None:
+        ledger.append(rec)
+    return rec
 
 
 async def ensure_routing_reconcile_schedule(client: Any, *, env_cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:

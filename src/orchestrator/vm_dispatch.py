@@ -19,6 +19,7 @@ from temporalio import activity
 
 from . import kaneo_assign
 from .mask import mask
+from .model_routing import MissingRoutingDecisionError
 
 LOG = logging.getLogger(__name__)
 TSI_TZ = dt.timezone(dt.timedelta(hours=3), name="TSİ")
@@ -58,8 +59,8 @@ class VmDispatchFailure(VmDispatchError):
     """Raised when agy_dispatch.sh exits non-zero or reports status != ok."""
 
 
-class MissingCapabilityTierError(VmDispatchError):
-    """Raised fail-closed when dispatch has no routed capability_tier or Effort (no silent low fallback)."""
+class MissingCapabilityTierError(VmDispatchError, MissingRoutingDecisionError):
+    """Raised fail-closed when dispatch has no valid scored routing decision or routed capability_tier."""
 
 
 def _now_tsi() -> str:
@@ -277,6 +278,7 @@ def dispatch_vm_chief_order(
     kaneo_transport: Callable[..., tuple[int, dict]] | None = None,
     routing_decision: dict[str, Any] | None = None,
     visibility_store: Any = None,
+    refusal_ledger: Any = None,
 ) -> dict:
     """Dispatch a family chief order inside the Linux VM and record outcome in Kaneo + Temporal."""
     vcfg = cfg["vm_dispatch"]
@@ -316,23 +318,24 @@ def dispatch_vm_chief_order(
 
     runner_accepts_env = (runner is None) or ("env" in _inspect.signature(exec_fn).parameters)
     dispatch_env: dict[str, str] = {**os.environ}
-    if routing_decision is not None or visibility_store is not None:
-        routed = (
-            _mr.validate_routing_decision(routing_decision)
-            if routing_decision is not None
-            else _mr.require_routing_decision(card_key or fam, visibility_store=visibility_store)
-        )
-        dispatch_env.update(
-            {
-                "AGY_MODEL": str(routed["model"]),
-                "AGY_EFFORT": str(routed["effort"]),
-                "AGY_THINKING_MODE": str(routed["thinking_mode"]),
-                "AGY_THINKING_BUDGET": str(routed["thinking_budget"]),
-            }
-        )
+    routed: dict[str, Any] | None = None
+    norm_tier = str(capability_tier or "").strip().lower()
+    resolved_effort = ""
+
+    if routing_decision is not None:
+        try:
+            routed = _mr.validate_routing_decision(routing_decision)
+        except (_mr.InvalidRoutingAttributeError, _mr.MissingRoutingDecisionError) as exc:
+            _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=str(exc), ledger=refusal_ledger)
+            raise
+    elif visibility_store is not None:
+        try:
+            routed = _mr.require_routing_decision(card_key or fam, visibility_store=visibility_store)
+        except (_mr.MissingRoutingDecisionError, _mr.InvalidRoutingAttributeError, _mr.RoutingVisibilityUnavailableError) as exc:
+            _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=str(exc), ledger=refusal_ledger)
+            raise
     else:
         tier_map = _cfg_mod.chief_feed_env()["tier_effort_map"]
-        norm_tier = str(capability_tier or "").strip().lower()
         if not norm_tier and order_path:
             op = pathlib.Path(os.path.expanduser(str(order_path)))
             if op.is_file():
@@ -340,15 +343,33 @@ def dispatch_vm_chief_order(
                 tm = _re.search(r"(?im)^(?:CapabilityTier|Tier|Effort):\s*(\S+)", otxt)
                 if tm:
                     norm_tier = tm.group(1).strip().lower()
-        resolved_effort = tier_map.get(norm_tier, "")
-        if not resolved_effort and (runner_accepts_env or bool(vcfg.get("require_routed_tier"))):
-            raise MissingCapabilityTierError(
-                f"missing or unknown routed capability_tier {capability_tier!r} for {card_key or fam}; refusing silent low fallback"
+        if norm_tier and norm_tier in tier_map:
+            routed = _mr.resolve_routing_for_capability_tier(
+                card_key=card_key or fam,
+                family=fam,
+                capability_tier=norm_tier,
+                ledger=refusal_ledger,
             )
-        if resolved_effort:
-            dispatch_env["AGY_EFFORT"] = resolved_effort
-        if norm_tier:
-            dispatch_env["CHIEF_CAPABILITY_TIER"] = norm_tier
+        elif runner_accepts_env or bool(vcfg.get("require_routed_tier")) or bool(vcfg.get("require_routing")):
+            reason = (
+                f"missing or unknown routed capability_tier {capability_tier!r} and no routing_decision "
+                f"for {card_key or fam}; refusing default effort/model/thinking"
+            )
+            _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=reason, ledger=refusal_ledger)
+            raise MissingCapabilityTierError(reason)
+
+    if routed is not None:
+        resolved_effort = str(routed["effort"])
+        norm_tier = norm_tier or str(routed["tier"]).lower()
+        dispatch_env.update(
+            {
+                "AGY_MODEL": str(routed["model"]),
+                "AGY_EFFORT": resolved_effort,
+                "AGY_THINKING_MODE": str(routed["thinking_mode"]),
+                "AGY_THINKING_BUDGET": str(routed["thinking_budget"]),
+                "CHIEF_CAPABILITY_TIER": norm_tier,
+            }
+        )
 
     lcfg = cfg.get("locks") or {}
     try:
@@ -408,6 +429,7 @@ def dispatch_vm_chief_order(
             "idempotent_replay": False,
             "capability_tier": norm_tier,
             "effort": resolved_effort,
+            "routing_decision": _mr.build_routing_memo(routed) if routed is not None else None,
         },
         secret,
     )
