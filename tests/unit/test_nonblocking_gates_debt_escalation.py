@@ -499,3 +499,341 @@ def test_r2_4_live_gate_b_production_sweep_nonblocking_records_debt_and_only_sec
     assert by_pr[302]["family_blocked"] is False
     assert by_pr[302]["p0_routed"] is True and len(p0s) == 1
     assert all(n != 302 for _, n, _ in merges)
+
+
+def _write_vm_chief_config(path: pathlib.Path, *, pg_container: str = "vm-live-postgres", pg_db: str = "chief_vm_db", pg_user: str = "vm_orch", schema: str = "chief_release_vm", store: str = "pg", var_dir: str = "var/release") -> pathlib.Path:
+    base = (ROOT / "config/orchestrator.yaml").read_text(encoding="utf-8")
+    import yaml
+
+    doc = yaml.safe_load(base)
+    doc["release"]["store"] = store
+    doc["release"]["pg_container"] = pg_container
+    doc["release"]["pg_db"] = pg_db
+    doc["release"]["pg_user"] = pg_user
+    doc["release"]["schema"] = schema
+    doc["release"]["var_dir"] = var_dir
+    path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    return path
+
+
+def test_r3_1_pg_debt_store_and_open_debt_store_load_vm_postgres_from_chief_config_never_hardcoded_missing_container(tmp_path, monkeypatch):
+    from orchestrator import debt_escalation as DE
+
+    cfg_path = _write_vm_chief_config(
+        tmp_path / "vm-orchestrator.yaml",
+        pg_container="vm-live-postgres",
+        pg_db="chief_vm_db",
+        pg_user="vm_orch",
+        schema="chief_release_vm",
+    )
+    monkeypatch.setenv("CHIEF_CONFIG", str(cfg_path))
+
+    # open_debt_store() with NO config arg must load CHIEF_CONFIG (not default to agent-squads-postgres-1)
+    store = DE.open_debt_store()
+    assert isinstance(store, DE.PgDebtStore)
+    assert store.container == "vm-live-postgres"
+    assert store.db == "chief_vm_db"
+    assert store.user == "vm_orch"
+    assert store.schema == "chief_release_vm"
+
+    # PgDebtStore({}) with missing release Postgres settings must fail closed (never invent agent-squads-postgres-1)
+    with pytest.raises(ValueError, match="pg_container"):
+        DE.PgDebtStore({})
+
+
+def test_r3_2_worker_boot_installs_configured_debt_store_and_feed_activity_constructs_from_config(tmp_path, monkeypatch):
+    import subprocess
+    from orchestrator import chief_feed as CF
+    from orchestrator import config as CFG
+    from orchestrator import debt_escalation as DE
+    from orchestrator import gate_b_prod as GBP
+    from orchestrator import worker as W
+
+    cfg_path = _write_vm_chief_config(tmp_path / "vm-orchestrator.yaml", pg_container="vm-live-postgres")
+    monkeypatch.setenv("CHIEF_CONFIG", str(cfg_path))
+    CF.clear_chief_feed_runtime_hooks()
+    try:
+        # 1. Worker boot helper installs configured PgDebtStore onto chief_feed and gate_b_prod
+        installed = W.install_runtime_debt_store(CFG.load())
+        assert isinstance(installed, DE.PgDebtStore)
+        assert installed.container == "vm-live-postgres"
+        assert CF.get_chief_feed_runtime_hooks().get("debt_store") is installed
+        assert GBP.get_gate_b_runtime_hooks().get("debt_store") is installed
+
+        # 2. Even with hooks cleared, feed activity constructs debt store from CHIEF_CONFIG and queries vm-live-postgres
+        CF.clear_chief_feed_runtime_hooks()
+        orders_dir = tmp_path / "orders"
+        orders_dir.mkdir()
+        approvals = tmp_path / "approvals.json"
+        approvals.write_text("{}", encoding="utf-8")
+        den_repo = tmp_path / "den-repo"
+        (den_repo / "docs").mkdir(parents=True)
+        (den_repo / "docs/README.md").write_text("# DEN\nUC-NEWS-02\n", encoding="utf-8")
+        monkeypatch.setenv("CHIEF_FEED_ORDERS_DIR", str(orders_dir))
+        monkeypatch.setenv("CHIEF_FEED_APPROVALS_PATH", str(approvals))
+        monkeypatch.setenv("CHIEF_FEED_FAMILY_REPO_ROOTS", f"DEN={den_repo}")
+
+        psql_cmds: list[list[str]] = []
+
+        def _fake_subproc(cmd, **kw):
+            psql_cmds.append(list(cmd))
+            sql = kw.get("input") or ""
+            if "select " in sql.lower():
+                row = "\x1f".join([
+                    "DEBT-DEN-AA11BB22", "DEN", "COPUR/daily-ev-news-agent", "DEN-900",
+                    "gate_b", "missing regression test", "major", "PR#900", "open", "2026-12-29T20:00:00+00:00",
+                ])
+                return subprocess.CompletedProcess(cmd, 0, stdout=row + "\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        monkeypatch.setattr(DE.subprocess, "run", _fake_subproc)
+        CF.set_chief_feed_runtime_hooks(kaneo_creator=lambda **kw: {"card_key": "DEN-905", "task_id": "t-den-905"})
+
+        res = CF.ba_mvp_iteration_generate({"family": "DEN"})
+        assert res["status"] == "submitted_to_gate_a", res
+        assert any("vm-live-postgres" in cmd for cmd in psql_cmds), f"expected vm-live-postgres psql call, got {psql_cmds}"
+        assert res["debt_ids"] == ["DEBT-DEN-AA11BB22"]
+        assert "Debt to clear: DEBT-DEN-AA11BB22" in pathlib.Path(res["order_path"]).read_text(encoding="utf-8")
+    finally:
+        CF.clear_chief_feed_runtime_hooks()
+        if hasattr(GBP, "clear_gate_b_runtime_hooks"):
+            GBP.clear_gate_b_runtime_hooks()
+
+
+def test_r3_3_chief_feed_next_approved_order_attaches_open_debt_and_routes_with_debt_escalation(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    from orchestrator import chief_feed as CF
+    from orchestrator import debt_escalation as DE
+
+    var_dir = tmp_path / "release-var"
+    cfg_path = _write_vm_chief_config(tmp_path / "vm-file.yaml", store="file", var_dir=str(var_dir))
+    monkeypatch.setenv("CHIEF_CONFIG", str(cfg_path))
+    CF.clear_chief_feed_runtime_hooks()
+
+    # Seed open debt in configured store (no manual hook installed)
+    store = DE.open_debt_store()
+    d1 = store.record_debt(
+        family="DEN",
+        repo="COPUR/daily-ev-news-agent",
+        card_key="DEN-910",
+        gate="gate_b",
+        finding="missing branch coverage on parser",
+        severity="major",
+        src_ref="PR#910",
+    )
+    d2 = store.record_debt(
+        family="DEN",
+        repo="COPUR/daily-ev-news-agent",
+        card_key="DEN-911",
+        gate="gate_a",
+        finding="oversized gap " + ("z" * 1600),
+        severity="minor",
+        src_ref="order-den-911.md",
+    )
+
+    orders_dir = tmp_path / "orders"
+    orders_dir.mkdir()
+    hold_dir = tmp_path / "locks"
+    hold_dir.mkdir()
+    order_file = orders_dir / "01-den-912.md"
+    orig_body = (
+        "ORDERS v2\n"
+        "Card: DEN-912\n"
+        "Family: DEN\n"
+        "Repository: COPUR/daily-ev-news-agent\n"
+        "CapabilityTier: medium\n"
+        "TaskId: task-den-912\n"
+        "Scope: next approved increment\n"
+    )
+    order_file.write_text(orig_body, encoding="utf-8")
+    orig_sha = hashlib.sha256(order_file.read_bytes()).hexdigest()
+    approvals_path = tmp_path / "approvals.json"
+    approvals_path.write_text(json.dumps({"DEN-912": {"order_sha256": orig_sha}}), encoding="utf-8")
+
+    monkeypatch.setenv("CHIEF_FEED_ORDERS_DIR", str(orders_dir))
+    monkeypatch.setenv("CHIEF_FEED_APPROVALS_PATH", str(approvals_path))
+    monkeypatch.setenv("CHIEF_FEED_HOLD_DIR", str(hold_dir))
+
+    nxt = asyncio.run(CF.chief_feed_next_approved_order("DEN", [], []))
+    assert nxt is not None and nxt["card_key"] == "DEN-912"
+    assert nxt.get("debt_ids") == [d1["debt_id"], d2["debt_id"]]
+
+    dispatched_text = pathlib.Path(nxt["order_path"]).read_text(encoding="utf-8")
+    assert "Debt to clear:" in dispatched_text
+    assert d1["debt_id"] in dispatched_text and d2["debt_id"] in dispatched_text
+    debt_section = dispatched_text.split("Debt to clear:", 1)[1]
+    assert len("Debt to clear:" + debt_section.strip()) <= 1500
+    # Original approved order remains untouched so its SHA stays valid
+    assert hashlib.sha256(order_file.read_bytes()).hexdigest() == orig_sha
+
+    routed = nxt.get("routing_decision")
+    assert isinstance(routed, dict)
+    assert routed["debt_escalation"] is True
+    assert routed["tier_uplift"] >= 1
+    assert routed["tier"] in ("T3", "T4")
+    assert routed["thinking_mode"] == "on" and int(routed["thinking_budget"]) > 0
+    assert routed["effort"] != "low"
+    assert routed["concrete_model"]
+
+    # Enqueue payload forwards routing_decision and debt_ids to ChiefWorkflow
+    enq_payload = CF._build_enqueue_payload(nxt)
+    assert enq_payload.get("debt_ids") == [d1["debt_id"], d2["debt_id"]]
+    assert enq_payload.get("routing_decision", {}).get("tier") == routed["tier"]
+
+
+def test_r3_4_gate_b_activity_uses_configured_pg_debt_store_and_real_gh_app_merger_fails_closed(tmp_path, monkeypatch):
+    import json
+    import subprocess
+    from orchestrator import debt_escalation as DE
+    from orchestrator import gate_b_prod as GBP
+
+    cfg_path = _write_vm_chief_config(tmp_path / "vm-orchestrator.yaml", pg_container="vm-live-postgres")
+    monkeypatch.setenv("CHIEF_CONFIG", str(cfg_path))
+    monkeypatch.setenv("GATE_B_DECISION_STORE_PATH", str(tmp_path / "decisions.json"))
+    monkeypatch.setenv("GATE_B_LEDGER_PATH", str(tmp_path / "ledger.jsonl"))
+    monkeypatch.setenv("GATE_B_GH_APP_BIN", "/opt/agent-host/bin/gh-app")
+    GBP._GATE_B_HOOKS.clear()
+
+    psql_calls: list[tuple[list[str], str]] = []
+    gh_calls: list[list[str]] = []
+
+    def _fake_pg_run(cmd, **kw):
+        psql_calls.append((list(cmd), kw.get("input") or ""))
+        return subprocess.CompletedProcess(cmd, 0, stdout="DEBT-DEN-12345678\n", stderr="")
+
+    def _fake_gh_ok(cmd, **kw):
+        gh_calls.append(list(cmd))
+        if "view" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"headRefOid": "sha501"}), stderr="")
+        if "merge" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="merged sha501", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+
+    monkeypatch.setattr(DE.subprocess, "run", _fake_pg_run)
+    monkeypatch.setattr(GBP.subprocess, "run", _fake_gh_ok)
+
+    pr_nonsec = {
+        "repo": "COPUR/daily-ev-news-agent",
+        "repo_language": "typescript",
+        "pr_number": 501,
+        "head_sha": "sha501",
+        "card_key": "DEN-501",
+        "owning_chief": "DEN",
+        "author": "chief-den",
+        "ci_status": "green",
+        "audit": {"marker": False, "sha": "", "verdict": "", "auditor": "", "coverage_ok": False, "integrity_ok": False},
+        "coverage_bundle_pct": 82.0,
+        "coverage_modules": {"m": 80.0},
+        "manifest_intact": True,
+        "gherkin_ok": True,
+        "java_25_ok": True,
+        "dep_adoption_ok": True,
+        "open_blockers": 0,
+        "mergeable": True,
+    }
+    out = GBP.gate_b_production_sweep_activity({"paused": False, "prs": [pr_nonsec]})
+    assert out["mode"] == "production"
+    assert out["results"][0]["status"] == "merged"
+    assert any("vm-live-postgres" in cmd and "insert into" in sql.lower() for cmd, sql in psql_calls), f"expected Postgres DEBT insert on vm-live-postgres, got {psql_calls}"
+    assert any("/opt/agent-host/bin/gh-app" in cmd and "merge" in cmd and "--match-head-commit" in cmd for cmd in gh_calls), f"expected real GitHub App merge call, got {gh_calls}"
+
+    # Fail closed when GitHub App merge fails: must raise and NEVER record merged in store or ledger
+    def _fake_gh_merge_fails(cmd, **kw):
+        if "view" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"headRefOid": "sha502"}), stderr="")
+        if "merge" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="GraphQL: Pull request is not mergeable")
+        return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
+
+    monkeypatch.setattr(GBP.subprocess, "run", _fake_gh_merge_fails)
+    pr_fail = {**pr_nonsec, "pr_number": 502, "head_sha": "sha502", "card_key": "DEN-502"}
+    with pytest.raises(RuntimeError, match="gh_squash_merge failed"):
+        GBP.gate_b_production_sweep_activity({"paused": False, "prs": [pr_fail]})
+    store_after = GBP.GateBDecisionStore(tmp_path / "decisions.json")
+    assert store_after.get("COPUR/daily-ev-news-agent", 502, "sha502") is None
+    ledger_after = GBP.GateBProductionLedger(tmp_path / "ledger.jsonl").read_all()
+    assert not any(r.get("pr_number") == 502 and r.get("status") == "merged" for r in ledger_after)
+
+
+def test_r3_5_chief_workflow_recovery_uses_card_tier_or_routing_decision_and_refuses_without_band(tmp_path, monkeypatch):
+    from temporalio import activity as _act
+    from orchestrator import debt_escalation as DE
+    from orchestrator import workflows as WF
+
+    monkeypatch.setattr(WF.workflow, "upsert_search_attributes", lambda *a, **kw: None)
+
+    # Direct escalate_tier_activity with no band, capability_tier, or routing_decision must refuse (never invent S2)
+    with pytest.raises(ValueError, match="band"):
+        DE.escalate_tier_activity({"card_key": "PLT-950", "family": "PLT", "role": "implementer"})
+
+    calls_by_card: dict[str, list[dict]] = {"PLT-951": [], "PLT-952": [], "PLT-953": []}
+
+    @_act.defn(name="dispatch_vm_chief_order")
+    def _flaky_dispatch(cfg, family, order_path, card_key="", attempt_key="", conversation_id=None, task_id="", capability_tier="") -> dict:
+        vcfg = (cfg or {}).get("vm_dispatch") or {}
+        routed = vcfg.get("routing_decision")
+        calls_by_card.setdefault(card_key, []).append({"attempt_key": attempt_key, "capability_tier": capability_tier, "routing_decision": routed})
+        if len(calls_by_card[card_key]) == 1:
+            raise RuntimeError("transient dispatch failure")
+        return {"status": "ok", "card_key": card_key, "attempt_key": attempt_key, "routing_decision": routed}
+
+    async def _run():
+        async with await WorkflowEnvironment.start_time_skipping() as env:
+            ex = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+            async with Worker(
+                env.client,
+                task_queue="plt275-r3-band",
+                workflows=[WF.ChiefWorkflow, DE.FailureRecoveryWorkflow, DE.DebtEscalationChildWorkflow],
+                activities=[_flaky_dispatch, DE.escalate_tier_activity, DE.redraft_bad_input_activity],
+                activity_executor=ex,
+            ):
+                handle = await env.client.start_workflow(
+                    WF.ChiefWorkflow.run,
+                    {"chief": "PLT", "wip": 1, "vm_dispatch_cfg": {"vm_dispatch": {"enabled": True}}},
+                    id="chief-PLT-r3-band",
+                    task_queue="plt275-r3-band",
+                )
+                # 1. Card with NO band, NO capability_tier, NO routing_decision -> must REFUSE (no S2 default, no re-dispatch)
+                await handle.signal(
+                    WF.ChiefWorkflow.enqueue,
+                    {"card_key": "PLT-951", "order_path": "orders/plt-951.md", "attempt_key": "PLT-951:1"},
+                )
+                # 2. Card with capability_tier="high" (no band) -> resolves S3 and escalates to T4
+                await handle.signal(
+                    WF.ChiefWorkflow.enqueue,
+                    {"card_key": "PLT-952", "order_path": "orders/plt-952.md", "attempt_key": "PLT-952:1", "capability_tier": "high"},
+                )
+                # 3. Card with routing_decision band="S3" (no explicit band/capability_tier) -> resolves S3 and escalates to T4
+                await handle.signal(
+                    WF.ChiefWorkflow.enqueue,
+                    {
+                        "card_key": "PLT-953",
+                        "order_path": "orders/plt-953.md",
+                        "attempt_key": "PLT-953:1",
+                        "routing_decision": {"band": "S3", "tier": "T3"},
+                    },
+                )
+
+                board: dict = {}
+                for _ in range(80):
+                    board = await handle.query(WF.ChiefWorkflow.board)
+                    if board.get("done", 0) >= 2 and board.get("running", 0) == 0 and not board.get("queued"):
+                        break
+                    await asyncio.sleep(0.05)
+
+                assert len(calls_by_card["PLT-951"]) == 1, f"unscored card must NOT re-dispatch with invented S2: {calls_by_card['PLT-951']}"
+                assert len(calls_by_card["PLT-952"]) == 2
+                assert calls_by_card["PLT-952"][1]["routing_decision"]["band"] == "S3"
+                assert calls_by_card["PLT-952"][1]["routing_decision"]["tier"] == "T4"
+                assert len(calls_by_card["PLT-953"]) == 2
+                assert calls_by_card["PLT-953"][1]["routing_decision"]["band"] == "S3"
+                assert calls_by_card["PLT-953"][1]["routing_decision"]["tier"] == "T4"
+                assert board["done"] == 2
+                recs_by_card = {r["card_key"]: r for r in (board.get("recoveries") or [])}
+                assert recs_by_card["PLT-951"]["action"] == "refused_missing_band"
+                assert recs_by_card["PLT-952"]["action"] == "escalated_tier"
+                assert recs_by_card["PLT-953"]["action"] == "escalated_tier"
+                await handle.cancel()
+
+    asyncio.run(_run())
