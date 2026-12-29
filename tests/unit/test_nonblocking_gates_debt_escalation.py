@@ -698,11 +698,10 @@ def test_r3_4_gate_b_activity_uses_configured_pg_debt_store_and_real_gh_app_merg
     psql_calls: list[tuple[list[str], str]] = []
     gh_calls: list[list[str]] = []
 
-    def _fake_pg_run(cmd, **kw):
-        psql_calls.append((list(cmd), kw.get("input") or ""))
-        return subprocess.CompletedProcess(cmd, 0, stdout="DEBT-DEN-12345678\n", stderr="")
-
-    def _fake_gh_ok(cmd, **kw):
+    def _fake_subproc_ok(cmd, **kw):
+        if "psql" in cmd:
+            psql_calls.append((list(cmd), kw.get("input") or ""))
+            return subprocess.CompletedProcess(cmd, 0, stdout="DEBT-DEN-12345678\n", stderr="")
         gh_calls.append(list(cmd))
         if "view" in cmd:
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"headRefOid": "sha501"}), stderr="")
@@ -710,8 +709,7 @@ def test_r3_4_gate_b_activity_uses_configured_pg_debt_store_and_real_gh_app_merg
             return subprocess.CompletedProcess(cmd, 0, stdout="merged sha501", stderr="")
         return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
 
-    monkeypatch.setattr(DE.subprocess, "run", _fake_pg_run)
-    monkeypatch.setattr(GBP.subprocess, "run", _fake_gh_ok)
+    monkeypatch.setattr(subprocess, "run", _fake_subproc_ok)
 
     pr_nonsec = {
         "repo": "COPUR/daily-ev-news-agent",
@@ -738,15 +736,22 @@ def test_r3_4_gate_b_activity_uses_configured_pg_debt_store_and_real_gh_app_merg
     assert any("vm-live-postgres" in cmd and "insert into" in sql.lower() for cmd, sql in psql_calls), f"expected Postgres DEBT insert on vm-live-postgres, got {psql_calls}"
     assert any("/opt/agent-host/bin/gh-app" in cmd and "merge" in cmd and "--match-head-commit" in cmd for cmd in gh_calls), f"expected real GitHub App merge call, got {gh_calls}"
 
+    # Scheduled tick with no explicit 'prs' lists live open PRs from configured repos via GitHub App
+    out_sched = GBP.gate_b_production_sweep_activity({"paused": False})
+    assert out_sched["mode"] == "production" and out_sched["results"] == []
+    assert any("/opt/agent-host/bin/gh-app" in cmd and "list" in cmd for cmd in gh_calls)
+
     # Fail closed when GitHub App merge fails: must raise and NEVER record merged in store or ledger
-    def _fake_gh_merge_fails(cmd, **kw):
+    def _fake_subproc_merge_fails(cmd, **kw):
+        if "psql" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="DEBT-DEN-12345678\n", stderr="")
         if "view" in cmd:
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"headRefOid": "sha502"}), stderr="")
         if "merge" in cmd:
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="GraphQL: Pull request is not mergeable")
         return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
 
-    monkeypatch.setattr(GBP.subprocess, "run", _fake_gh_merge_fails)
+    monkeypatch.setattr(subprocess, "run", _fake_subproc_merge_fails)
     pr_fail = {**pr_nonsec, "pr_number": 502, "head_sha": "sha502", "card_key": "DEN-502"}
     with pytest.raises(RuntimeError, match="gh_squash_merge failed"):
         GBP.gate_b_production_sweep_activity({"paused": False, "prs": [pr_fail]})

@@ -455,6 +455,10 @@ def _apply_env(c, env):
     r["schema"] = env.get("CHIEF_RELEASE_SCHEMA", r["schema"]); r["var_dir"] = env.get("CHIEF_RELEASE_VAR_DIR", r["var_dir"])
     if env.get("CHIEF_PG_CONTAINER"):
         r["pg_container"] = env["CHIEF_PG_CONTAINER"]
+    if env.get("CHIEF_PG_DB"):
+        r["pg_db"] = env["CHIEF_PG_DB"]
+    if env.get("CHIEF_PG_USER"):
+        r["pg_user"] = env["CHIEF_PG_USER"]
     if env.get("CHIEF_QUEUE"):
         c["worker"]["queue"] = env["CHIEF_QUEUE"]
     if env.get("CHIEF_LOG_FILE"):

@@ -19,6 +19,7 @@ from temporalio import activity, workflow
 from temporalio.common import RetryPolicy
 
 with workflow.unsafe.imports_passed_through():
+    from . import config as _cfg_mod
     from . import model_routing as _mr
     from .mask import mask as _mask
 
@@ -151,21 +152,30 @@ class PgDebtStore:
 
     def __init__(
         self,
-        cfg: Mapping[str, Any],
+        cfg: Mapping[str, Any] | None = None,
         *,
         psql_runner: Callable[[list[str], str], str] | None = None,
         kaneo_debt_recorder: Callable[[dict[str, Any]], Any] | None = None,
     ) -> None:
-        rel = cfg.get("release") or {}
-        self.container = str(rel.get("pg_container") or "agent-squads-postgres-1")
-        self.db = str(rel.get("pg_db") or "temporal")
-        self.user = str(rel.get("pg_user") or "temporal_orch")
-        schema = str(rel.get("schema") or "chief_release")
+        loaded = cfg if cfg is not None else _cfg_mod.load()
+        rel = loaded.get("release") or {}
+        container = str(rel.get("pg_container") or "").strip()
+        db = str(rel.get("pg_db") or "").strip()
+        user = str(rel.get("pg_user") or "").strip()
+        schema = str(rel.get("schema") or "").strip()
+        if not container or not db or not user or not schema:
+            raise ValueError(
+                "missing required release Postgres settings (pg_container, pg_db, pg_user, schema) in orchestrator config"
+            )
         if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", schema):
             raise ValueError(f"invalid Postgres schema name: {schema!r}")
+        self.container = container
+        self.db = db
+        self.user = user
         self.schema = schema
         self._psql_runner = psql_runner
         self._kaneo_debt_recorder = kaneo_debt_recorder
+        self._schema_ensured = False
 
     def _psql(self, args: list[str], sql: str, timeout: int = 30) -> str:
         if self._psql_runner is not None:
@@ -201,6 +211,7 @@ create table if not exists {s}.debt_ledger (
 );
 """,
         )
+        self._schema_ensured = True
 
     def record_debt(
         self,
@@ -315,12 +326,13 @@ def open_debt_store(
     fallback_path: str | pathlib.Path | None = None,
     kaneo_debt_recorder: Callable[[dict[str, Any]], Any] | None = None,
 ) -> DebtLedgerStore | PgDebtStore:
-    """Return PgDebtStore when Postgres release store is configured, else append-only DebtLedgerStore."""
+    """Return PgDebtStore when Postgres release store is configured via CHIEF_CONFIG, else append-only DebtLedgerStore."""
     if fallback_path is not None:
         return DebtLedgerStore(fallback_path, kaneo_debt_recorder=kaneo_debt_recorder)
-    rel = (cfg_data or {}).get("release") or {}
+    loaded = cfg_data if cfg_data is not None else _cfg_mod.load()
+    rel = loaded.get("release") or {}
     if str(rel.get("store") or "pg").lower() == "pg":
-        return PgDebtStore(cfg_data or {}, kaneo_debt_recorder=kaneo_debt_recorder)
+        return PgDebtStore(loaded, kaneo_debt_recorder=kaneo_debt_recorder)
     return DebtLedgerStore(pathlib.Path(str(rel.get("var_dir") or "var/debt")) / "debt-ledger.jsonl", kaneo_debt_recorder=kaneo_debt_recorder)
 
 
@@ -448,14 +460,41 @@ def evaluate_nonblocking_gate_b_decision(
     }
 
 
+_TIER_TO_BAND: dict[str, str] = {"T1": "S1", "T2": "S2", "T3": "S3", "T4": "S4"}
+
+
+def resolve_recovery_band(payload: Mapping[str, Any]) -> str | None:
+    """Resolve recovery band strictly from explicit band, scored routing_decision, or scored capability_tier (never default)."""
+    explicit = str(payload.get("band") or "").strip().upper()
+    if explicit in ("S1", "S2", "S3", "S4"):
+        return explicit
+    rd = payload.get("routing_decision")
+    if isinstance(rd, Mapping):
+        rd_band = str(rd.get("band") or "").strip().upper()
+        if rd_band in ("S1", "S2", "S3", "S4"):
+            return rd_band
+        rd_tier = str(rd.get("tier") or "").strip().upper()
+        if rd_tier in _TIER_TO_BAND:
+            return _TIER_TO_BAND[rd_tier]
+    cap_tier = str(payload.get("capability_tier") or payload.get("effort") or "").strip().lower()
+    if cap_tier in _mr._CAPABILITY_TIER_TO_BAND:
+        return _mr._CAPABILITY_TIER_TO_BAND[cap_tier]
+    return None
+
+
 @activity.defn(name="escalate_tier_activity")
 def escalate_tier_activity(payload: dict[str, Any]) -> dict[str, Any]:
     _safe_heartbeat("escalate_tier_start")
+    band = resolve_recovery_band(payload)
+    if not band:
+        raise ValueError(
+            "missing recovery band, scored capability_tier, or routing_decision; refusing default band"
+        )
     routed = _mr.compute_routing_decision(
         card_key=str(payload.get("card_key") or ""),
         family=str(payload.get("family") or "PLT"),
         role=str(payload.get("role") or "implementer"),
-        band=str(payload.get("band") or "S2"),
+        band=band,
         risk_flags=list(payload.get("risk_flags") or []),
         failed_rounds=max(2, int(payload.get("failed_rounds") or 2)),
         input_spec_sound=True,

@@ -332,32 +332,58 @@ class ChiefWorkflow:
             max_recoveries = int((vm_cfg.get("vm_dispatch") or {}).get("max_recovery_attempts", 2))
             if vm_enabled and recovery_attempt < max_recoveries:
                 is_bad_input = any(tok in err_txt.lower() for tok in ("unmapped", "invalid_spec", "missing_card", "bad_input"))
-                rec = await workflow.execute_child_workflow(
-                    DE.FailureRecoveryWorkflow.run,
-                    {
+                resolved_band = DE.resolve_recovery_band(c)
+                if not is_bad_input and not resolved_band:
+                    self.recoveries.append(
+                        {
+                            "action": "refused_missing_band",
+                            "family": chief,
+                            "card_key": c.get("card_key", ""),
+                            "reason": "missing scored capability_tier or routing_decision; refusing default band",
+                            "family_idle": False,
+                        }
+                    )
+                    self.vm_dispatches.append(
+                        {
+                            "card_key": c.get("card_key", ""),
+                            "status": "refused",
+                            "reason": "missing_recovery_band",
+                        }
+                    )
+                else:
+                    rec_payload = {
                         "card_key": c.get("card_key", ""),
                         "family": chief,
                         "role": c.get("role") or "implementer",
-                        "band": c.get("band") or "S2",
                         "input_sound": not is_bad_input,
                         "failure_reason": err_txt[:240],
                         "failed_rounds": max(2, recovery_attempt + 2),
                         "debt_ids": list(c.get("debt_ids") or []),
-                    },
-                    id=f"recover-{c.get('card_key') or chief}-{recovery_attempt + 1}-{workflow.uuid4().hex[:6]}",
-                )
-                self.recoveries.append(rec)
-                if rec.get("action") == "escalated_tier" and isinstance(rec.get("routing"), dict):
-                    routed = rec["routing"]
-                    self.queue.append(
-                        {
-                            **c,
-                            "recovery_attempt": recovery_attempt + 1,
-                            "attempt_key": f"{c.get('attempt_key') or c.get('card_key')}:recover-{recovery_attempt + 1}",
-                            "capability_tier": str(routed.get("effort") or "high"),
-                            "routing_decision": routed,
-                        }
+                    }
+                    if resolved_band:
+                        rec_payload["band"] = resolved_band
+                    if c.get("capability_tier"):
+                        rec_payload["capability_tier"] = c["capability_tier"]
+                    if isinstance(c.get("routing_decision"), dict):
+                        rec_payload["routing_decision"] = c["routing_decision"]
+                    rec = await workflow.execute_child_workflow(
+                        DE.FailureRecoveryWorkflow.run,
+                        rec_payload,
+                        id=f"recover-{c.get('card_key') or chief}-{recovery_attempt + 1}-{workflow.uuid4().hex[:6]}",
                     )
+                    self.recoveries.append(rec)
+                    if rec.get("action") == "escalated_tier" and isinstance(rec.get("routing"), dict):
+                        routed = rec["routing"]
+                        self.queue.append(
+                            {
+                                **c,
+                                "recovery_attempt": recovery_attempt + 1,
+                                "attempt_key": f"{c.get('attempt_key') or c.get('card_key')}:recover-{recovery_attempt + 1}",
+                                "band": str(routed["band"]),
+                                "capability_tier": str(routed["effort"]),
+                                "routing_decision": routed,
+                            }
+                        )
             else:
                 self.vm_dispatches.append({"card_key": c.get("card_key", ""), "status": "failed", "error": err_txt[:200]})
         finally:

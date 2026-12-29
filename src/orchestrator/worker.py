@@ -63,11 +63,22 @@ async def maybe_ensure_chief_feed_schedules(client, c):
         return None
 
 
+def install_runtime_debt_store(c: dict):
+    """Install the configured Postgres/file debt store from orchestrator config onto feed and Gate B activities."""
+    if not isinstance(c.get("release"), dict) or not c["release"]:
+        return None
+    debt_store = DE.open_debt_store(c)
+    CF.set_chief_feed_runtime_hooks(debt_store=debt_store)
+    GBP.set_gate_b_runtime_hooks(debt_store=debt_store)
+    return debt_store
+
+
 async def main():
     rot = WB.boot()
     try:
         from . import config
         c_ = config.load()
+        install_runtime_debt_store(c_)
         c = await WB.connect_with_retry()
         await maybe_ensure_chief_feed_schedules(c, c_)
         try:

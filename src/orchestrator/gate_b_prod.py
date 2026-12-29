@@ -40,8 +40,29 @@ _LOGGER = logging.getLogger("orchestrator.gate_b_prod")
 _DEP_MANIFEST_NAMES = frozenset({"requirements.txt", "requirements-dev.txt", "pyproject.toml", "package.json", "pom.xml", "Cargo.toml", "go.mod"})
 
 
+def set_gate_b_runtime_hooks(**hooks: Any) -> dict[str, Any]:
+    """Install optional Gate B runtime hooks (used by worker boot and tests)."""
+    for k, v in hooks.items():
+        if v is not None:
+            _GATE_B_HOOKS[k] = v
+    return dict(_GATE_B_HOOKS)
+
+
+def get_gate_b_runtime_hooks() -> dict[str, Any]:
+    """Return a copy of currently installed Gate B runtime hooks."""
+    return dict(_GATE_B_HOOKS)
+
+
+def clear_gate_b_runtime_hooks() -> None:
+    """Clear all Gate B runtime hooks."""
+    _GATE_B_HOOKS.clear()
+
+
 def _default_gh_runner(cmd: list[str], *, timeout: int = 30) -> tuple[int, str, str]:
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, shell=False, check=False)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, shell=False, check=False)
+    except OSError as exc:
+        return 127, "", str(exc)
     return proc.returncode, proc.stdout, proc.stderr
 
 
@@ -517,7 +538,9 @@ def evaluate_and_merge_pr_prod(
         return rec
 
     merge_res = merger(repo, pr_num, head_sha)
-    merge_sha = str((merge_res or {}).get("merge_sha") or head_sha)
+    merge_sha = str((merge_res or {}).get("merge_sha") or "").strip()
+    if not merge_sha:
+        raise RuntimeError(_mask(f"merge failed closed: empty merge_sha for {repo}#{pr_num}"))
     rec: dict[str, Any] = {
         "status": "merged",
         "mode": "production",
@@ -591,17 +614,61 @@ def run_gate_b_production_sweep(
     return {"mode": "production", "results": results}
 
 
+def _collect_live_open_prs(
+    orch_cfg: Mapping[str, Any],
+    *,
+    gh_app_bin: str,
+    env_cfg: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    lister = _GATE_B_HOOKS.get("pr_lister")
+    repo_meta: dict[str, tuple[str, str]] = {ORCHESTRATOR_REPO: ("PLT", "python")}
+    for entry in orch_cfg.get("repos") or []:
+        if isinstance(entry, Mapping) and entry.get("enabled", True):
+            r = str(entry.get("repo") or "").strip()
+            if r:
+                chief = str(entry.get("chief") or entry.get("slug") or "PLT").strip().upper()
+                lang = str(entry.get("language") or ("java" if chief in ("CON", "OPF", "MSF", "LEND", "CBDC") else "python")).strip().lower()
+                repo_meta[r] = (chief, lang)
+    collected: list[dict[str, Any]] = []
+    for repo in configured_scan_repos(orch_cfg):
+        raw_prs = lister(repo) if lister is not None else gh_list_open_prs(repo, gh_app_bin=gh_app_bin)
+        chief, lang = repo_meta.get(repo, ("PLT", "python"))
+        for raw_pr in filter_scannable_prs(raw_prs):
+            if "ci_status" in raw_pr and "audit" in raw_pr:
+                collected.append(dict(raw_pr))
+            else:
+                collected.append(
+                    collect_pr_gate_inputs(
+                        repo,
+                        raw_pr,
+                        owning_chief=chief,
+                        repo_language=lang,
+                        trusted_auditors=env_cfg["trusted_auditors"],
+                    )
+                )
+    return collected
+
+
 @activity.defn(name="gate_b_production_sweep_activity")
 def gate_b_production_sweep_activity(payload: dict[str, Any]) -> dict[str, Any]:
     env_cfg = _cfg_mod.gate_b_prod_env()
     paused = bool(payload.get("paused", env_cfg["paused"]))
     if paused:
         return {"mode": "paused", "results": []}
+    orch_cfg = _cfg_mod.load()
     store = GateBDecisionStore(env_cfg["decision_store_path"])
     ledger = GateBProductionLedger(env_cfg["ledger_path"])
-    prs = list(payload.get("prs") or [])
-    fetcher = _GATE_B_HOOKS.get("head_sha_fetcher") or (lambda r, n: "")
-    merger = _GATE_B_HOOKS.get("merger") or (lambda r, n, s: {"merge_sha": s})
+    debt_store = _GATE_B_HOOKS.get("debt_store")
+    if debt_store is None:
+        debt_store = _de.open_debt_store(orch_cfg)
+    p0_router = _GATE_B_HOOKS.get("p0_router")
+    gh_bin = env_cfg["gh_app_bin"]
+    fetcher = _GATE_B_HOOKS.get("head_sha_fetcher") or (lambda r, n: gh_fetch_head_sha(r, n, gh_app_bin=gh_bin))
+    merger = _GATE_B_HOOKS.get("merger") or (lambda r, n, s: gh_squash_merge(r, n, s, gh_app_bin=gh_bin))
+    if "prs" in payload:
+        prs = list(payload.get("prs") or [])
+    else:
+        prs = _collect_live_open_prs(orch_cfg, gh_app_bin=gh_bin, env_cfg=env_cfg)
     return run_gate_b_production_sweep(
         prs=prs,
         paused=False,
@@ -610,6 +677,8 @@ def gate_b_production_sweep_activity(payload: dict[str, Any]) -> dict[str, Any]:
         head_sha_fetcher=fetcher,
         merger=merger,
         held_prs=env_cfg["held_prs"],
+        debt_store=debt_store,
+        p0_router=p0_router,
     )
 
 
