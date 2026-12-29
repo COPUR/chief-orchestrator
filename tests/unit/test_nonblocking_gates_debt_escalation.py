@@ -842,3 +842,400 @@ def test_r3_5_chief_workflow_recovery_uses_card_tier_or_routing_decision_and_ref
                 await handle.cancel()
 
     asyncio.run(_run())
+
+
+def test_r4_1_e2e_escalated_routing_decision_t4_claude_opus_reaches_agy_model_winning_over_capability_tier_high(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    import subprocess
+    from orchestrator import chief_feed as CF
+    from orchestrator import debt_escalation as DE
+    from orchestrator import model_routing as MR
+    from orchestrator import vm_dispatch as VMD
+    from orchestrator import workflows as WF
+
+    monkeypatch.setattr(CF.workflow, "upsert_search_attributes", lambda *a, **kw: None)
+    monkeypatch.setattr(WF.workflow, "upsert_search_attributes", lambda *a, **kw: None)
+
+    var_dir = tmp_path / "release-var"
+    cfg_path = _write_vm_chief_config(tmp_path / "vm-file.yaml", store="file", var_dir=str(var_dir))
+    monkeypatch.setenv("CHIEF_CONFIG", str(cfg_path))
+    CF.clear_chief_feed_runtime_hooks()
+
+    debt_store = DE.open_debt_store()
+    d1 = debt_store.record_debt(
+        family="PLT",
+        repo="COPUR/chief-orchestrator",
+        card_key="PLT-960",
+        gate="gate_b",
+        finding="carry-forward test gap",
+        severity="major",
+        src_ref="PR#960",
+    )
+
+    orders_dir = tmp_path / "orders"
+    orders_dir.mkdir()
+    hold_dir = tmp_path / "locks"
+    hold_dir.mkdir()
+    order_file = orders_dir / "01-plt-961.md"
+    order_file.write_text(
+        "ORDERS v2\n"
+        "Card: PLT-961\n"
+        "Family: PLT\n"
+        "Repository: COPUR/chief-orchestrator\n"
+        "CapabilityTier: high\n"
+        "Effort: high\n"
+        "TaskId: task-plt-961\n"
+        "Scope: escalated T4 live path test\n",
+        encoding="utf-8",
+    )
+    sha1 = hashlib.sha256(order_file.read_bytes()).hexdigest()
+    approvals_path = tmp_path / "approvals.json"
+    approvals_path.write_text(json.dumps({"PLT-961": {"order_sha256": sha1}}), encoding="utf-8")
+
+    monkeypatch.setenv("CHIEF_FEED_ORDERS_DIR", str(orders_dir))
+    monkeypatch.setenv("CHIEF_FEED_APPROVALS_PATH", str(approvals_path))
+    monkeypatch.setenv("CHIEF_FEED_HOLD_DIR", str(hold_dir))
+
+    captured_runs: list[dict] = []
+    result_dir = tmp_path / "agy-results"
+    result_dir.mkdir()
+
+    def _fake_runner(cmd: list[str], *, timeout: int, env: dict[str, str] | None = None):
+        idx = len(captured_runs) + 1
+        res_file = result_dir / f"res-{idx}.json"
+        res_file.write_text(
+            json.dumps(
+                {
+                    "family": cmd[1],
+                    "order": cmd[2],
+                    "exit_code": 0,
+                    "conversation_id": f"conv-{idx}",
+                    "status": "ok",
+                    "result": {"ok": True},
+                }
+            ),
+            encoding="utf-8",
+        )
+        captured_runs.append({"cmd": list(cmd), "env": dict(env or {})})
+        return subprocess.CompletedProcess(cmd, 0, stdout=str(res_file) + "\n", stderr="")
+
+    monkeypatch.setattr(VMD, "_default_runner", _fake_runner)
+
+    vm_cfg = {
+        "vm_dispatch": {
+            "enabled": True,
+            "script_path": "/opt/agent-host/bin/agy_dispatch.sh",
+            "families": ["PLT"],
+            "timeout_s": 60,
+            "hold_dir": str(hold_dir),
+            "state_file": str(tmp_path / "vmd-idem.json"),
+            "kaneo_secret_file": "",
+            "kaneo_base_url": "http://127.0.0.1:5173",
+            "released_cards": [],
+        },
+        "locks": {"enabled": False},
+    }
+
+    # Build a memo-serialized T4 decision (as stored in Temporal memo/search attrs) paired with capability_tier="high"
+    t4_full = MR.compute_routing_decision(
+        card_key="PLT-962",
+        family="PLT",
+        role="implementer",
+        band="S3",
+        debt_ids=[d1["debt_id"]],
+    )
+    assert t4_full["tier"] == "T4" and t4_full["concrete_model"] == "claude-opus-5-5-high"
+    t4_memo = MR.build_routing_memo(t4_full)
+
+    order_file_2 = orders_dir / "02-plt-962.md"
+    order_file_2.write_text("ORDERS v2\nCard: PLT-962\nFamily: PLT\nCapabilityTier: high\n", encoding="utf-8")
+
+    async def _run():
+        async with await WorkflowEnvironment.start_time_skipping() as env:
+            async def _connect():
+                return env.client
+
+            monkeypatch.setattr(CF._client_mod, "connect", _connect)
+            ex = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+            async with Worker(
+                env.client,
+                task_queue="plt275-r4-e2e",
+                workflows=[WF.ChiefWorkflow, CF.ChiefFeedWorkflow, CF.BaMvpIterationWorkflow, DE.FailureRecoveryWorkflow, DE.DebtEscalationChildWorkflow],
+                activities=[
+                    CF.chief_feed_inspect_board,
+                    CF.chief_feed_next_approved_order,
+                    CF.chief_feed_enqueue_order,
+                    CF.ba_mvp_iteration_generate,
+                    VMD.dispatch_vm_chief_order,
+                    DE.escalate_tier_activity,
+                    DE.redraft_bad_input_activity,
+                ],
+                activity_executor=ex,
+            ):
+                chief_handle = await env.client.start_workflow(
+                    WF.ChiefWorkflow.run,
+                    {"chief": "PLT", "wip": 1, "vm_dispatch_cfg": vm_cfg},
+                    id="chief-PLT",
+                    task_queue="plt275-r4-e2e",
+                )
+                # 1. Full feed -> enqueue signal -> ChiefWorkflow -> real vm_dispatch path
+                feed_res = await env.client.execute_workflow(
+                    CF.ChiefFeedWorkflow.run,
+                    {"family": "PLT", "paused": False},
+                    id="/plt/orchestrator/chief-feed/v01/PLT-r4",
+                    task_queue="plt275-r4-e2e",
+                )
+                assert feed_res["branch"] == "dispatch" and feed_res["next_card"] == "PLT-961"
+
+                for _ in range(60):
+                    board = await chief_handle.query(WF.ChiefWorkflow.board)
+                    if board.get("done", 0) >= 1 and board.get("running", 0) == 0:
+                        break
+                    await asyncio.sleep(0.05)
+
+                assert len(captured_runs) == 1
+                assert captured_runs[0]["env"]["AGY_MODEL"] == "claude-opus-5-5-high"
+                assert captured_runs[0]["env"]["AGY_EFFORT"] == "high"
+                assert captured_runs[0]["env"]["AGY_THINKING_MODE"] == "on"
+                assert d1["debt_id"] in pathlib.Path(captured_runs[0]["cmd"][2]).read_text(encoding="utf-8")
+
+                # 2. Direct enqueue with memo-form T4 routing_decision + capability_tier="high" must also win -> claude-opus-5-5-high
+                await chief_handle.signal(
+                    WF.ChiefWorkflow.enqueue,
+                    {
+                        "card_key": "PLT-962",
+                        "order_path": str(order_file_2),
+                        "attempt_key": "PLT-962:memo-1",
+                        "capability_tier": "high",
+                        "routing_decision": t4_memo,
+                    },
+                )
+                for _ in range(60):
+                    board = await chief_handle.query(WF.ChiefWorkflow.board)
+                    if board.get("done", 0) >= 2 and board.get("running", 0) == 0:
+                        break
+                    await asyncio.sleep(0.05)
+
+                assert len(captured_runs) == 2, f"expected memo routing_decision dispatch to succeed, board={board}"
+                assert board.get("recoveries") == [], f"direct T4 routing_decision must succeed on attempt 1 without failing into recovery: {board}"
+                assert captured_runs[1]["env"]["AGY_MODEL"] == "claude-opus-5-5-high"
+                assert captured_runs[1]["env"]["AGY_EFFORT"] == "high"
+                await chief_handle.cancel()
+
+    asyncio.run(_run())
+
+    # 3. intake.bridge.bridge_card_to_chief must also preserve routing_decision + capability_tier on enqueue
+    from orchestrator.intake import bridge as IB
+
+    bridged: list[tuple] = []
+    app_file = tmp_path / "bridge-approvals.json"
+    sha2 = hashlib.sha256(order_file_2.read_bytes()).hexdigest()
+    app_file.write_text(json.dumps({"PLT-962": {"order_sha256": sha2, "approved": True}}), encoding="utf-8")
+    b_res = IB.bridge_card_to_chief(
+        card={
+            "card_key": "PLT-962",
+            "task_id": "t-962",
+            "project": "PLT",
+            "description": "## Use-case mapping\nUseCaseId: UC-PLT-145\nFeatureSetId: PLT-FS-96\nFeatureId: PLT-F195\n",
+            "capability_tier": "high",
+            "routing_decision": t4_full,
+        },
+        order_path=order_file_2,
+        approvals_file=app_file,
+        dedupe_file=tmp_path / "bridge-dedupe.json",
+        families={"PLT": {"chief_workflow_id": "chief-PLT", "queue": "chief-plt"}},
+        signaller=lambda wf, sig, payload, q: bridged.append((wf, sig, payload, q)),
+    )
+    assert b_res["action"] == "enqueued" and len(bridged) == 1
+    assert bridged[0][2].get("routing_decision", {}).get("concrete_model") == "claude-opus-5-5-high"
+
+
+def test_r4_2_non_den_worker_resolves_live_vm_postgres_container_and_fails_closed_when_absent_no_jsonl_fallback(tmp_path, monkeypatch):
+    import hashlib
+    import json
+    import subprocess
+    import yaml
+    from orchestrator import chief_feed as CF
+    from orchestrator import config as CFG
+    from orchestrator import debt_escalation as DE
+
+    # Replicate live VM config shape: base has agent-squads-postgres-1, only den profile sets ah-postgres
+    doc = yaml.safe_load((ROOT / "config/orchestrator.yaml").read_text(encoding="utf-8"))
+    doc["release"]["store"] = "pg"
+    doc["release"]["pg_container"] = "agent-squads-postgres-1"
+    doc["profile_by_queue"] = {"chief-den": "den"}
+    doc["profiles"] = {
+        "live": {"kaneo": {"writes_enabled": True}},
+        "den": {"release": {"pg_container": "ah-postgres"}, "kaneo": {"writes_enabled": True}},
+    }
+    vm_cfg_path = tmp_path / "orchestrator.vm.yaml"
+    vm_cfg_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+
+    monkeypatch.setenv("CHIEF_CONFIG", str(vm_cfg_path))
+    monkeypatch.setenv("CHIEF_QUEUE", "chief-plt")
+    monkeypatch.delenv("CHIEF_PG_CONTAINER", raising=False)
+    monkeypatch.delenv("CHIEF_PROFILE", raising=False)
+    CF.clear_chief_feed_runtime_hooks()
+
+    loaded = CFG.load()
+    assert loaded["release"]["pg_container"] == "ah-postgres"
+
+    store = DE.open_debt_store()
+    assert isinstance(store, DE.PgDebtStore)
+    assert store.container == "ah-postgres"
+
+    # When configured Postgres container is absent, fail closed with clear error (never silently fall back to JSONL)
+    def _absent_container(cmd, **kw):
+        return subprocess.CompletedProcess(
+            cmd, 1, stdout="", stderr="Error response from daemon: No such container: ah-postgres"
+        )
+
+    monkeypatch.setattr(subprocess, "run", _absent_container)
+    with pytest.raises(RuntimeError, match=r"ah-postgres.*absent|absent.*ah-postgres"):
+        store.record_debt(
+            family="PLT",
+            repo="COPUR/chief-orchestrator",
+            card_key="PLT-970",
+            gate="gate_b",
+            finding="missing check",
+            severity="major",
+            src_ref="PR#970",
+        )
+
+    orders_dir = tmp_path / "orders"
+    orders_dir.mkdir()
+    hold_dir = tmp_path / "locks"
+    hold_dir.mkdir()
+    order_file = orders_dir / "01-plt-971.md"
+    order_file.write_text("ORDERS v2\nCard: PLT-971\nFamily: PLT\nCapabilityTier: medium\n", encoding="utf-8")
+    sha = hashlib.sha256(order_file.read_bytes()).hexdigest()
+    approvals_path = tmp_path / "approvals.json"
+    approvals_path.write_text(json.dumps({"PLT-971": {"order_sha256": sha}}), encoding="utf-8")
+    monkeypatch.setenv("CHIEF_FEED_ORDERS_DIR", str(orders_dir))
+    monkeypatch.setenv("CHIEF_FEED_APPROVALS_PATH", str(approvals_path))
+    monkeypatch.setenv("CHIEF_FEED_HOLD_DIR", str(hold_dir))
+
+    with pytest.raises(RuntimeError, match="ah-postgres"):
+        asyncio.run(CF.chief_feed_next_approved_order("PLT", [], []))
+
+
+def test_r4_3_debt_routing_refuses_without_scored_band_in_approved_order_and_ba_generation(tmp_path):
+    import yaml
+    from orchestrator import chief_feed as CF
+    from orchestrator import debt_escalation as DE
+    from orchestrator import model_routing as MR
+
+    debt_store = DE.DebtLedgerStore(tmp_path / "debt.jsonl")
+    d1 = debt_store.record_debt(
+        family="DEN",
+        repo="COPUR/daily-ev-news-agent",
+        card_key="DEN-980",
+        gate="gate_b",
+        finding="missing test",
+        severity="major",
+        src_ref="PR#980",
+    )
+
+    # 1. Approved order with open debt and NO band/capability_tier/routing_decision must REFUSE (no S2 default)
+    order_file = tmp_path / "unscored-den-981.md"
+    order_file.write_text("ORDERS v2\nCard: DEN-981\nFamily: DEN\nRepository: COPUR/daily-ev-news-agent\n", encoding="utf-8")
+    unscored_order = {
+        "card_key": "DEN-981",
+        "repo": "COPUR/daily-ev-news-agent",
+        "order_path": str(order_file),
+        "attempt_key": "DEN-981:abc",
+    }
+    with pytest.raises(MR.MissingRoutingDecisionError, match="band"):
+        CF.attach_open_debt_to_approved_order("DEN", unscored_order, debt_store=debt_store)
+
+    # 2. BA generation with unscored increment (no band/capability_tier/routing_decision) + open debt must REFUSE (no S2/S3 invention)
+    refs_unscored = tmp_path / "ba-refs-unscored.yaml"
+    refs_unscored.write_text(
+        yaml.safe_dump(
+            {
+                "version": 1,
+                "families": {
+                    "DEN": {
+                        "repo": "COPUR/daily-ev-news-agent",
+                        "kaneo_project": "DEN",
+                        "feature_dir": "features/den",
+                        "increments": [
+                            {
+                                "slug": "unscored_inc",
+                                "title": "Unscored increment",
+                                "use_case_id": "UC-NEWS-02",
+                                "feature_set_id": "DEN-FS-02",
+                                "feature_id": "DEN-F02",
+                                "story_points": 3,
+                            }
+                        ],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    den_repo = tmp_path / "den-repo"
+    (den_repo / "docs").mkdir(parents=True)
+    (den_repo / "docs/README.md").write_text("UC-NEWS-02\n", encoding="utf-8")
+    intake_dir = tmp_path / "intake"
+    intake_dir.mkdir()
+    approvals_path = tmp_path / "approvals.json"
+    approvals_path.write_text("{}", encoding="utf-8")
+
+    with pytest.raises(MR.MissingRoutingDecisionError, match="band"):
+        CF.generate_ba_mvp_iteration(
+            family="DEN",
+            ba_refs_path=refs_unscored,
+            intake_dir=intake_dir,
+            approvals_path=approvals_path,
+            family_repo_root=den_repo,
+            kaneo_creator=lambda **kw: {"card_key": "DEN-982", "task_id": "t-den-982"},
+            require_kaneo=True,
+            debt_store=debt_store,
+        )
+
+    # 3. BA generation WITH scored band S3 + open debt uses S3 and escalates to T4 claude-opus-5-5-high
+    refs_scored = tmp_path / "ba-refs-scored.yaml"
+    refs_scored.write_text(
+        yaml.safe_dump(
+            {
+                "version": 1,
+                "families": {
+                    "DEN": {
+                        "repo": "COPUR/daily-ev-news-agent",
+                        "kaneo_project": "DEN",
+                        "feature_dir": "features/den",
+                        "increments": [
+                            {
+                                "slug": "scored_inc",
+                                "title": "Scored S3 increment",
+                                "use_case_id": "UC-NEWS-02",
+                                "feature_set_id": "DEN-FS-02",
+                                "feature_id": "DEN-F02",
+                                "band": "S3",
+                                "story_points": 5,
+                            }
+                        ],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_ok = CF.generate_ba_mvp_iteration(
+        family="DEN",
+        ba_refs_path=refs_scored,
+        intake_dir=intake_dir,
+        approvals_path=approvals_path,
+        family_repo_root=den_repo,
+        kaneo_creator=lambda **kw: {"card_key": "DEN-983", "task_id": "t-den-983"},
+        require_kaneo=True,
+        debt_store=debt_store,
+    )
+    assert res_ok["status"] == "submitted_to_gate_a"
+    assert res_ok["routing_decision"]["band"] == "S3"
+    assert res_ok["routing_decision"]["tier"] == "T4"
+    assert res_ok["routing_decision"]["concrete_model"] == "claude-opus-5-5-high"
+    assert d1["debt_id"] in pathlib.Path(res_ok["order_path"]).read_text(encoding="utf-8")
