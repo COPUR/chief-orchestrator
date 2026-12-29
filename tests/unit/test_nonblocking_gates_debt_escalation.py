@@ -486,12 +486,13 @@ def test_r2_4_live_gate_b_production_sweep_nonblocking_records_debt_and_only_sec
         p0_router=lambda item: p0s.append(item),
     )
     by_pr = {r["pr_number"]: r for r in sweep["results"]}
-    # Non-security gate findings record DEBT and DO NOT block merge or idle family
-    assert by_pr[301]["status"] == "merged"
+    # Non-security gate findings record DEBT, DO NOT idle family, and DO NOT merge while gates fail
+    assert by_pr[301]["status"] == "debt_recorded"
+    assert by_pr[301]["allow_main_merge"] is False
     assert by_pr[301]["family_blocked"] is False
     assert len(by_pr[301]["debt_recorded"]) >= 1
     assert len(debt_store.open_debt_for(family="DEN", repo="COPUR/daily-ev-news-agent")) >= 1
-    assert ("COPUR/daily-ev-news-agent", 301, "sha301") in merges
+    assert all(n != 301 for _, n, _ in merges)
 
     # Security BLOCKER refuses merge to main and routes P0 fix while family stays unblocked
     assert by_pr[302]["status"] == "security_blocked"
@@ -730,9 +731,20 @@ def test_r3_4_gate_b_activity_uses_configured_pg_debt_store_and_real_gh_app_merg
         "open_blockers": 0,
         "mergeable": True,
     }
-    out = GBP.gate_b_production_sweep_activity({"paused": False, "prs": [pr_nonsec]})
+    pr_green = {
+        **pr_nonsec,
+        "pr_number": 503,
+        "head_sha": "sha501",
+        "card_key": "DEN-503",
+        "audit": {"marker": True, "sha": "sha501", "verdict": "PASS", "auditor": "independent-auditor", "coverage_ok": True, "integrity_ok": True},
+        "coverage_bundle_pct": 91.0,
+        "coverage_modules": {"m": 91.0},
+    }
+    out = GBP.gate_b_production_sweep_activity({"paused": False, "prs": [pr_nonsec, pr_green]})
     assert out["mode"] == "production"
-    assert out["results"][0]["status"] == "merged"
+    by_n = {r["pr_number"]: r for r in out["results"]}
+    assert by_n[501]["status"] == "debt_recorded"
+    assert by_n[503]["status"] == "merged"
     assert any("vm-live-postgres" in cmd and "insert into" in sql.lower() for cmd, sql in psql_calls), f"expected Postgres DEBT insert on vm-live-postgres, got {psql_calls}"
     assert any("/opt/agent-host/bin/gh-app" in cmd and "merge" in cmd and "--match-head-commit" in cmd for cmd in gh_calls), f"expected real GitHub App merge call, got {gh_calls}"
 
@@ -741,18 +753,24 @@ def test_r3_4_gate_b_activity_uses_configured_pg_debt_store_and_real_gh_app_merg
     assert out_sched["mode"] == "production" and out_sched["results"] == []
     assert any("/opt/agent-host/bin/gh-app" in cmd and "list" in cmd for cmd in gh_calls)
 
-    # Fail closed when GitHub App merge fails: must raise and NEVER record merged in store or ledger
+    # Fail closed when GitHub App merge fails transiently: must raise and NEVER record merged in store or ledger
     def _fake_subproc_merge_fails(cmd, **kw):
         if "psql" in cmd:
             return subprocess.CompletedProcess(cmd, 0, stdout="DEBT-DEN-12345678\n", stderr="")
         if "view" in cmd:
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"headRefOid": "sha502"}), stderr="")
         if "merge" in cmd:
-            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="GraphQL: Pull request is not mergeable")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP 500 Internal Server Error")
         return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
 
     monkeypatch.setattr(subprocess, "run", _fake_subproc_merge_fails)
-    pr_fail = {**pr_nonsec, "pr_number": 502, "head_sha": "sha502", "card_key": "DEN-502"}
+    pr_fail = {
+        **pr_green,
+        "pr_number": 502,
+        "head_sha": "sha502",
+        "card_key": "DEN-502",
+        "audit": {**pr_green["audit"], "sha": "sha502"},
+    }
     with pytest.raises(RuntimeError, match="gh_squash_merge failed"):
         GBP.gate_b_production_sweep_activity({"paused": False, "prs": [pr_fail]})
     store_after = GBP.GateBDecisionStore(tmp_path / "decisions.json")
@@ -945,7 +963,7 @@ def test_r4_1_e2e_escalated_routing_decision_t4_claude_opus_reaches_agy_model_wi
         band="S3",
         debt_ids=[d1["debt_id"]],
     )
-    assert t4_full["tier"] == "T4" and t4_full["concrete_model"] == "claude-opus-5-5-high"
+    assert t4_full["tier"] == "T4" and t4_full["concrete_model"] == "gemini-4-neon-xhigh"
     t4_memo = MR.build_routing_memo(t4_full)
 
     order_file_2 = orders_dir / "02-plt-962.md"
@@ -995,12 +1013,12 @@ def test_r4_1_e2e_escalated_routing_decision_t4_claude_opus_reaches_agy_model_wi
                     await asyncio.sleep(0.05)
 
                 assert len(captured_runs) == 1
-                assert captured_runs[0]["env"]["AGY_MODEL"] == "claude-opus-5-5-high"
-                assert captured_runs[0]["env"]["AGY_EFFORT"] == "high"
+                assert captured_runs[0]["env"]["AGY_MODEL"] == "gemini-4-neon-xhigh"
+                assert captured_runs[0]["env"]["AGY_EFFORT"] == "xhigh"
                 assert captured_runs[0]["env"]["AGY_THINKING_MODE"] == "on"
                 assert d1["debt_id"] in pathlib.Path(captured_runs[0]["cmd"][2]).read_text(encoding="utf-8")
 
-                # 2. Direct enqueue with memo-form T4 routing_decision + capability_tier="high" must also win -> claude-opus-5-5-high
+                # 2. Direct enqueue with memo-form T4 routing_decision + capability_tier="high" must also win -> gemini-4-neon-xhigh
                 await chief_handle.signal(
                     WF.ChiefWorkflow.enqueue,
                     {
@@ -1019,8 +1037,8 @@ def test_r4_1_e2e_escalated_routing_decision_t4_claude_opus_reaches_agy_model_wi
 
                 assert len(captured_runs) == 2, f"expected memo routing_decision dispatch to succeed, board={board}"
                 assert board.get("recoveries") == [], f"direct T4 routing_decision must succeed on attempt 1 without failing into recovery: {board}"
-                assert captured_runs[1]["env"]["AGY_MODEL"] == "claude-opus-5-5-high"
-                assert captured_runs[1]["env"]["AGY_EFFORT"] == "high"
+                assert captured_runs[1]["env"]["AGY_MODEL"] == "gemini-4-neon-xhigh"
+                assert captured_runs[1]["env"]["AGY_EFFORT"] == "xhigh"
                 await chief_handle.cancel()
 
     asyncio.run(_run())
@@ -1056,7 +1074,7 @@ def test_r4_1_e2e_escalated_routing_decision_t4_claude_opus_reaches_agy_model_wi
         signaller=lambda wf, sig, payload, q: bridged.append((wf, sig, payload, q)),
     )
     assert b_res["action"] == "enqueued" and len(bridged) == 1
-    assert bridged[0][2].get("routing_decision", {}).get("concrete_model") == "claude-opus-5-5-high"
+    assert bridged[0][2].get("routing_decision", {}).get("concrete_model") == "gemini-4-neon-xhigh"
 
 
 def test_r4_2_non_den_worker_resolves_live_vm_postgres_container_and_fails_closed_when_absent_no_jsonl_fallback(tmp_path, monkeypatch):
@@ -1204,7 +1222,7 @@ def test_r4_3_debt_routing_refuses_without_scored_band_in_approved_order_and_ba_
             debt_store=debt_store,
         )
 
-    # 3. BA generation WITH scored band S3 + open debt uses S3 and escalates to T4 claude-opus-5-5-high
+    # 3. BA generation WITH scored band S3 + open debt uses S3 and escalates to T4 gemini-4-neon-xhigh
     refs_scored = tmp_path / "ba-refs-scored.yaml"
     refs_scored.write_text(
         yaml.safe_dump(
@@ -1245,5 +1263,5 @@ def test_r4_3_debt_routing_refuses_without_scored_band_in_approved_order_and_ba_
     assert res_ok["status"] == "submitted_to_gate_a"
     assert res_ok["routing_decision"]["band"] == "S3"
     assert res_ok["routing_decision"]["tier"] == "T4"
-    assert res_ok["routing_decision"]["concrete_model"] == "claude-opus-5-5-high"
+    assert res_ok["routing_decision"]["concrete_model"] == "gemini-4-neon-xhigh"
     assert d1["debt_id"] in pathlib.Path(res_ok["order_path"]).read_text(encoding="utf-8")
