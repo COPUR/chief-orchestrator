@@ -9,10 +9,11 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol
@@ -20,7 +21,7 @@ from typing import Any, Callable, Protocol
 import yaml
 from temporalio import activity, workflow
 from temporalio.common import RetryPolicy
-from temporalio.exceptions import ApplicationError
+from temporalio.exceptions import ActivityError, ApplicationError, CancelledError
 
 DEFAULT_APPROVALS_PATH = "/etc/agent-host-agents/order-approvals.json"
 DEFAULT_TELEGRAM_ENV_PATH = "/etc/agent-host/telegram.env"
@@ -489,6 +490,9 @@ class GateAChecklistInput:
     max_retries: int = 2
     config_path: str = ""
     activity_timeout_s: int = 300
+    nonblocking: bool = False
+    review_attempt: int = 0
+    prior_infra_failures: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _emit_gate_a_heartbeat(detail: str) -> None:
@@ -496,6 +500,198 @@ def _emit_gate_a_heartbeat(detail: str) -> None:
         activity.heartbeat(detail)
     except RuntimeError:
         pass
+
+
+GATE_A_INFRA_ATTEMPTS = 3
+_GATE_A_INFRA_RE = re.compile(r"^provider_(?:invalid_json|timeout|exit_-?\d+|error|unavailable)(?:$|[: ].*)")
+_GATE_A_HARD_GAPS = ("invalid_target_repo",)
+
+
+def is_gate_a_infra_failure(gap: Any) -> bool:
+    return bool(_GATE_A_INFRA_RE.match(str(gap or "").strip()))
+
+
+async def _infra_backoff_sleep(seconds: float) -> None:
+    await asyncio.sleep(seconds)
+
+
+def _escalated_gate_a_checker(inp: GateAChecklistInput) -> tuple[RoleModelConfig, dict[str, Any]]:
+    checker = inp.roles.gate_a_checker
+    if checker.provider != "agy":
+        return checker, {}
+    from . import model_routing as mr
+
+    decision = mr.compute_routing_decision(
+        card_key=inp.draft.card_key,
+        family=inp.draft.family,
+        role="reviewer",
+        band="S4",
+        failed_rounds=2,
+        prompt_text=inp.draft.card_text or inp.draft.card_key,
+    )
+    return (
+        RoleModelConfig(
+            provider=checker.provider,
+            model=str(decision["concrete_model"]),
+            effort=str(decision["effort"]),
+        ),
+        {k: decision.get(k) for k in ("tier", "concrete_model", "effort", "band", "rationale")},
+    )
+
+
+def _gate_a_infra_record(
+    attempt: int, role: RoleModelConfig, codes: list[str]
+) -> dict[str, Any]:
+    return {
+        "classification": "infra",
+        "attempt": attempt,
+        "codes": list(codes),
+        "model": role.model,
+        "effort": role.effort,
+    }
+
+
+async def _execute_nonblocking_gate_a(
+    inp: GateAChecklistInput,
+    checker: Any,
+    *,
+    kaneo_comment: Callable[[str, str], None] | None,
+    approval_writer: Callable[[Path, str, str], None] | None,
+) -> dict[str, Any]:
+    """One review attempt when driven by Temporal; direct callers loop over the same attempts."""
+    d = inp.draft
+    failures = list(inp.prior_infra_failures or [])
+    attempt = int(inp.review_attempt or 0)
+    direct = attempt == 0
+    if direct:
+        attempt = 1
+
+    while True:
+        _emit_gate_a_heartbeat(f"nonblocking-checklist:{d.card_key}:{attempt}")
+        escalation: dict[str, Any] = {}
+        if attempt >= GATE_A_INFRA_ATTEMPTS and failures:
+            role, escalation = await asyncio.to_thread(_escalated_gate_a_checker, inp)
+        else:
+            role = inp.roles.gate_a_checker
+
+        if attempt > GATE_A_INFRA_ATTEMPTS:
+            # Every provider attempt failed or timed out; use deterministic checks and carry infra debt.
+            gaps = await asyncio.to_thread(evaluate_checklist_gaps, d)
+            infra = [str(c) for c in (failures[-1].get("codes") or ["provider_error"])] if failures else ["provider_error"]
+            gaps = list(dict.fromkeys([*gaps, *infra]))
+            exhausted = True
+        else:
+            try:
+                gaps = list(await asyncio.to_thread(checker.run_checklist, role, d))
+            except (OSError, TimeoutError, subprocess.SubprocessError) as exc:
+                gaps = await asyncio.to_thread(evaluate_checklist_gaps, d)
+                gaps.append("provider_timeout" if isinstance(exc, TimeoutError) else "provider_error")
+            infra = [str(g) for g in gaps if is_gate_a_infra_failure(g)]
+            if infra:
+                rec = _gate_a_infra_record(attempt, role, infra)
+                failures.append(rec)
+                _GATE_A_LOGGER.warning(
+                    "classification=infra card=%s attempt=%s model=%s effort=%s codes=%s",
+                    d.card_key, attempt, role.model, role.effort, ",".join(infra),
+                )
+            exhausted = bool(infra) and attempt >= GATE_A_INFRA_ATTEMPTS
+
+        if infra and not exhausted:
+            if not direct:
+                return {
+                    "card_key": d.card_key,
+                    "status": "INFRA_RETRY",
+                    "classification": "infra",
+                    "infra_failures": failures,
+                }
+            await _infra_backoff_sleep(float(min(60, 5 * (2 ** (attempt - 1)))))
+            attempt += 1
+            continue
+
+        findings = [redact_secrets(str(g)) for g in gaps if not is_gate_a_infra_failure(g)]
+        hard = [g for g in findings if g in _GATE_A_HARD_GAPS]
+        if hard:
+            res: dict[str, Any] = {
+                "card_key": d.card_key,
+                "status": "needs_refinement",
+                "gaps": hard,
+                "subagent_actions": [],
+            }
+        else:
+            debt_ids: list[str] = []
+            if findings or exhausted:
+                from . import debt_escalation as de
+
+                def _record() -> list[str]:
+                    store = de.open_debt_store()
+                    existing = {
+                        (x.get("card_key"), x.get("gate"), x.get("finding"), x.get("src_ref")): x
+                        for x in store.open_debt_for(family=d.family)
+                    }
+                    items: list[str] = []
+                    if findings:
+                        items.append("gate_a:" + "; ".join(findings))
+                    if exhausted:
+                        items.append("gate_a:infra:" + ", ".join(infra) + "; review exhausted retries and escalation")
+                    ids: list[str] = []
+                    src = f"gate-a:{d.order_sha256}"
+                    for item in items:
+                        key = (d.card_key.upper(), "gate_a", item.strip(), src)
+                        saved = existing.get(key)
+                        if saved is None:
+                            saved = store.record_debt(
+                                family=d.family,
+                                repo=d.target_repo,
+                                card_key=d.card_key,
+                                gate="gate_a",
+                                finding=item,
+                                severity="major",
+                                src_ref=src,
+                            )
+                        ids.append(str(saved.get("debt_id") or ""))
+                    return ids
+
+                debt_ids = await asyncio.to_thread(_record)
+
+            _emit_gate_a_heartbeat(f"approve:{d.card_key}")
+            await asyncio.to_thread(
+                write_approval_safe,
+                Path(inp.approvals_path),
+                d.card_key,
+                d.order_sha256,
+                writer=approval_writer,
+            )
+            res = {
+                "card_key": d.card_key,
+                "status": "APPROVED",
+                "approved_by": APPROVED_BY_GATE_A,
+                "subagent_actions": [],
+                "gaps": [],
+                "findings": findings,
+                "debt_ids": debt_ids,
+            }
+            if exhausted:
+                res["infra_unreviewed"] = True
+                res["classification"] = "infra"
+        if failures:
+            res["infra_failures"] = failures
+        res["reviewer"] = {"model": role.model, "effort": role.effort}
+        if escalation:
+            res["escalated_routing"] = escalation
+        if inp.report_path:
+            _append_report(Path(inp.report_path), res)
+        if kaneo_comment is not None:
+            comment = format_kaneo_decision_comment(res, inp.roles, d.order_sha256)
+            if res.get("debt_ids"):
+                comment += " carry-forward debt=" + ",".join(res["debt_ids"])
+            try:
+                await asyncio.to_thread(kaneo_comment, d.card_key, redact_secrets(comment))
+            except Exception as exc:
+                # A notification failure must not undo or repeat a recorded decision.
+                _GATE_A_LOGGER.warning(
+                    "[Gate A] notification failed card=%s type=%s", d.card_key, type(exc).__name__
+                )
+        return res
 
 
 async def execute_gate_a(
@@ -531,6 +727,10 @@ async def execute_gate_a(
         raise MissingRegistryError("Gate A runtime provider registry is not installed")
     adapters = registry
     checker = adapters.resolve(inp.roles.gate_a_checker.provider)
+    if getattr(inp, "nonblocking", False):
+        return await _execute_nonblocking_gate_a(
+            inp, checker, kaneo_comment=kaneo_comment, approval_writer=approval_writer
+        )
     worker = adapters.resolve(inp.roles.subagent_worker.provider)
 
     subagent_actions: list[str] = []
@@ -768,12 +968,63 @@ class GateAAutomationWorkflow:
     @workflow.run
     async def run(self, inp: GateAChecklistInput) -> dict[str, Any]:
         timeout_s = max(300, int(getattr(inp, "activity_timeout_s", 300) or 300))
+        if getattr(inp, "nonblocking", False) and workflow.patched("gate-a-nonblocking-findings-infra-v1"):
+            return await self._run_nonblocking(inp, timeout_s)
         return await workflow.execute_activity(
             run_gate_a_activity,
             inp,
             start_to_close_timeout=timedelta(seconds=timeout_s),
             retry_policy=GATE_A_ACTIVITY_RETRY_POLICY,
         )
+
+    async def _run_nonblocking(self, inp: GateAChecklistInput, timeout_s: int) -> dict[str, Any]:
+        failures: list[dict[str, Any]] = []
+        attempt = 1
+        while True:
+            cur = replace(inp, review_attempt=attempt, prior_infra_failures=list(failures))
+            try:
+                result = await workflow.execute_activity(
+                    run_gate_a_activity,
+                    cur,
+                    start_to_close_timeout=timedelta(seconds=timeout_s),
+                    retry_policy=RetryPolicy(maximum_attempts=1),
+                )
+            except ActivityError as exc:
+                if isinstance(exc.cause, CancelledError):
+                    raise
+                role = inp.roles.gate_a_checker
+                code = "provider_timeout" if "timeout" in str(exc.cause or exc).lower() else "provider_error"
+                failures.append(
+                    {
+                        "classification": "infra",
+                        "attempt": attempt,
+                        "codes": [code],
+                        "model": role.model,
+                        "effort": role.effort,
+                        "error": type(exc.cause).__name__ if exc.cause is not None else type(exc).__name__,
+                    }
+                )
+                if isinstance(exc.cause, ApplicationError):
+                    err_type = exc.cause.type or ""
+                    if err_type in ("KaneoCardNotFoundError", "UnparseableCardIdError", "ValueError"):
+                        # Invalid card data requires a refined order, handled by the existing feed.
+                        return {
+                            "card_key": inp.draft.card_key,
+                            "status": "needs_refinement",
+                            "reason": err_type,
+                            "gaps": [err_type],
+                        }
+                    if err_type in ("PermissionError", "KaneoAuthError", "MissingRegistryError", "KeyError"):
+                        failures[-1]["error"] = err_type
+            else:
+                if result.get("status") != "INFRA_RETRY":
+                    return result
+                failures = list(result.get("infra_failures") or failures)
+
+            delay = min(300, 5 * (2 ** min(attempt - 1, 6)))
+            await workflow.sleep(timedelta(seconds=delay))
+            # After the escalated review, finalize with recorded infra debt; retry finalization if storage is down.
+            attempt = min(attempt + 1, GATE_A_INFRA_ATTEMPTS + 1)
 
 
 def check_card_sizing_estimate(card_text: str) -> dict[str, Any]:

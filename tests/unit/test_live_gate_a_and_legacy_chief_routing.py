@@ -100,7 +100,11 @@ def test_gate_a_watcher_is_nonblocking_and_records_blocked_reviews(tmp_path, mon
     monkeypatch.setattr(DE, "open_debt_store", lambda *a, **k: debt)
 
     monkeypatch.setattr(GW, "load_roles_config_from_yaml", lambda *_: {})
-    flows = {blocked: ("COMPLETED", {"card_key": "DEN-138", "status": "BLOCKED", "gaps": ["missing negative scenario"]})}
+    legacy = _write_order(intake, "d-den-139.md", "DEN-139")
+    flows = {
+        blocked: ("COMPLETED", {"card_key": "DEN-138", "status": "REFUSED", "gaps": ["missing negative scenario"]}),
+        legacy: ("COMPLETED", {"card_key": "DEN-139", "status": "BLOCKED", "gaps": ["generic gherkin"]}),
+    }
     started = []
 
     class Client:
@@ -144,12 +148,13 @@ def test_gate_a_watcher_is_nonblocking_and_records_blocked_reviews(tmp_path, mon
                 task.cancel()
 
     asyncio.run(run())
-    assert sorted(started) == ["DEN-137", "DEN-138", "OPF-87"]
+    assert sorted(started) == ["DEN-137", "DEN-138", "DEN-139", "OPF-87"]
     assert started.count("DEN-137") == 1
     assert first in flows
     rec = json.loads(verdicts.read_text(encoding="utf-8"))[blocked]
-    assert rec["status"] == "BLOCKED"
+    assert rec["status"] == "REFUSED"
     assert rec["gaps"] == ["missing negative scenario"]
+    assert json.loads(verdicts.read_text(encoding="utf-8"))[legacy]["status"] == "REVIEW_RETRY_NONBLOCKING"
     assert len(debt.open_debt_for(family="DEN")) == 1
 
 
