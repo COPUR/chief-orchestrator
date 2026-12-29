@@ -362,3 +362,9 @@ rules:
   aliases: []
   targets:
   - module skill; Gate A check; Gate B check; journey test
+- id: RULE-GOV-05
+  severity: BLOCKER
+  module: 00-core-governance
+  aliases: []
+  targets:
+  - module skill; Gate A check; Gate B check; CI rule; journey test
