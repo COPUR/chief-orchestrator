@@ -292,13 +292,21 @@ class ChiefWorkflow:
     async def _run_card(self, c, chief):
         # self.running is incremented by the caller BEFORE this task is scheduled, so the WIP cap cannot race.
         use_recovery_v1 = workflow.patched("chief-workflow-failure-recovery-v1") if workflow.in_workflow() else True
+        if workflow.in_workflow():
+            # Temporal memoizes a patch id for the whole workflow. Long-lived chiefs whose first
+            # card predates v1 therefore need a distinct patch id for each later card.
+            seq = getattr(self, "_card_sequence", 0) + 1
+            self._card_sequence = seq
+            if not use_recovery_v1:
+                use_recovery_v1 = workflow.patched(f"chief-card-failure-recovery-v2-{seq}")
         completed_ok = False
         vm_cfg = self._vm_cfg if self._vm_cfg is not None else _config.cfg()
         vm_enabled = bool((vm_cfg.get("vm_dispatch") or {}).get("enabled"))
         try:
             if vm_enabled:
                 call_cfg = vm_cfg
-                if use_recovery_v1 and c.get("routing_decision") is not None:
+                # Only activity input changes here; command order and types remain replay-compatible.
+                if c.get("routing_decision") is not None:
                     call_cfg = {
                         **vm_cfg,
                         "vm_dispatch": {**(vm_cfg.get("vm_dispatch") or {}), "routing_decision": c["routing_decision"]},

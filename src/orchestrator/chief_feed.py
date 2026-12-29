@@ -1466,6 +1466,11 @@ async def chief_feed_next_approved_order(
 
     skipped_attempts: set[str] = set()
     skipped_cards: set[str] = set()
+    # Do not consume a feed tick on an attempt the dispatcher would only replay idempotently.
+    vm_cfg = _cfg_mod.cfg().get("vm_dispatch") or {}
+    if vm_cfg.get("enabled"):
+        state_file = pathlib.Path(os.path.expanduser(str(vm_cfg.get("state_file") or "var/vm_dispatch/idempotency.json")))
+        skipped_attempts.update(str(k) for k in _vmd_mod._load_idempotency_store(state_file))
     for _ in range(50):
         nxt = find_next_approved_order_for_family(
             family,

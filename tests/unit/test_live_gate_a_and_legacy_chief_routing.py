@@ -99,6 +99,7 @@ def test_gate_a_watcher_is_nonblocking_and_records_blocked_reviews(tmp_path, mon
     monkeypatch.setattr(C, "chief_feed_env", lambda *a, **k: {**base, "gate_a_verdicts_path": str(verdicts)})
     monkeypatch.setattr(DE, "open_debt_store", lambda *a, **k: debt)
 
+    monkeypatch.setattr(GW, "load_roles_config_from_yaml", lambda *_: {})
     flows = {blocked: ("COMPLETED", {"card_key": "DEN-138", "status": "BLOCKED", "gaps": ["missing negative scenario"]})}
     started = []
 

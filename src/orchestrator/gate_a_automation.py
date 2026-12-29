@@ -592,6 +592,7 @@ def set_gate_a_runtime_hooks(
     registry: AdapterRegistry | None = None,
     kaneo_comment: Callable[[str, str], None] | None = None,
     approval_writer: Callable[[Path, str, str], None] | None = None,
+    persist_verdicts: bool | None = None,
 ) -> None:
     if registry is not None:
         _RUNTIME_HOOKS["registry"] = registry
@@ -599,6 +600,8 @@ def set_gate_a_runtime_hooks(
         _RUNTIME_HOOKS["kaneo_comment"] = kaneo_comment
     if approval_writer is not None:
         _RUNTIME_HOOKS["approval_writer"] = approval_writer
+    if persist_verdicts is not None:
+        _RUNTIME_HOOKS["persist_verdicts"] = persist_verdicts
 
 
 def get_gate_a_runtime_hooks() -> dict[str, Any]:
@@ -646,16 +649,105 @@ def _record_terminal_failure_once(
             pass
 
 
+GATE_A_NEGATIVE_STATUSES = ("BLOCKED", "REFUSED", "NEEDS_REFINEMENT")
+
+
+def load_gate_a_verdicts() -> dict[str, Any]:
+    from . import config as cfg_mod
+
+    path = Path(cfg_mod.chief_feed_env()["gate_a_verdicts_path"])
+    if not path.is_file():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Gate A verdicts file must contain a JSON object")
+    return data
+
+
+def _update_gate_a_verdict(sha: str, update: Callable[[dict[str, Any] | None], dict[str, Any]]) -> dict[str, Any]:
+    from . import config as cfg_mod
+
+    path = Path(cfg_mod.chief_feed_env()["gate_a_verdicts_path"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(path.suffix + ".lock").open("a", encoding="utf-8") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            data = load_gate_a_verdicts()
+            existing = data.get(sha)
+            result = update(existing if isinstance(existing, dict) else None)
+            if result == existing:
+                return result
+            data[sha] = result
+            fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".gate-a-verdicts-", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(data, fh, indent=2, sort_keys=True)
+                    fh.write(chr(10))
+                os.chmod(tmp, 0o644)
+                os.replace(tmp, path)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            return result
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def record_gate_a_rejection(draft: CardDraft, result: dict[str, Any]) -> dict[str, Any]:
+    """Persist a negative Gate A verdict as carry-forward debt and as the feed's redraft signal."""
+    status = str(result.get("status") or "").upper()
+    if status not in GATE_A_NEGATIVE_STATUSES:
+        return result
+
+    def update(existing: dict[str, Any] | None) -> dict[str, Any]:
+        if existing and str(existing.get("status") or "").upper() in GATE_A_NEGATIVE_STATUSES:
+            return existing
+        from . import debt_escalation as de
+
+        raw_gaps = result.get("gaps") or []
+        gaps = [redact_secrets(str(g)) for g in raw_gaps] if isinstance(raw_gaps, list) else [redact_secrets(str(raw_gaps))]
+        if not gaps:
+            gaps = [redact_secrets(str(result.get("reason") or status.lower()))]
+        debt = de.open_debt_store().record_debt(
+            family=draft.family,
+            repo=draft.target_repo,
+            card_key=draft.card_key,
+            gate="gate_a",
+            finding="gate_a:" + "; ".join(gaps)[:500],
+            severity="major",
+            src_ref=f"gate-a:{draft.order_sha256}",
+        )
+        return {
+            "card_key": draft.card_key,
+            "family": draft.family,
+            "status": status,
+            "gaps": gaps,
+            "debt_id": debt.get("debt_id", ""),
+            "recorded_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+    return _update_gate_a_verdict(draft.order_sha256, update)
+
+
 @activity.defn
 async def run_gate_a_activity(inp: GateAChecklistInput) -> dict[str, Any]:
     kaneo_cb = _RUNTIME_HOOKS.get("kaneo_comment")
     try:
-        return await execute_gate_a(
+        result = await execute_gate_a(
             inp,
             registry=_RUNTIME_HOOKS.get("registry"),
             kaneo_comment=kaneo_cb,
             approval_writer=_RUNTIME_HOOKS.get("approval_writer"),
         )
+        if _RUNTIME_HOOKS.get("persist_verdicts"):
+            try:
+                await asyncio.to_thread(record_gate_a_rejection, inp.draft, result)
+            except Exception as exc:
+                # The watcher reconciles completed Temporal workflows and retries persistence.
+                _GATE_A_LOGGER.error(
+                    "[Gate A] verdict persistence failed card=%s type=%s", inp.draft.card_key, type(exc).__name__
+                )
+        return result
     except MissingRegistryError as exc:
         raise ApplicationError(redact_secrets(str(exc)), type="MissingRegistryError", non_retryable=True) from exc
     except KaneoCardNotFoundError as exc:
