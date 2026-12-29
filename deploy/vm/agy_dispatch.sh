@@ -23,7 +23,10 @@ mkdir -p "$RESULT_DIR" "$STATE_DIR"
 if [[ -z "$EFFORT" ]]; then
   EFFORT="$(grep -im1 -E '^Effort:' "$ORDER" | sed -E 's/^Effort:[[:space:]]*//i' | tr -d '\r' | xargs || true)"
 fi
-EFFORT="${EFFORT:-low}"
+if [[ -z "$EFFORT" ]]; then
+  echo "missing AGY_EFFORT: refusing default effort (RULE-GOV-05)" >&2
+  exit 2
+fi
 case "$EFFORT" in
   low|medium|high) ;;
   *) echo "invalid AGY_EFFORT: $EFFORT (must be low|medium|high)" >&2; exit 2 ;;
