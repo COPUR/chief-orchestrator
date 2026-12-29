@@ -11,6 +11,8 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import pathlib
+import re
+import subprocess
 from typing import Any, Callable, Mapping
 
 from temporalio import activity, workflow
@@ -51,10 +53,11 @@ def _safe_heartbeat(detail: str) -> None:
 
 
 class DebtLedgerStore:
-    """Append-only Postgres/Kaneo-compatible DEBT ledger store keyed by debt_id."""
+    """Append-only DEBT ledger store keyed by debt_id (with optional Kaneo debt sync)."""
 
-    def __init__(self, path: str | pathlib.Path) -> None:
+    def __init__(self, path: str | pathlib.Path, *, kaneo_debt_recorder: Callable[[dict[str, Any]], Any] | None = None) -> None:
         self.path = pathlib.Path(path)
+        self._kaneo_debt_recorder = kaneo_debt_recorder
 
     def _read_events(self) -> list[dict[str, Any]]:
         if not self.path.is_file():
@@ -104,7 +107,10 @@ class DebtLedgerStore:
             "status": "open",
             "created_at": now,
         }
-        return self._append_event(rec)
+        out = self._append_event(rec)
+        if self._kaneo_debt_recorder is not None:
+            self._kaneo_debt_recorder(dict(out))
+        return out
 
     def mark_cleared(self, debt_id: str, *, pr_ref: str) -> dict[str, Any]:
         rec = {
@@ -114,7 +120,10 @@ class DebtLedgerStore:
             "cleared_by_pr": str(pr_ref).strip(),
             "cleared_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
-        return self._append_event(rec)
+        out = self._append_event(rec)
+        if self._kaneo_debt_recorder is not None:
+            self._kaneo_debt_recorder(dict(out))
+        return out
 
     def open_debt_for(self, *, family: str, repo: str | None = None) -> list[dict[str, Any]]:
         fam_u = str(family).strip().upper()
@@ -135,6 +144,184 @@ class DebtLedgerStore:
             and rec.get("family") == fam_u
             and (not repo_s or rec.get("repo") == repo_s)
         ]
+
+
+class PgDebtStore:
+    """Postgres-backed DEBT store using existing container psql with parameterized -v variables (0 new deps/services)."""
+
+    def __init__(
+        self,
+        cfg: Mapping[str, Any],
+        *,
+        psql_runner: Callable[[list[str], str], str] | None = None,
+        kaneo_debt_recorder: Callable[[dict[str, Any]], Any] | None = None,
+    ) -> None:
+        rel = cfg.get("release") or {}
+        self.container = str(rel.get("pg_container") or "agent-squads-postgres-1")
+        self.db = str(rel.get("pg_db") or "temporal")
+        self.user = str(rel.get("pg_user") or "temporal_orch")
+        schema = str(rel.get("schema") or "chief_release")
+        if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", schema):
+            raise ValueError(f"invalid Postgres schema name: {schema!r}")
+        self.schema = schema
+        self._psql_runner = psql_runner
+        self._kaneo_debt_recorder = kaneo_debt_recorder
+
+    def _psql(self, args: list[str], sql: str, timeout: int = 30) -> str:
+        if self._psql_runner is not None:
+            return self._psql_runner(args, sql)
+        cmd = [
+            "docker", "exec", "-i", self.container, "psql", "-X", "-q",
+            "-v", "ON_ERROR_STOP=1", "-U", self.user, "-d", self.db, "-At", "-F", "\x1f", *args,
+        ]
+        p = subprocess.run(cmd, input=sql, text=True, capture_output=True, timeout=timeout, shell=False, check=False)
+        if p.returncode != 0:
+            raise RuntimeError(f"pg_debt_store psql failed: {_mask(p.stderr.strip()[-240:])}")
+        return p.stdout
+
+    def ensure_schema(self) -> None:
+        s = self.schema
+        self._psql(
+            [],
+            f"""
+create schema if not exists {s};
+create table if not exists {s}.debt_ledger (
+  debt_id text primary key,
+  family text not null,
+  repo text not null,
+  card_key text not null,
+  gate text not null,
+  finding text not null,
+  severity text not null,
+  src_ref text not null,
+  status text not null default 'open',
+  created_at timestamptz not null default now(),
+  cleared_by_pr text not null default '',
+  cleared_at timestamptz
+);
+""",
+        )
+
+    def record_debt(
+        self,
+        *,
+        family: str,
+        repo: str,
+        card_key: str,
+        gate: str,
+        finding: str,
+        severity: str,
+        src_ref: str,
+    ) -> dict[str, Any]:
+        fam_u = str(family).strip().upper()
+        repo_s = str(repo).strip()
+        ck_u = str(card_key).strip().upper()
+        gate_l = str(gate).strip().lower()
+        finding_m = _mask(str(finding).strip())
+        sev_l = str(severity).strip().lower()
+        src_s = str(src_ref).strip()
+        digest = hashlib.sha256(f"{fam_u}|{repo_s}|{ck_u}|{gate_l}|{finding_m}|{src_s}".encode("utf-8")).hexdigest()[:8].upper()
+        debt_id = f"DEBT-{fam_u}-{digest}"
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        sql = f"""
+insert into {self.schema}.debt_ledger(debt_id, family, repo, card_key, gate, finding, severity, src_ref, status)
+values (:'debt_id', :'family', :'repo', :'card_key', :'gate', :'finding', :'severity', :'src_ref', 'open')
+on conflict (debt_id) do update set status = 'open'
+returning debt_id;
+"""
+        self._psql(
+            [
+                "-v", f"debt_id={debt_id}",
+                "-v", f"family={fam_u}",
+                "-v", f"repo={repo_s}",
+                "-v", f"card_key={ck_u}",
+                "-v", f"gate={gate_l}",
+                "-v", f"finding={finding_m}",
+                "-v", f"severity={sev_l}",
+                "-v", f"src_ref={src_s}",
+            ],
+            sql,
+        )
+        rec = {
+            "event": "debt_opened",
+            "debt_id": debt_id,
+            "family": fam_u,
+            "repo": repo_s,
+            "card_key": ck_u,
+            "gate": gate_l,
+            "finding": finding_m,
+            "severity": sev_l,
+            "src_ref": src_s,
+            "status": "open",
+            "created_at": now,
+        }
+        if self._kaneo_debt_recorder is not None:
+            self._kaneo_debt_recorder(dict(rec))
+        return rec
+
+    def mark_cleared(self, debt_id: str, *, pr_ref: str) -> dict[str, Any]:
+        sql = f"""
+update {self.schema}.debt_ledger
+set status = 'cleared', cleared_by_pr = :'pr_ref', cleared_at = now()
+where debt_id = :'debt_id'
+returning debt_id;
+"""
+        self._psql(["-v", f"debt_id={str(debt_id).strip()}", "-v", f"pr_ref={str(pr_ref).strip()}"], sql)
+        return {
+            "event": "debt_cleared",
+            "debt_id": str(debt_id).strip(),
+            "status": "cleared",
+            "cleared_by_pr": str(pr_ref).strip(),
+            "cleared_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+
+    def open_debt_for(self, *, family: str, repo: str | None = None) -> list[dict[str, Any]]:
+        fam_u = str(family).strip().upper()
+        repo_s = str(repo or "").strip()
+        sql = (
+            f"select debt_id, family, repo, card_key, gate, finding, severity, src_ref, status, created_at "
+            f"from {self.schema}.debt_ledger where status = 'open' and family = :'family'"
+            + (" and repo = :'repo'" if repo_s else "")
+            + " order by created_at asc;"
+        )
+        args = ["-v", f"family={fam_u}"] + (["-v", f"repo={repo_s}"] if repo_s else [])
+        out = self._psql(args, sql)
+        rows: list[dict[str, Any]] = []
+        for line in out.splitlines():
+            if not line.strip():
+                continue
+            parts = line.split("\x1f")
+            if len(parts) >= 10:
+                rows.append(
+                    {
+                        "debt_id": parts[0],
+                        "family": parts[1],
+                        "repo": parts[2],
+                        "card_key": parts[3],
+                        "gate": parts[4],
+                        "finding": parts[5],
+                        "severity": parts[6],
+                        "src_ref": parts[7],
+                        "status": parts[8],
+                        "created_at": parts[9],
+                    }
+                )
+        return rows
+
+
+def open_debt_store(
+    cfg_data: Mapping[str, Any] | None = None,
+    *,
+    fallback_path: str | pathlib.Path | None = None,
+    kaneo_debt_recorder: Callable[[dict[str, Any]], Any] | None = None,
+) -> DebtLedgerStore | PgDebtStore:
+    """Return PgDebtStore when Postgres release store is configured, else append-only DebtLedgerStore."""
+    if fallback_path is not None:
+        return DebtLedgerStore(fallback_path, kaneo_debt_recorder=kaneo_debt_recorder)
+    rel = (cfg_data or {}).get("release") or {}
+    if str(rel.get("store") or "pg").lower() == "pg":
+        return PgDebtStore(cfg_data or {}, kaneo_debt_recorder=kaneo_debt_recorder)
+    return DebtLedgerStore(pathlib.Path(str(rel.get("var_dir") or "var/debt")) / "debt-ledger.jsonl", kaneo_debt_recorder=kaneo_debt_recorder)
 
 
 def format_debt_to_clear_section(open_debts: list[Mapping[str, Any]], *, max_chars: int = 1500) -> str:

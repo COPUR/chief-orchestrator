@@ -786,6 +786,7 @@ def generate_ba_mvp_iteration(
     require_kaneo: bool = False,
     family_repo_root: str | pathlib.Path | None = None,
     require_family_checkout: bool = False,
+    debt_store: Any = None,
 ) -> dict[str, Any]:
     """Generate a full BA MVP-iteration chain (UC->FS->feature->Gherkin->Kaneo card->card.md+order.md) for Gate A."""
     refs_p = _resolve_ba_refs_path(ba_refs_path)
@@ -1028,6 +1029,36 @@ def generate_ba_mvp_iteration(
     lang_rule = "Java 25 LTS, BIAN/Spring single-domain transaction rules; " if repo_lang == "java" else ""
     redraft_line = f"RedraftAttempt: {redraft_attempt}\n" if redraft_attempt else ""
     gaps_note = f"RefinedGaps: {','.join(redraft_gaps)}\n" if redraft_gaps else ""
+
+    eff_debt_store = debt_store if debt_store is not None else _RUNTIME_HOOKS.get("debt_store")
+    open_debts: list[dict[str, Any]] = []
+    debt_ids: list[str] = []
+    routed_decision: dict[str, Any] | None = None
+    if eff_debt_store is not None:
+        open_debts = list(eff_debt_store.open_debt_for(family=fam_u, repo=repo))
+        debt_ids = [str(d["debt_id"]) for d in open_debts if d.get("debt_id")]
+    if debt_ids:
+        from . import debt_escalation as _de
+        from . import model_routing as _mr
+
+        base_band = "S3" if sp_val >= 5 or fam_u in ("CBDC", "OPF") else "S2"
+        routed_decision = _mr.compute_routing_decision(
+            card_key=card_key,
+            family=fam_u,
+            role="implementer",
+            band=base_band,
+            debt_ids=debt_ids,
+        )
+        routed_effort = str(routed_decision["effort"])
+        routed_tier = routed_effort
+        debt_header_lines = (
+            f"Model: {routed_decision['concrete_model']}\n"
+            f"RoutingTier: {routed_decision['tier']}\n"
+            f"DebtEscalation: true\n"
+        )
+    else:
+        debt_header_lines = ""
+
     order_md_text = (
         f"ORDERS v2\n"
         f"Card: {card_key}\n"
@@ -1042,6 +1073,7 @@ def generate_ba_mvp_iteration(
         f"TaskId: {task_id}\n"
         f"CapabilityTier: {routed_tier}\n"
         f"Effort: {routed_effort}\n"
+        f"{debt_header_lines}"
         f"ChoreographyRef: {choreography_ref}\n"
         f"{redraft_line}{gaps_note}"
         f"Scope: {title}.\n"
@@ -1049,6 +1081,10 @@ def generate_ba_mvp_iteration(
         f"coverage >= 85% bundle+per-module; dependency feature-adoption gate; {lang_rule}Golden Principles v4.0; "
         f"Twelve-Factor config; free self-hosted CI; strict anonymity (owner/roles only); PR to main only, 0 merge/approve/deploy/restart.\n"
     )
+    if open_debts:
+        from . import debt_escalation as _de
+
+        order_md_text = _de.attach_debt_to_order(order_md_text, open_debts, max_chars=1500)
 
     written: list[pathlib.Path] = []
     # Idempotently write Gherkin into target family repo checkout when provided (never doubling feature_dir or writing non-PLT to orchestrator)
@@ -1124,6 +1160,8 @@ def generate_ba_mvp_iteration(
         "UseCaseId_label": uc_label,
         "FeatureSetId_label": fs_label,
         "FeatureId_label": f_label,
+        "debt_ids": debt_ids,
+        "routing_decision": routed_decision,
     }
 
 

@@ -29,6 +29,7 @@ with workflow.unsafe.imports_passed_through():
         ScheduleState,
     )
     from . import config as _cfg_mod
+    from . import debt_escalation as _de
     from .gate_b import GateBDecisionStore
     from .mask import mask as _mask
 
@@ -389,6 +390,9 @@ def evaluate_and_merge_pr_prod(
     health_check: Callable[[], bool] | None = None,
     revert_pr_creator: Callable[[str, str, str], dict[str, Any]] | None = None,
     alert_sender: Callable[[str], Any] | None = None,
+    debt_store: Any = None,
+    p0_router: Callable[[dict[str, Any]], Any] | None = None,
+    nonblocking_gates: bool | None = None,
 ) -> dict[str, Any]:
     """Evaluate a single PR in production mode, merge via GitHub App iff all gates pass, log everywhere."""
     repo = str(pr.get("repo") or "").strip()
@@ -423,7 +427,52 @@ def evaluate_and_merge_pr_prod(
         return rec
 
     gates, reasons = evaluate_pr_gates(pr)
-    if reasons:
+    use_nonblocking = bool(nonblocking_gates) or (debt_store is not None)
+    debt_recorded: list[dict[str, Any]] = []
+    if use_nonblocking:
+        eff_debt_store = debt_store if debt_store is not None else _de.open_debt_store()
+        sec_findings = [dict(x) for x in (pr.get("security_blockers") or [])]
+        non_sec_findings = [
+            {"code": r, "severity": "major", "security": r in ("secrets_detected", "critical_cve"), "message": f"gate_b:{r}"}
+            for r in reasons
+        ]
+        nb = _de.evaluate_nonblocking_gate_b_decision(
+            family=owning_chief,
+            repo=repo,
+            card_key=card_key,
+            pr_ref=pr_ref,
+            findings=sec_findings + non_sec_findings,
+            debt_store=eff_debt_store,
+            p0_router=p0_router,
+        )
+        debt_recorded = list(nb.get("debt_recorded") or [])
+        if not nb["allow_main_merge"]:
+            rec = {
+                "status": "security_blocked",
+                "mode": "production",
+                "repo": repo,
+                "pr_number": pr_num,
+                "card_key": card_key,
+                "head_sha": head_sha,
+                "gates": gates,
+                "reasons": [str(x.get("code") or "security_blocker") for x in nb["security_blockers"]],
+                "allow_main_merge": False,
+                "family_blocked": False,
+                "p0_routed": bool(nb["p0_routed"]),
+                "debt_recorded": debt_recorded,
+            }
+            store.put(repo, pr_num, head_sha, rec)
+            ledger.append(rec)
+            msg = _mask(f"[GATE-B SECURITY_BLOCKED] repo={repo} pr=#{pr_num} sha={head_sha} reasons={rec['reasons']} p0_routed={rec['p0_routed']}")
+            if pr_commenter is not None:
+                pr_commenter(repo, pr_num, msg)
+            if kaneo_commenter is not None and card_key:
+                kaneo_commenter(card_key, msg)
+            return rec
+        cleared_ids = list(pr.get("cleared_debt_ids") or [])
+        if cleared_ids:
+            _de.verify_and_clear_debt(store=eff_debt_store, family=owning_chief, repo=repo, cleared_ids=cleared_ids, pr_ref=pr_ref)
+    elif reasons:
         same_blocked = (
             existing is not None
             and existing.get("status") == "blocked"
@@ -479,6 +528,8 @@ def evaluate_and_merge_pr_prod(
         "merge_sha": merge_sha,
         "gates": gates,
         "reasons": [],
+        "family_blocked": False,
+        "debt_recorded": debt_recorded,
     }
     if repo == ORCHESTRATOR_REPO:
         if deploy_main is not None:
@@ -515,11 +566,14 @@ def run_gate_b_production_sweep(
     head_sha_fetcher: Callable[[str, int], str],
     merger: Callable[[str, int, str], dict[str, Any]],
     held_prs: set[str] | None = None,
+    debt_store: Any = None,
+    p0_router: Callable[[dict[str, Any]], Any] | None = None,
 ) -> dict[str, Any]:
-    """Run one production Gate B sweep; paused=True exits with mode='paused' (never dry-run)."""
+    """Run one non-blocking production Gate B sweep; paused=True exits with mode='paused' (never dry-run)."""
     if paused:
         return {"mode": "paused", "results": []}
     holds = held_prs if held_prs is not None else _cfg_mod.gate_b_prod_env()["held_prs"]
+    eff_debt = debt_store if debt_store is not None else _GATE_B_HOOKS.get("debt_store")
     results = [
         evaluate_and_merge_pr_prod(
             pr=pr,
@@ -528,6 +582,9 @@ def run_gate_b_production_sweep(
             ledger=ledger,
             head_sha_fetcher=head_sha_fetcher,
             merger=merger,
+            debt_store=eff_debt,
+            p0_router=p0_router,
+            nonblocking_gates=True,
         )
         for pr in filter_scannable_prs(prs)
     ]
