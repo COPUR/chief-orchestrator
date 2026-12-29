@@ -21,8 +21,10 @@ tier_order: [T1, T2, T3, T4]
 profiles:
   - tier: T1
     model: role-tier-1-fast
+    concrete_model: gemini-4-carbon-low
     provider: provider-a
     effort: low
+    supported_efforts: [low]
     thinking_mode: "off"
     thinking_budget: 0
     temperature: 0.2
@@ -43,8 +45,10 @@ profiles:
       speed: {norm: 0.95, baseline: 0.70, c: 1.0, source_url: "https://benchmarks.example.invalid/speed", date: "2026-12-01"}
   - tier: T2
     model: role-tier-2-balanced
+    concrete_model: gemini-4-neon-medium
     provider: provider-a
     effort: medium
+    supported_efforts: [medium]
     thinking_mode: "on"
     thinking_budget: 4096
     temperature: 0.2
@@ -65,8 +69,10 @@ profiles:
       speed: {norm: 0.80, baseline: 0.65, c: 1.0, source_url: "https://benchmarks.example.invalid/speed", date: "2026-12-01"}
   - tier: T3
     model: role-tier-3-strong
+    concrete_model: gemini-4-neon-high
     provider: provider-b
     effort: high
+    supported_efforts: [high]
     thinking_mode: "on"
     thinking_budget: 8192
     temperature: 0.1
@@ -87,8 +93,10 @@ profiles:
       speed: {norm: 0.72, baseline: 0.65, c: 1.0, source_url: "https://benchmarks.example.invalid/speed", date: "2026-12-01"}
   - tier: T4
     model: role-tier-4-max
+    concrete_model: claude-opus-5-5-high
     provider: provider-b
     effort: high
+    supported_efforts: [high]
     thinking_mode: "on"
     thinking_budget: 16384
     temperature: 0.1

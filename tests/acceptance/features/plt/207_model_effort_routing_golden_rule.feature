@@ -84,3 +84,13 @@ Feature: Autonomous fail-closed model and effort routing golden rule
     When the golden-principles integrity gate runs
     Then RULE-GOV-05 is indexed as BLOCKER with valid SOURCES.sha256
     And zero existing v4.0 lines are modified, merged, or dropped
+
+  @happy @adapter @fail-closed
+  Scenario: Provider adapter resolves logical model profile to concrete agy model ID and validates supported efforts fail-closed
+    Given config/routing-table.yaml maps each logical tier profile to a concrete agy model ID and supported_efforts list
+    And tier T3 maps logical profile "role-tier-3-strong" to a thinking-capable concrete model supporting effort "high"
+    When vm_dispatch invokes agy_dispatch for a routed card with logical profile "role-tier-3-strong" and effort "high"
+    Then AGY_MODEL is set to the resolved concrete agy model ID and AGY_EFFORT is set to "high"
+    And the routing decision record retains logical model "role-tier-3-strong" alongside concrete_model
+    When vm_dispatch receives an unmapped logical profile or an effort not in supported_efforts
+    Then dispatch fails closed with zero subprocess invocations, never defaults effort, and logs a structured routing refusal
