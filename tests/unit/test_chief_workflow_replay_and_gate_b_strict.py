@@ -157,7 +157,7 @@ def test_gate_b_never_merges_unmergeable_or_failing_pr_records_debt_and_continue
     assert by_pr[312]["status"] == "merged"
     assert merges == [("COPUR/daily-ev-news-agent", 312, "sha312")]
 
-    pr_race = {**pr_all_green, "pr_number": 313, "head_sha": "sha313", "card_key": "DEN-313"}
+    pr_race = {**pr_all_green, "pr_number": 313, "head_sha": "sha313", "card_key": "DEN-313", "audit": {**pr_all_green["audit"], "sha": "sha313"}}
 
     def _conflict_merger(r, n, s):
         raise RuntimeError(f"gh_squash_merge failed for {r}#{n}: Pull request is not mergeable: the merge commit cannot be cleanly created.")

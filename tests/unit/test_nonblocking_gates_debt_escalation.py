@@ -731,9 +731,20 @@ def test_r3_4_gate_b_activity_uses_configured_pg_debt_store_and_real_gh_app_merg
         "open_blockers": 0,
         "mergeable": True,
     }
-    out = GBP.gate_b_production_sweep_activity({"paused": False, "prs": [pr_nonsec]})
+    pr_green = {
+        **pr_nonsec,
+        "pr_number": 503,
+        "head_sha": "sha501",
+        "card_key": "DEN-503",
+        "audit": {"marker": True, "sha": "sha501", "verdict": "PASS", "auditor": "independent-auditor", "coverage_ok": True, "integrity_ok": True},
+        "coverage_bundle_pct": 91.0,
+        "coverage_modules": {"m": 91.0},
+    }
+    out = GBP.gate_b_production_sweep_activity({"paused": False, "prs": [pr_nonsec, pr_green]})
     assert out["mode"] == "production"
-    assert out["results"][0]["status"] == "merged"
+    by_n = {r["pr_number"]: r for r in out["results"]}
+    assert by_n[501]["status"] == "debt_recorded"
+    assert by_n[503]["status"] == "merged"
     assert any("vm-live-postgres" in cmd and "insert into" in sql.lower() for cmd, sql in psql_calls), f"expected Postgres DEBT insert on vm-live-postgres, got {psql_calls}"
     assert any("/opt/agent-host/bin/gh-app" in cmd and "merge" in cmd and "--match-head-commit" in cmd for cmd in gh_calls), f"expected real GitHub App merge call, got {gh_calls}"
 
@@ -742,18 +753,24 @@ def test_r3_4_gate_b_activity_uses_configured_pg_debt_store_and_real_gh_app_merg
     assert out_sched["mode"] == "production" and out_sched["results"] == []
     assert any("/opt/agent-host/bin/gh-app" in cmd and "list" in cmd for cmd in gh_calls)
 
-    # Fail closed when GitHub App merge fails: must raise and NEVER record merged in store or ledger
+    # Fail closed when GitHub App merge fails transiently: must raise and NEVER record merged in store or ledger
     def _fake_subproc_merge_fails(cmd, **kw):
         if "psql" in cmd:
             return subprocess.CompletedProcess(cmd, 0, stdout="DEBT-DEN-12345678\n", stderr="")
         if "view" in cmd:
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"headRefOid": "sha502"}), stderr="")
         if "merge" in cmd:
-            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="GraphQL: Pull request is not mergeable")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP 500 Internal Server Error")
         return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
 
     monkeypatch.setattr(subprocess, "run", _fake_subproc_merge_fails)
-    pr_fail = {**pr_nonsec, "pr_number": 502, "head_sha": "sha502", "card_key": "DEN-502"}
+    pr_fail = {
+        **pr_green,
+        "pr_number": 502,
+        "head_sha": "sha502",
+        "card_key": "DEN-502",
+        "audit": {**pr_green["audit"], "sha": "sha502"},
+    }
     with pytest.raises(RuntimeError, match="gh_squash_merge failed"):
         GBP.gate_b_production_sweep_activity({"paused": False, "prs": [pr_fail]})
     store_after = GBP.GateBDecisionStore(tmp_path / "decisions.json")

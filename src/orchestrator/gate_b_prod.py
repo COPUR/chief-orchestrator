@@ -490,6 +490,37 @@ def evaluate_and_merge_pr_prod(
             if kaneo_commenter is not None and card_key:
                 kaneo_commenter(card_key, msg)
             return rec
+        if reasons:
+            status_val = "not_mergeable_skipped" if "not_mergeable" in reasons else "debt_recorded"
+            same_prev = (
+                existing is not None
+                and existing.get("status") == status_val
+                and list(existing.get("reasons") or []) == list(reasons)
+            )
+            rec = {
+                "status": status_val,
+                "mode": "production",
+                "repo": repo,
+                "pr_number": pr_num,
+                "card_key": card_key,
+                "head_sha": head_sha,
+                "gates": gates,
+                "reasons": reasons,
+                "allow_main_merge": False,
+                "family_blocked": False,
+                "debt_recorded": debt_recorded,
+            }
+            store.put(repo, pr_num, head_sha, rec)
+            ledger.append(rec)
+            if not same_prev:
+                msg = _mask(f"[GATE-B {status_val.upper()}] repo={repo} pr=#{pr_num} sha={head_sha} reasons={reasons}")
+                if pr_commenter is not None:
+                    pr_commenter(repo, pr_num, msg)
+                if kaneo_commenter is not None and card_key:
+                    kaneo_commenter(card_key, msg)
+            if rework_escalator is not None:
+                rework_escalator(owning_chief, rec)
+            return rec
         cleared_ids = list(pr.get("cleared_debt_ids") or [])
         if cleared_ids:
             _de.verify_and_clear_debt(store=eff_debt_store, family=owning_chief, repo=repo, cleared_ids=cleared_ids, pr_ref=pr_ref)
@@ -537,7 +568,40 @@ def evaluate_and_merge_pr_prod(
         ledger.append(rec)
         return rec
 
-    merge_res = merger(repo, pr_num, head_sha)
+    try:
+        merge_res = merger(repo, pr_num, head_sha)
+    except RuntimeError as exc:
+        err_low = str(exc).lower()
+        if any(tok in err_low for tok in ("not mergeable", "cannot be cleanly created", "merge conflict", "conflict")):
+            eff_ds = debt_store if debt_store is not None else _de.open_debt_store()
+            d_rec = eff_ds.record_debt(
+                family=owning_chief,
+                repo=repo,
+                card_key=card_key,
+                gate="gate_b",
+                finding=_mask(f"gate_b:not_mergeable:{exc}")[:240],
+                severity="major",
+                src_ref=pr_ref,
+            )
+            rec = {
+                "status": "not_mergeable_skipped",
+                "mode": "production",
+                "repo": repo,
+                "pr_number": pr_num,
+                "card_key": card_key,
+                "head_sha": head_sha,
+                "gates": gates,
+                "reasons": ["not_mergeable"],
+                "allow_main_merge": False,
+                "family_blocked": False,
+                "debt_recorded": [d_rec],
+            }
+            store.put(repo, pr_num, head_sha, rec)
+            ledger.append(rec)
+            if rework_escalator is not None:
+                rework_escalator(owning_chief, rec)
+            return rec
+        raise
     merge_sha = str((merge_res or {}).get("merge_sha") or "").strip()
     if not merge_sha:
         raise RuntimeError(_mask(f"merge failed closed: empty merge_sha for {repo}#{pr_num}"))

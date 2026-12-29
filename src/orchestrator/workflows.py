@@ -291,13 +291,14 @@ class ChiefWorkflow:
 
     async def _run_card(self, c, chief):
         # self.running is incremented by the caller BEFORE this task is scheduled, so the WIP cap cannot race.
+        use_recovery_v1 = workflow.patched("chief-workflow-failure-recovery-v1")
         completed_ok = False
         vm_cfg = self._vm_cfg if self._vm_cfg is not None else _config.cfg()
         vm_enabled = bool((vm_cfg.get("vm_dispatch") or {}).get("enabled"))
         try:
             if vm_enabled:
                 call_cfg = vm_cfg
-                if c.get("routing_decision") is not None:
+                if use_recovery_v1 and c.get("routing_decision") is not None:
                     call_cfg = {
                         **vm_cfg,
                         "vm_dispatch": {**(vm_cfg.get("vm_dispatch") or {}), "routing_decision": c["routing_decision"]},
@@ -313,20 +314,29 @@ class ChiefWorkflow:
                 ]
                 if c.get("capability_tier"):
                     vmd_args.append(c["capability_tier"])
-                outcome = await act(
-                    VMD.dispatch_vm_chief_order,
-                    *vmd_args,
-                    minutes=50,
-                    retry_policy=RetryPolicy(maximum_attempts=1),
-                )
-                if isinstance(outcome, dict) and str(outcome.get("status") or "").lower() in ("failed", "timeout", "error"):
-                    raise RuntimeError(f"dispatch_failed:{outcome.get('status')}:{outcome.get('reason', '')}")
+                if use_recovery_v1:
+                    outcome = await act(
+                        VMD.dispatch_vm_chief_order,
+                        *vmd_args,
+                        minutes=50,
+                        retry_policy=RetryPolicy(maximum_attempts=1),
+                    )
+                    if isinstance(outcome, dict) and str(outcome.get("status") or "").lower() in ("failed", "timeout", "error"):
+                        raise RuntimeError(f"dispatch_failed:{outcome.get('status')}:{outcome.get('reason', '')}")
+                else:
+                    outcome = await act(
+                        VMD.dispatch_vm_chief_order,
+                        *vmd_args,
+                        minutes=50,
+                    )
                 self.vm_dispatches.append(outcome)
                 completed_ok = True
             else:
                 await workflow.execute_child_workflow(CardWorkflow.run, {**c, "chief": chief}, id=f"card-{c['card_key']}-{workflow.uuid4().hex[:6]}")
                 completed_ok = True
         except Exception as exc:
+            if not use_recovery_v1:
+                raise
             err_txt = str(exc)
             recovery_attempt = int(c.get("recovery_attempt") or 0)
             max_recoveries = int((vm_cfg.get("vm_dispatch") or {}).get("max_recovery_attempts", 2))
@@ -388,7 +398,7 @@ class ChiefWorkflow:
                 self.vm_dispatches.append({"card_key": c.get("card_key", ""), "status": "failed", "error": err_txt[:200]})
         finally:
             self.running -= 1
-            if completed_ok:
+            if completed_ok or not use_recovery_v1:
                 self.done += 1
 
     @workflow.run
