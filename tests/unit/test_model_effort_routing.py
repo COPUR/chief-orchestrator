@@ -411,7 +411,8 @@ def test_addendum_vm_dispatch_requires_routing_decision_and_passes_model_effort_
         kaneo_poster=lambda *a: {"ok": True},
     )
     assert out["status"] == "ok"
-    assert seen_env["AGY_MODEL"] == dec["model"]
+    assert seen_env["AGY_MODEL"] == dec["concrete_model"]
+    assert dec["concrete_model"] != dec["model"]
     assert seen_env["AGY_EFFORT"] == dec["effort"]
     assert seen_env["AGY_THINKING_MODE"] == dec["thinking_mode"]
     assert seen_env["AGY_THINKING_BUDGET"] == str(dec["thinking_budget"])
@@ -499,10 +500,106 @@ def test_rework_vm_dispatch_fails_closed_without_routing_or_visibility_logs_refu
     )
     assert out["status"] == "ok"
     assert seen_env["AGY_EFFORT"] == "high"
-    assert seen_env["AGY_MODEL"] == "role-tier-3-strong"
+    assert seen_env["AGY_MODEL"] == "gemini-4-neon-high"
     assert seen_env["AGY_THINKING_MODE"] == "on"
     assert int(seen_env["AGY_THINKING_BUDGET"]) > 0
     assert seen_env["CHIEF_CAPABILITY_TIER"] == "high"
     assert out["routing_decision"]["rationale"]
     assert out["routing_decision"]["model"] == "role-tier-3-strong"
+    assert out["routing_decision"]["concrete_model"] == "gemini-4-neon-high"
     assert out["routing_decision"]["Q"] >= out["routing_decision"]["floor"]
+
+
+def test_provider_adapter_maps_logical_profiles_to_concrete_agy_models_and_fails_closed(tmp_path, caplog):
+    import logging
+    import subprocess
+    from orchestrator import model_routing as MR
+    from orchestrator import vm_dispatch as VMD
+
+    # 1. All 4 logical profiles map to concrete agy model IDs and validate supported_efforts
+    expected = {
+        ("role-tier-1-fast", "low"): "gemini-4-carbon-low",
+        ("role-tier-2-balanced", "medium"): "gemini-4-neon-medium",
+        ("role-tier-3-strong", "high"): "gemini-4-neon-high",
+        ("role-tier-4-max", "high"): "claude-opus-5-5-high",
+    }
+    for (logical, eff), concrete in expected.items():
+        assert MR.resolve_adapter_model(logical, eff) == concrete
+
+    # 2. Unmapped logical profile or unsupported/empty effort fails closed (no default effort)
+    with pytest.raises(MR.InvalidRoutingAttributeError):
+        MR.resolve_adapter_model("role-tier-99-unknown", "high")
+    with pytest.raises(MR.InvalidRoutingAttributeError):
+        MR.resolve_adapter_model("role-tier-2-balanced", "low")
+    with pytest.raises(MR.InvalidRoutingAttributeError):
+        MR.resolve_adapter_model("role-tier-3-strong", "")
+
+    # 3. compute_routing_decision + build_routing_memo retain logical model and include concrete_model
+    dec = MR.compute_routing_decision(
+        card_key="PLT-940",
+        family="PLT",
+        role="implementer",
+        band="S3",
+        risk_flags=[],
+    )
+    assert dec["model"] == "role-tier-3-strong"
+    assert dec["concrete_model"] == "gemini-4-neon-high"
+    memo = MR.build_routing_memo(dec)
+    assert memo["model"] == "role-tier-3-strong"
+    assert memo["concrete_model"] == "gemini-4-neon-high"
+
+    # 4. vm_dispatch fails closed on unmapped logical profile & unsupported effort (0 subprocess calls)
+    hold_dir = tmp_path / "locks"
+    hold_dir.mkdir()
+    order_f = tmp_path / "plt-941.md"
+    order_f.write_text("ORDERS v2\nCard: PLT-941\nFamily: PLT\n", encoding="utf-8")
+    cfg = {
+        "vm_dispatch": {
+            "enabled": True,
+            "script_path": str(ROOT / "deploy/vm/agy_dispatch.sh"),
+            "families": ["PLT"],
+            "timeout_s": 30,
+            "state_file": str(tmp_path / "idem.json"),
+            "hold_dir": str(hold_dir),
+            "kaneo_secret_file": "",
+            "kaneo_base_url": "http://127.0.0.1:5173",
+            "released_cards": [],
+        },
+        "kaneo": {"expected_owners": {}},
+    }
+    ledger = MR.AgentEconomicsLedger(tmp_path / "refusal-adapter.jsonl")
+    called = {"n": 0}
+
+    def _never_run(cmd, timeout=30, env=None):
+        called["n"] += 1
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    bad_unmapped = {**dec, "card_key": "PLT-941", "model": "role-tier-unmapped"}
+    with caplog.at_level(logging.WARNING, logger="orchestrator.model_routing"):
+        with pytest.raises(MR.InvalidRoutingAttributeError):
+            VMD.dispatch_vm_chief_order(
+                cfg,
+                "PLT",
+                str(order_f),
+                card_key="PLT-941",
+                attempt_key="PLT-941:unmapped",
+                routing_decision=bad_unmapped,
+                runner=_never_run,
+                refusal_ledger=ledger,
+            )
+
+    bad_effort = {**dec, "card_key": "PLT-942", "model": "role-tier-2-balanced", "effort": "low"}
+    with pytest.raises(MR.InvalidRoutingAttributeError):
+        VMD.dispatch_vm_chief_order(
+            cfg,
+            "PLT",
+            str(order_f),
+            card_key="PLT-942",
+            attempt_key="PLT-942:bad-effort",
+            routing_decision=bad_effort,
+            runner=_never_run,
+            refusal_ledger=ledger,
+        )
+    assert called["n"] == 0
+    refusals = [r for r in ledger.read_all() if r.get("status") == "refused"]
+    assert len(refusals) == 2
