@@ -426,3 +426,83 @@ def test_addendum_model_routing_fails_closed_on_missing_band_role_or_invalid_sa_
         MR.compute_routing_decision(card_key="PLT-922", family="PLT", role="", band="S2")
     with pytest.raises(MR.InvalidRoutingAttributeError):
         MR._upsert_routing_search_attributes({"card_key": "PLT-923"})
+
+
+def test_rework_vm_dispatch_fails_closed_without_routing_or_visibility_logs_refusal_and_scores_tier(tmp_path, caplog):
+    import logging
+    import subprocess
+    from orchestrator import model_routing as MR
+    from orchestrator import vm_dispatch as VMD
+
+    hold_dir = tmp_path / "locks"
+    hold_dir.mkdir()
+    order_no_tier = tmp_path / "plt-930.md"
+    order_no_tier.write_text("ORDERS v2\nCard: PLT-930\nFamily: PLT\n", encoding="utf-8")
+    cfg = {
+        "vm_dispatch": {
+            "enabled": True,
+            "script_path": str(ROOT / "deploy/vm/agy_dispatch.sh"),
+            "families": ["PLT"],
+            "timeout_s": 30,
+            "state_file": str(tmp_path / "idem.json"),
+            "hold_dir": str(hold_dir),
+            "kaneo_secret_file": "",
+            "kaneo_base_url": "http://127.0.0.1:5173",
+            "released_cards": [],
+        },
+        "kaneo": {"expected_owners": {}},
+    }
+
+    # 1. Both routing_decision=None and visibility_store=None with no routed tier -> MUST fail closed
+    #    raising MissingRoutingDecisionError (and MissingCapabilityTierError), log structured refusal, 0 subprocesses.
+    ledger = MR.AgentEconomicsLedger(tmp_path / "refusal-econ.jsonl")
+    called = {"n": 0}
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(MR.MissingRoutingDecisionError) as exc_info:
+            VMD.dispatch_vm_chief_order(
+                cfg,
+                "PLT",
+                str(order_no_tier),
+                card_key="PLT-930",
+                attempt_key="PLT-930:fail",
+                runner=lambda cmd, timeout=30, env=None: (called.__setitem__("n", called["n"] + 1) or subprocess.CompletedProcess(cmd, 0, "", "")),
+                refusal_ledger=ledger,
+            )
+    assert isinstance(exc_info.value, VMD.MissingCapabilityTierError)
+    assert called["n"] == 0
+    refusals = [r for r in ledger.read_all() if r.get("status") == "refused"]
+    assert len(refusals) == 1
+    assert refusals[0]["card_key"] == "PLT-930" and refusals[0]["family"] == "PLT"
+    assert refusals[0].get("effort") is None and refusals[0].get("model") is None
+    assert any("routing_refused" in rec.message and "PLT-930" in rec.message for rec in caplog.records)
+
+    # 2. Both routing_decision=None and visibility_store=None WITH routed capability_tier='high' ->
+    #    maps to a real scored routing decision with rationale, passes model+effort+thinking in env.
+    res_file = tmp_path / "res-931.json"
+    res_file.write_text('{"family":"PLT","order":"x","exit_code":0,"status":"ok","conversation_id":"c931","result":{}}', encoding="utf-8")
+    seen_env: dict[str, str] = {}
+
+    def _capture_runner(cmd, timeout=30, env=None):
+        seen_env.update(env or {})
+        return subprocess.CompletedProcess(cmd, 0, stdout=str(res_file) + "\n", stderr="")
+
+    out = VMD.dispatch_vm_chief_order(
+        cfg,
+        "PLT",
+        str(order_no_tier),
+        card_key="PLT-931",
+        attempt_key="PLT-931:scored",
+        capability_tier="high",
+        runner=_capture_runner,
+        kaneo_poster=lambda *a: {"ok": True},
+        refusal_ledger=ledger,
+    )
+    assert out["status"] == "ok"
+    assert seen_env["AGY_EFFORT"] == "high"
+    assert seen_env["AGY_MODEL"] == "role-tier-3-strong"
+    assert seen_env["AGY_THINKING_MODE"] == "on"
+    assert int(seen_env["AGY_THINKING_BUDGET"]) > 0
+    assert seen_env["CHIEF_CAPABILITY_TIER"] == "high"
+    assert out["routing_decision"]["rationale"]
+    assert out["routing_decision"]["model"] == "role-tier-3-strong"
+    assert out["routing_decision"]["Q"] >= out["routing_decision"]["floor"]
