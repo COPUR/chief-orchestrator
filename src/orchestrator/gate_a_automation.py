@@ -388,7 +388,8 @@ def evaluate_checklist_gaps(
 ) -> list[str]:
     gaps: list[str] = []
     fp = str(draft.feature_path or "").strip()
-    has_local = bool(fp and Path(fp).exists())
+    # A relative feature must not be satisfied by stray files in the orchestrator's working directory.
+    has_local = bool(fp and Path(fp).is_absolute() and Path(fp).exists())
     has_rel_embedded = _is_valid_repo_relative_feature(fp) and _has_embedded_gherkin(draft.card_text)
     if not has_local and not has_rel_embedded:
         gaps.append("missing_gherkin_feature")

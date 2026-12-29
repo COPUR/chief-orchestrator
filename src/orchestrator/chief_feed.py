@@ -865,6 +865,11 @@ def generate_ba_mvp_iteration(
             "error": f"family checkout unresolved for {fam_u}",
             "route_via_gate_a": False,
         }
+    feature_root = resolved_fam_root
+    if resolved_fam_root is not None and _cfg_mod.is_orchestrator_runtime_path(resolved_fam_root):
+        # Read mapping specifications from the orchestrator, but never write generated features into it.
+        feature_root = _cfg_mod.isolated_ba_spec_root(fam_u)
+
     if resolved_fam_root is not None and resolved_fam_root.is_dir():
         spec_check = verify_ba_refs_ids(refs_p, family_repo_roots={fam_u: resolved_fam_root}, family=fam_u)
         if not spec_check["ok"]:
@@ -877,6 +882,10 @@ def generate_ba_mvp_iteration(
         feat_dir_in_repo = resolved_fam_root / feature_subdir
         if feat_dir_in_repo.is_dir():
             existing_feats = {fp.name for fp in feat_dir_in_repo.glob("*.feature")}
+        if feature_root is not None and feature_root != resolved_fam_root:
+            staged = feature_root / feature_subdir
+            if staged.is_dir():
+                existing_feats.update(fp.name for fp in staged.glob("*.feature"))
 
     reuse_card_key = ""
     reuse_task_id = ""
@@ -1136,7 +1145,7 @@ def generate_ba_mvp_iteration(
     written: list[pathlib.Path] = []
     # Idempotently write Gherkin into target family repo checkout when provided (never doubling feature_dir or writing non-PLT to orchestrator)
     if resolved_fam_root is not None:
-        feature_path = resolved_fam_root / target_rel_feature
+        feature_path = (feature_root or resolved_fam_root) / target_rel_feature
         if not feature_path.is_file() or feature_path.read_text(encoding="utf-8") != gherkin_text:
             _atomic_write_text(feature_path, gherkin_text)
             written.append(feature_path)
