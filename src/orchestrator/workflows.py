@@ -293,8 +293,7 @@ class ChiefWorkflow:
         try:
             vm_cfg = self._vm_cfg if self._vm_cfg is not None else _config.cfg()
             if bool((vm_cfg.get("vm_dispatch") or {}).get("enabled")):
-                outcome = await act(
-                    VMD.dispatch_vm_chief_order,
+                vmd_args = [
                     vm_cfg,
                     chief,
                     c["order_path"],
@@ -302,6 +301,12 @@ class ChiefWorkflow:
                     c.get("attempt_key", ""),
                     c.get("conversation_id"),
                     c.get("task_id", ""),
+                ]
+                if c.get("capability_tier"):
+                    vmd_args.append(c["capability_tier"])
+                outcome = await act(
+                    VMD.dispatch_vm_chief_order,
+                    *vmd_args,
                     minutes=50,
                 )
                 self.vm_dispatches.append(outcome)

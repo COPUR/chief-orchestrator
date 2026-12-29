@@ -632,7 +632,7 @@ def test_workflow_empty_backlog_generates_real_ba_gherkin_kaneo_and_gate_a_once_
                     assert draft is not None and draft.card_key == "ELMS-101"
                     sizing = GA.check_card_sizing_estimate(draft.card_text)
                     assert sizing["ok"] is True, sizing
-                    assert "unmapped - Gate A to assign" in order_files[0].read_text(encoding="utf-8")
+                    assert "UseCaseId: UC-LN-01" in order_files[0].read_text(encoding="utf-8")
                     # Never self-approve
                     assert json.loads(approvals_path.read_text(encoding="utf-8")) == {}
 
