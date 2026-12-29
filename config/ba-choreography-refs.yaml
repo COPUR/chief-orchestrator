@@ -36,6 +36,7 @@ families:
         cosmic_fps:
           - {name: "Schedule status snapshot", e: 1, r: 2, w: 0, x: 1}
           - {name: "Missing loop guard reporting", e: 1, r: 1, w: 1, x: 1}
+        band: S2
         story_points: 3
   DEN:
     repo: COPUR/daily-ev-news-agent
@@ -59,6 +60,7 @@ families:
         cosmic_fps:
           - {name: "Source URL deduplication", e: 1, r: 2, w: 1, x: 1}
           - {name: "Citation guardrail quarantine", e: 1, r: 1, w: 1, x: 1}
+        band: S2
         story_points: 3
   CON:
     repo: COPUR/EV_PnC_Consent_decision
@@ -82,6 +84,7 @@ families:
         cosmic_fps:
           - {name: "Consent revocation command", e: 1, r: 2, w: 2, x: 1}
           - {name: "Idempotent revocation rejection", e: 1, r: 1, w: 0, x: 1}
+        band: S2
         story_points: 3
   OPF:
     repo: COPUR/OPF_Agentive_Platform_V4
@@ -105,6 +108,7 @@ families:
         cosmic_fps:
           - {name: "Consent scope authorization check", e: 1, r: 2, w: 1, x: 1}
           - {name: "Out-of-scope rejection and audit", e: 1, r: 1, w: 1, x: 1}
+        band: S3
         story_points: 3
   MSF:
     repo: COPUR/MasruFi_Framework
@@ -128,6 +132,7 @@ families:
         cosmic_fps:
           - {name: "Murabaha pricing disclosure persistence", e: 1, r: 1, w: 2, x: 1}
           - {name: "Sharia compliance violation rejection", e: 1, r: 1, w: 1, x: 1}
+        band: S2
         story_points: 3
   LEND:
     repo: COPUR/enhanced-loan-management
@@ -151,6 +156,7 @@ families:
         cosmic_fps:
           - {name: "Idempotent disbursement execution", e: 1, r: 2, w: 2, x: 1}
           - {name: "Duplicate disbursement replay guard", e: 1, r: 1, w: 0, x: 1}
+        band: S2
         story_points: 3
   CBDC:
     repo: COPUR/enterprise-loan-management-system
@@ -174,4 +180,5 @@ families:
         cosmic_fps:
           - {name: "Atomic CBDC settlement posting", e: 1, r: 2, w: 2, x: 1}
           - {name: "Timeout sweep-back compensation", e: 1, r: 1, w: 2, x: 1}
+        band: S3
         story_points: 5

@@ -970,6 +970,34 @@ def _profile(doc, env):
     return name
 
 
+def _resolve_vm_pg_container(doc, c, env) -> None:
+    """Resolve the VM Postgres container for non-DEN workers when base release.pg_container still carries the legacy default."""
+    if env.get("CHIEF_PG_CONTAINER"):
+        return
+    r = c.get("release")
+    if not isinstance(r, dict) or str(r.get("store") or "").lower() != "pg":
+        return
+    default_pg = DEFAULTS["release"]["pg_container"]
+    if r.get("pg_container") != default_pg:
+        return
+    profile_pgs: set[str] = set()
+    for prof in (doc.get("profiles") or {}).values():
+        if isinstance(prof, dict):
+            prel = prof.get("release")
+            if isinstance(prel, dict):
+                cand = str(prel.get("pg_container") or "").strip()
+                if cand and cand != default_pg:
+                    profile_pgs.add(cand)
+    if len(profile_pgs) == 1:
+        r["pg_container"] = next(iter(profile_pgs))
+
+
+def has_explicit_config(env=None) -> bool:
+    """Return True when CHIEF_CONFIG or CHIEF_PG_CONTAINER is explicitly configured in the environment."""
+    source = os.environ if env is None else env
+    return bool(source.get("CHIEF_CONFIG", "").strip() or source.get("CHIEF_PG_CONTAINER", "").strip())
+
+
 def load(path=None, env=None) -> dict:
     env = dict(os.environ) if env is None else env
     path = path or env.get("CHIEF_CONFIG") or DEFAULT_FILE
@@ -979,6 +1007,7 @@ def load(path=None, env=None) -> dict:
     if c["profile"]:
         c = _merge(c, doc["profiles"][c["profile"]])
     _apply_env(c, env)
+    _resolve_vm_pg_container(doc, c, env)
     c["repos"] = [_merge(REPO_DEFAULTS, r) for r in c["repos"]]
     _validate(c)
     for k in ("mac_guard", "gui_lock", "pqc_probe", "var_dir"):

@@ -184,9 +184,16 @@ class PgDebtStore:
             "docker", "exec", "-i", self.container, "psql", "-X", "-q",
             "-v", "ON_ERROR_STOP=1", "-U", self.user, "-d", self.db, "-At", "-F", "\x1f", *args,
         ]
-        p = subprocess.run(cmd, input=sql, text=True, capture_output=True, timeout=timeout, shell=False, check=False)
+        try:
+            p = subprocess.run(cmd, input=sql, text=True, capture_output=True, timeout=timeout, shell=False, check=False)
+        except OSError as exc:
+            raise RuntimeError(f"configured Postgres container {self.container!r} is absent or unreachable: {_mask(str(exc))}") from None
         if p.returncode != 0:
-            raise RuntimeError(f"pg_debt_store psql failed: {_mask(p.stderr.strip()[-240:])}")
+            err = _mask(p.stderr.strip()[-240:])
+            low = err.lower()
+            if "no such container" in low or "is not running" in low:
+                raise RuntimeError(f"configured Postgres container {self.container!r} is absent or not running: {err}")
+            raise RuntimeError(f"pg_debt_store psql failed on container {self.container!r}: {err}")
         return p.stdout
 
     def ensure_schema(self) -> None:
@@ -224,6 +231,8 @@ create table if not exists {s}.debt_ledger (
         severity: str,
         src_ref: str,
     ) -> dict[str, Any]:
+        if not self._schema_ensured:
+            self.ensure_schema()
         fam_u = str(family).strip().upper()
         repo_s = str(repo).strip()
         ck_u = str(card_key).strip().upper()
@@ -271,6 +280,8 @@ returning debt_id;
         return rec
 
     def mark_cleared(self, debt_id: str, *, pr_ref: str) -> dict[str, Any]:
+        if not self._schema_ensured:
+            self.ensure_schema()
         sql = f"""
 update {self.schema}.debt_ledger
 set status = 'cleared', cleared_by_pr = :'pr_ref', cleared_at = now()
@@ -287,6 +298,8 @@ returning debt_id;
         }
 
     def open_debt_for(self, *, family: str, repo: str | None = None) -> list[dict[str, Any]]:
+        if not self._schema_ensured:
+            self.ensure_schema()
         fam_u = str(family).strip().upper()
         repo_s = str(repo or "").strip()
         sql = (

@@ -1031,13 +1031,21 @@ def test_r4_1_e2e_escalated_routing_decision_t4_claude_opus_reaches_agy_model_wi
     bridged: list[tuple] = []
     app_file = tmp_path / "bridge-approvals.json"
     sha2 = hashlib.sha256(order_file_2.read_bytes()).hexdigest()
-    app_file.write_text(json.dumps({"PLT-962": {"order_sha256": sha2, "approved": True}}), encoding="utf-8")
+    app_file.write_text(json.dumps({"PLT-962": {"order_sha256": sha2, "approved_by": "engineering-lead"}}), encoding="utf-8")
+    app_file.chmod(0o444)
     b_res = IB.bridge_card_to_chief(
         card={
             "card_key": "PLT-962",
             "task_id": "t-962",
             "project": "PLT",
-            "description": "## Use-case mapping\nUseCaseId: UC-PLT-145\nFeatureSetId: PLT-FS-96\nFeatureId: PLT-F195\n",
+            "description": (
+                "## Use-case mapping\n"
+                "- UseCaseId: UC-PLT-145\n"
+                "- FeatureSetId: PLT-FS-96\n"
+                "- FeatureId: PLT-F195\n"
+                "- Gherkin: tests/acceptance/features/plt/208_nonblocking_gates_debt_escalation.feature\n"
+                "- WorkflowIdPattern: /plt/gate-b-merge/orchestrator/v01/{activity}\n"
+            ),
             "capability_tier": "high",
             "routing_decision": t4_full,
         },

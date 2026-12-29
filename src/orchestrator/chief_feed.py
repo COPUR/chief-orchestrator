@@ -85,7 +85,7 @@ def _read_open_debts(family: str, repo: str | None = None, *, debt_store: Any = 
     try:
         return list(store.open_debt_for(family=fam_u, repo=repo_s))
     except Exception as exc:
-        if explicit:
+        if explicit or _cfg_mod.has_explicit_config():
             raise
         import logging
         logging.getLogger("orchestrator.chief_feed").warning(
@@ -822,6 +822,9 @@ def generate_ba_mvp_iteration(
     family_repo_root: str | pathlib.Path | None = None,
     require_family_checkout: bool = False,
     debt_store: Any = None,
+    band: str | None = None,
+    capability_tier: str | None = None,
+    routing_decision: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Generate a full BA MVP-iteration chain (UC->FS->feature->Gherkin->Kaneo card->card.md+order.md) for Gate A."""
     refs_p = _resolve_ba_refs_path(ba_refs_path)
@@ -1068,11 +1071,22 @@ def generate_ba_mvp_iteration(
     open_debts: list[dict[str, Any]] = _read_open_debts(fam_u, repo, debt_store=debt_store)
     debt_ids: list[str] = [str(d["debt_id"]) for d in open_debts if d.get("debt_id")]
     routed_decision: dict[str, Any] | None = None
+    scored_band: str | None = None
     if debt_ids:
         from . import debt_escalation as _de
         from . import model_routing as _mr
 
-        base_band = "S3" if sp_val >= 5 or fam_u in ("CBDC", "OPF") else "S2"
+        band_source: dict[str, Any] = {
+            "band": (inc or {}).get("band") or band,
+            "capability_tier": (inc or {}).get("capability_tier") or capability_tier,
+            "routing_decision": (inc or {}).get("routing_decision") or routing_decision,
+        }
+        base_band = _de.resolve_recovery_band(band_source)
+        if not base_band:
+            raise _mr.MissingRoutingDecisionError(
+                f"refusing BA debt routing for {card_key}: increment has no scored band, capability_tier, or routing_decision"
+            )
+        scored_band = base_band
         routed_decision = _mr.compute_routing_decision(
             card_key=card_key,
             family=fam_u,
@@ -1083,12 +1097,14 @@ def generate_ba_mvp_iteration(
         routed_effort = str(routed_decision["effort"])
         routed_tier = routed_effort
         debt_header_lines = (
+            f"Band: {base_band}\n"
             f"Model: {routed_decision['concrete_model']}\n"
             f"RoutingTier: {routed_decision['tier']}\n"
             f"DebtEscalation: true\n"
         )
     else:
-        debt_header_lines = ""
+        inc_band = str((inc or {}).get("band") or band or "").strip().upper()
+        debt_header_lines = f"Band: {inc_band}\n" if inc_band in ("S1", "S2", "S3", "S4") else ""
 
     order_md_text = (
         f"ORDERS v2\n"
@@ -1389,7 +1405,12 @@ def attach_open_debt_to_approved_order(
     section = _de.format_debt_to_clear_section(open_debts, max_chars=1500)
     enriched_text = _de.attach_debt_to_order(orig_text, open_debts, max_chars=1500)
 
-    base_band = _de.resolve_recovery_band(order) or "S2"
+    base_band = _de.resolve_recovery_band(order)
+    if not base_band:
+        raise _mr.MissingRoutingDecisionError(
+            f"refusing debt routing for {order.get('card_key') or fam_u}: "
+            "order has no scored band, capability_tier, or routing_decision"
+        )
     routed = _mr.compute_routing_decision(
         card_key=str(order.get("card_key") or fam_u),
         family=fam_u,

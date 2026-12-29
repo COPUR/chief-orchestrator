@@ -367,6 +367,13 @@ def dispatch_vm_chief_order(
         except _mr.InvalidRoutingAttributeError as exc:
             _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=str(exc), ledger=refusal_ledger)
             raise
+        declared_concrete = str(routed.get("concrete_model") or "").strip()
+        if declared_concrete and declared_concrete != concrete_model:
+            err = _mr.InvalidRoutingAttributeError(
+                f"routing_decision concrete_model {declared_concrete!r} disagrees with adapter resolution {concrete_model!r}"
+            )
+            _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=str(err), ledger=refusal_ledger)
+            raise err
         routed = {**routed, "concrete_model": concrete_model}
         dispatch_env.update(
             {

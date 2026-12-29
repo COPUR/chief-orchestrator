@@ -437,12 +437,20 @@ def bridge_card_to_chief(
     if dedupe_key in store:
         return {"action": "duplicate_already_enqueued", "card_key": card_key, "attempt_key": attempt_key}
 
-    payload = {
+    payload: dict[str, Any] = {
         "card_key": card_key,
         "order_path": str(order_path),
         "attempt_key": attempt_key,
         "task_id": task_id,
     }
+    if card.get("capability_tier"):
+        payload["capability_tier"] = str(card["capability_tier"])
+    if card.get("band"):
+        payload["band"] = str(card["band"])
+    if card.get("debt_ids"):
+        payload["debt_ids"] = list(card["debt_ids"])
+    if isinstance(card.get("routing_decision"), dict):
+        payload["routing_decision"] = dict(card["routing_decision"])
     signaller(fam["chief_workflow_id"], "enqueue", payload, fam["queue"])
     store[dedupe_key] = {"card_key": card_key, "attempt_key": attempt_key, "workflow_id": fam["chief_workflow_id"], "use_case": mapping["UseCaseId"]}
     _save_json(dp, store)
