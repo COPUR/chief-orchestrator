@@ -2,7 +2,7 @@
 # Benchmark pillar scores use confidence shrink: s = c * norm + (1 - c) * baseline, c in {1.0, 0.75, 0.25}.
 version: 1
 band_floors:
-  S1: 0.55
+  S1: 0.60
   S2: 0.70
   S3: 0.80
   S4: 0.88
@@ -10,7 +10,7 @@ role_deltas:
   polling: -0.10
   summary: -0.10
   docs: -0.05
-  implementer: 0.00
+  implementer: 0.06
   reviewer: 0.05
   architect: 0.06
 risk_flag_deltas:

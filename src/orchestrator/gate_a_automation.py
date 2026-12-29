@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import fcntl
 import json
 import logging
@@ -489,6 +490,13 @@ class GateAChecklistInput:
     activity_timeout_s: int = 300
 
 
+def _emit_gate_a_heartbeat(detail: str) -> None:
+    try:
+        activity.heartbeat(detail)
+    except RuntimeError:
+        pass
+
+
 async def execute_gate_a(
     inp: GateAChecklistInput,
     *,
@@ -496,6 +504,7 @@ async def execute_gate_a(
     kaneo_comment: Callable[[str, str], None] | None = None,
     approval_writer: Callable[[Path, str, str], None] | None = None,
 ) -> dict[str, Any]:
+    _emit_gate_a_heartbeat(f"start:{inp.draft.card_key}")
     try:
         validate_card_key(inp.draft.card_key)
     except UnparseableCardIdError as exc:
@@ -510,7 +519,11 @@ async def execute_gate_a(
         if inp.report_path:
             _append_report(Path(inp.report_path), res)
         if kaneo_comment is not None:
-            kaneo_comment(inp.draft.card_key, format_kaneo_decision_comment(res, inp.roles, inp.draft.order_sha256))
+            await asyncio.to_thread(
+                kaneo_comment,
+                inp.draft.card_key,
+                format_kaneo_decision_comment(res, inp.roles, inp.draft.order_sha256),
+            )
         return res
 
     if registry is None:
@@ -520,21 +533,31 @@ async def execute_gate_a(
     worker = adapters.resolve(inp.roles.subagent_worker.provider)
 
     subagent_actions: list[str] = []
-    gaps = checker.run_checklist(inp.roles.gate_a_checker, inp.draft)
+    _emit_gate_a_heartbeat(f"checklist:{inp.draft.card_key}:0")
+    gaps = await asyncio.to_thread(checker.run_checklist, inp.roles.gate_a_checker, inp.draft)
     attempt = 0
     while gaps and attempt < inp.max_retries:
         attempt += 1
         fixed_any = False
         for gap in list(gaps):
-            if worker.remediate_gap(inp.roles.subagent_worker, inp.draft, gap):
+            _emit_gate_a_heartbeat(f"remediate:{inp.draft.card_key}:{attempt}:{gap}")
+            if await asyncio.to_thread(worker.remediate_gap, inp.roles.subagent_worker, inp.draft, gap):
                 subagent_actions.append(gap)
                 fixed_any = True
-        gaps = checker.run_checklist(inp.roles.gate_a_checker, inp.draft)
+        _emit_gate_a_heartbeat(f"checklist:{inp.draft.card_key}:{attempt}")
+        gaps = await asyncio.to_thread(checker.run_checklist, inp.roles.gate_a_checker, inp.draft)
         if not fixed_any:
             break
 
     if not gaps:
-        write_approval_safe(Path(inp.approvals_path), inp.draft.card_key, inp.draft.order_sha256, writer=approval_writer)
+        _emit_gate_a_heartbeat(f"approve:{inp.draft.card_key}")
+        await asyncio.to_thread(
+            write_approval_safe,
+            Path(inp.approvals_path),
+            inp.draft.card_key,
+            inp.draft.order_sha256,
+            writer=approval_writer,
+        )
         res = {
             "card_key": inp.draft.card_key,
             "status": "APPROVED",
@@ -552,7 +575,12 @@ async def execute_gate_a(
     if inp.report_path:
         _append_report(Path(inp.report_path), res)
     if kaneo_comment is not None:
-        kaneo_comment(inp.draft.card_key, format_kaneo_decision_comment(res, inp.roles, inp.draft.order_sha256))
+        _emit_gate_a_heartbeat(f"comment:{inp.draft.card_key}")
+        await asyncio.to_thread(
+            kaneo_comment,
+            inp.draft.card_key,
+            format_kaneo_decision_comment(res, inp.roles, inp.draft.order_sha256),
+        )
     return res
 
 
