@@ -1169,6 +1169,23 @@ def _default_family_repo_roots(ba_refs_path: str, workspace_root: str, *, worksp
     return out
 
 
+def is_orchestrator_runtime_path(path: str | pathlib.Path) -> bool:
+    """True when path is the orchestrator's own checkout or lies inside it."""
+    root = pathlib.Path(ROOT).resolve()
+    p = pathlib.Path(path).expanduser().resolve()
+    return p == root or root in p.parents
+
+
+def isolated_ba_spec_root(family: str) -> pathlib.Path:
+    """Writable spec staging root outside the orchestrator checkout."""
+    ws = pathlib.Path(chief_feed_env()["workspace_root"])
+    fam = str(family).strip().upper()
+    target = ws / fam / "ba-specs"
+    if is_orchestrator_runtime_path(target):
+        raise ConfigError("BA spec workspace must be outside the orchestrator runtime")
+    return target
+
+
 def _parse_family_repo_roots(env: dict[str, str]) -> dict[str, str]:
     """Parse optional FAMILY=path mapping from CHIEF_FEED_FAMILY_REPO_ROOTS."""
     out: dict[str, str] = {}

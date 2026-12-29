@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import tempfile
+from pathlib import Path
 from typing import Any, Callable
 
 from orchestrator.gate_a_automation import (
@@ -21,18 +23,40 @@ CommandRunner = Callable[[list[str], str, int], tuple[int, str, str]]
 
 def _default_subprocess_runner(cmd: list[str], prompt: str, timeout_s: int) -> tuple[int, str, str]:
     try:
-        proc = subprocess.run(
-            cmd,
-            input=prompt,
-            text=True,
-            capture_output=True,
-            timeout=timeout_s,
-            shell=False,
-            check=False,
-        )
+        # Never run provider agents in the live orchestrator checkout inherited from systemd.
+        with tempfile.TemporaryDirectory(prefix="gate-a-provider-") as scratch:
+            proc = subprocess.run(
+                cmd,
+                input=prompt,
+                text=True,
+                capture_output=True,
+                timeout=timeout_s,
+                shell=False,
+                check=False,
+                cwd=scratch,
+            )
         return proc.returncode, proc.stdout, proc.stderr
     except subprocess.TimeoutExpired:
         return 124, "", "timeout"
+
+
+def _draft_workspace_context(draft: CardDraft) -> tuple[str, str]:
+    """Return the family workspace for Gate A and a guardrail appended to provider prompts."""
+    from orchestrator import config as cfg_mod
+
+    family = str(draft.family or draft.card_key.split("-", 1)[0]).upper()
+    family = {"ELMS": "LEND"}.get(family, family)
+    env = cfg_mod.chief_feed_env()
+    root = (env.get("family_repo_roots") or {}).get(family)
+    if root and cfg_mod.is_orchestrator_runtime_path(root):
+        root = str(cfg_mod.isolated_ba_spec_root(family))
+    if not root:
+        return "", " Do not modify the orchestrator runtime."
+    target = str(Path(root) / draft.feature_path) if draft.feature_path else str(root)
+    return target, (
+        f" Family workspace: {root}. Target feature: {target}."
+        " Do not write to the orchestrator runtime checkout."
+    )
 
 
 class SubprocessProviderAdapter:
@@ -63,12 +87,17 @@ class SubprocessProviderAdapter:
 
     def run_checklist(self, role_cfg: RoleModelConfig, draft: CardDraft) -> list[str]:
         gaps = evaluate_checklist_gaps(draft, repo_registry=self._repo_registry)
+        target_feature, workspace_context = _draft_workspace_context(draft)
+        if "missing_gherkin_feature" in gaps and target_feature:
+            from orchestrator.gate_a_automation import _is_valid_repo_relative_feature
+            if _is_valid_repo_relative_feature(draft.feature_path) and Path(target_feature).is_file():
+                gaps.remove("missing_gherkin_feature")
         card_ctx = (draft.card_text or "")[:1500]
         prompt = (
             f"Role: gate_a_checker. Evaluate card {draft.card_key} ({draft.target_repo}). "
             f"Context: {card_ctx} "
             'Return strict JSON: {"gaps": ["..."]}.'
-        )
+        ) + workspace_context
         rc, stdout, _ = self._runner(self._build_cmd(role_cfg), prompt, self._timeout_s)
         if rc == 124:
             return gaps + ["provider_timeout"]
@@ -91,7 +120,7 @@ class SubprocessProviderAdapter:
         prompt = (
             f"Role: subagent_worker. Remediate gap '{gap}' for card {draft.card_key}. "
             'Return strict JSON: {"fixed": true|false}.'
-        )
+        ) + _draft_workspace_context(draft)[1]
         rc, stdout, _ = self._runner(self._build_cmd(role_cfg), prompt, self._timeout_s)
         if rc != 0:
             return False
