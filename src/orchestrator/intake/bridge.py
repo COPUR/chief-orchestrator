@@ -35,7 +35,7 @@ MAX_WAITING_APPROVAL = 5
 MAX_NEW_DRAFTS_PER_FAMILY = 1
 MAX_DRAFT_FAILURES = 2
 DEFAULT_FAILURES_FILE = "var/intake/bridge-draft-failures.json"
-VALID_EFFORTS = frozenset({"low", "medium", "high"})
+VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
 
 
 def validate_effort(effort: str | None) -> str:

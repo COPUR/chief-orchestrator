@@ -350,14 +350,44 @@ def open_debt_store(
 
 
 def format_debt_to_clear_section(open_debts: list[Mapping[str, Any]], *, max_chars: int = 1500) -> str:
-    """Format open debt records as a bounded <= 1500-char 'Debt to clear' block listing every debt ID."""
+    """Format open debt records as a strictly bounded <= max_chars 'Debt to clear' block with deduplicated IDs."""
     if not open_debts:
         return ""
-    ids = [str(d.get("debt_id") or "").strip() for d in open_debts if d.get("debt_id")]
-    header = f"Debt to clear: {', '.join(ids)}"
-    lines = [header]
-    budget = max(len(header), int(max_chars))
+    budget = max(32, int(max_chars))
+    seen_ids: set[str] = set()
+    unique_debts: list[Mapping[str, Any]] = []
+    ids: list[str] = []
     for d in open_debts:
+        did = str(d.get("debt_id") or "").strip()
+        if did and did not in seen_ids:
+            seen_ids.add(did)
+            ids.append(did)
+            unique_debts.append(d)
+    if not ids:
+        return ""
+    prefix = "Debt to clear: "
+    full_header = f"{prefix}{', '.join(ids)}"
+    if len(full_header) <= budget:
+        header = full_header
+    else:
+        kept: list[str] = []
+        total = len(ids)
+        for idx, did in enumerate(ids):
+            rem = total - (idx + 1)
+            suffix = f" (+{rem} more)" if rem > 0 else ""
+            cand_hdr = f"{prefix}{', '.join(kept + [did])}{suffix}"
+            if len(cand_hdr) <= budget:
+                kept.append(did)
+            else:
+                break
+        if not kept:
+            return full_header[:budget]
+        rem = total - len(kept)
+        header = f"{prefix}{', '.join(kept)}" + (f" (+{rem} more)" if rem > 0 else "")
+        return header[:budget]
+
+    lines = [header]
+    for d in unique_debts:
         did = str(d.get("debt_id") or "").strip()
         sev = str(d.get("severity") or "minor")
         gate = str(d.get("gate") or "gate_b")
@@ -372,13 +402,16 @@ def format_debt_to_clear_section(open_debts: list[Mapping[str, Any]], *, max_cha
     return out[:budget]
 
 
+_EXISTING_DEBT_BLOCK_RE = re.compile(r"(?ms)\n*^Debt to clear:.*?(?=\n\n(?!-\s)|\Z)")
+
+
 def attach_debt_to_order(order_text: str, open_debts: list[Mapping[str, Any]], *, max_chars: int = 1500) -> str:
-    """Append 'Debt to clear' section (<=1500 chars) to the next family/repo order when open debt exists."""
+    """Idempotently replace or append a single 'Debt to clear' section (<=1500 chars) on the next order."""
     section = format_debt_to_clear_section(open_debts, max_chars=max_chars)
     if not section:
         return order_text
-    base = str(order_text or "").rstrip("\n")
-    return f"{base}\n\n{section}\n"
+    cleaned = _EXISTING_DEBT_BLOCK_RE.sub("", str(order_text or "")).rstrip("\n")
+    return f"{cleaned}\n\n{section}\n"
 
 
 def verify_and_clear_debt(
