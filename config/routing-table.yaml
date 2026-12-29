@@ -1,0 +1,117 @@
+# Provider-agnostic, role-based model and effort routing table (PLT-274 / RULE-GOV-05).
+# Benchmark pillar scores use confidence shrink: s = c * norm + (1 - c) * baseline, c in {1.0, 0.75, 0.25}.
+version: 1
+band_floors:
+  S1: 0.55
+  S2: 0.70
+  S3: 0.80
+  S4: 0.88
+role_deltas:
+  polling: -0.10
+  summary: -0.10
+  docs: -0.05
+  implementer: 0.00
+  reviewer: 0.05
+  architect: 0.06
+risk_flag_deltas:
+  saga: 0.05
+  idempotency: 0.03
+  security: 0.06
+tier_order: [T1, T2, T3, T4]
+profiles:
+  - tier: T1
+    model: role-tier-1-fast
+    concrete_model: gemini-4-carbon-low
+    provider: provider-a
+    effort: low
+    supported_efforts: [low]
+    thinking_mode: "off"
+    thinking_budget: 0
+    temperature: 0.2
+    max_output_tokens: 2048
+    context_window: 64000
+    estimated_cost_per_step: 0.002
+    latency_ms: 450
+    rate_limit_remaining: 500
+    tool_use: true
+    provider_available: true
+    pillars:
+      coding: {norm: 0.62, baseline: 0.55, c: 0.75, source_url: "https://benchmarks.example.invalid/coding", date: "2026-12-01"}
+      agentic: {norm: 0.60, baseline: 0.55, c: 0.75, source_url: "https://benchmarks.example.invalid/agentic", date: "2026-12-01"}
+      reasoning: {norm: 0.58, baseline: 0.55, c: 0.75, source_url: "https://benchmarks.example.invalid/reasoning", date: "2026-12-01"}
+      longctx: {norm: 0.65, baseline: 0.55, c: 0.75, source_url: "https://benchmarks.example.invalid/longctx", date: "2026-12-01"}
+      instruct: {norm: 0.70, baseline: 0.55, c: 1.0, source_url: "https://benchmarks.example.invalid/instruct", date: "2026-12-01"}
+      security: {norm: 0.58, baseline: 0.55, c: 0.75, source_url: "https://benchmarks.example.invalid/security", date: "2026-12-01"}
+      speed: {norm: 0.95, baseline: 0.70, c: 1.0, source_url: "https://benchmarks.example.invalid/speed", date: "2026-12-01"}
+  - tier: T2
+    model: role-tier-2-balanced
+    concrete_model: gemini-4-neon-medium
+    provider: provider-a
+    effort: medium
+    supported_efforts: [medium]
+    thinking_mode: "on"
+    thinking_budget: 4096
+    temperature: 0.2
+    max_output_tokens: 4096
+    context_window: 128000
+    estimated_cost_per_step: 0.008
+    latency_ms: 900
+    rate_limit_remaining: 300
+    tool_use: true
+    provider_available: true
+    pillars:
+      coding: {norm: 0.78, baseline: 0.65, c: 1.0, source_url: "https://benchmarks.example.invalid/coding", date: "2026-12-01"}
+      agentic: {norm: 0.76, baseline: 0.65, c: 1.0, source_url: "https://benchmarks.example.invalid/agentic", date: "2026-12-01"}
+      reasoning: {norm: 0.77, baseline: 0.65, c: 1.0, source_url: "https://benchmarks.example.invalid/reasoning", date: "2026-12-01"}
+      longctx: {norm: 0.80, baseline: 0.65, c: 0.75, source_url: "https://benchmarks.example.invalid/longctx", date: "2026-12-01"}
+      instruct: {norm: 0.82, baseline: 0.65, c: 1.0, source_url: "https://benchmarks.example.invalid/instruct", date: "2026-12-01"}
+      security: {norm: 0.76, baseline: 0.65, c: 0.75, source_url: "https://benchmarks.example.invalid/security", date: "2026-12-01"}
+      speed: {norm: 0.80, baseline: 0.65, c: 1.0, source_url: "https://benchmarks.example.invalid/speed", date: "2026-12-01"}
+  - tier: T3
+    model: role-tier-3-strong
+    concrete_model: gemini-4-neon-high
+    provider: provider-b
+    effort: high
+    supported_efforts: [high]
+    thinking_mode: "on"
+    thinking_budget: 8192
+    temperature: 0.1
+    max_output_tokens: 8192
+    context_window: 200000
+    estimated_cost_per_step: 0.020
+    latency_ms: 1600
+    rate_limit_remaining: 150
+    tool_use: true
+    provider_available: true
+    pillars:
+      coding: {norm: 0.89, baseline: 0.75, c: 1.0, source_url: "https://benchmarks.example.invalid/coding", date: "2026-12-01"}
+      agentic: {norm: 0.88, baseline: 0.75, c: 1.0, source_url: "https://benchmarks.example.invalid/agentic", date: "2026-12-01"}
+      reasoning: {norm: 0.90, baseline: 0.75, c: 1.0, source_url: "https://benchmarks.example.invalid/reasoning", date: "2026-12-01"}
+      longctx: {norm: 0.88, baseline: 0.75, c: 1.0, source_url: "https://benchmarks.example.invalid/longctx", date: "2026-12-01"}
+      instruct: {norm: 0.90, baseline: 0.75, c: 1.0, source_url: "https://benchmarks.example.invalid/instruct", date: "2026-12-01"}
+      security: {norm: 0.89, baseline: 0.75, c: 1.0, source_url: "https://benchmarks.example.invalid/security", date: "2026-12-01"}
+      speed: {norm: 0.72, baseline: 0.65, c: 1.0, source_url: "https://benchmarks.example.invalid/speed", date: "2026-12-01"}
+  - tier: T4
+    model: role-tier-4-max
+    concrete_model: claude-opus-5-5-high
+    provider: provider-b
+    effort: high
+    supported_efforts: [high]
+    thinking_mode: "on"
+    thinking_budget: 16384
+    temperature: 0.1
+    max_output_tokens: 16384
+    context_window: 256000
+    estimated_cost_per_step: 0.045
+    latency_ms: 2400
+    rate_limit_remaining: 80
+    tool_use: true
+    provider_available: true
+    pillars:
+      coding: {norm: 0.96, baseline: 0.80, c: 1.0, source_url: "https://benchmarks.example.invalid/coding", date: "2026-12-01"}
+      agentic: {norm: 0.95, baseline: 0.80, c: 1.0, source_url: "https://benchmarks.example.invalid/agentic", date: "2026-12-01"}
+      reasoning: {norm: 0.97, baseline: 0.80, c: 1.0, source_url: "https://benchmarks.example.invalid/reasoning", date: "2026-12-01"}
+      longctx: {norm: 0.95, baseline: 0.80, c: 1.0, source_url: "https://benchmarks.example.invalid/longctx", date: "2026-12-01"}
+      instruct: {norm: 0.96, baseline: 0.80, c: 1.0, source_url: "https://benchmarks.example.invalid/instruct", date: "2026-12-01"}
+      security: {norm: 0.97, baseline: 0.80, c: 1.0, source_url: "https://benchmarks.example.invalid/security", date: "2026-12-01"}
+      speed: {norm: 0.65, baseline: 0.60, c: 1.0, source_url: "https://benchmarks.example.invalid/speed", date: "2026-12-01"}

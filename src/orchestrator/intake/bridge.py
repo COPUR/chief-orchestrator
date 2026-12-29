@@ -39,9 +39,9 @@ VALID_EFFORTS = frozenset({"low", "medium", "high"})
 
 
 def validate_effort(effort: str | None) -> str:
-    """Validate per-order effort setting; default safely to 'low' when unset, fail closed otherwise."""
+    """Validate per-order effort setting; fail closed when unset or invalid (no default effort, RULE-GOV-05)."""
     if effort is None or str(effort).strip() == "":
-        return "low"
+        raise ValueError("effort is required (no default effort; RULE-GOV-05)")
     val = str(effort).strip().lower()
     if val not in VALID_EFFORTS:
         raise ValueError(f"invalid agy effort {effort!r}; must be one of {sorted(VALID_EFFORTS)}")

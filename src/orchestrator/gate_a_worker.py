@@ -147,7 +147,7 @@ def _project_id_from_config(cfg_path: str, family_slug: str) -> str:
 
 
 def compute_gate_a_activity_timeout_s(cfg_data: dict[str, Any]) -> int:
-    """Compute activity start_to_close_timeout >= max configured provider timeout_s."""
+    """Compute max configured provider timeout_s (floor 60s)."""
     gate_a = cfg_data.get("gate_a") or {}
     providers = gate_a.get("providers") or {}
     max_t = 60
@@ -160,29 +160,112 @@ def compute_gate_a_activity_timeout_s(cfg_data: dict[str, Any]) -> int:
     return max_t
 
 
-def _resolve_kaneo_task_id(base_url: str, api_key: str, card_key: str, cfg_path: str = "") -> str:
-    proj, _, num_str = card_key.partition("-")
+def effective_gate_a_activity_timeout_s(cfg_data: dict[str, Any]) -> int:
+    """Compute Temporal activity start_to_close_timeout with headroom above provider timeout_s (300s..900s)."""
+    provider_t = compute_gate_a_activity_timeout_s(cfg_data)
+    return min(900, max(300, provider_t * 2 + 60))
+
+
+_TRANSIENT_TIMEOUT_MARKERS = (
+    "timeouterror",
+    "timed out",
+    "starttoclose",
+    "scheduletoclose",
+    "provider_timeout",
+    "deadlineexceeded",
+)
+
+
+def _is_transient_timeout_error(exc_or_reason: BaseException | str) -> bool:
+    if isinstance(exc_or_reason, (TimeoutError, asyncio.TimeoutError)):
+        return True
+    cur: BaseException | None = exc_or_reason if isinstance(exc_or_reason, BaseException) else None
+    while cur is not None:
+        if isinstance(cur, (TimeoutError, asyncio.TimeoutError)):
+            return True
+        if any(m in f"{type(cur).__name__}: {cur}".lower() for m in _TRANSIENT_TIMEOUT_MARKERS):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    text = str(exc_or_reason or "").lower()
+    return any(m in text for m in _TRANSIENT_TIMEOUT_MARKERS)
+
+
+def _resolve_kaneo_task_id(
+    base_url: str,
+    api_key: str,
+    card_key_or_pid: str,
+    cfg_path_or_card: str = "",
+    *,
+    cfg_path: str = "",
+    task_id: str = "",
+    getter: Callable[[str], tuple[int, dict[str, Any]]] | None = None,
+) -> str:
+    """Resolve Kaneo task ID via explicit TaskId or project tasks (top-level/wrapped columns, plannedTasks, archivedTasks)."""
+    # Support both (base_url, api_key, card_key, cfg_path=...) and (base_url, api_key, project_id, card_key, ...)
+    if "-" in card_key_or_pid and not cfg_path_or_card.count("-"):
+        card_key = card_key_or_pid
+        effective_cfg = cfg_path or cfg_path_or_card
+        proj, _, num_str = card_key.partition("-")
+        pid = _project_id_from_config(effective_cfg, proj) if effective_cfg else ""
+    else:
+        pid = card_key_or_pid
+        card_key = cfg_path_or_card
+        proj, _, num_str = card_key.partition("-")
+
     headers = {"x-api-key": api_key} if api_key else {}
-    pid = _project_id_from_config(cfg_path, proj) if cfg_path else ""
+
+    def _http_get(url: str) -> tuple[int, dict[str, Any]]:
+        import time as _time
+        backoffs = (0.05, 0.1)
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                if getter is not None:
+                    st, payload = getter(url)
+                else:
+                    req = urllib.request.Request(url, headers=headers, method="GET")
+                    with urllib.request.urlopen(req, timeout=15) as resp:
+                        st, payload = int(getattr(resp, "status", 200)), json.loads(resp.read().decode("utf-8"))
+                if st == 503 and attempt < 2:
+                    _time.sleep(backoffs[attempt])
+                    continue
+                return st, payload
+            except urllib.error.HTTPError as exc:
+                if exc.code == 503 and attempt < 2:
+                    last_exc = exc
+                    _time.sleep(backoffs[attempt])
+                    continue
+                raise
+        raise RuntimeError(f"Kaneo HTTP 503 exhausted retries: {last_exc}")
+
+    if task_id:
+        try:
+            st, obj = _http_get(f"{base_url.rstrip('/')}/api/task/{task_id}")
+            if st == 200 and isinstance(obj, dict) and str(obj.get("number", "")) == num_str:
+                return str(obj.get("id") or task_id)
+        except Exception:
+            pass
+
     if not pid:
         raise UnknownProjectError(f"project {proj!r} is not configured in kaneo.expected_owners (no 404 fallback)")
     try:
         page = 1
         total_pages = 1
         while page <= total_pages:
-            req = urllib.request.Request(
-                f"{base_url.rstrip('/')}/api/task/tasks/{pid}?page={page}",
-                headers=headers,
-                method="GET",
-            )
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            cols = ((data.get("data") or {}).get("columns") or []) if isinstance(data, dict) else []
-            for col in cols:
-                for t in (col.get("tasks") or []) if isinstance(col, dict) else []:
-                    if isinstance(t, dict) and str(t.get("number", "")) == num_str and t.get("id"):
-                        return str(t["id"])
-            pag = (data.get("pagination") or {}) if isinstance(data, dict) else {}
+            _, data = _http_get(f"{base_url.rstrip('/')}/api/task/tasks/{pid}?page={page}&limit=100")
+            root_obj = data.get("data", data) if isinstance(data, dict) else {}
+            if not isinstance(root_obj, dict):
+                root_obj = {}
+            candidates: list[dict[str, Any]] = []
+            for col in (root_obj.get("columns") or []):
+                if isinstance(col, dict):
+                    candidates.extend(t for t in (col.get("tasks") or []) if isinstance(t, dict))
+            for bucket in ("plannedTasks", "archivedTasks"):
+                candidates.extend(t for t in (root_obj.get(bucket) or []) if isinstance(t, dict))
+            for t in candidates:
+                if str(t.get("number", "")) == num_str and t.get("id"):
+                    return str(t["id"])
+            pag = (data.get("pagination") or root_obj.get("pagination") or {}) if isinstance(data, dict) else {}
             try:
                 total_pages = max(1, int(pag.get("totalPages") or 1))
             except (TypeError, ValueError):
@@ -289,11 +372,17 @@ def _parse_draft_file(draft_path: pathlib.Path, sha: str) -> CardDraft | None:
         raise UnparseableCardIdError(f"missing valid Card: line in {draft_path.name}")
     card_key = validate_card_key(card_line_m.group(1))
 
-    family = card_key.split("-", 1)[0]
+    fam_m = re.search(r"(?im)^Family:\s*(\S+)", text)
+    family = fam_m.group(1).strip().upper() if fam_m else card_key.split("-", 1)[0]
     repo_m = re.search(r"(?im)^Repository:\s*(\S+)", text)
     target_repo = repo_m.group(1).strip() if repo_m else "COPUR/chief-orchestrator"
     feat_m = re.search(r"(?im)^(?:Feature file|Gherkin):\s*(\S+)", text)
     feature_path = feat_m.group(1).strip() if feat_m else ""
+    mapping_ok = True
+    for fld in ("UseCaseId", "FeatureSetId", "FeatureId"):
+        fm = re.search(rf"(?im)^{fld}:\s*(.+)$", text)
+        if fm and "unmapped" in fm.group(1).strip().lower():
+            mapping_ok = False
     companion_card = draft_path.with_suffix(".card.md")
     try:
         card_text = companion_card.read_text(encoding="utf-8") if companion_card.is_file() else ""
@@ -310,7 +399,7 @@ def _parse_draft_file(draft_path: pathlib.Path, sha: str) -> CardDraft | None:
         aidlc_evidence_present=False,
         dependencies=[],
         done_dependencies=[],
-        mapping_chain_complete=True,
+        mapping_chain_complete=mapping_ok,
         card_text=card_text,
     )
 
@@ -378,13 +467,16 @@ async def process_intake_once(
     cfg_data = (yaml.safe_load(cfg_p.read_text(encoding="utf-8")) or {}) if (cfg_p and cfg_p.exists()) else {}
     expected_owners = (cfg_data.get("kaneo") or {}).get("expected_owners") or {}
     roles = load_roles_config_from_yaml(cfg_p) if cfg_p else {}
-    activity_timeout_s = compute_gate_a_activity_timeout_s(cfg_data)
+    activity_timeout_s = effective_gate_a_activity_timeout_s(cfg_data)
 
     orders_dir = pathlib.Path(intake_dir)
     app_path = pathlib.Path(approvals_path)
     q_path = pathlib.Path(quarantine_path) if quarantine_path else None
     approved = _approved_shas(app_path)
-    quarantined = _load_quarantine(q_path)
+    raw_quarantined = _load_quarantine(q_path)
+    quarantined = {k: v for k, v in raw_quarantined.items() if not _is_transient_timeout_error(str(v))}
+    if len(quarantined) != len(raw_quarantined):
+        _save_quarantine(q_path, quarantined)
     results: list[dict[str, Any]] = []
     quarantined_count = 0
 
@@ -441,6 +533,10 @@ async def process_intake_once(
             results.append({"workflow_id": sha, "card_key": ck, "status": "already_started"})
         except Exception as exc:
             reason = _mask_secret(f"{type(exc).__name__}: {exc}")
+            if _is_transient_timeout_error(exc):
+                logging.getLogger("gate_a_worker").warning("transient timeout for %s (not quarantining): %s", ck, reason)
+                results.append({"workflow_id": sha, "card_key": ck, "status": "transient_timeout", "reason": reason})
+                continue
             logging.getLogger("gate_a_worker").warning("quarantining %s: %s", ck, reason)
             quarantined[sha] = reason
             _save_quarantine(q_path, quarantined)

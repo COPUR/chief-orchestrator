@@ -19,6 +19,7 @@ from temporalio import activity
 
 from . import kaneo_assign
 from .mask import mask
+from .model_routing import MissingRoutingDecisionError
 
 LOG = logging.getLogger(__name__)
 TSI_TZ = dt.timezone(dt.timedelta(hours=3), name="TSİ")
@@ -56,6 +57,10 @@ class DispatchTimeoutError(VmDispatchError):
 
 class VmDispatchFailure(VmDispatchError):
     """Raised when agy_dispatch.sh exits non-zero or reports status != ok."""
+
+
+class MissingCapabilityTierError(VmDispatchError, MissingRoutingDecisionError):
+    """Raised fail-closed when dispatch has no valid scored routing decision or routed capability_tier."""
 
 
 def _now_tsi() -> str:
@@ -150,8 +155,8 @@ def build_dispatch_command(
     return cmd
 
 
-def _default_runner(cmd: list[str], *, timeout: int) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, shell=False, text=True, capture_output=True, timeout=timeout)
+def _default_runner(cmd: list[str], *, timeout: int, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, shell=False, text=True, capture_output=True, timeout=timeout, env=dict(env) if env is not None else None)
 
 
 def _load_idempotency_store(state_file: pathlib.Path) -> dict:
@@ -266,10 +271,14 @@ def dispatch_vm_chief_order(
     attempt_key: str = "",
     conversation_id: str | None = None,
     task_id: str = "",
+    capability_tier: str = "",
     runner: Callable[..., subprocess.CompletedProcess] | None = None,
     kaneo_poster: Callable[..., dict] | None = None,
     legacy_dispatch: Callable[[], dict] | None = None,
     kaneo_transport: Callable[..., tuple[int, dict]] | None = None,
+    routing_decision: dict[str, Any] | None = None,
+    visibility_store: Any = None,
+    refusal_ledger: Any = None,
 ) -> dict:
     """Dispatch a family chief order inside the Linux VM and record outcome in Kaneo + Temporal."""
     vcfg = cfg["vm_dispatch"]
@@ -300,9 +309,74 @@ def dispatch_vm_chief_order(
     secret = load_vm_secret(vcfg.get("kaneo_secret_file", ""))
     exec_fn = runner or _default_runner
     ts_tsi = _now_tsi()
-
+    from . import config as _cfg_mod
     import contextlib
+    import inspect as _inspect
+    import re as _re
     from . import locks as _locks
+    from . import model_routing as _mr
+
+    runner_accepts_env = (runner is None) or ("env" in _inspect.signature(exec_fn).parameters)
+    dispatch_env: dict[str, str] = {**os.environ}
+    routed: dict[str, Any] | None = None
+    norm_tier = str(capability_tier or "").strip().lower()
+    resolved_effort = ""
+
+    if routing_decision is not None:
+        try:
+            routed = _mr.validate_routing_decision(routing_decision)
+        except (_mr.InvalidRoutingAttributeError, _mr.MissingRoutingDecisionError) as exc:
+            _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=str(exc), ledger=refusal_ledger)
+            raise
+    elif visibility_store is not None:
+        try:
+            routed = _mr.require_routing_decision(card_key or fam, visibility_store=visibility_store)
+        except (_mr.MissingRoutingDecisionError, _mr.InvalidRoutingAttributeError, _mr.RoutingVisibilityUnavailableError) as exc:
+            _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=str(exc), ledger=refusal_ledger)
+            raise
+    else:
+        tier_map = _cfg_mod.chief_feed_env()["tier_effort_map"]
+        if not norm_tier and order_path:
+            op = pathlib.Path(os.path.expanduser(str(order_path)))
+            if op.is_file():
+                otxt = op.read_text(encoding="utf-8", errors="replace")
+                tm = _re.search(r"(?im)^(?:CapabilityTier|Tier|Effort):\s*(\S+)", otxt)
+                if tm:
+                    norm_tier = tm.group(1).strip().lower()
+        if norm_tier and norm_tier in tier_map:
+            routed = _mr.resolve_routing_for_capability_tier(
+                card_key=card_key or fam,
+                family=fam,
+                capability_tier=norm_tier,
+                ledger=refusal_ledger,
+            )
+        elif runner_accepts_env or bool(vcfg.get("require_routed_tier")) or bool(vcfg.get("require_routing")):
+            reason = (
+                f"missing or unknown routed capability_tier {capability_tier!r} and no routing_decision "
+                f"for {card_key or fam}; refusing default effort/model/thinking"
+            )
+            _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=reason, ledger=refusal_ledger)
+            raise MissingCapabilityTierError(reason)
+
+    if routed is not None:
+        resolved_effort = str(routed["effort"])
+        norm_tier = norm_tier or str(routed["tier"]).lower()
+        try:
+            concrete_model = _mr.resolve_adapter_model(str(routed["model"]), resolved_effort)
+        except _mr.InvalidRoutingAttributeError as exc:
+            _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=str(exc), ledger=refusal_ledger)
+            raise
+        routed = {**routed, "concrete_model": concrete_model}
+        dispatch_env.update(
+            {
+                "AGY_MODEL": concrete_model,
+                "AGY_LOGICAL_MODEL": str(routed["model"]),
+                "AGY_EFFORT": resolved_effort,
+                "AGY_THINKING_MODE": str(routed["thinking_mode"]),
+                "AGY_THINKING_BUDGET": str(routed["thinking_budget"]),
+                "CHIEF_CAPABILITY_TIER": norm_tier,
+            }
+        )
 
     lcfg = cfg.get("locks") or {}
     try:
@@ -313,7 +387,10 @@ def dispatch_vm_chief_order(
                 stack.enter_context(lm.hold(_locks.resources.family_slot(fam), owner))
                 if card_key:
                     stack.enter_context(lm.hold(_locks.resources.worktree(card_key), owner))
-            proc = exec_fn(cmd, timeout=timeout_s)
+            if runner_accepts_env:
+                proc = exec_fn(cmd, timeout=timeout_s, env=dispatch_env)
+            else:
+                proc = exec_fn(cmd, timeout=timeout_s)
     except subprocess.TimeoutExpired as exc:
         outcome = _redact(
             {
@@ -357,6 +434,9 @@ def dispatch_vm_chief_order(
             "result_path": str(result_path),
             "timestamp_tsi": ts_tsi,
             "idempotent_replay": False,
+            "capability_tier": norm_tier,
+            "effort": resolved_effort,
+            "routing_decision": _mr.build_routing_memo(routed) if routed is not None else None,
         },
         secret,
     )

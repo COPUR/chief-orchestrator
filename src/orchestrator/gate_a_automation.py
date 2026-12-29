@@ -200,9 +200,12 @@ def order_drafting_topological(
 CANONICAL_REPO_MAP: dict[str, set[str]] = {
     "LP": {"COPUR/LoanPayment_POC"},
     "LEND": {"COPUR/enhanced-loan-management"},
-    "ELMS": {"COPUR/enhanced-loan-management"},
+    "ELMS": {"COPUR/enhanced-loan-management", "COPUR/enterprise-loan-management-system"},
     "CBDC": {"COPUR/enterprise-loan-management-system"},
     "OPF": {"COPUR/OPF_Agentive_Platform_V4"},
+    "DEN": {"COPUR/daily-ev-news-agent"},
+    "MSF": {"COPUR/MasruFi_Framework"},
+    "CON": {"COPUR/EV_PnC_Consent_decision"},
     "PLT": {"COPUR/chief-orchestrator", "COPUR/EV_PNC_docs"},
 }
 
@@ -212,15 +215,21 @@ class RepoRegistry:
         self._mapping = {k.upper(): set(v) for k, v in mapping.items()}
 
     @classmethod
-    def from_orchestrator_yaml(cls, config_path: str | Path) -> "RepoRegistry":
+    def from_config_dict(cls, data: dict[str, Any] | None) -> "RepoRegistry":
         mapping: dict[str, set[str]] = {k: set(v) for k, v in CANONICAL_REPO_MAP.items()}
-        data = yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}
-        for entry in data.get("repos") or []:
+        for entry in (data or {}).get("repos") or []:
+            if not isinstance(entry, dict):
+                continue
             chief = str(entry.get("chief", "")).upper().strip()
             repo = str(entry.get("repo", "")).strip()
             if chief and repo:
                 mapping.setdefault(chief, set()).add(repo)
         return cls(mapping)
+
+    @classmethod
+    def from_orchestrator_yaml(cls, config_path: str | Path) -> "RepoRegistry":
+        data = yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}
+        return cls.from_config_dict(data if isinstance(data, dict) else {})
 
     def validate(self, card_key: str, family: str, target_repo: str) -> tuple[bool, str]:
         prefix = card_key.split("-", 1)[0].upper() if "-" in card_key else ""
@@ -356,9 +365,31 @@ class CardDraft:
     card_text: str | None = None
 
 
-def evaluate_checklist_gaps(draft: CardDraft, registry: RepoRegistry | None = None) -> list[str]:
+def _has_embedded_gherkin(card_text: str | None) -> bool:
+    txt = str(card_text or "")
+    return bool(re.search(r"(?m)^\s*Feature:\s+\S", txt) and re.search(r"(?m)^\s*Scenario(?:\s+Outline)?:\s+\S", txt))
+
+
+def _is_valid_repo_relative_feature(feature_path: str) -> bool:
+    fp = str(feature_path or "").strip()
+    if not fp or not fp.endswith(".feature"):
+        return False
+    if fp.startswith("/") or fp.startswith("~") or ".." in Path(fp).parts:
+        return False
+    return True
+
+
+def evaluate_checklist_gaps(
+    draft: CardDraft,
+    registry: RepoRegistry | None = None,
+    *,
+    repo_registry: RepoRegistry | None = None,
+) -> list[str]:
     gaps: list[str] = []
-    if not draft.feature_path or not Path(draft.feature_path).exists():
+    fp = str(draft.feature_path or "").strip()
+    has_local = bool(fp and Path(fp).exists())
+    has_rel_embedded = _is_valid_repo_relative_feature(fp) and _has_embedded_gherkin(draft.card_text)
+    if not has_local and not has_rel_embedded:
         gaps.append("missing_gherkin_feature")
     if draft.aidlc_required and not draft.aidlc_evidence_present:
         gaps.append("missing_aidlc_evidence")
@@ -367,7 +398,7 @@ def evaluate_checklist_gaps(draft: CardDraft, registry: RepoRegistry | None = No
         gaps.append(f"undone_dependencies:{','.join(sorted(undone))}")
     if not draft.mapping_chain_complete:
         gaps.append("incomplete_mapping_chain")
-    reg = registry or RepoRegistry(CANONICAL_REPO_MAP)
+    reg = repo_registry or registry or RepoRegistry(CANONICAL_REPO_MAP)
     ok, _ = reg.validate(draft.card_key, draft.family, draft.target_repo)
     if not ok:
         gaps.append("invalid_target_repo")
@@ -615,7 +646,7 @@ async def run_gate_a_activity(inp: GateAChecklistInput) -> dict[str, Any]:
 class GateAAutomationWorkflow:
     @workflow.run
     async def run(self, inp: GateAChecklistInput) -> dict[str, Any]:
-        timeout_s = max(60, int(getattr(inp, "activity_timeout_s", 300) or 300))
+        timeout_s = max(300, int(getattr(inp, "activity_timeout_s", 300) or 300))
         return await workflow.execute_activity(
             run_gate_a_activity,
             inp,

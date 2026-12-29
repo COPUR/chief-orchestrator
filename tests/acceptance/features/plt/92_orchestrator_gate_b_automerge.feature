@@ -11,11 +11,11 @@ Feature: Autonomous Orchestrator Gate B Evaluation, Squash-Merge, and Report-Onl
     Then "--model gemini-helium-high" and "--effort high" are passed
 
   @UC-PLT-59 @PLT-FS-11 @PLT-F92 @p0 @model-effort @negative
-  Scenario: Invalid effort fails closed and unset effort defaults to low
-    Given an order specifies an invalid effort "ultra"
+  Scenario: Invalid or unset effort fails closed
+    Given an order specifies an invalid effort "ultra" or leaves effort unset
     When effort validation runs
     Then it fails closed with a validation error
-    And when effort is unset it defaults safely to "low"
+    And when effort is unset it fails closed without defaulting to "low"
 
   @UC-PLT-59 @PLT-FS-11 @PLT-F92 @p0 @gate-b
   Scenario: Gate B evaluates >= 85% bundle and per-module coverage without human approval wait

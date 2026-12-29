@@ -41,3 +41,5 @@ severity:
 - Java 25 LTS only (never 26 or 27). Spring Boot version as pinned by each repo.
 
 Domain modules load only when paths or role match: 10-db-jpa, 20-go-rust-async, 30-kafka-rabbitmq-redis, 40-security-oidc-k8s.
+
+- **[BLOCKER][RULE-GOV-05] Autonomous Fail-Closed Model & Effort Routing (DEC-16):** Every agent dispatch MUST be preceded by a logged, justified routing decision computed autonomously inside the orchestrator (no external bot in the loop) evaluating the full model-attribute set, persisted in Temporal workflow state, memo, and visibility search attributes (`RoutingTier`, `RoutingModel`, `RoutingBand`, `RoutingEffort`, `RoutingThinking`), recorded in append-only `agent_economics` (`prompt_sha256`, zero PII/prompt body), reconciled via Temporal Schedule `routing-reconcile` (15m, `SKIP`), and failing closed on missing/invalid attributes or Temporal visibility outage (no silent fallback to `low`). Cross-ref: `policies/modules/model-effort-routing.md`, `policies/modules/rework-escalation.md` (`EL-170`).

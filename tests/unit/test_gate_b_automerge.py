@@ -21,7 +21,8 @@ def _green_inputs():
 
 
 def test_scenario1_and_2_per_order_model_effort_validation(tmp_path, monkeypatch):
-    assert B.validate_effort(None) == "low"
+    with pytest.raises(ValueError):
+        B.validate_effort(None)
     assert B.validate_effort("high") == "high"
     with pytest.raises(ValueError):
         B.validate_effort("ultra")

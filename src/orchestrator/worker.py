@@ -1,17 +1,18 @@
 import asyncio, concurrent.futures, os, logging
 from temporalio.worker import Worker
 from .client import connect
-from . import activities as A, chief_feed as CF, gate_b_prod as GBP, release_wf as RW, telegram_colab_llm as TLLM, vm_dispatch as VMD, workerboot as WB
+from . import activities as A, chief_feed as CF, gate_b_prod as GBP, model_routing as MR, release_wf as RW, telegram_colab_llm as TLLM, vm_dispatch as VMD, workerboot as WB
 from .workflows import CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, PolicyProgram, SweepWorkflow, PrGateWorkflow
 
 ACTS = [A.mac_guard, A.kaneo_card, A.render_spec, A.dispatch, VMD.dispatch_vm_chief_order, A.pr_snapshot, A.evaluate_ci, A.evaluate_approvals,
         A.tdd_gate, A.policy_gate, A.security_scan, A.zerosec_scan, A.merge_decision, A.kaneo_done, A.nudge, A.escalate, A.list_open_prs, A.record_sweep,
         TLLM.start_colab_llm_session, TLLM.stop_colab_llm_session,
         CF.chief_feed_inspect_board, CF.chief_feed_next_approved_order, CF.chief_feed_enqueue_order, CF.ba_mvp_iteration_generate,
-        GBP.gate_b_production_sweep_activity] + RW.ACTIVITIES + A.LIVE_ACTIVITIES
+        GBP.gate_b_production_sweep_activity,
+        MR.routing_compute_decision] + RW.ACTIVITIES + A.LIVE_ACTIVITIES
 
 
-WORKFLOWS = [CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, PolicyProgram, SweepWorkflow, PrGateWorkflow, TLLM.ColabLLMSessionWorkflow, CF.ChiefFeedWorkflow, CF.BaMvpIterationWorkflow, GBP.GateBProductionMergeWorkflow] + RW.WORKFLOWS
+WORKFLOWS = [CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, PolicyProgram, SweepWorkflow, PrGateWorkflow, TLLM.ColabLLMSessionWorkflow, CF.ChiefFeedWorkflow, CF.BaMvpIterationWorkflow, GBP.GateBProductionMergeWorkflow, MR.RoutingDecisionWorkflow] + RW.WORKFLOWS
 
 
 def build_workers(client, c, ex=None):
@@ -46,12 +47,28 @@ async def _intake_bridge_poller(client, c):
         await asyncio.sleep(interval)
 
 
+async def maybe_ensure_chief_feed_schedules(client, c):
+    """Idempotently ensure per-family chief feed schedules at startup on the designated queue (preserves CON/BA paused)."""
+    from . import config
+    env_cfg = config.chief_feed_env()
+    target_q = str(env_cfg.get("ensure_queue") or "").strip()
+    cur_q = str((c.get("worker") or {}).get("queue") or "").strip()
+    if not target_q or cur_q != target_q:
+        return None
+    try:
+        return await CF.ensure_chief_feed_schedules(client)
+    except Exception as exc:
+        logging.getLogger("orchestrator.worker").warning("chief feed schedule ensure skipped: %s", exc)
+        return None
+
+
 async def main():
     rot = WB.boot()
     try:
         from . import config
         c_ = config.load()
         c = await WB.connect_with_retry()
+        await maybe_ensure_chief_feed_schedules(c, c_)
         try:
             await GBP.ensure_gate_b_merge_schedule_with_retry(c)
         except Exception as exc:
