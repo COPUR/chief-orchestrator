@@ -60,7 +60,7 @@ class Env:
         self.debt = DE.DebtLedgerStore(tmp_path / "debt.jsonl")
         self.board = {"queued": [], "running": 0, "done": 0, "vm_dispatches": [], "recoveries": []}
         self.n = 76
-        monkeypatch.setattr(CF, "_RUNTIME_HOOKS", {})
+        monkeypatch.setattr(CF, "_RUNTIME_HOOKS", {"open_prs_fetcher": lambda repo: [dict(p) for p in self.prs]})
         monkeypatch.setattr(CF._cfg_mod, "chief_feed_env", lambda *a, **k: dict(self.env))
         real_cfg = CF._cfg_mod.cfg()
         monkeypatch.setattr(CF._cfg_mod, "cfg", lambda *a, **k: {**real_cfg, "vm_dispatch": self.vm})
