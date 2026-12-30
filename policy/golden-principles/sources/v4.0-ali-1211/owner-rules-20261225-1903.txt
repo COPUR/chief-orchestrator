@@ -1,0 +1,457 @@
+Multi-tenant mimariyi çalıştırılabilir referans şablonlarına (Flyway SQL + PgBouncer + Spring Boot + Rust/Axum + Go) dönüştürürken, oturum kayıtlarında yer alan ancak önceki özetlerde ayrı kural kodu almamış üç kritik üretim vakasını da v3.3 eki olarak kurallar setine dahil ettim.
+1. Kaynaklardan Eklenen 3 Kritik Üretim Kuralı (v3.3 Delta)
+Aşağıdaki üç madde, doğrudan20-go-rust-async.mdc ve 40-security-oidc-k8s.mdc modüllerine eklenecek tamamlayıcı kurallardır:
+ * [BLOCKER][RULE-CONC-07] Go Value Receiver ile sync.Mutex Kopyalama Yasağı: İçinde sync.Mutex veya sync.RWMutex barındıran struct metotlarını değer alıcısı (func (c Counter) Increment()) yerine işaretçi alıcısı (func (c *Counter) Increment()) ile tanımla; değer alıcısı her çağrıda struct ve kilidin yeni bir kopyasını oluşturduğu için eşzamanlı harita erişimini koruyamaz (go vet copylocks kontrolü).
+ * [CRITICAL][RULE-CONC-08] Sınırlı Eşzamanlılık (Bounded Concurrency / Semaphore): Veritabanından dönen yüz binlerce veya milyonlarca satırlık iş listesini her kayıt için doğrudan yeni bir goroutine ya da async görev açarak işleme; makine belleğini ve bağlantı havuzunu tüketmemek için sabit kapasiteli worker pool veya semaphore (golang.org/x/sync/semaphore, errgroup.SetLimit) kullan.
+ * [CRITICAL][RULE-SEC-10] Uyumluluk Denetim İzi (pgAudit) ve Admin Dışa Aktarım Koruması: GDPR, HIPAA ve SOC 2 gibi uyumluluk süreçlerinde yetkisiz erişim ve veri değişimlerini izlemek için PostgreSQL üzerinde pgAudit eklentisini veya ORM güncelleme kancalarını (audit hooks) etkinleştir; ayrıca /admin/export gibi dışa aktarım uçlarında açık rol kontrolü uygula ve ürün adlarındaki virgül gibi özel karakterlerin CSV yapısını bozmaması için standart CSV serileştirici kütüphaneler (ör. Apache Commons CSV) kullan.
+2. Çalıştırılabilir Multi-Tenant Referans Mimarisi (PostgreSQL RLS + PgBouncer + Keycloak)
+Bu referans mimari, tek veritabanlı multi-tenant kurulumda Keycloak ile farklı kiracılarda aynı e-posta adresiyle hesap açılırken karşılaşılan tekillik kısıtı sorununu ve değişmez (provider, subject_id) kimlik eşlemesini B2B çalışma alanı (workspace) modeliyle çözer.
+2.1. Flyway SQL Migration (V1__multi_tenant_rls_and_memberships.sql)
+> Kritik Uygulama Detayı: PostgreSQL'de tablo sahibi (owner) ve BYPASSRLS yetkili roller varsayılan olarak RLS filtrelerini atlar. Bu nedenle şema sahibi migration rolü (app_migrator) ile uygulamanın çalışma zamanında kullandığı NOBYPASSRLS kısıtlı rol (app_runtime) birbirinden ayrılır. Ayrıca parametreli sorgu protokolünde $1 bağlamaya izin vermeyen SET LOCAL string birleştirmesi yerine, SQL injection riskini önleyen yerleşik set_config('app.current_tenant', $1, true) fonksiyonu kullanılır.
+> 
+-- V1__multi_tenant_rls_and_memberships.sql
+
+-- 1) Çalışma zamanı rolü: Superuser ve BYPASSRLS yetkisi kesinlikle kapalıdır
+DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERErolname = 'app_runtime') THEN CREATE ROLE app_runtime LOGIN PASSWORD 'CHANGE_VIA_VAULT_ESO' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS; END IF; END $$;
+
+-- Yardımcı fonksiyon: Aktif transaction içindeki tenant_id'yi okur; tanımsızsa NULL döner (Fail-Closed)
+CREATE OR REPLACE FUNCTION current_app_tenant() RETURNS uuid
+    LANGUAGE sql STABLE
+AS $$ SELECT NULLIF(current_setting('app.current_tenant', true), '')::uuid; $$;
+
+-- 2) Kiracı (Tenant) ve Global Kullanıcı Tabloları
+CREATE TABLE tenants (
+    id          uuid PRIMARY KEY,
+    slug        varchar(64) NOT NULL UNIQUE,
+    name        varchar(255) NOT NULL,
+    status      varchar(32) NOT NULL DEFAULT 'ACTIVE',
+    created_at  timestamptz NOT NULL DEFAULT now()
+);
+
+-- Tek Keycloak Realm + Çoklu Kiracı (Workspace) Modeli:
+-- E-posta global kimlik anahtarı değildir; değişmez (provider, subject_id) esastır.
+CREATE TABLE users (
+    id              uuid PRIMARY KEY,
+    provider        varchar(32) NOT NULL,          -- ör. 'keycloak' veya 'google'
+    subject_id      varchar(255) NOT NULL,         -- OIDC 'sub' claim
+    primary_email   varchar(320) NOT NULL,
+    full_name       varchar(255),
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    last_login_at   timestamptz,
+    CONSTRAINT uq_users_provider_subject UNIQUE (provider, subject_id)
+);
+
+-- Aynı kullanıcının (aynı e-posta ile) birden fazla kiracıda farklı rollerle yer almasını sağlar.
+-- NOT: Kiracı başına tamamen izole hesap isteniyorsa users tablosuna tenant_id eklenip
+-- UNIQUE (tenant_id, LOWER(primary_email)) kısıtı kullanılır.
+CREATE TABLE tenant_memberships (
+    tenant_id       uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    user_id         uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    tenant_email    varchar(320) NOT NULL,         -- Kiracı içi iletişim e-postası
+    role            varchar(32) NOT NULL,          -- ör. 'TENANT_ADMIN', 'MEMBER'
+    status          varchar(32) NOT NULL DEFAULT 'ACTIVE',
+    joined_at       timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, user_id),
+    CONSTRAINT uq_membership_tenant_email UNIQUE (tenant_id, tenant_email)
+);
+
+CREATE INDEX idx_memberships_user_active ON tenant_memberships (user_id, tenant_id)
+    WHERE status = 'ACTIVE';
+
+-- 3) Örnek Kiracı İzolasyonlu İş Tablosu (Orders)
+CREATE TABLE orders (
+    id              uuid NOT NULL,
+    tenant_id       uuid NOT NULL REFERENCES tenants(id),
+    created_by      uuid NOT NULL,
+    total_cents     bigint NOT NULL CHECK (total_cents >= 0),
+    currency        char(3) NOT NULL DEFAULT 'TRY',
+    status          varchar(32) NOT NULL,
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    -- Kompozit PK ve FK kiracılar arası çapraz referansı şema seviyesinde engeller
+    PRIMARY KEY (tenant_id, id),
+    CONSTRAINT fk_orders_membership
+        FOREIGN KEY (tenant_id, created_by)
+        REFERENCES tenant_memberships (tenant_id, user_id)
+);
+
+CREATE INDEX idx_orders_tenant_created ON orders (tenant_id, created_at DESC);
+
+-- 4) Row-Level Security (RLS) Zorlaması (ENABLE + FORCE)
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+ALTER TABLE orders FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY orders_tenant_isolation_policy ON orders
+    FOR ALL
+    TO app_runtime
+    USING (tenant_id = current_app_tenant())
+    WITH CHECK (tenant_id = current_app_tenant());
+
+-- Çalışma zamanı rolüne yalnızca gerekli DML izinlerini ver (DDL yok)
+GRANT USAGE ON SCHEMA public TO app_runtime;
+GRANT SELECT, INSERT, UPDATE, DELETE ON tenants, users, tenant_memberships, orders TO app_runtime;
+
+2.2. PgBouncer Transaction Pooling Yapılandırması (pgbouncer.ini)
+Autoscaling ile onlarca pod'a çıkan servislerde veya binlerce anlık fonksiyon tetiklenen serverless mimarilerde PostgreSQL bağlantı limitini korumak için araya PgBouncer konumlandırılır. transaction modunda fiziksel bağlantı her COMMIT/ROLLBACK sonunda havuza döndüğü için set_config(..., true) ile atanan kiracı kimliği yalnızca o transaction süresince yaşar ve sonraki kiracıya sızmaz.
+[databases]
+prod_db = host=10.20.30.15 port=5432 dbname=appdb
+
+[pgbouncer]
+listen_addr = 0.0.0.0
+listen_port = 6432
+auth_type = scram-sha-256
+auth_file = /etc/pgbouncer/userlist.txt
+
+# Her transaction bitiminde fiziksel bağlantıyı havuza iade eder
+pool_mode = transaction
+default_pool_size = 40
+max_client_conn = 2000
+reserve_pool_size = 10
+reserve_pool_timeout = 3
+
+# PgBouncer 1.21+: JDBC / SQLx / pgx prepared statement çakışmalarını önler
+max_prepared_statements = 200
+
+# Güvenlik: Uygulamanın session-level parametre kirletmesini engeller
+ignore_startup_parameters = extra_float_digits, options
+server_tls_sslmode = verify-full
+
+2.3. Spring Boot (Java 25) — JWT Üyelik Doğrulaması ve Otomatik RLS Transaction Yöneticisi
+Bu yapıda geliştiricinin her repository metodunda elle SET LOCAL çağırmasına gerek kalmaz; JpaTransactionManager.doBegin genişletilerek açılan her @Transactional (salt okunur readOnly = true dahil) bloğunun başında kiracı bağlamı aynı fiziksel JDBC bağlantısına parametreli olarak işlenir.
+package com.example.platform.tenancy;
+
+import module java.base;
+import jakarta.persistence.EntityManagerFactory;
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.jdbc.datasource.DataSourceUtils;
+import org.springframework.orm.jpa.JpaTransactionManager;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.TransactionSystemException;
+import org.springframework.web.filter.OncePerRequestFilter;
+import javax.sql.DataSource;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+
+// 1) İstek Ömürlü Kiracı Bağlamı
+public final class TenantContext {
+    private static final ThreadLocal<UUID> CURRENT = new ThreadLocal<>();
+
+    private TenantContext() {}
+
+    public static void set(UUID tenantId) { CURRENT.set(Objects.requireNonNull(tenantId)); }
+    public static UUID getRequired() {
+        UUID id = CURRENT.get();
+        if (id == null) {
+            throw new IllegalStateException("Aktif TenantContext bulunamadı (fail-closed).");
+        }
+        return id;
+    }
+    public static Optional<UUID> getOptional() { return Optional.ofNullable(CURRENT.get()); }
+    public static void clear() { CURRENT.remove(); }
+}
+
+// 2) JWT + Üyelik Doğrulayıcı HTTP Filtresi (BOLA / Header Spoofing Korumalı)
+public class TenantResolutionFilter extends OncePerRequestFilter {
+
+    public interface MembershipVerifier {
+        boolean isActiveMember(String provider, String subjectId, UUID tenantId);
+    }
+
+    private final MembershipVerifier membershipVerifier;
+
+    public TenantResolutionFilter(MembershipVerifier membershipVerifier) {
+        this.membershipVerifier = membershipVerifier;
+    }
+
+    @Override
+    protected void doFilterInternal(
+            HttpServletRequest request,
+            HttpServletResponse response,
+            FilterChain chain) throws ServletException, java.io.IOException {
+
+        try {
+            Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+            if (auth != null && auth.getPrincipal() instanceof Jwt jwt) {
+                UUID tenantId = resolveAndVerifyTenant(request, jwt);
+                TenantContext.set(tenantId);
+            }
+            chain.doFilter(request, response);
+        } catch (SecurityException ex) {
+            response.sendError(HttpServletResponse.SC_FORBIDDEN, "Geçersiz veya yetkisiz kiracı erişimi.");
+        } finally {
+            TenantContext.clear(); // Thread havuzu sızıntısını önler
+        }
+    }
+
+    private UUID resolveAndVerifyTenant(HttpServletRequest request, Jwt jwt) {
+        // Öncelik 1: Token içinde IAM tarafından imzalanmış tekil tenant_id claim'i varsa
+        String tokenTenant = jwt.getClaimAsString("tenant_id");
+        if (tokenTenant != null && !tokenTenant.isBlank()) {
+            return parseUuidOrReject(tokenTenant);
+        }
+
+        // Öncelik 2: Çoklu çalışma alanı (Workspace) seçimi -> Üyelik doğrulaması zorunlu
+        String headerTenant = request.getHeader("X-Tenant-Id");
+        if (headerTenant == null || headerTenant.isBlank()) {
+            throw new SecurityException("Tenant bilgisi eksik.");
+        }
+        UUID requestedTenant = parseUuidOrReject(headerTenant);
+        boolean allowed = membershipVerifier.isActiveMember("keycloak", jwt.getSubject(), requestedTenant);
+        if (!allowed) {
+            throw new SecurityException("Kullanıcı bu kiracının aktif üyesi değil.");
+        }
+        return requestedTenant;
+    }
+
+    private UUID parseUuidOrReject(String raw) {
+        try {
+            return UUID.fromString(raw.trim());
+        } catch (IllegalArgumentException e) {
+            throw new SecurityException("Geçersiz UUID formatı.");
+        }
+    }
+}
+
+// 3) PgBouncer Transaction Pooling Uyumlu RLS Transaction Manager
+public class RlsJpaTransactionManager extends JpaTransactionManager {
+
+    private final DataSource dataSource;
+
+    public RlsJpaTransactionManager(EntityManagerFactory emf, DataSource dataSource) {
+        super(emf);
+        this.dataSource = dataSource;
+    }
+
+    @Override
+    protected void doBegin(Object transaction, TransactionDefinition definition) {
+        super.doBegin(transaction, definition);
+
+        // super.doBegin sonrasında autoCommit=false ile fiziksel bağlantı ayrılmıştır.
+        // is_local=true sayesinde ayar yalnızca bu transaction boyunca yaşar.
+        TenantContext.getOptional().ifPresent(tenantId -> {
+            Connection conn = DataSourceUtils.getConnection(dataSource);
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT set_config('app.current_tenant', ?, true)")) {
+                ps.setString(1, tenantId.toString());
+                ps.execute();
+            } catch (Exception ex) {
+                throw new TransactionSystemException("PostgreSQL RLS tenant bağlamı atanamadı.", ex);
+            }
+        });
+    }
+}
+
+2.4. Rust / Axum (sqlx + Keycloak JWKS Extractor) RLS Entegrasyonu
+Keycloak JWKS önbelleklemesi ve özel Axum FromRequestParts çıkarıcısı (AuthenticatedUser) üzerine kurulan bu şablon, doğrulanmış kiracı kimliğini tip güvenli bir TenantTx sarmalayıcısına bağlar.
+use axum::{
+    extract::{FromRequestParts, State},
+    http::{request::Parts, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde::{Deserialize, Serialize};
+use sqlx::{PgPool, Postgres, Transaction};
+use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub struct TenantScopedUser {
+    pub subject_id: String,
+    pub tenant_id: Uuid,
+    pub roles: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ProblemError {
+    error: &'static str,
+}
+
+impl IntoResponse for AuthTenantError {
+    fn into_response(self) -> Response {
+        let (status, msg) = match self {
+            Self::Unauthorized => (StatusCode::UNAUTHORIZED, "Geçersiz veya eksik Bearer token"),
+            Self::Forbidden => (StatusCode::FORBIDDEN, "Kiracı üyelik yetkisi doğrulanamadı"),
+            Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "Sunucu doğrulama hatası"),
+        };
+        (status, Json(ProblemError { error: msg })).into_response()
+    }
+}
+
+pub enum AuthTenantError {
+    Unauthorized,
+    Forbidden,
+    Internal,
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub pool: PgPool,
+    // JWKS önbelleği ve Keycloak config alanları buraya eklenir
+}
+
+// 1) PgBouncer + RLS Güvenli Transaction Sarmalayıcısı
+pub struct TenantTx<'a> {
+    tx: Transaction<'a, Postgres>,
+    pub tenant_id: Uuid,
+}
+
+impl<'a> TenantTx<'a> {
+    pub async fn begin(pool: &'a PgPool, tenant_id: Uuid) -> Result<Self, sqlx::Error> {
+        let mut tx = pool.begin().await?;
+
+        // Parametreli set_config(..., true) -> Sadece bu transaction ömrü boyunca geçerlidir
+        sqlx::query("SELECT set_config('app.current_tenant', $1, true)")
+            .bind(tenant_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+
+        Ok(Self { tx, tenant_id })
+    }
+
+    pub fn inner(&mut self) -> &mut Transaction<'a, Postgres> {
+        &mut self.tx
+    }
+
+    pub async fn commit(self) -> Result<(), sqlx::Error> {
+        self.tx.commit().await
+    }
+}
+
+// 2) Örnek Salt Okunur DTO Projection Handler'ı
+#[derive(Serialize, sqlx::FromRow)]
+pub struct OrderSummaryDto {
+    pub id: Uuid,
+    pub total_cents: i64,
+    pub currency: String,
+    pub status: String,
+}
+
+pub async fn list_orders(
+    State(state): State<AppState>,
+    user: TenantScopedUser, // JWKS + iss + aud + tenant üyeliği doğrulanmış kullanıcı
+) -> Result<Json<Vec<OrderSummaryDto>>, StatusCode> {
+    let mut ttx = TenantTx::begin(&state.pool, user.tenant_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    // Uygulama sorguda WHERE tenant_id unutsa bile PostgreSQL RLS diğer kiracıları gizler;
+    // indeks performansı için WHERE tenant_id = $1 açıkça tutulmaya devam edilir.
+    let rows = sqlx::query_as::<_, OrderSummaryDto>(
+        r#"
+        SELECT id, total_cents, currency, status
+        FROM orders
+        WHERE tenant_id = $1
+        ORDER BY created_at DESC
+        LIMIT 50
+        "#,
+    )
+    .bind(user.tenant_id)
+    .fetch_all(&mut **ttx.inner())
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    ttx.commit()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok(Json(rows))
+}
+
+2.5. Go (database/sql) — RLS Transaction ve Cursor Sızıntı Korumalı Şablon
+rows.Close() unutulduğunda DB CPU'su boş görünürken bağlantı havuzunun kilitlenmesini önlemek için defer rows.Close(), rows.Err() ve QueryContext disiplini doğrudan kiracı transaction yardımcı fonksiyonuyla birleştirilir.
+package tenancy
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+
+	"github.com/google/uuid"
+)
+
+type OrderSummaryDTO struct {
+	ID         uuid.UUID `json:"id"`
+	TotalCents int64     `json:"totalCents"`
+	Currency   string    `json:"currency"`
+	Status     string    `json:"status"`
+}
+
+// WithTenantTx: PgBouncer Transaction Pooling arkasında güvenli RLS scope açar.
+func WithTenantTx(
+	ctx context.Context,
+	db *sql.DB,
+	tenantID uuid.UUID,
+	readOnly bool,
+	fn func(tx *sql.Tx) error,
+) error {
+	if tenantID == uuid.Nil {
+		return errors.New("tenantID boş olamaz (fail-closed)")
+	}
+
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: readOnly})
+	if err != nil {
+		return fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// SET LOCAL yerine parametreli set_config(..., true) ile SQL injection riski engellenir
+	if _, err := tx.ExecContext(
+		ctx,
+		"SELECT set_config('app.current_tenant', $1, true)",
+		tenantID.String(),
+	); err != nil {
+		return fmt.Errorf("set rls tenant context: %w", err)
+	}
+
+	if err := fn(tx); err != nil {
+		return err
+	}
+
+	return tx.Commit()
+}
+
+// ListOrders: Hem indeks için açık tenant_id filtresi hem RLS savunması hem de cursor hijyeni uygular.
+func ListOrders(ctx context.Context, db *sql.DB, tenantID uuid.UUID) ([]OrderSummaryDTO, error) {
+	var result []OrderSummaryDTO
+
+	err := WithTenantTx(ctx, db, tenantID, true, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `
+			SELECT id, total_cents, currency, status
+			FROM orders
+			WHERE tenant_id = $1
+			ORDER BY created_at DESC
+			LIMIT 50
+		`, tenantID)
+		if err != nil {
+			return fmt.Errorf("query orders: %w", err)
+		}
+		defer rows.Close() // Bağlantı sızıntısını (pool exhaustion) önler
+
+		for rows.Next() {
+			var dto OrderSummaryDTO
+			if err := rows.Scan(&dto.ID, &dto.TotalCents, &dto.Currency, &dto.Status); err != nil {
+				return fmt.Errorf("scan order: %w", err)
+			}
+			result = append(result, dto)
+		}
+		return rows.Err() // Cursor iterasyon hatalarını yakalar
+	})
+
+	return result, err
+}
+
+3. Cursor / Claude Code İçin Kural Eki (.cursor/rules/50-multi-tenancy-saas.mdc Sonuna Eklenecek Bölüm)
+Önceki adımda oluşturduğumuz 50-multi-tenancy-saas.mdc dosyasının sonuna aşağıdaki uygulama sözleşmesini eklediğinde ve ./scripts/sync-ai-rules.sh betiğini çalıştırdığında, AI ajanları SQL ve repository kodu üretirken doğrudan bu şablonu temel alır:
+## 3. Kod Üretim Sözleşmesi (RLS + PgBouncer + Keycloak Implementation Contract)
+- **`[BLOCKER][RULE-MT-08]` PostgreSQL RLS Rol ve `set_config` Sözleşmesi:**
+  - Migration (DDL) sahibi rol ile uygulama çalışma zamanı (DML) rolünü ayır; uygulama rolünde `NOSUPERUSER` ve `NOBYPASSRLS` zorunludur.
+  - Kiracı tablolarında hem `ENABLE ROW LEVEL SECURITY` hem `FORCE ROW LEVEL SECURITY` tanımla; RLS politikasında hem `USING` hem `WITH CHECK` ifadelerini `NULLIF(current_setting('app.current_tenant', true), '')::uuid` üzerinden *fail-closed* kurgula.
+  - Uygulama katmanında string birleştirmeli `SET LOCAL` yazma; açık bir DB transaction'ı (`BEGIN ... COMMIT`) içinde parametreli `SELECT set_config('app.current_tenant', $1, true)` çalıştır.
+  - RLS aktif olsa dahi kompozit `(tenant_id, ...)` indekslerinin kullanılabilmesi için uygulama sorgularında `WHERE tenant_id = $1` koşulunu açıkça koru.
+
+Bu şablonları ve v3.3 delta kurallarını tek bir indirilebilir Markdown paketi veya CI/CD denetim dosyaları (ArchUnit, .golangci.yml, Semgrep, Kyverno) haline getirmemi ister misin?

@@ -1,0 +1,5 @@
+{"id":"af1","agent_name":"program-manager","text":"Prioritize sprint gate and OKR handoff","expected_areas":["management/decision"]}
+{"id":"af2","agent_name":"technology-architect","text":"Deploy kubernetes pod resource limit on AWS","expected_areas":["technology/architecture"]}
+{"id":"af3","agent_name":"","text":"Refactor unit test and endpoint handler","expected_areas":["implementation"]}
+{"id":"af4","agent_name":"business-architect","text":"Clarify tariff pricing and stakeholder ROI","expected_areas":["business"]}
+{"id":"af5","agent_name":"data-architect","text":"Tune PostgreSQL index and Kafka partition","expected_areas":["data"]}

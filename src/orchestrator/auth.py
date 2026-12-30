@@ -7,9 +7,29 @@ import base64, hashlib, hmac, json, secrets, subprocess, threading, time, urllib
 ROLES = {
     "viewer": {"read", "intake.read"},
     "release-manager": {"read", "plan", "intake.read", "intake.submit"},
-    "orchestrator": {"read", "decision.advise", "decision.record", "gui.deliver", "gui.read"},
-    "lead": {"read", "decision.advise", "decision.record", "decision.label", "model.promote", "model.rollback"},
-    "trainer": {"read", "training.run"},
+    "orchestrator": {
+        "read",
+        "decision.advise",
+        "decision.record",
+        "gui.deliver",
+        "gui.read",
+        "pipeline.collect",
+        "pipeline.tag",
+        "pipeline.mask",
+        "pipeline.shadow",
+    },
+    "lead": {
+        "read",
+        "decision.advise",
+        "decision.record",
+        "decision.label",
+        "model.promote",
+        "model.rollback",
+        "pipeline.label",
+        "pipeline.mask",
+        "pipeline.eval",
+    },
+    "trainer": {"read", "training.run", "pipeline.train"},
 }
 
 

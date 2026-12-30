@@ -24,18 +24,39 @@ async function boot() {
   $('#canvas').href = rs.canvas_url || '#'; await refresh(); }
 async function refresh() {
   const q = '?repo=' + encodeURIComponent(repo());
-  const [tl, pk, mx, lb, ev, ln, fd] = await Promise.all(['/api/timeline' + q, '/api/packages' + q, '/api/matrix' + q, '/api/leaderboard', '/api/events' + q, '/api/lanes', '/api/findings'].map(p => api(p).catch(e => ({ error: e.message }))));
-  renderLeaderboard(lb); renderLanes(ln); renderTimeline(tl); renderPackages(pk); renderMatrix(mx); renderPlanner(tl); renderEvents(ev); renderFindings(fd); }
+  const [tl, pk, mx, lb, ev, ln, fd, ch, bs] = await Promise.all(['/api/timeline' + q, '/api/packages' + q, '/api/matrix' + q, '/api/leaderboard', '/api/events' + q, '/api/lanes', '/api/findings', '/api/chiefs', '/api/bosses'].map(p => api(p).catch(e => ({ error: e.message }))));
+  renderLeaderboard(lb); renderChiefs(ch); renderBosses(bs); renderLanes(ln); renderTimeline(tl); renderPackages(pk); renderMatrix(mx); renderPlanner(tl); renderEvents(ev); renderFindings(fd); }
 function renderLeaderboard(lb) {
-  const max = Math.max(1, ...(lb.rows || []).map(r => r.xp)); $('#seed').textContent = lb.seed_as_of ? `seed ${lb.seed_as_of}` : '';
-  $('#leaderboard').replaceChildren(el('table', {}, el('tr', {}, el('th', {}, '#'), el('th', {}, 'Chief'), el('th', {}, 'XP'), el('th', {}, 'release XP'), el('th', {}, '')),
-    (lb.rows || []).map((r, i) => el('tr', {}, el('td', {}, i + 1), el('td', {}, r.name), el('td', {}, r.xp), el('td', {}, r.release_xp ? '+' + r.release_xp : '0'),
-      el('td', { style: 'width:40%' }, el('div', { class: 'xpbar' }, el('i', { style: `width:${Math.round(100 * r.xp / max)}%` })))))));
+  const max = Math.max(1, ...(lb.rows || []).map(r => r.xp)); $('#seed').textContent = lb.live_only ? `live data · ${lb.as_of || ''}` : (lb.seed_as_of ? `seed ${lb.seed_as_of}` : '');
+  $('#leaderboard').replaceChildren(el('table', {}, el('tr', {}, el('th', {}, '#'), el('th', {}, 'Chief'), el('th', {}, 'XP'), el('th', {}, 'Streak'), el('th', {}, 'Badges'), el('th', {}, '')),
+    (lb.rows || []).map((r, i) => el('tr', {}, el('td', {}, i + 1), el('td', {}, r.name), el('td', {}, r.xp), el('td', {}, (r.streak_days || 0) + 'd'),
+      el('td', {}, (r.badges || []).map(b => badge(b, 'verified'))),
+      el('td', { style: 'width:35%' }, el('div', { class: 'xpbar' }, el('i', { style: `width:${Math.round(100 * r.xp / max)}%` })))))));
   $('#badges').replaceChildren(...Object.entries(lb.repos || {}).map(([s, r]) => el('div', {}, el('b', {}, s + ': '),
     `${r.verified} verified · ${r.rejected} rejected · streak ${r.streak_days}d `, ...(r.badges.length ? r.badges.map(b => badge(b, 'verified')) : [badge('no badges yet', 'built')])))); }
+function renderChiefs(ch) {
+  if (ch.error) { $('#chiefs').replaceChildren(el('p', { class: 'muted' }, ch.error)); return; }
+  const rows = Object.values(ch.chiefs || {});
+  if (!rows.length) { $('#chiefs').replaceChildren(el('p', { class: 'muted' }, 'no chief activity recorded')); return; }
+  $('#chiefs').replaceChildren(el('table', {}, el('tr', {}, ['Chief', 'Repo', 'Mode', 'Current work', 'Last activity', 'Merged / CI / Done'].map(h => el('th', {}, h))),
+    rows.map(c => el('tr', {}, el('td', {}, el('b', {}, c.chief)), el('td', {}, c.repo || c.slug),
+      el('td', {}, badge(c.live ? 'live' : 'dry-run', c.live ? 'green' : 'na')),
+      el('td', {}, c.current_work || 'idle'),
+      el('td', { class: 'muted' }, `${c.last_activity_summary || ''} ${c.last_activity_ts || ''}`),
+      el('td', {}, `${c.merged_prs || 0} PR · ${c.green_runs || 0} CI · ${c.closed_cards || 0} cards`))))); }
+function renderBosses(bs) {
+  if (bs.error) { $('#bosses').replaceChildren(el('p', { class: 'muted' }, bs.error)); return; }
+  const items = bs.bosses || []; $('#boss-total').textContent = `${items.length} active`;
+  if (!items.length) { $('#bosses').replaceChildren(el('p', { class: 'muted' }, 'no blockers active')); return; }
+  $('#bosses').replaceChildren(el('table', {}, el('tr', {}, ['Boss', 'Severity', 'Chief', 'Target', 'Detail'].map(h => el('th', {}, h))),
+    items.map(b => el('tr', {}, el('td', {}, badge(b.kind, b.severity === 'critical' ? 'red' : 'na')), el('td', {}, b.severity),
+      el('td', {}, b.chief || ''), el('td', {}, b.title), el('td', { class: 'muted' }, b.detail || ''))))); }
 function renderLanes(ln) {
   if (ln.error) { $('#lanes').replaceChildren(el('p', { class: 'muted' }, ln.error)); return; }
-  $('#lanes').replaceChildren(...Object.entries(ln).map(([s, ws]) => el('div', {}, el('b', {}, s), ws.length ? el('table', {}, ws.slice(0, 8).map(w => el('tr', {}, el('td', {}, w.id), el('td', {}, badge(w.status || '?', w.status === 'COMPLETED' ? 'green' : w.status === 'FAILED' ? 'red' : 'built'))))) : el('p', { class: 'muted' }, 'no release workflows yet')))); }
+  $('#lanes').replaceChildren(...Object.entries(ln).map(([s, ws]) => el('div', {}, el('b', {}, s), ws.length ? el('table', {}, ws.slice(0, 8).map(w => {
+    const st = w.reconciled_status || w.status || '?';
+    return el('tr', {}, el('td', {}, w.id), el('td', {}, badge(st, st === 'COMPLETED' ? 'green' : st === 'FAILED' ? 'red' : st === 'STALE_CLEARED' ? 'na' : 'built')));
+  })) : el('p', { class: 'muted' }, 'no release workflows yet')))); }
 function renderTimeline(tl) {
   $('#timeline').replaceChildren(...Object.entries(tl.features || {}).map(([id, f]) => el('div', { class: 'feature' },
     el('span', {}, el('b', {}, id), ' ', f.paused ? badge('paused', 'built') : '', f.pinned ? badge('pinned v' + f.version, 'na') : '', f.status === 'removed' ? badge('removed', 'red') : ''),
