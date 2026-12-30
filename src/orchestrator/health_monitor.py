@@ -155,27 +155,39 @@ def sanitize(text: str, cfg: dict | None = None) -> str:
     return text
 
 
+def _telegram_send_module():
+    """Shared sender (DNS fallback + failure accounting), as package or sibling file."""
+    try:
+        from . import telegram_send as ts  # package import
+        return ts
+    except ImportError:
+        import importlib.util
+
+        path = Path(__file__).resolve().with_name("telegram_send.py")
+        spec = importlib.util.spec_from_file_location("telegram_send", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+        return mod
+
+
 def send_telegram(cfg: dict, text: str) -> dict:
-    """Use the orchestrator's existing Telegram credentials and owner chat."""
+    """Use the orchestrator's existing Telegram credentials and owner chat.
+
+    Delivery goes through the shared sender: system DNS first, public-DNS fallback
+    (1.1.1.1/8.8.8.8, pinned IP, correct SNI and Host) with backoff. Consecutive
+    failures are counted in the monitor state dir; after 2 an alert goes out
+    through the fallback path.
+    """
     e = read_env_file(cfg["telegram_env"])
     token = e.get("TELEGRAM_BOT_TOKEN", "")
     chat = e.get("TELEGRAM_ALLOWED_CHAT_ID") or e.get("TELEGRAM_CHAT_ID", "")
     if not token or not chat:
         raise RuntimeError("telegram configuration missing")
-    payload = json.dumps({"chat_id": chat, "text": sanitize(text, cfg),
-                          "disable_web_page_preview": True}).encode("utf-8")
-    req = urllib.request.Request(
-        f"{cfg['telegram_api']}/bot{token}/sendMessage", data=payload,
-        headers={"Content-Type": "application/json"}, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            result = json.loads(resp.read().decode("utf-8"))
-    except Exception as exc:
-        # Exception strings can contain the request URL; never propagate them.
-        raise RuntimeError(f"telegram delivery failed ({type(exc).__name__})") from None
-    if not result.get("ok"):
-        raise RuntimeError("telegram delivery rejected")
-    return {"message_id": (result.get("result") or {}).get("message_id"),
+    ts = _telegram_send_module()
+    res = ts.deliver(token, chat, sanitize(text, cfg), state_dir=cfg["state_dir"], source="health-monitor")
+    if not res.get("ok"):
+        raise RuntimeError(f"telegram delivery failed ({res.get('error')})")
+    return {"message_id": res.get("message_id"),
             "sent_at": dt.datetime.now().astimezone().isoformat(timespec="seconds")}
 
 
@@ -1715,6 +1727,42 @@ def collect_full(cfg: dict, state: dict, now: float) -> Report:
     return r
 
 
+DISPATCH_DONE_RE = re.compile(r"vm_dispatch completed: family=(\S+) card=(\S+) status=(\S+)")
+DISPATCH_WINDOW_S = 15 * 60
+DISPATCH_MIN_ATTEMPTS = 5
+DISPATCH_FAILURE_RATIO = 0.5
+
+
+def dispatch_outcomes(lines: list[str]) -> tuple[int, int]:
+    """(attempts, failures) from vm_dispatch completion log lines."""
+    attempts = failures = 0
+    for line in lines:
+        m = DISPATCH_DONE_RE.search(line)
+        if not m:
+            continue
+        attempts += 1
+        if m.group(3).strip().lower() not in ("ok", "done", "completed"):
+            failures += 1
+    return attempts, failures
+
+
+def check_dispatch_failure_rate(cfg: dict, r: Report, now: float,
+                               reader: Callable[[float, float], list[str]] | None = None) -> None:
+    """Alert when more than half of the dispatch attempts in the last 15 minutes failed (at least 5 attempts)."""
+    if reader is None:
+        def reader(since: float, until: float) -> list[str]:
+            return cmd(["journalctl", "--no-pager", "-o", "cat", "-u", "chief-orch*",
+                        f"--since=@{since:.0f}", f"--until=@{until:.0f}"], timeout=60, check=False).splitlines()
+    attempts, failures = dispatch_outcomes(reader(now - DISPATCH_WINDOW_S, now))
+    r.checked.add("dispatch")
+    if attempts >= DISPATCH_MIN_ATTEMPTS and failures / attempts > DISPATCH_FAILURE_RATIO:
+        pct = round(100 * failures / attempts)
+        r.add("dispatch", "dispatch:failure-rate",
+              f"Son 15 dakikada {attempts} dispatch denemesinin {failures} tanesi başarısız (%{pct}); "
+              "dispatch altyapısını (DNS, agy parametreleri, konuşma kimlikleri) kontrol edin",
+              recovery="Dispatch başarısızlık oranı yeniden %50 veya altında")
+
+
 def collect_watchdog(cfg: dict, state: dict, now: float) -> Report:
     r = Report()
     r.checked.add("watchdog-check")
@@ -1733,6 +1781,11 @@ def collect_watchdog(cfg: dict, state: dict, now: float) -> Report:
         r.add("core-containers", "container:ah-postgres", "ah-postgres konteyneri kontrol edilemedi",
               recovery="ah-postgres konteyneri yeniden çalışıyor")
     check_postgres(r)
+    try:
+        check_dispatch_failure_rate(cfg, r, now)
+    except Exception:
+        r.add("dispatch", "check:dispatch", "Dispatch başarısızlık oranı kontrol edilemedi",
+              recovery="Dispatch başarısızlık oranı yeniden kontrol edilebiliyor")
     if watchdog_temporal_health(cfg):
         r.checked.add("temporal")
     else:

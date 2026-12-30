@@ -492,6 +492,40 @@ class ChiefWorkflow:
                     return
                 raise
             err_txt = str(exc)
+            cause_txt_q = str(getattr(exc, "cause", "") or "")
+            if (
+                vm_enabled
+                and workflow.in_workflow()
+                and workflow.patched("quota-backoff-v1")
+                and any(
+                    tok in (err_txt + cause_txt_q).lower()
+                    for tok in ("quotaexceedederror", "quota_backoff", "resource_exhausted", "429")
+                )
+            ):
+                quota_backoffs = int(c.get("quota_backoff_count") or 0)
+                if quota_backoffs < 3:
+                    self.recoveries.append(
+                        {
+                            "action": "quota_backoff",
+                            "family": chief,
+                            "card_key": c.get("card_key", ""),
+                            "quota_backoff_count": quota_backoffs + 1,
+                            "reason": "quota_or_429_wait_for_band_reeval",
+                        }
+                    )
+                    await workflow.sleep(timedelta(minutes=5))
+                    requeued = {
+                        **c,
+                        "quota_backoff_count": quota_backoffs + 1,
+                        "attempt_key": f"{c.get('attempt_key') or c.get('card_key')}:qbo-{quota_backoffs + 1}",
+                    }
+                    requeued.pop("routing_decision", None)
+                    self.queue.append(requeued)
+                    return
+                self.vm_dispatches.append(
+                    {"card_key": c.get("card_key", ""), "status": "quota_backoff_exhausted", "reason": err_txt[:200]}
+                )
+                return
             recovery_attempt = int(c.get("recovery_attempt") or 0)
             max_recoveries = int((vm_cfg.get("vm_dispatch") or {}).get("max_recovery_attempts", 2))
             if vm_enabled and recovery_attempt < max_recoveries:
