@@ -11,3 +11,23 @@ frontend.workerVersioningDataAPIs:
   - value: true
 system.enableDeploymentVersions:
   - value: true
+# History service mutable-state and events cache bounds per shard (Temporal server 1.32.2).
+# With NUM_HISTORY_SHARDS=4, max cached items per host are 4 * 64 = 256 per cache.
+history.cacheInitialSize:
+  - value: 32
+    constraints: {}
+history.cacheMaxSize:
+  - value: 64
+    constraints: {}
+history.cacheTTL:
+  - value: "15m"
+    constraints: {}
+history.eventsCacheInitialSize:
+  - value: 32
+    constraints: {}
+history.eventsCacheMaxSize:
+  - value: 64
+    constraints: {}
+history.eventsCacheTTL:
+  - value: "15m"
+    constraints: {}
