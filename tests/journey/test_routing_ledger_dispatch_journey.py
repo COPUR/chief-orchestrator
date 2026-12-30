@@ -1,0 +1,306 @@
+"""Journey: a real ChiefWorkflow dispatch persists the routing record to the Postgres ledger and writes
+Temporal search attributes + memo BEFORE agy starts; a ledger failure refuses the dispatch (fail closed)
+and records debt without stalling the family.
+
+Uses a local Temporal dev server (isolated, never agentops) and a throwaway Postgres schema.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import json
+import pathlib
+import subprocess
+import uuid
+
+import pytest
+from temporalio import activity
+from temporalio.testing import WorkflowEnvironment
+from temporalio.worker import Worker
+
+
+def _order(tmp_path: pathlib.Path, card: str) -> pathlib.Path:
+    p = tmp_path / f"{card.lower()}.md"
+    p.write_text(f"ORDERS v2\nCard: {card}\nFamily: PLT\nCapabilityTier: high\nEffort: high\n", encoding="utf-8")
+    return p
+
+
+def _cfg(tmp_path: pathlib.Path) -> dict:
+    (tmp_path / "locks").mkdir(exist_ok=True)
+    return {
+        "vm_dispatch": {
+            "enabled": True,
+            "families": ["PLT"],
+            "hold_dir": str(tmp_path / "locks"),
+            "state_file": str(tmp_path / "idem.json"),
+            "command": ["/bin/true", "{family}", "{order}"],
+        },
+        "locks": {"enabled": False},
+    }
+
+
+async def _register(client) -> None:
+    from temporalio.api.operatorservice.v1 import AddSearchAttributesRequest
+    from temporalio.api.enums.v1 import IndexedValueType as T
+
+    await client.operator_service.add_search_attributes(
+        AddSearchAttributesRequest(
+            namespace=client.namespace,
+            search_attributes={
+                "RoutingEffort": T.INDEXED_VALUE_TYPE_KEYWORD,
+                "RoutingTier": T.INDEXED_VALUE_TYPE_TEXT,
+                "RoutingModel": T.INDEXED_VALUE_TYPE_TEXT,
+                "RoutingBand": T.INDEXED_VALUE_TYPE_TEXT,
+                "RoutingThinking": T.INDEXED_VALUE_TYPE_KEYWORD_LIST,
+                "Chief": T.INDEXED_VALUE_TYPE_KEYWORD,
+                "CardKey": T.INDEXED_VALUE_TYPE_KEYWORD,
+                "Program": T.INDEXED_VALUE_TYPE_KEYWORD,
+            },
+        )
+    )
+
+
+def test_journey_dispatch_writes_ledger_row_and_search_attributes_before_agy(tmp_path, monkeypatch):
+    from orchestrator import agent_economics_ledger as AEL
+    from orchestrator import vm_dispatch as VMD
+    from orchestrator import workflows as WF
+
+    schema = f"agent_economics_t{uuid.uuid4().hex[:8]}"
+    admin = AEL.PgAgentEconomicsLedger(schema=schema, user=AEL.admin_user())
+    admin.ensure_schema()
+    admin.grant_writer(schema)
+    ledger = AEL.PgAgentEconomicsLedger(schema=schema)
+    ledger.admin = admin
+    monkeypatch.setattr(AEL, "production_ledger", lambda: ledger)
+    order = _order(tmp_path, "PLT-990")
+    cfg = _cfg(tmp_path)
+    observed: dict = {}
+
+    def runner(cmd, timeout, env=None):
+        observed["rows_when_agy_starts"] = len(ledger.read_all())
+        observed["env_model"] = (env or {}).get("AGY_MODEL")
+        rp = tmp_path / "res.json"
+        rp.write_text(json.dumps({"family": "PLT", "order": str(order), "exit_code": 0, "conversation_id": "c", "status": "ok", "result": {}}))
+        return subprocess.CompletedProcess(cmd, 0, stdout=str(rp), stderr="")
+
+    @activity.defn(name="dispatch_vm_chief_order")
+    def real_dispatch(cfg_, family, order_p, card_key="", attempt_key="", conversation_id=None, task_id="", capability_tier="") -> dict:
+        return VMD.dispatch_vm_chief_order(cfg_, family, order_p, card_key, attempt_key, conversation_id, task_id, capability_tier, runner=runner)
+
+    async def _run():
+        async with await WorkflowEnvironment.start_local() as env:
+            await _register(env.client)
+            ex = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+            async with Worker(
+                env.client,
+                task_queue="journey-routing-ledger",
+                workflows=[WF.ChiefWorkflow],
+                activities=[real_dispatch, AEL.routing_record_dispatch, AEL.routing_record_refusal_debt],
+                activity_executor=ex,
+            ):
+                h = await env.client.start_workflow(
+                    WF.ChiefWorkflow.run,
+                    {"chief": "PLT", "wip": 1, "vm_dispatch_cfg": cfg},
+                    id="chief-PLT-journey",
+                    task_queue="journey-routing-ledger",
+                )
+                await h.signal("enqueue", {"card_key": "PLT-990", "order_path": str(order), "attempt_key": "PLT-990:j1", "capability_tier": "high"})
+                board = {}
+                for _ in range(200):
+                    board = await h.query("board")
+                    if board["vm_dispatches"]:
+                        break
+                    await asyncio.sleep(0.1)
+                assert board["vm_dispatches"], board
+                desc = await h.describe()
+                routing_q = await h.query("current_routing")
+                hist = await h.fetch_history()
+                await h.cancel()
+                return desc, routing_q, hist
+
+    try:
+        desc, routing_q, hist = asyncio.run(_run())
+        rows = ledger.read_all()
+        assert observed.get("rows_when_agy_starts") == 1, observed
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["card_key"] == "PLT-990" and row["family"] == "PLT"
+        assert row["effort"] == "high" and str(row["resolved_model"]).startswith("gemini-4-")
+        assert row["workflow_id"] == "chief-PLT-journey" and row["backfilled"] is False
+        sa = desc.search_attributes
+        assert list(sa.get("RoutingEffort") or []) == ["high"], dict(sa)
+        assert list(sa.get("RoutingTier") or []) == [row["tier"]]
+        assert routing_q.get("effort") == "high"
+        memo_events = [e for e in hist.events if e.HasField("workflow_properties_modified_event_attributes")]
+        assert any(b"routing_decision" in e.SerializeToString() for e in hist.events), "memo routing_decision missing"
+        # search attributes upsert must precede the dispatch activity schedule
+        names = []
+        for e in hist.events:
+            if e.HasField("upsert_workflow_search_attributes_event_attributes"):
+                names.append("sa")
+            if e.HasField("activity_task_scheduled_event_attributes"):
+                names.append(e.activity_task_scheduled_event_attributes.activity_type.name)
+        i_rec = names.index("routing_record_dispatch")
+        i_disp = names.index("dispatch_vm_chief_order")
+        assert "sa" in names[i_rec + 1 : i_disp], names
+        assert memo_events, "memo upsert missing"
+    finally:
+        ledger.admin.drop_test_schema()
+
+
+def test_journey_ledger_failure_refuses_dispatch_and_records_debt_without_stalling(tmp_path, monkeypatch):
+    from orchestrator import agent_economics_ledger as AEL
+    from orchestrator import debt_escalation as DE
+    from orchestrator import workflows as WF
+
+    debt_path = tmp_path / "debt.jsonl"
+    monkeypatch.setattr(DE, "open_debt_store", lambda *a, **k: DE.DebtLedgerStore(debt_path))
+    dispatched: list[str] = []
+
+    @activity.defn(name="routing_record_dispatch")
+    def failing_record(payload: dict) -> dict:
+        raise AEL.RoutingLedgerWriteError("postgres unreachable")
+
+    @activity.defn(name="dispatch_vm_chief_order")
+    def fake_dispatch(cfg_, family, order_p, card_key="", attempt_key="", conversation_id=None, task_id="", capability_tier="") -> dict:
+        dispatched.append(card_key)
+        return {"card_key": card_key, "status": "ok"}
+
+    order = _order(tmp_path, "PLT-991")
+    cfg = _cfg(tmp_path)
+
+    async def _run():
+        async with await WorkflowEnvironment.start_local() as env:
+            await _register(env.client)
+            ex = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+            async with Worker(
+                env.client,
+                task_queue="journey-routing-ledger-fail",
+                workflows=[WF.ChiefWorkflow],
+                activities=[fake_dispatch, failing_record, AEL.routing_record_refusal_debt],
+                activity_executor=ex,
+            ):
+                h = await env.client.start_workflow(
+                    WF.ChiefWorkflow.run,
+                    {"chief": "PLT", "wip": 1, "vm_dispatch_cfg": cfg},
+                    id="chief-PLT-journey-fail",
+                    task_queue="journey-routing-ledger-fail",
+                )
+                await h.signal("enqueue", {"card_key": "PLT-991", "order_path": str(order), "attempt_key": "PLT-991:j1", "capability_tier": "high"})
+                board = {}
+                for _ in range(300):
+                    board = await h.query("board")
+                    if board["vm_dispatches"]:
+                        break
+                    await asyncio.sleep(0.1)
+                await h.cancel()
+                return board
+
+    board = asyncio.run(_run())
+    assert dispatched == [], "agy dispatch must be refused when the routing record cannot be persisted"
+    assert board["vm_dispatches"] and board["vm_dispatches"][0]["status"] == "refused"
+    assert board["running"] == 0, "family must not be left stuck"
+    assert "routing_ledger" in debt_path.read_text(encoding="utf-8")
+
+
+def _run_unrecorded_here(tmp_path, ledger, runner, card):
+    """Chief worker that does NOT host routing_record_dispatch: the workflow takes the unrecorded_here path."""
+    from temporalio.worker import UnsandboxedWorkflowRunner
+    from orchestrator import debt_escalation as DE
+    from orchestrator import vm_dispatch as VMD
+    from orchestrator import workflows as WF
+
+    order = _order(tmp_path, card)
+    cfg = _cfg(tmp_path)
+
+    @activity.defn(name="dispatch_vm_chief_order")
+    def real_dispatch(cfg_, family, order_p, card_key="", attempt_key="", conversation_id=None, task_id="", capability_tier="") -> dict:
+        return VMD.dispatch_vm_chief_order(cfg_, family, order_p, card_key, attempt_key, conversation_id, task_id, capability_tier, runner=runner)
+
+    async def _run():
+        async with await WorkflowEnvironment.start_local() as env:
+            await _register(env.client)
+            ex = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+            async with Worker(
+                env.client,
+                task_queue="journey-routing-ledger-unrecorded",
+                workflows=[WF.ChiefWorkflow, DE.FailureRecoveryWorkflow, DE.DebtEscalationChildWorkflow],
+                activities=[real_dispatch, DE.escalate_tier_activity, DE.redraft_bad_input_activity],
+                activity_executor=ex,
+                workflow_runner=UnsandboxedWorkflowRunner(),
+            ):
+                h = await env.client.start_workflow(
+                    WF.ChiefWorkflow.run,
+                    {"chief": "PLT", "wip": 1, "vm_dispatch_cfg": cfg},
+                    id=f"chief-PLT-journey-{card.lower()}",
+                    task_queue="journey-routing-ledger-unrecorded",
+                )
+                await h.signal("enqueue", {"card_key": card, "order_path": str(order), "attempt_key": f"{card}:j1", "capability_tier": "high"})
+                board = {}
+                for _ in range(300):
+                    board = await h.query("board")
+                    if board["vm_dispatches"]:
+                        break
+                    await asyncio.sleep(0.1)
+                hist = await h.fetch_history()
+                await h.cancel()
+                return board, hist
+
+    return asyncio.run(_run())
+
+
+def test_journey_unrecorded_here_dispatch_activity_still_writes_ledger_fail_closed(tmp_path, monkeypatch):
+    """unrecorded_here must not skip the ledger: the dispatch activity writes the row before agy starts."""
+    from orchestrator import agent_economics_ledger as AEL
+
+    schema = f"agent_economics_t{uuid.uuid4().hex[:8]}"
+    admin = AEL.PgAgentEconomicsLedger(schema=schema, user=AEL.admin_user())
+    admin.ensure_schema()
+    admin.grant_writer(schema)
+    ledger = AEL.PgAgentEconomicsLedger(schema=schema)
+    monkeypatch.setattr(AEL, "production_ledger", lambda: ledger)
+    observed: dict = {}
+
+    def runner(cmd, timeout, env=None):
+        observed["rows_when_agy_starts"] = len(ledger.read_all())
+        rp = tmp_path / "res.json"
+        rp.write_text(json.dumps({"family": "PLT", "order": "o", "exit_code": 0, "conversation_id": "c", "status": "ok", "result": {}}))
+        return subprocess.CompletedProcess(cmd, 0, stdout=str(rp), stderr="")
+
+    try:
+        board, hist = _run_unrecorded_here(tmp_path, ledger, runner, "PLT-992")
+        names = [
+            e.activity_task_scheduled_event_attributes.activity_type.name
+            for e in hist.events
+            if e.HasField("activity_task_scheduled_event_attributes")
+        ]
+        assert "routing_record_dispatch" in names, names
+        assert names.index("routing_record_dispatch") < names.index("dispatch_vm_chief_order"), names
+        assert observed.get("rows_when_agy_starts") == 1, observed
+        rows = ledger.read_all()
+        assert len(rows) == 1 and rows[0]["card_key"] == "PLT-992" and rows[0]["effort"] == "high"
+        assert rows[0]["workflow_id"] == "chief-PLT-journey-plt-992"
+    finally:
+        admin.drop_test_schema()
+
+
+def test_journey_unrecorded_here_ledger_failure_in_dispatch_refuses_agy(tmp_path, monkeypatch):
+    """unrecorded_here + ledger down: the dispatch activity refuses, agy never starts, family not stuck."""
+    from orchestrator import agent_economics_ledger as AEL
+
+    class _Down:
+        def append(self, rec):
+            raise AEL.LedgerError("postgres unreachable")
+
+    monkeypatch.setattr(AEL, "production_ledger", lambda: _Down())
+    started: list = []
+
+    def runner(cmd, timeout, env=None):
+        started.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    board, hist = _run_unrecorded_here(tmp_path, None, runner, "PLT-993")
+    assert started == [], "agy must not start when the dispatch activity cannot persist the routing record"
+    assert board["vm_dispatches"], board
+    assert board["running"] == 0, "family must not be left stuck"
