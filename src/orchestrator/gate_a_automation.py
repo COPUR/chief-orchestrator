@@ -231,6 +231,7 @@ CANONICAL_REPO_MAP: dict[str, set[str]] = {
         "COPUR/EV_PNC_ocpi-model",
         "COPUR/EV_PNC_simulator",
         "COPUR/EV_PNC_loyalty",
+        "COPUR/EV_PnC_contracts",
     },
     "PLT": {
         "COPUR/chief-orchestrator",

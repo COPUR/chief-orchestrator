@@ -42,7 +42,7 @@ DEFAULT_CONTEXTS: dict[str, dict[str, Any]] = {
     "Products": _ctx(None),
     "Shared": _ctx(
         "EV_PNC_docs", "EV_PNC_infra", "EV_PNC_infra-modules", "EV_PNC_ocpi-model",
-        "EV_PNC_simulator", "EV_PNC_loyalty",
+        "EV_PNC_simulator", "EV_PNC_loyalty", "EV_PnC_contracts",
     ),
 }
 
@@ -345,11 +345,12 @@ def check_new_repository(name: str, data: dict[str, Any], canonical: Iterable[st
     full = name if "/" in name else f"{OWNER}/{name}"
     owner, short = full.split("/", 1)
     m = re.fullmatch(r"EV_PnC_([A-Z][A-Za-z0-9]*)_([a-z0-9][a-z0-9-]*)", short)
-    if owner != OWNER or not m:
+    shared_contracts = full == f"{OWNER}/EV_PnC_contracts"
+    if (owner != OWNER or not m) and not shared_contracts:
         return [f"{full}: new repositories must be named {OWNER}/EV_PnC_<Context>_<part>"]
-    context = m.group(1)
+    context = "Shared" if shared_contracts else m.group(1)
     entry = contexts(data).get(context)
-    if not isinstance(entry, dict) or context == "Shared":
+    if not isinstance(entry, dict) or (context == "Shared" and not shared_contracts):
         return [f"{full}: unknown bounded context {context}"]
     errors = []
     if full not in (entry.get("repos") or []):
