@@ -17,7 +17,7 @@ import re
 import subprocess
 import tempfile
 import urllib.request
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from temporalio import activity
 
@@ -284,6 +284,48 @@ def _vm_kaneo_transport(base_url: str, api_key: str):
                 parsed = {"raw": raw[:500]}
             return resp.status, parsed
     return call
+
+
+_NO_WORKSPACE_MARKERS = (
+    "no such directory",
+    "working directory points to deleted",
+    "deleted prior workspace",
+    "workspace is missing",
+    "workspace no longer exists",
+)
+
+
+def agent_blocked_reason(result: Any) -> str:
+    """Return why the agent's own result says the work was blocked, or "" when it does not.
+
+    agy exits 0 even when the chief reports status "blocked" (for example because a reused
+    conversation kept a deleted workspace as its command working directory). Such a dispatch did
+    not do the work, so it is recorded as the failure class "agent_blocked" instead of "ok".
+    """
+    data = result
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except ValueError:
+            return ""
+    if not isinstance(data, Mapping):
+        return ""
+    structured = data.get("structured_output")
+    if isinstance(structured, str):
+        try:
+            structured = json.loads(structured)
+        except ValueError:
+            structured = None
+    candidates = [c for c in (structured, data) if isinstance(c, Mapping)]
+    for c in candidates:
+        if str(c.get("status") or "").strip().lower() == "blocked":
+            return str(c.get("blocked_reason") or "agent reported blocked")[:300]
+    for c in candidates:
+        text = " ".join(str(c.get(k) or "") for k in ("blocked_reason", "summary")).lower()
+        if any(m in text for m in _NO_WORKSPACE_MARKERS):
+            return str(c.get("blocked_reason") or c.get("summary") or "workspace unavailable")[:300]
+    return ""
+
 
 
 def _record_kaneo(
@@ -611,10 +653,13 @@ def dispatch_vm_chief_order(
     exit_code = int(parsed["exit_code"])
     status = str(parsed["status"])
     ok = proc.returncode == 0 and exit_code == 0 and status == "ok"
+    blocked_reason = agent_blocked_reason(parsed.get("result")) if ok else ""
+    if blocked_reason:
+        ok = False
     from . import quota_governor as _qg
     err_blob = f"{proc.stderr or ''}\n{proc.stdout or ''}\n{parsed.get('result') or ''}"
     quota_hit = (not ok) and _qg.is_quota_error_text(err_blob)
-    final_status = "ok" if ok else ("quota_backoff" if quota_hit else "failed")
+    final_status = "ok" if ok else ("agent_blocked" if blocked_reason else ("quota_backoff" if quota_hit else "failed"))
 
     outcome = _redact(
         {
@@ -626,6 +671,7 @@ def dispatch_vm_chief_order(
             "exit_code": exit_code if exit_code != 0 else proc.returncode,
             "conversation_id": parsed["conversation_id"],
             "status": final_status,
+            **({"agent_blocked_reason": blocked_reason} if blocked_reason else {}),
             "result": parsed["result"],
             "result_path": str(result_path),
             "timestamp_tsi": ts_tsi,
@@ -650,7 +696,8 @@ def dispatch_vm_chief_order(
                 outcome=outcome,
             )
         raise VmDispatchFailure(
-            f"VM dispatch failed: family={fam} rc={proc.returncode} exit_code={exit_code} status={status}",
+            f"VM dispatch failed: family={fam} rc={proc.returncode} exit_code={exit_code} "
+            f"status={final_status if blocked_reason else status}",
             outcome=outcome,
         )
     return outcome

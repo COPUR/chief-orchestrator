@@ -322,3 +322,34 @@ def test_den_completed_job_hook(tmp_path, runner, size, expected):
     calls.touch()
     subprocess.run(["bash", "-eu", str(fragment)], env=env, check=True, capture_output=True)
     assert ("prune" in calls.read_text()) == expected
+
+
+def test_low_disk_cleanup_removes_rebuildable_trivy_db(cfg, monkeypatch):
+    gib = 1024 ** 3
+    state = {"free": gib}
+    fake_disk(monkeypatch, state)
+    monkeypatch.setattr(h, "maintain_den_cache", lambda c, force=False: {"status": "busy"})
+    monkeypatch.setattr(h, "cmd", lambda args, **kw: "")
+    monkeypatch.setattr(h, "process_names", lambda: set())
+    monkeypatch.setattr(h, "open_paths", lambda: [])
+    db = Path(cfg["home"]) / ".cache" / "trivy" / "db"
+    db.mkdir(parents=True)
+    (db / "trivy.db").write_text("cache")
+    result = h.low_disk_cleanup(cfg)
+    assert "cache-trivy-db" in result["actions"]
+    assert not db.exists()
+
+
+def test_low_disk_cleanup_keeps_trivy_db_while_trivy_runs(cfg, monkeypatch):
+    gib = 1024 ** 3
+    state = {"free": gib}
+    fake_disk(monkeypatch, state)
+    monkeypatch.setattr(h, "maintain_den_cache", lambda c, force=False: {"status": "busy"})
+    monkeypatch.setattr(h, "cmd", lambda args, **kw: "")
+    monkeypatch.setattr(h, "process_names", lambda: {"trivy"})
+    monkeypatch.setattr(h, "open_paths", lambda: [])
+    db = Path(cfg["home"]) / ".cache" / "trivy" / "db"
+    db.mkdir(parents=True)
+    (db / "trivy.db").write_text("cache")
+    h.low_disk_cleanup(cfg)
+    assert db.exists()

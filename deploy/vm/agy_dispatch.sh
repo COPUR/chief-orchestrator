@@ -54,6 +54,46 @@ if [[ -z "$CONV" && -s "$STATE_DIR/$FAM.conversation" ]]; then
   CONV="$(cat "$STATE_DIR/$FAM.conversation")"
 fi
 
+# A reused family conversation keeps the command working directory of the isolated workspace in which it
+# was created. Once that workspace has been cleaned up, later dispatches in the conversation fail
+# ("no such directory") and the chief reports blocked. Before resuming, check that the conversation's
+# original workspace still exists; otherwise drop the pointer and start a fresh conversation.
+CONV_WS_MAP="$STATE_DIR/$FAM.conversation-workspaces.json"
+if [[ -n "$CONV" ]]; then
+  CONV_WS="$(python3 - "$CONV_WS_MAP" "$CONV" "$RESULT_DIR" "$FAM" <<'PY'
+import glob, json, os, sys
+map_path, conv, result_dir, fam = sys.argv[1:5]
+ws = ""
+try:
+    data = json.load(open(map_path))
+    if isinstance(data, dict):
+        ws = str(data.get(conv) or "")
+except (OSError, ValueError):
+    pass
+if not ws:
+    # Fall back to dispatch results: the workspace of the first dispatch that used this conversation.
+    for path in sorted(glob.glob(os.path.join(result_dir, fam + "-*.json")), key=os.path.getmtime):
+        if path.endswith(".raw.json"):
+            continue
+        try:
+            rec = json.load(open(path))
+        except (OSError, ValueError):
+            continue
+        if isinstance(rec, dict) and rec.get("conversation_id") == conv and rec.get("workspace"):
+            ws = str(rec["workspace"])
+            break
+print(ws)
+PY
+)"
+  if [[ -n "$CONV_WS" && ! -d "$CONV_WS" ]]; then
+    echo "agy_dispatch: conversation $CONV workspace no longer exists; starting a fresh conversation for $FAM" >&2
+    if [[ -f "$STATE_DIR/$FAM.conversation" && "$(cat "$STATE_DIR/$FAM.conversation")" == "$CONV" ]]; then
+      mv -f "$STATE_DIR/$FAM.conversation" "$STATE_DIR/$FAM.conversation.stale-workspace-$(date +%Y%m%d-%H%M%S)"
+    fi
+    CONV=""
+  fi
+fi
+
 ARGS=(-p "$PROMPT" --output-format json --print-timeout "$TIMEOUT" --mode "$MODE" --sandbox)
 # agy 1.6.6 rejects --effort for models whose name already encodes the effort tier (e.g. gemini-4-neon-xhigh).
 # Effort stays mandatory and validated above (fail closed); only the CLI flag is omitted in that case.
@@ -125,8 +165,8 @@ if (( RC != 0 )) && [[ -n "$CONV" ]] && grep -q "conversation .* not found" "$RA
 fi
 if [[ ! -e "$RAW" ]]; then : > "$RAW"; fi
 
-python3 - "$RAW" "$OUT" "$FAM" "$ORDER" "$RC" "$STATE_DIR/$FAM.conversation" "$WORK_DIR" "$STALE_CONV" <<'PY'
-import json, sys
+python3 - "$RAW" "$OUT" "$FAM" "$ORDER" "$RC" "$STATE_DIR/$FAM.conversation" "$WORK_DIR" "$STALE_CONV" "$CONV" "$CONV_WS_MAP" <<'PY'
+import json, os, sys
 raw, out, fam, order, rc, convfile, workspace = sys.argv[1:8]
 rc = int(rc)
 try:
@@ -141,6 +181,21 @@ if isinstance(data, dict):
 stale = sys.argv[8] if len(sys.argv) > 8 else ""
 if conv and not (stale and conv == stale and rc != 0):
     open(convfile, "w").write(conv)
+# Remember the workspace in which each conversation was created (its command working directory).
+resumed = sys.argv[9] if len(sys.argv) > 9 else ""
+map_path = sys.argv[10] if len(sys.argv) > 10 else ""
+if conv and map_path and not (resumed and resumed == conv):
+    try:
+        mapping = json.load(open(map_path))
+        if not isinstance(mapping, dict):
+            mapping = {}
+    except (OSError, ValueError):
+        mapping = {}
+    mapping.setdefault(conv, workspace)
+    tmp = map_path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump(mapping, fh, sort_keys=True)
+    os.replace(tmp, map_path)
 json.dump({"family": fam, "order": order, "exit_code": rc, "conversation_id": conv,
            "workspace": workspace,
            "status": "ok" if rc == 0 else "failed", "result": data}, open(out, "w"), ensure_ascii=False, indent=1)

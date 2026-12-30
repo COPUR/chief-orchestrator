@@ -44,3 +44,7 @@ def test_watchdog_runs_the_dispatch_check():
     src = (ROOT / "src/orchestrator/health_monitor.py").read_text()
     body = src.split("def collect_watchdog(", 1)[1].split("\ndef ", 1)[0]
     assert "check_dispatch_failure_rate(cfg, r, now)" in body
+
+
+def test_agent_blocked_counts_as_failure():
+    assert hm.dispatch_outcomes([line("agent_blocked"), line("ok")]) == (2, 1)
