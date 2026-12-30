@@ -60,11 +60,12 @@ def run_quota_snapshot_once(
     recent = st.read_recent_snapshots(window_minutes=90, pool=QG.QUOTA_POOL_GEMINI)
     prev = st.read_latest_band_transition()
     metrics = QG.compute_burn_and_pace(recent, now_utc=now, pool=QG.QUOTA_POOL_GEMINI)
-    state = QG.evaluate_quota_band(
-        metrics,
+    state = QG.evaluate_quota_band_from_snapshots(
+        recent,
         prev_band=prev.get("band") if prev else None,
         prev_band_entered_at=prev.get("ts") if prev else None,
         now_utc=now,
+        metrics=metrics,
     )
     alerted = False
     entering_red = state["band"] == QG.BAND_RED and (prev is None or prev.get("band") != QG.BAND_RED)

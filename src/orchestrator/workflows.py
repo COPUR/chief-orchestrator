@@ -487,6 +487,14 @@ class ChiefWorkflow:
                         "reason": outcome.get("reason", ""),
                         "bucket": outcome.get("bucket"),
                     })
+                    # Historical quota waits recorded before the release change slept for
+                    # five minutes and requeued the card. Preserve those commands on replay.
+                    # Each card gets its own patch id because Temporal memoizes patch ids.
+                    release_id = f"chief-quota-wait-release-v2-{getattr(self, '_card_sequence', 0)}"
+                    if workflow.in_workflow() and not workflow.patched(release_id):
+                        await workflow.sleep(timedelta(minutes=5))
+                        self.queue.append({**c, "quota_waited_seconds": int(c.get("quota_waited_seconds") or 0) + 300})
+                        return
                     # Do not keep the floored card on the chief queue. The feed retries it
                     # later and, meanwhile, can feed non-floored T1/T2 work.
                     return
