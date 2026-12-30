@@ -352,12 +352,31 @@ def dispatch_vm_chief_order(
                 ledger=refusal_ledger,
             )
         elif runner_accepts_env or bool(vcfg.get("require_routed_tier")) or bool(vcfg.get("require_routing")):
+            # Re-score from explicit sources (order Band header, effort label such as xhigh) before refusing.
+            from . import missing_tier_recovery as _mtr
+            rescored = _mtr.rescore_unrouted_card(
+                {
+                    "family": fam,
+                    "card": {
+                        "card_key": card_key or fam,
+                        "order_path": str(order_path or ""),
+                        "attempt_key": attempt_key or "",
+                        "capability_tier": capability_tier or "",
+                    },
+                    "record_reauthor": False,
+                }
+            )
+            if rescored.get("action") == "scored" and isinstance(rescored.get("routing_decision"), dict):
+                routed = dict(rescored["routing_decision"])
             reason = (
                 f"missing or unknown routed capability_tier {capability_tier!r} and no routing_decision "
                 f"for {card_key or fam}; refusing default effort/model/thinking"
             )
-            _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=reason, ledger=refusal_ledger)
-            raise MissingCapabilityTierError(reason)
+            if routed is None and rescored.get("action") == "reauthor":
+                reason += "; sent for order re-authoring"
+            if routed is None:
+                _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=reason, ledger=refusal_ledger)
+                raise MissingCapabilityTierError(reason)
 
     if routed is not None:
         resolved_effort = str(routed["effort"])
