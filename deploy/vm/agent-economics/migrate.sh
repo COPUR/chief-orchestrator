@@ -65,6 +65,22 @@ grant usage on schema agent_economics to agent_economics_writer;
 grant select, insert on agent_economics.routing_ledger to agent_economics_writer;
 grant usage, select on sequence agent_economics.routing_ledger_id_seq to agent_economics_writer;
 revoke update, delete, truncate on agent_economics.routing_ledger from agent_economics_writer;
+
+alter table agent_economics.routing_ledger drop constraint if exists routing_ledger_live_complete;
+alter table agent_economics.routing_ledger add constraint routing_ledger_live_complete check (coalesce(backfilled, false) = true or (coalesce(btrim(model), '') <> '' and lower(btrim(model)) not in ('unknown','null','none','bilinmiyor','?') and coalesce(btrim(resolved_model), '') <> '' and lower(btrim(resolved_model)) not in ('unknown','null','none','bilinmiyor','?') and escalated is not null and debt_escalation is not null and (event = 'routing_refused' or (resolved_model <> 'not_dispatched' and model <> 'not_dispatched'))));
+create or replace view agent_economics.routing_ledger_labeled with (security_invoker = true) as
+select l.*,
+  case
+    when coalesce(l.backfilled, false) and l.event = 'routing_unrecorded' then 'historical_backfill_no_routing_record'
+    when coalesce(l.backfilled, false) and (coalesce(l.resolved_model, '') = '' or l.escalated is null or l.debt_escalation is null)
+      then 'historical_backfill_legacy_partial_routing'
+    when coalesce(l.backfilled, false) then 'historical_backfill'
+    when l.event = 'routing_refused' then 'live_refused_not_dispatched'
+    else 'live'
+  end as record_label
+from agent_economics.routing_ledger l;
+revoke all on agent_economics.routing_ledger_labeled from public;
+grant select on agent_economics.routing_ledger_labeled to agent_economics_writer;
 SQL
 )
 

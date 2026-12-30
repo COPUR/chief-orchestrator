@@ -311,7 +311,12 @@ class ChiefWorkflow:
         vm_enabled = bool((vm_cfg.get("vm_dispatch") or {}).get("enabled"))
         record_routing_v1 = False
         if workflow.in_workflow() and vm_enabled:
-            record_routing_v1 = workflow.patched("chief-dispatch-routing-ledger-v1")
+            # Temporal memoizes a patch id for the whole run. Long-lived chief runs replayed after this
+            # deploy evaluate a run-wide id during replay (marker absent -> false) and keep false for every
+            # later card, so each card gets its own patch id (same pattern as chief-card-failure-recovery-v2).
+            record_routing_v1 = workflow.patched(
+                f"chief-dispatch-routing-ledger-v1-{getattr(self, '_card_sequence', 0)}"
+            )
         routing_refused = False
         try:
             if vm_enabled and record_routing_v1:
@@ -327,6 +332,8 @@ class ChiefWorkflow:
                             "routing_decision": c.get("routing_decision"),
                             "role": c.get("role") or "implementer",
                             "repo": c.get("repo") or "",
+                            **({"band": c["band"]} if c.get("band") else {}),
+                            **({"debt_ids": list(c["debt_ids"])} if c.get("debt_ids") else {}),
                         },
                         start_to_close_timeout=timedelta(seconds=60),
                         schedule_to_close_timeout=timedelta(seconds=90),
@@ -341,7 +348,13 @@ class ChiefWorkflow:
                         cause_txt += " | " + str(_c)
                         _c = getattr(_c, "cause", None) or _c.__cause__
                         _depth += 1
-                    if "not registered" in cause_txt or "NotFoundError" in cause_txt:
+                    if (
+                        "not registered" in cause_txt
+                        or "NotFoundError" in cause_txt
+                        or not workflow.in_workflow()
+                        or "Not in workflow" in cause_txt
+                        or "workflow event loop" in cause_txt
+                    ):
                         # A worker that does not host the routing activity cannot record here; the dispatch
                         # activity itself still persists the ledger row fail-closed before agy starts.
                         rec = {"ok": False, "unrecorded_here": True, "reason": "routing_record_dispatch not registered"}

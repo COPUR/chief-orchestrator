@@ -149,6 +149,172 @@ def _sql_type(col: str) -> str:
     return "text"
 
 
+NOT_DISPATCHED = "not_dispatched"
+_UNKNOWN = {"", "unknown", "null", "none", "bilinmiyor", "?", NOT_DISPATCHED}
+
+
+def _missing(v: Any) -> bool:
+    return v is None or (isinstance(v, str) and not v.strip())
+
+
+def _flag(v: Any, name: str) -> bool:
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str) and v.strip().lower() in ("true", "t", "false", "f"):
+        return v.strip().lower() in ("true", "t")
+    from . import model_routing as _mr
+
+    raise _mr.InvalidRoutingAttributeError(f"invalid {name} flag: {v!r}")
+
+
+def order_debt_evidence(order_path: Any) -> dict[str, Any]:
+    """Read explicit debt evidence from the order header only; never from the body."""
+    if not order_path:
+        return {}
+    op = pathlib.Path(os.path.expanduser(str(order_path)))
+    try:
+        if not op.is_file():
+            return {}
+        text = op.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    header = text.split("\n\n", 1)[0]
+    if re.search(r"(?im)^DebtEscalation:\s*true\s*$", header):
+        return {"debt_escalation": True}
+    return {}
+
+
+def complete_live_routing(decision: Mapping[str, Any], *, evidence: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Return a live routing decision with a concrete model and both escalation flags.
+
+    Missing values are recovered only from the routing table or from explicit evidence recorded with the
+    decision. If that is impossible the dispatch is refused; no model, effort or flag is defaulted.
+    """
+    from . import model_routing as _mr
+
+    out = dict(decision)
+    ev = dict(evidence or {})
+    logical = str(out.get("model") or "").strip()
+    resolved = str(out.get("resolved_model") or out.get("concrete_model") or "").strip()
+    if logical.lower() in _UNKNOWN:
+        # A decision that only names a concrete model can recover its logical profile from the table.
+        if resolved.lower() not in _UNKNOWN:
+            for prof in _mr.load_routing_table().get("profiles") or []:
+                if str(prof.get("concrete_model") or "") == resolved:
+                    logical = str(prof.get("model") or "")
+                    break
+        if logical.lower() in _UNKNOWN:
+            raise _mr.InvalidRoutingAttributeError("live routing record has no model")
+    concrete = _mr.resolve_adapter_model(logical, str(out.get("effort") or ""))
+    for declared in (out.get("resolved_model"), out.get("concrete_model")):
+        d = str(declared or "").strip()
+        if d and d != concrete:
+            raise _mr.InvalidRoutingAttributeError(
+                f"routing_decision concrete_model {d!r} disagrees with adapter resolution {concrete!r}"
+            )
+    out["model"] = logical
+    out["concrete_model"] = concrete
+    out["resolved_model"] = concrete
+
+    rationale = str(out.get("rationale") or "")
+    esc_m = re.search(r"(?:^|\s)escalate=(True|False)\b", rationale, re.IGNORECASE)
+    debt_m = re.search(r"(?:^|\s)debt_escalation=(True|False)\b", rationale, re.IGNORECASE)
+    ev_debts = [str(d).strip() for d in (ev.get("debt_ids") or []) if str(d).strip()]
+
+    debt: bool | None = None
+    if not _missing(out.get("debt_escalation")):
+        debt = _flag(out["debt_escalation"], "debt_escalation")
+    elif ev_debts or ev.get("debt_escalation") is True:
+        debt = True
+    elif debt_m:
+        debt = debt_m.group(1).lower() == "true"
+    elif isinstance(out.get("debt_ids"), (list, tuple)):
+        debt = any(str(d).strip() for d in out["debt_ids"])
+    elif esc_m and re.match(r"band=\S+ role=\S+ .*tier=\S+ escalate=(True|False)", rationale, re.IGNORECASE):
+        # Canonical routing rationale: older decisions appended debt_escalation=true only when debt applied;
+        # decisions written before debt escalation existed never escalated for debt.
+        debt = False
+
+    escalated: bool | None = None
+    if not _missing(out.get("escalated")):
+        escalated = _flag(out["escalated"], "escalated")
+    elif esc_m:
+        escalated = esc_m.group(1).lower() == "true"
+    elif debt is True:
+        escalated = True
+
+    if debt is None or escalated is None:
+        missing = [n for n, v in (("escalated", escalated), ("debt_escalation", debt)) if v is None]
+        raise _mr.InvalidRoutingAttributeError(
+            "live routing record has no " + ", ".join(missing) + " flag and no recorded evidence for it"
+        )
+    # Debt carried by the card must not be recorded as a non-escalated dispatch.
+    if ev_debts and not debt:
+        raise _mr.InvalidRoutingAttributeError("routing_decision omits debt carried by the card")
+    out["escalated"] = escalated
+    out["debt_escalation"] = debt
+    if ev_debts and not out.get("debt_ids"):
+        out["debt_ids"] = ev_debts
+    return out
+
+
+def _live_refusal(rec: Mapping[str, Any]) -> dict[str, Any]:
+    """A refusal never starts an agent: label it explicitly instead of inventing a model or leaving it unknown."""
+    out = dict(rec)
+    out["model"] = NOT_DISPATCHED
+    out["resolved_model"] = NOT_DISPATCHED
+    out.pop("concrete_model", None)
+    debts = [str(d).strip() for d in (out.get("debt_ids") or []) if str(d).strip()]
+    # No escalation was dispatched. Preserve explicit evidence of debt carried by the refused card.
+    out["debt_escalation"] = bool(debts) or out.get("debt_escalation") is True
+    out["escalated"] = out["debt_escalation"] or out.get("escalated") is True
+    return out
+
+
+def classification_label(row: Mapping[str, Any]) -> str:
+    """Human-readable classification that distinguishes preserved backfilled history from live rows."""
+    model_missing = _missing(row.get("resolved_model"))
+    flags_missing = row.get("escalated") is None or row.get("debt_escalation") is None
+    if row.get("backfilled"):
+        if str(row.get("event") or "") == "routing_unrecorded":
+            return "historical_backfill_no_routing_record"
+        if model_missing or flags_missing:
+            return "historical_backfill_legacy_partial_routing"
+        return "historical_backfill"
+    if str(row.get("event") or "") == "routing_refused":
+        return "live_refused_not_dispatched"
+    return "live"
+
+
+def labeled_view_sql(schema: str) -> str:
+    """Read-only labeled view; original append-only rows and values remain unchanged."""
+    if not SCHEMA_RE.match(schema):
+        raise LedgerError("invalid agent economics schema")
+    s = schema
+    complete = (
+        "coalesce(backfilled, false) = true or ("
+        "coalesce(btrim(model), '') <> '' and lower(btrim(model)) not in ('unknown','null','none','bilinmiyor','?') and "
+        "coalesce(btrim(resolved_model), '') <> '' and lower(btrim(resolved_model)) not in ('unknown','null','none','bilinmiyor','?') and "
+        "escalated is not null and debt_escalation is not null and "
+        "(event = 'routing_refused' or (resolved_model <> 'not_dispatched' and model <> 'not_dispatched')))"
+    )
+    return f"""
+alter table {s}.routing_ledger drop constraint if exists routing_ledger_live_complete;
+alter table {s}.routing_ledger add constraint routing_ledger_live_complete check ({complete});
+create or replace view {s}.routing_ledger_labeled with (security_invoker = true) as
+select l.*,
+  case
+    when coalesce(l.backfilled, false) and l.event = 'routing_unrecorded' then 'historical_backfill_no_routing_record'
+    when coalesce(l.backfilled, false) and (coalesce(l.resolved_model, '') = '' or l.escalated is null or l.debt_escalation is null)
+      then 'historical_backfill_legacy_partial_routing'
+    when coalesce(l.backfilled, false) then 'historical_backfill'
+    when l.event = 'routing_refused' then 'live_refused_not_dispatched'
+    else 'live'
+  end as record_label
+from {s}.routing_ledger l;
+"""
+
+
 class PgAgentEconomicsLedger:
     """Insert-only ledger `agent_economics.routing_ledger` (trigger rejects UPDATE/DELETE/TRUNCATE)."""
 
@@ -216,6 +382,7 @@ create trigger routing_ledger_no_truncate before truncate on {s}.routing_ledger
   for each statement execute function {s}.no_mutation();
 revoke update, delete, truncate on {s}.routing_ledger from public;
 """)
+        self._psql(labeled_view_sql(s))
 
     def append(self, record: Mapping[str, Any]) -> dict[str, Any]:
         rec = normalize_record(record)
@@ -302,6 +469,7 @@ revoke update, delete, truncate on {s}.routing_ledger from public;
             f"grant usage on schema {s} to agent_economics_writer; "
             f"grant select, insert on {s}.routing_ledger to agent_economics_writer; "
             f"grant usage, select on sequence {s}.routing_ledger_id_seq to agent_economics_writer; "
+            f"grant select on {s}.routing_ledger_labeled to agent_economics_writer; "
             f"revoke update, delete, truncate on {s}.routing_ledger from agent_economics_writer;"
         )
 
@@ -344,12 +512,21 @@ def production_ledger() -> Any:
     return PgAgentEconomicsLedger()
 
 
-def record_dispatch_routing(decision: Mapping[str, Any], *, ledger: Any = None, **meta: Any) -> dict[str, Any]:
+def record_dispatch_routing(
+    decision: Mapping[str, Any], *, ledger: Any = None, evidence: Mapping[str, Any] | None = None, **meta: Any
+) -> dict[str, Any]:
     """Persist one dispatch routing record; raise RoutingLedgerWriteError (fail closed) on failure."""
     led = ledger if ledger is not None else production_ledger()
     rec = {**dict(decision), **{k: v for k, v in meta.items() if v is not None}}
     rec.setdefault("event", "routing_decision")
     try:
+        if not rec.get("backfilled"):
+            if rec["event"] == "routing_refused":
+                rec = _live_refusal(rec)
+            elif rec["event"] == "routing_decision":
+                rec = complete_live_routing(rec, evidence=evidence)
+            else:
+                raise LedgerError(f"unsupported live routing event: {rec['event']}")
         return led.append(rec)
     except Exception as exc:
         raise RoutingLedgerWriteError(
@@ -357,7 +534,51 @@ def record_dispatch_routing(decision: Mapping[str, Any], *, ledger: Any = None, 
         ) from exc
 
 
+def _payload_evidence(payload: Mapping[str, Any]) -> dict[str, Any]:
+    ev = order_debt_evidence(payload.get("order_path"))
+    if payload.get("debt_ids"):
+        ev["debt_ids"] = list(payload["debt_ids"])
+    return ev
+
+
 def resolve_dispatch_routing(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Resolve and complete the routing decision; preserve explicit missing-tier rescoring."""
+    from . import missing_tier_recovery as _mtr
+    from . import model_routing as _mr
+
+    evidence = _payload_evidence(payload)
+    rd = payload.get("routing_decision")
+    debt_ids = list(payload.get("debt_ids") or [])
+    try:
+        decision = _resolve_dispatch_routing(payload)
+    except _mr.MissingRoutingDecisionError:
+        if isinstance(rd, dict) and rd:
+            raise
+        card = {k: payload.get(k) for k in ("card_key", "order_path", "attempt_key", "capability_tier", "band", "role")}
+        card["debt_ids"] = debt_ids
+        rescored = _mtr.rescore_unrouted_card(
+            {"family": str(payload.get("family") or "").upper(), "card": card, "record_reauthor": False}
+        )
+        if rescored.get("action") != "scored" or not isinstance(rescored.get("routing_decision"), dict):
+            raise
+        decision = dict(rescored["routing_decision"])
+    if debt_ids and not (isinstance(rd, dict) and rd):
+        # The pre-dispatch step derived this decision from the tier: recompute it with the card's debt.
+        band = str(decision.get("band") or "").strip()
+        if band:
+            decision = dict(
+                _mr.compute_routing_decision(
+                    card_key=str(payload.get("card_key") or payload.get("family") or ""),
+                    family=str(payload.get("family") or "").upper(),
+                    role=str(payload.get("role") or "implementer"),
+                    band=band,
+                    debt_ids=debt_ids,
+                )
+            )
+    return complete_live_routing(decision, evidence=evidence)
+
+
+def _resolve_dispatch_routing(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Resolve the routing decision a dispatch will run with, mirroring vm_dispatch resolution order."""
     import os.path
     import re as _re
@@ -411,19 +632,23 @@ try:
             "attempt_key": payload.get("attempt_key") or payload.get("card_key") or payload.get("family") or None,
             "family": str(payload.get("family") or "").upper() or None,
         }
+        def refuse(exc: Exception) -> dict[str, Any]:
+            reason = f"{type(exc).__name__}: {exc}"[:300]
+            refusal: dict[str, Any] = {
+                "card_key": payload.get("card_key"),
+                "event": "routing_refused",
+                "status": "refused",
+                "reason": reason,
+            }
+            evidence = _payload_evidence(payload)
+            refusal.update(evidence)
+            record_dispatch_routing(refusal, **meta)
+            return {"ok": False, "refused": True, "reason": reason}
+
         try:
             decision = resolve_dispatch_routing(payload)
         except Exception as exc:
-            record_dispatch_routing(
-                {
-                    "card_key": payload.get("card_key"),
-                    "event": "routing_refused",
-                    "status": "refused",
-                    "reason": f"{type(exc).__name__}: {exc}"[:300],
-                },
-                **meta,
-            )
-            return {"ok": False, "refused": True, "reason": f"{type(exc).__name__}: {exc}"[:300]}
+            return refuse(exc)
         saved = record_dispatch_routing(decision, status="routed", **meta)
         memo = _mr.build_routing_memo(decision)
         return {"ok": True, "decision": dict(decision), "memo": memo, "inserted": bool(saved.get("inserted"))}
@@ -539,7 +764,7 @@ def render_ledger_telemetry(rows: list[Mapping[str, Any]], *, slot: str = "24s")
             v = r.get(key)
             if key == "model":
                 v = r.get("resolved_model") or v
-            k = str(v) if v not in (None, "") else "bilinmiyor"
+            k = str(v) if v not in (None, "") else ("bilinmiyor(geri-doldurma)" if r.get("backfilled") else "bilinmiyor")
             c[k] = c.get(k, 0) + 1
         return ", ".join(f"{k}:{v}" for k, v in sorted(c.items())) or "yok"
 
@@ -552,8 +777,19 @@ def render_ledger_telemetry(rows: list[Mapping[str, Any]], *, slot: str = "24s")
         f"reddedilen: {len(refused)} | aile({_count('family')}) | model({_count('model')}) | "
         f"efor({_count('effort')}) | tier({_count('tier')}) | eskalasyon: {escal} | borç dispatch: {debt}"
     ]
+    historical_partial = sum(
+        1 for r in rows
+        if classification_label(r) in ("historical_backfill_no_routing_record", "historical_backfill_legacy_partial_routing")
+    )
+    if historical_partial:
+        lines.append(
+            f"Geçmiş geri doldurma: {historical_partial} kayıtta model veya eskalasyon bayrakları asıl kayıtta yok "
+            "(historical backfill; değerler değiştirilmedi)"
+        )
     for r in dispatched:
         model = r.get("resolved_model") or r.get("model") or "bilinmiyor"
+        if r.get("backfilled") and classification_label(r) != "historical_backfill":
+            model = f"{model} [geri doldurma: eksik geçmiş kayıt]"
         lines.append(
             f"- {r.get('role') or 'bilinmiyor'} | {r.get('family') or '?'} | {r.get('card_key') or '?'} | {model} | "
             f"effort={r.get('effort') or 'bilinmiyor'} | think={r.get('thinking_mode') or '?'}:{r.get('thinking_budget') if r.get('thinking_budget') is not None else '?'} | "
