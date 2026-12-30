@@ -430,6 +430,14 @@ class ChiefWorkflow:
                 completed_ok = True
         except Exception as exc:
             if not use_recovery_v1:
+                # Legacy replay path: a detached task's refusal must not surface as an unretrieved task exception
+                # on every worker restart. Record it once; no new commands, so replay stays deterministic.
+                legacy_txt = str(exc) + str(getattr(exc, "cause", "") or "")
+                if "missing or unknown routed capability_tier" in legacy_txt or "MissingCapabilityTierError" in legacy_txt:
+                    self.vm_dispatches.append(
+                        {"card_key": c.get("card_key", ""), "status": "refused", "reason": "missing_capability_tier"}
+                    )
+                    return
                 raise
             err_txt = str(exc)
             recovery_attempt = int(c.get("recovery_attempt") or 0)
@@ -437,7 +445,48 @@ class ChiefWorkflow:
             if vm_enabled and recovery_attempt < max_recoveries:
                 is_bad_input = any(tok in err_txt.lower() for tok in ("unmapped", "invalid_spec", "missing_card", "bad_input"))
                 resolved_band = DE.resolve_recovery_band(c)
-                if not is_bad_input and not resolved_band:
+                cause_txt = str(getattr(exc, "cause", "") or "")
+                missing_tier = "missing or unknown routed capability_tier" in (err_txt + cause_txt) or (
+                    "MissingCapabilityTierError" in (err_txt + cause_txt)
+                )
+                if (
+                    missing_tier
+                    and not is_bad_input
+                    and workflow.in_workflow()
+                    and workflow.patched("chief-missing-tier-reauthor-v1")
+                ):
+                    # Dispatch already tried to re-score; an unscorable card goes to order re-authoring once.
+                    rescored = await workflow.execute_activity(
+                        "rescore_unrouted_card",
+                        {"family": chief, "card": dict(c)},
+                        start_to_close_timeout=timedelta(seconds=60),
+                        retry_policy=RetryPolicy(maximum_attempts=2),
+                    )
+                    if isinstance(rescored, dict) and rescored.get("action") == "scored" and isinstance(
+                        rescored.get("routing_decision"), dict
+                    ):
+                        self.recoveries.append(
+                            {"action": "rescored_missing_tier", "family": chief, "card_key": c.get("card_key", ""),
+                             "band": rescored.get("band"), "band_source": rescored.get("band_source")}
+                        )
+                        self.queue.append(
+                            {
+                                **c,
+                                "recovery_attempt": recovery_attempt + 1,
+                                "attempt_key": f"{c.get('attempt_key') or c.get('card_key')}:rescore-{recovery_attempt + 1}",
+                                "routing_decision": rescored["routing_decision"],
+                            }
+                        )
+                    else:
+                        self.recoveries.append(
+                            {"action": "sent_for_reauthoring", "family": chief, "card_key": c.get("card_key", ""),
+                             "reason": "missing capability tier and no scored band; order re-authoring requested"}
+                        )
+                        self.vm_dispatches.append(
+                            {"card_key": c.get("card_key", ""), "status": "sent_for_reauthoring",
+                             "reason": "missing_capability_tier_unscorable"}
+                        )
+                elif not is_bad_input and not resolved_band:
                     self.recoveries.append(
                         {
                             "action": "refused_missing_band",

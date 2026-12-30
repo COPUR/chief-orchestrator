@@ -1974,6 +1974,18 @@ class ChiefFeedWorkflow:
             self._upsert_visibility()
             return self.state()
 
+        if workflow.patched("feed-missing-tier-reconcile-v1"):
+            # Past routing refusals (legacy cards with no tier) are re-scored or sent for re-authoring once.
+            try:
+                await workflow.execute_activity(
+                    "reconcile_missing_tier_refusals",
+                    self._family,
+                    start_to_close_timeout=timedelta(seconds=60),
+                    retry_policy=RetryPolicy(maximum_attempts=2),
+                )
+            except Exception:
+                pass
+
         board = await workflow.execute_activity(
             "chief_feed_inspect_board",
             self._family,
