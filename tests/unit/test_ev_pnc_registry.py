@@ -220,3 +220,11 @@ def test_legacy_narrative_context_does_not_change_routing():
         E.resolve_text("BoundedContext: the previous service version returned duplicate responses.", tracked())
     with pytest.raises(E.ContextResolutionError, match="unknown_ev_pnc_context"):
         E.resolve_text("Context: Payments and Invoicing together", tracked())
+
+
+def test_shared_contracts_repository_is_registered():
+    data = tracked()
+    repo = "COPUR/EV_PnC_contracts"
+    text = "Context: Shared\nLabels: repo:EV_PnC_contracts"
+    assert E.resolve_text(text, data) == repo
+    assert E.check_new_repository(repo, data, GA.CANONICAL_REPO_MAP["CON"]) == []

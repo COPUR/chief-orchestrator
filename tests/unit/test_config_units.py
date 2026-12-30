@@ -36,6 +36,7 @@ def test_repo_default_file_loads_and_den_is_the_only_enabled_repo():
         "ev-pnc-ocpi-model": "chief-con",
         "ev-pnc-simulator": "chief-con",
         "ev-pnc-loyalty": "chief-con",
+        "ev-pnc-contracts": "chief-con",
     }
     assert [r["slug"] for r in c["repos"] if r["enabled"]] == ["den", *additional, "con", "opf", "msf", "lend", "cbdc", "plt"]
     assert C.live_families(c) == {"DEN"}

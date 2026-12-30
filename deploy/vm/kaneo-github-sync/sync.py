@@ -289,7 +289,7 @@ class GitHub:
 BOARD_Q = """query($n:Int!){ viewer { projectV2(number:$n){ id number title
   closed
   fields(first:40){ nodes { __typename ... on ProjectV2FieldCommon { id name dataType } ... on ProjectV2SingleSelectField { options { id name } } } }
-  items(first:100, archivedStates:[ARCHIVED, NOT_ARCHIVED], after:%s){ pageInfo { hasNextPage endCursor } nodes { id type isArchived
+  items(first:100, archivedStates:[ARCHIVED, NOT_ARCHIVED], after:%s){ pageInfo { hasNextPage endCursor } nodes { id type isArchived updatedAt
     content { __typename ... on DraftIssue { id title body } ... on Issue { number title state body repository { name } } ... on PullRequest { number title state repository { name } } }
     fieldValues(first:30){ nodes { __typename ... on ProjectV2ItemFieldSingleSelectValue { name field { ... on ProjectV2FieldCommon { name } } } ... on ProjectV2ItemFieldTextValue { text field { ... on ProjectV2FieldCommon { name } } } } }
   } } } } }"""
@@ -317,7 +317,7 @@ def fetch_board(gh, number, include_archived=True):
         for v in it["fieldValues"]["nodes"]:
             if v and v.get("field"):
                 fv[v["field"]["name"]] = v.get("name", v.get("text"))
-        norm.append({"id": it["id"], "type": it["type"], "archived": it["isArchived"],
+        norm.append({"id": it["id"], "type": it["type"], "archived": it["isArchived"], "updated_at": it.get("updatedAt"),
                      "kind": c.get("__typename"), "content_id": c.get("id"), "title": c.get("title") or "",
                      "body": c.get("body") or "", "number": c.get("number"), "repo": (c.get("repository") or {}).get("name"),
                      "state": c.get("state"), "fields": fv})
@@ -452,6 +452,53 @@ def draft_body(key, task, project_slug, marker):
              "", marker]
     return anonymize("\n".join(lines))
 
+def parse_time(value):
+    if not value:
+        return None
+    try:
+        d = datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=datetime.timezone.utc)
+    return d
+
+def closed_statuses(cfg):
+    return {s for s, v in cfg.get("status_map", {}).items() if v == "Done"} | set(cfg.get("skip_statuses", [])) | {"done", "rejected", "archived"}
+
+def kaneo_status_events(project_id):
+    """Read Kaneo's status transition history for one project, in chronological order."""
+    pid = re.sub(r"[^A-Za-z0-9]", "", str(project_id))
+    return _psql_json("select coalesce(json_agg(json_build_object('task_id',a.task_id,"
+                      "'at',to_char(a.created_at,'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),"
+                      "'old',a.event_data->>'oldStatus','new',a.event_data->>'newStatus')"
+                      " order by a.created_at, a.id), '[]'::json) "
+                      "from activity a join task t on t.id=a.task_id "
+                      "where t.project_id='%s' and a.type='status_changed'" % pid)
+
+def attach_reopen_history(cfg, tasks, events):
+    """Attach the latest reopen transition to each card. Generic card edits do not count."""
+    closed = closed_statuses(cfg)
+    latest = {}
+    for e in events or []:
+        old, new = e.get("old"), e.get("new")
+        if old in closed and new and new not in closed:
+            at = parse_time(e.get("at"))
+            prev = parse_time(latest.get(e.get("task_id")))
+            if at and (prev is None or at > prev):
+                latest[e.get("task_id")] = e.get("at")
+    return [dict(t, reopenedAt=latest.get(t.get("id"))) for t in tasks]
+
+def may_unarchive(cfg, item, task):
+    """An archived board item stays archived unless Kaneo reopened its card after it was archived.
+    GitHub exposes no separate archive timestamp; an archived project item cannot be edited,
+    so its updatedAt is the time it was archived. Missing timestamps preserve the archive."""
+    if task.get("status") in closed_statuses(cfg):
+        return False
+    reopened = parse_time(task.get("reopenedAt"))
+    archived = parse_time(item.get("updated_at"))
+    return bool(reopened and archived and reopened > archived)
+
 def plan_board(cfg, bcfg, board, tasks):
     """Pure function: returns list of actions and gap lists."""
     smap = cfg["status_map"]
@@ -504,6 +551,14 @@ def plan_board(cfg, bcfg, board, tasks):
         k = kid.split(",")[0].strip() if kid else (m.group(1) if m else None)
         if k:
             drafts_by_key.setdefault(k, it)
+    archived_issue_cards = {}
+    reopened_issues = set()
+    for ai in board["items"]:
+        if ai["archived"] and ai["kind"] in ("Issue", "PullRequest"):
+            for k in (ai["fields"].get(idf) or "").split(","):
+                if k.strip():
+                    archived_issue_cards.setdefault(k.strip(), []).append(ai)
+
     desired_keys = set()
     represented_elsewhere = set()
     for it in board["items"]:
@@ -516,6 +571,16 @@ def plan_board(cfg, bcfg, board, tasks):
         want_title = draft_title(key, t.get("title"))
         want_status = smap.get(t.get("status"), "Todo")
         it = drafts_by_key.get(key)
+        if it is None and key not in represented_elsewhere:
+            archived_linked = archived_issue_cards.get(key)
+            if archived_linked:
+                # An archived issue/PR already represents this card. Do not recreate it as a live draft.
+                for ai in archived_linked:
+                    if may_unarchive(cfg, ai, t) and ai["id"] not in reopened_issues:
+                        reopened_issues.add(ai["id"])
+                        actions.append({"op": "update_draft", "item": ai["id"], "content_id": ai["content_id"], "key": key,
+                                        "body": None, "changes": {"unarchive": True}})
+                continue
         if it is None and key in represented_elsewhere:
             continue  # card is represented by a live issue/PR (e.g. a converted draft)
         if it is None:
@@ -526,6 +591,8 @@ def plan_board(cfg, bcfg, board, tasks):
         if it["archived"]:
             if key in represented_elsewhere:
                 continue  # draft was replaced by a real issue/PR carrying this Kaneo ID; leave it archived
+            if not may_unarchive(cfg, it, t):
+                continue  # keep archived items untouched, including their fields
             changes["unarchive"] = True
         if it["title"] != want_title:
             changes["title"] = want_title
@@ -628,6 +695,7 @@ def run(apply=False, cfg=None, kaneo=None, gh=None, report_path=None):
     report = {"mode": "apply" if apply else "dry-run", "generated": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
               "direction": "Kaneo -> GitHub Projects (one-way)", "boards": []}
     mapped = set()
+    history_cache = {}
     for bcfg in expand_board_passes(cfg):
         mapped.add((bcfg["kaneo_workspace"], bcfg["kaneo_project"]))
         target = target_board_number(cfg, bcfg)
@@ -642,6 +710,15 @@ def run(apply=False, cfg=None, kaneo=None, gh=None, report_path=None):
         if created and apply:
             board = fetch_board(gh, target)
         tasks = select_tasks(bcfg, kaneo.tasks(bcfg["kaneo_project_id"]))
+        if any(i.get("archived") for i in board["items"]):
+            pid = bcfg["kaneo_project_id"]
+            if pid not in history_cache:
+                try:
+                    history_cache[pid] = kaneo_status_events(pid)
+                except Exception as e:
+                    log.warning("Kaneo status history unavailable; archived items will be preserved: %s", anonymize(str(e)))
+                    history_cache[pid] = []
+            tasks = attach_reopen_history(cfg, tasks, history_cache[pid])
         actions, gaps = plan_board(cfg, bcfg, board, tasks)
         actions = scope_archive_actions(bcfg, board, actions)
         summary = {"board": "#%d %s" % (board["number"], board["title"]),

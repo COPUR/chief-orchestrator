@@ -85,6 +85,7 @@ repos:
   - {slug: ev-pnc-ocpi-model, chief: CON, repo: COPUR/EV_PNC_ocpi-model, queue: chief-con, enabled: true, test_runner: manifest}
   - {slug: ev-pnc-simulator, chief: CON, repo: COPUR/EV_PNC_simulator, queue: chief-con, enabled: true, test_runner: manifest}
   - {slug: ev-pnc-loyalty, chief: CON, repo: COPUR/EV_PNC_loyalty, queue: chief-con, enabled: true, test_runner: manifest}
+  - {slug: ev-pnc-contracts, chief: CON, repo: COPUR/EV_PnC_contracts, queue: chief-con, enabled: true, test_runner: manifest}
   - {slug: con, chief: CON, repo: COPUR/EV_PnC_Consent_decision, enabled: true, test_runner: manifest}
   - {slug: opf, chief: OPF, repo: COPUR/OPF_Agentive_Platform_V4, enabled: true, test_runner: manifest}
   - {slug: msf, chief: MSF, repo: COPUR/MasruFi_Framework, enabled: true, test_runner: manifest}
@@ -228,3 +229,4 @@ ev_pnc:
       - COPUR/EV_PNC_ocpi-model
       - COPUR/EV_PNC_simulator
       - COPUR/EV_PNC_loyalty
+      - COPUR/EV_PnC_contracts
