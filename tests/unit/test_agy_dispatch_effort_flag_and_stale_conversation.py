@@ -140,3 +140,45 @@ def test_other_failures_are_not_retried(env):
     assert p.returncode == 0
     env["env"]["TEST_STALE_CONV"] = ""
     assert len(calls(env)) == 1
+
+
+def test_conversation_with_deleted_workspace_starts_fresh(env, tmp_path):
+    env["state"].mkdir(parents=True)
+    (env["state"] / "OPF.conversation").write_text("conv-old")
+    gone = tmp_path / "isolated" / "OPF" / "run-gone" / "product"
+    (env["state"] / "OPF.conversation-workspaces.json").write_text(json.dumps({"conv-old": str(gone)}))
+    p = run(env, "high", "gemini-4-neon-high")
+    assert p.returncode == 0, p.stderr
+    seen = calls(env)
+    assert len(seen) == 1
+    assert "--conversation" not in seen[0]
+    assert "starting a fresh conversation" in p.stderr
+    assert not (env["state"] / "OPF.conversation.stale-workspace").exists()
+    assert list(env["state"].glob("OPF.conversation.stale-workspace-*"))
+    mapping = json.loads((env["state"] / "OPF.conversation-workspaces.json").read_text())
+    assert "fresh-conversation" in mapping and pathlib.Path(mapping["fresh-conversation"]).name == "product"
+
+
+def test_conversation_with_existing_workspace_is_resumed(env, tmp_path):
+    env["state"].mkdir(parents=True)
+    (env["state"] / "OPF.conversation").write_text("conv-live")
+    live = tmp_path / "live-workspace"
+    live.mkdir()
+    (env["state"] / "OPF.conversation-workspaces.json").write_text(json.dumps({"conv-live": str(live)}))
+    p = run(env, "high", "gemini-4-neon-high")
+    assert p.returncode == 0, p.stderr
+    seen = calls(env)
+    assert seen[0][seen[0].index("--conversation") + 1] == "conv-live"
+
+
+def test_deleted_workspace_found_from_first_dispatch_result(env, tmp_path):
+    env["state"].mkdir(parents=True)
+    (env["state"] / "OPF.conversation").write_text("conv-hist")
+    results = env["state"].parents[1] / "var" / "agy-results"
+    results.mkdir(parents=True)
+    gone = tmp_path / "isolated" / "OPF" / "run-old" / "product"
+    (results / "OPF-20261230-100000.json").write_text(json.dumps(
+        {"family": "OPF", "conversation_id": "conv-hist", "workspace": str(gone), "status": "ok"}))
+    p = run(env, "high", "gemini-4-neon-high")
+    assert p.returncode == 0, p.stderr
+    assert "--conversation" not in calls(env)[0]

@@ -332,7 +332,7 @@ def build_snapshot(
                 st = str(d.get("status") or "").lower()
                 if st == "timeout":
                     per[f]["timeouts"] += 1
-                elif st in ("failed", "error"):
+                elif st in ("failed", "error", "agent_blocked"):
                     per[f]["errors"] += 1
                 pr = d.get("pr_url") or ((d.get("result") or {}).get("structured_output") or {}).get("pr_url")
                 m = re.search(r"github\.com/([^/]+/[^/]+)/pull/(\d+)", str(pr or ""))

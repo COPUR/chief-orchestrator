@@ -298,6 +298,8 @@ class DurableFeedLedger:
         self._skipped_unscored: dict[str, dict[str, str]] = {}
         self._cap_budgets: dict[str, dict[str, Any]] = {}
         self._cap_dirty: set[str] = set()
+        self._outage_requeue: dict[str, dict[str, Any]] = {}
+        self._outage_dirty: set[str] = set()
         self._load()
 
     def _load(self) -> None:
@@ -317,6 +319,11 @@ class DurableFeedLedger:
             if isinstance(raw_skip, dict):
                 self._skipped_unscored = {
                     str(k): dict(v) for k, v in raw_skip.items() if k and isinstance(v, dict)
+                }
+            raw_requeue = data.get("outage_requeue")
+            if isinstance(raw_requeue, dict):
+                self._outage_requeue = {
+                    str(k).strip().upper(): dict(v) for k, v in raw_requeue.items() if k and isinstance(v, dict)
                 }
 
     def _save(self) -> None:
@@ -346,6 +353,19 @@ class DurableFeedLedger:
                     merged_skip = dict(disk_skip)
                     merged_skip.update(self._skipped_unscored)
                     self._skipped_unscored = merged_skip
+                disk_requeue = disk.get("outage_requeue")
+                requeues = {str(k).strip().upper(): dict(v) for k, v in disk_requeue.items()
+                            if k and isinstance(v, dict)} if isinstance(disk_requeue, dict) else {}
+                for key in self._outage_dirty:
+                    mine = self._outage_requeue.get(key)
+                    if mine is None:
+                        continue
+                    theirs = requeues.get(key)
+                    # A consumed marker never returns to pending through a stale writer.
+                    if theirs and theirs.get("status") == "consumed" and mine.get("status") != "consumed":
+                        continue
+                    requeues[key] = dict(mine)
+                self._outage_requeue = requeues
                 disk_budget = disk.get("cap_rework_budget")
                 budgets = dict(disk_budget) if isinstance(disk_budget, dict) else {}
                 for key in self._cap_dirty:
@@ -359,6 +379,8 @@ class DurableFeedLedger:
                     payload_obj["skipped_unscored"] = dict(sorted(self._skipped_unscored.items()))
                 if budgets:
                     payload_obj["cap_rework_budget"] = budgets
+                if requeues:
+                    payload_obj["outage_requeue"] = dict(sorted(requeues.items()))
                 payload = json.dumps(payload_obj, indent=1, sort_keys=True)
                 tmp = self.path.with_name(self.path.name + "." + uuid.uuid4().hex + ".tmp")
                 try:
@@ -431,6 +453,26 @@ class DurableFeedLedger:
 
     def seen_card_keys(self) -> set[str]:
         return set(self._card_keys)
+
+    def outage_requeue_pending(self) -> dict[str, dict[str, Any]]:
+        """Cards requeued after an outage whose requeue attempt has not been enqueued yet."""
+        self._load()
+        return {k: dict(v) for k, v in self._outage_requeue.items() if v.get("status") == "pending"}
+
+    def mark_outage_requeue(self, card_key: str, entry: dict[str, Any]) -> None:
+        key = str(card_key).strip().upper()
+        self._outage_requeue[key] = dict(entry)
+        self._outage_dirty.add(key)
+        self._save()
+
+    def consume_outage_requeue(self, card_key: str, attempt_key: str) -> bool:
+        key = str(card_key).strip().upper()
+        entry = self.outage_requeue_pending().get(key)
+        if not entry:
+            return False
+        entry.update(status="consumed", consumed_attempt_key=str(attempt_key))
+        self.mark_outage_requeue(key, entry)
+        return True
 
 
 async def _async_board_querier(wf_id: str) -> dict[str, Any]:
@@ -618,6 +660,8 @@ def enqueue_order_to_chief(
     sfn(wf_id, "enqueue", payload)
     if ledger is not None:
         ledger.record(card_key=payload["card_key"], attempt_key=payload["attempt_key"])
+        if ":outage-requeue-" in str(payload.get("attempt_key") or ""):
+            ledger.consume_outage_requeue(payload["card_key"], payload["attempt_key"])
     return {"enqueued": True, "family": fam_u, "workflow_id": wf_id, **payload}
 
 
@@ -638,6 +682,8 @@ async def enqueue_order_to_chief_async(
         await res
     if ledger is not None:
         ledger.record(card_key=payload["card_key"], attempt_key=payload["attempt_key"])
+        if ":outage-requeue-" in str(payload.get("attempt_key") or ""):
+            ledger.consume_outage_requeue(payload["card_key"], payload["attempt_key"])
     return {"enqueued": True, "family": fam_u, "workflow_id": wf_id, **payload}
 
 
@@ -2050,9 +2096,11 @@ async def chief_feed_next_approved_order(
             return None
         board_cards = {str(c).strip().upper() for c in (board.get("seen_card_keys") or []) if c}
         board_attempts = {str(a).strip() for a in (board.get("seen_attempt_keys") or []) if a}
+        board_history: dict[str, Any] = board if isinstance(board, dict) else {}
     else:
         board_cards = {str(c).strip().upper() for c in (board_seen_card_keys or []) if c}
         board_attempts = {str(a).strip() for a in (board_seen_attempt_keys or []) if a}
+        board_history = {}
 
     from . import model_routing as _mr
     from . import quota_governor as _qg
@@ -2062,19 +2110,43 @@ async def chief_feed_next_approved_order(
 
     skipped_attempts: set[str] = set()
     skipped_cards: set[str] = set()
+    # Outage requeue: cards marked pending are eligible again even though the ledger, the chief board
+    # history and the idempotency store still remember their failed outage attempts. They are fed with a
+    # fresh attempt key so the dispatcher does not replay the stored failure, and normal routing
+    # (including the quota governor band caps) and per-family concurrency apply unchanged.
+    requeue_pending = ledger.outage_requeue_pending()
+    active_cards: set[str] = set()
+    for group in ("queued", "running"):
+        entries = board_history.get(group)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if isinstance(entry, dict):
+                entry = entry.get("card_key") or entry.get("card") or ""
+            if entry:
+                active_cards.add(str(entry).strip().upper())
+    requeue_cards = {c for c in requeue_pending if c not in active_cards}
+    idem_store: dict[str, Any] = {}
     # Do not consume a feed tick on an attempt the dispatcher would only replay idempotently.
     vm_cfg = _cfg_mod.cfg().get("vm_dispatch") or {}
     if vm_cfg.get("enabled"):
         state_file = pathlib.Path(os.path.expanduser(str(vm_cfg.get("state_file") or "var/vm_dispatch/idempotency.json")))
-        skipped_attempts.update(str(k) for k in _vmd_mod._load_idempotency_store(state_file))
+        idem_store = dict(_vmd_mod._load_idempotency_store(state_file))
+        skipped_attempts.update(str(k) for k in idem_store)
     for _ in range(50):
+        seen_attempts_all = ledger.seen_attempt_keys() | ledger.skipped_unscored_attempt_keys() | board_attempts | skipped_attempts
+        seen_cards_all = ledger.seen_card_keys() | board_cards | skipped_cards
+        if requeue_cards:
+            seen_cards_all = seen_cards_all - requeue_cards
+            seen_attempts_all = {a for a in seen_attempts_all
+                                 if str(a).split(":", 1)[0].strip().upper() not in requeue_cards}
         nxt = find_next_approved_order_for_family(
             family,
             orders_dir=env_cfg["orders_dir"],
             approvals_path=env_cfg["approvals_path"],
             hold_dir=env_cfg["hold_dir"],
-            seen_attempt_keys=ledger.seen_attempt_keys() | ledger.skipped_unscored_attempt_keys() | board_attempts | skipped_attempts,
-            seen_card_keys=ledger.seen_card_keys() | board_cards | skipped_cards,
+            seen_attempt_keys=seen_attempts_all,
+            seen_card_keys=seen_cards_all,
             order_hold_prefixes=tuple(env_cfg["order_hold_prefixes"]),
             approval_hold_phrases=tuple(env_cfg["approval_hold_phrases"]),
             held_cards=tuple(env_cfg["held_cards"]),
@@ -2082,6 +2154,18 @@ async def chief_feed_next_approved_order(
         )
         if nxt is None:
             return None
+        nxt_card = str(nxt.get("card_key") or "").strip().upper()
+        if nxt_card in requeue_cards:
+            gen = int(requeue_pending[nxt_card].get("generation") or 1)
+            base_attempt = str(nxt.get("attempt_key") or "")
+            requeue_attempt = f"{base_attempt}:outage-requeue-{gen}"
+            if requeue_attempt in idem_store or requeue_attempt in ledger.seen_attempt_keys():
+                # Already dispatched once; never feed the same requeue attempt twice.
+                ledger.consume_outage_requeue(nxt_card, requeue_attempt)
+                requeue_cards.discard(nxt_card)
+                skipped_cards.add(nxt_card)
+                continue
+            nxt = {**nxt, "attempt_key": requeue_attempt, "outage_requeue": True}
         try:
             enriched = attach_open_debt_to_approved_order(family, nxt)
             rd_budget = enriched.get("routing_decision") if isinstance(enriched.get("routing_decision"), dict) else {}
