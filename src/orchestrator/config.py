@@ -1275,6 +1275,8 @@ def chief_feed_env(env: dict[str, str] | None = None) -> dict[str, Any]:
             source.get("CHIEF_FEED_FAMILIES", ""),
             ("PLT", "DEN", "CON", "OPF", "MSF", "LEND", "CBDC"),
         ),
+        "include_architecture_feeds": not bool(source.get("CHIEF_FEED_FAMILIES", "").strip()),
+        "active_families_explicit": bool(source.get("CHIEF_FEED_FAMILIES", "").strip()),
         "ensure_queue": source.get("CHIEF_FEED_ENSURE_QUEUE", "").strip() or "chief-plt",
         "initial_paused_families": _parse_csv_tokens(
             source.get("CHIEF_FEED_INITIAL_PAUSED_FAMILIES", ""),

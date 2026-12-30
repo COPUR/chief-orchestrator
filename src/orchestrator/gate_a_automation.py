@@ -234,6 +234,8 @@ CANONICAL_REPO_MAP: dict[str, set[str]] = {
     },
     "PLT": {
         "COPUR/chief-orchestrator",
+        "COPUR/fintechbankx-platform-observability-sre-operations",
+        "COPUR/fintechbankx-governance-architecture-enablement-enterprise-architecture",
         "COPUR/EV_PNC_docs",
         "COPUR/SmartDock",
         "COPUR/redbank-agentive-enterprise-architecture",
