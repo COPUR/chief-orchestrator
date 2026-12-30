@@ -41,9 +41,30 @@ verify_eval_sha() {
   fi
 }
 
+SESSION_STATE_DIR=""
+if [[ "${DRY_RUN}" -eq 0 ]]; then
+  SESSION_STATE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/nightly-ml-session.XXXXXX")"
+fi
+
 cleanup() {
-  if [[ "$DRY_RUN" -eq 0 && -n "$RUNTIME_ID" ]]; then
-    colab stop --session "$RUNTIME_ID" || true
+  local state="" sessions=""
+  if [[ "${DRY_RUN}" -eq 0 && -n "${RUNTIME_ID}" && -f "$SESSION_STATE_DIR/state" ]]; then
+    state="$(cat "$SESSION_STATE_DIR/state")" || state="opened"
+    if [[ "$state" == "opened" ]]; then
+      colab stop --session "${RUNTIME_ID}" || true
+    elif [[ "$state" == "attempting" ]]; then
+      # Creation failed or was interrupted; stop only if this run's session exists.
+      if sessions="$(colab sessions 2>/dev/null)"; then
+        if grep -qF -- "[$RUNTIME_ID] " <<<"$sessions"; then
+          colab stop --session "${RUNTIME_ID}" || true
+        fi
+      else
+        colab stop --session "${RUNTIME_ID}" || true
+      fi
+    fi
+  fi
+  if [[ -n "$SESSION_STATE_DIR" ]]; then
+    rm -rf -- "$SESSION_STATE_DIR"
   fi
 }
 trap cleanup EXIT
@@ -59,7 +80,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
 fi
 
 set +e
-PYTHONPATH=src python3 -c "import sys; from orchestrator.nightly_ml import run_nightly_cli_entrypoint; r = run_nightly_cli_entrypoint(scripts_dir='$SCRIPT_DIR', eval_path='$EVAL_V2', session_name='$RUNTIME_ID', unit_budget=float('$UNIT_BUDGET'), dry_run_drive=('$DRY_RUN_DRIVE' == '1')); print(r); sys.exit(0 if r.get('status') in ('completed', 'skipped_night') else 1)"
+PYTHONPATH=src python3 -c "import sys; from orchestrator.nightly_ml import run_nightly_cli_entrypoint; r = run_nightly_cli_entrypoint(scripts_dir='$SCRIPT_DIR', eval_path='$EVAL_V2', session_name='$RUNTIME_ID', unit_budget=float('$UNIT_BUDGET'), dry_run_drive=('$DRY_RUN_DRIVE' == '1'), session_state_path='$SESSION_STATE_DIR/state'); print(r); sys.exit(0 if r.get('status') in ('completed', 'skipped_night') else 1)"
 PIPE_RC=$?
 set -e
 verify_eval_sha "end"
