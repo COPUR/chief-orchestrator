@@ -36,12 +36,46 @@ def tier_pct_cost(tier: str, *, burn_pct_per_hr: float, units_by_tier_last_hour:
     return round(QB.TIER_COST.get(str(tier).upper(), 0.008) * scale, 6)
 
 
+def _current_calibration() -> Mapping[str, Any] | None:
+    try:
+        from . import quota_calibration as QC
+
+        return QC.latest_calibration()
+    except Exception:
+        return None
+
+
 def refill_rate(pace_target: float, burn: float) -> float:
-    """%/h refill. Slows proportionally when the 60-minute burn is above target."""
+    """%/h refill.
+
+    With calibrated lifetime costs every admission already pays the expected weekly % of
+    its whole run, so the bucket refills at the pace target. Slowing it further would
+    penalise past burn twice and stall the families. Without calibration the refill slows
+    proportionally when the 60-minute burn is above target.
+    """
     pace = max(0.0, float(pace_target or 0.0))
+    cal = _current_calibration()
+    if cal and cal.get("tier_cost_pct"):
+        return pace
     if burn > pace > 0.0:
         return pace * (pace / burn)
     return pace
+
+
+def bucket_capacity(pace: float, cost: float) -> float:
+    """Bucket capacity, large enough for every calibrated tier.
+
+    A cheap request (for example a Gate A review) must not truncate the budget saved for
+    a more expensive run.
+    """
+    capacity = max(float(pace or 0.0) * BUCKET_HOURS, float(cost))
+    cal = _current_calibration()
+    for v in ((cal or {}).get("tier_cost_pct") or {}).values():
+        try:
+            capacity = max(capacity, float(v))
+        except (TypeError, ValueError):
+            continue
+    return capacity
 
 
 def decide(
@@ -177,7 +211,7 @@ class PgPaceStore:
         s = self.schema
         fam = str(family or "").upper().replace("'", "")
         rate = refill_rate(pace, burn)
-        capacity = max(float(pace or 0.0) * BUCKET_HOURS, float(cost))
+        capacity = bucket_capacity(pace, cost)
         ttl = int(REQUEST_TTL_MINUTES)
         sql = (
             "BEGIN;"
@@ -268,7 +302,7 @@ class PgPaceStore:
         s = self.schema
         fam = str(family or "").upper().replace("'", "")
         rate = refill_rate(pace, burn)
-        capacity = max(float(pace or 0.0) * BUCKET_HOURS, float(cost))
+        capacity = bucket_capacity(pace, cost)
         out = self.inner._psql(
             "BEGIN;"
             f"SELECT pg_advisory_xact_lock(hashtext('{s}.quota_pace'));"
