@@ -1,0 +1,26 @@
+description: v4.0 Database transactions, Spring JPA open-in-view, Boundary DTO vs Read Projection, CSV export safety, FastAPI sessions, Go sql.Rows, PgBouncer, and zero-downtime migrations. globs:
+"/*.java"
+"/*.kt"
+"/application*.yml"
+"/application*.yaml"
+"/application*.properties"
+"/*.sql"
+"/db/migration/"
+"/migrations/"
+"/alembic/"
+"/repository.*"
+"/entity.*"
+"/model.*"
+"/export.*" alwaysApply: false
+Database, DTO Isolation, Export & Pooling Rules (10-db-jpa v4.0)
+[BLOCKER][RULE-DB-01] Transaction Giriş Noktası: @Transactional yalnızca başka bir sınıftan çağrılan ilk public Service metoduna eklenir. Controller katmanına asla konulmaz; aynı sınıf içi (self-invocation) çağrılarda proxy çalışmadığı için kısmi yazımlar rollback olmaz.
+[CRITICAL][RULE-DB-02] Atomiklik & Rollback: Kısmi try/catch ile atomikliği bozma; rollback sınırında IOException gibi checked exception fırlatma (veya rollbackFor = Exception.class tanımla). Salt okunur sorgularda @Transactional(readOnly = true) kullan.
+[BLOCKER][RULE-DB-03] Harici Çağrı İzolasyonu: Açık transaction içinde e-posta, kargo (ShipmentClient), S3 veya harici HTTP/gRPC çağrısı yapma.
+[CRITICAL][RULE-DB-04] Outbox vs. AFTER_COMMIT: Süreç içi yan etkilerde @TransactionalEventListener(phase = AFTER_COMMIT), Kafka/RabbitMQ'ya gitmesi zorunlu kritik olaylarda Transactional Outbox Pattern kullan.
+[BLOCKER][RULE-DB-05] open-in-view=false, DTO İzolasyonu ve Projection:
+spring.jpa.open-in-view=false zorunludur (30 sn HikariCP timeout ve yüksek uygulama CPU yükünü önler).
+Harici HTTP/gRPC ve mesaj sınırlarında @Entity kabul etme veya dönme. Write yolunda immutable record DTO + allowlist, Read yolunda Entity+Mapper yerine doğrudan SQL/JPQL DTO Projection kullan.
+DTO'lar arasında çift yönlü (OrderDTO <-> OrderItemDTO) döngüsel referans kurma; aynı servis içi katmanlarda kopya LocalDTO üretme.
+[BLOCKER][RULE-DB-06] İstek Bazlı ORM Session (FastAPI): Yalnızca connection pool global olabilir; modül seviyesinde global DB session tanımlama (eşzamanlı istekler birbirini rollback eder). Depends(get_db) ile istek bazlı aç ve finally içinde kapat.
+[BLOCKER][RULE-DB-07] Go Cursor Kapatma, SQL LIMIT ve PgBouncer: Go'da 0 satır dönse bile çift taraflı port/RAM sızıntısını önlemek için defer rows.Close() ve rows.Err() zorunludur; bellekte kesmek yerine SQL LIMIT kullan. Çoklu pod/consumer autoscaling ve serverless önünde PgBouncer konumlandır (Kafka eklemek consumer sayısını artırdığı için tek başına DB bağlantı limitini çözmez).
+[CRITICAL][RULE-DB-08] Güvenli CSV Export, Timezone, Sayfalama ve Multi-Tenant Kısıtları: CSV/rapor exportlarında StringBuilder ile virgül birleştirme; güvenli CSV yazıcı + streaming/cursor okuma ve UTC/Instant sınırları kullan. Koleksiyon JOIN FETCH ile Pageable birleştirip tüm tabloyu RAM'e çekme (HHH90003004). Tek DB'li multi-tenant tablolarda UNIQUE(email) yerine UNIQUE(tenant_id, email) kompozit kısıtı kullan.
