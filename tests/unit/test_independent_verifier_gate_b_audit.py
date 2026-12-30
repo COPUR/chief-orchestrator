@@ -348,3 +348,336 @@ def test_worker_registers_verifier_and_schedule_ensure_and_status_report(tmp_pat
         now_utc=now,
     )
     assert "Verifier" in gb_line and "PASS:1" in gb_line
+
+
+def test_multilanguage_coverage_parsers_language_detection_and_suites(tmp_path: pathlib.Path) -> None:
+    """Covers Java/JaCoCo, Go coverprofile, JS/TS summary parsers, language detection, clone URL resolution, and fail-closed missing HMAC key."""
+    from orchestrator import independent_verifier as IV
+
+    # JaCoCo XML parser
+    jacoco = tmp_path / "jacoco.xml"
+    jacoco.write_text(
+        '<report name="app">'
+        '<package name="p">'
+        '<class name="p/A"><counter type="LINE" missed="10" covered="90"/></class>'
+        '<class name="p/B"><counter type="LINE" missed="15" covered="85"/></class>'
+        '</package>'
+        '<counter type="LINE" missed="25" covered="175"/>'
+        '</report>',
+        encoding="utf-8",
+    )
+    assert IV._parse_jacoco_xml(jacoco) == (87.5, 85.0)
+    assert IV._parse_jacoco_xml(tmp_path / "missing.xml") == (0.0, 0.0)
+
+    # Go coverprofile parser
+    goprof = tmp_path / "cover.out"
+    goprof.write_text(
+        "mode: set\n"
+        "mod/a.go:1.1,5.2 10 1\n"
+        "mod/a.go:6.1,7.2 1 0\n"
+        "mod/b.go:1.1,5.2 10 1\n",
+        encoding="utf-8",
+    )
+    b_go, m_go = IV._parse_go_coverprofile(goprof)
+    assert b_go > 90.0 and m_go > 90.0
+    assert IV._parse_go_coverprofile(tmp_path / "missing.out") == (0.0, 0.0)
+
+    # JS/TS coverage-summary.json parser
+    js_cov = tmp_path / "coverage-summary.json"
+    js_cov.write_text(
+        json.dumps(
+            {
+                "total": {"lines": {"pct": 91.5}},
+                "src/a.ts": {"lines": {"pct": 95.0}},
+                "src/b.ts": {"lines": {"pct": 88.0}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert IV._parse_js_cov_summary(js_cov) == (91.5, 88.0)
+    assert IV._parse_js_cov_summary(tmp_path / "missing.json") == (0.0, 0.0)
+    assert IV._parse_python_cov_json(tmp_path / "missing_py.json") == (0.0, 0.0)
+
+    # Language auto-detection
+    java_dir = tmp_path / "j"; java_dir.mkdir(); (java_dir / "pom.xml").write_text("<project/>")
+    go_dir = tmp_path / "g"; go_dir.mkdir(); (go_dir / "go.mod").write_text("module m\n")
+    ts_dir = tmp_path / "t"; ts_dir.mkdir(); (ts_dir / "package.json").write_text("{}")
+    unk_dir = tmp_path / "u"; unk_dir.mkdir()
+    assert IV._detect_language(java_dir) == "java"
+    assert IV._detect_language(go_dir) == "go"
+    assert IV._detect_language(ts_dir) == "typescript"
+    assert IV._detect_language(unk_dir) == "unknown"
+
+    # Multi-language runners with mocked subprocess
+    (java_dir / "target" / "site" / "jacoco").mkdir(parents=True)
+    (java_dir / "target" / "site" / "jacoco" / "jacoco.xml").write_text(jacoco.read_text())
+    (ts_dir / "coverage").mkdir(parents=True)
+    (ts_dir / "coverage" / "coverage-summary.json").write_text(js_cov.read_text())
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(IV, "_run_subprocess", lambda cmd, **kw: (0, "ok", ""))
+        j_res = IV._run_language_suite(java_dir, language="java")
+        assert j_res["tests_passed"] is True and j_res["bundle_cov"] == 87.5
+        ts_res = IV._run_language_suite(ts_dir, language="typescript")
+        assert ts_res["tests_passed"] is True and ts_res["bundle_cov"] == 91.5
+        g_res = IV._run_language_suite(go_dir, language="go")
+        assert g_res["tests_passed"] is True
+        u_res = IV._run_language_suite(unk_dir, language="unknown")
+        assert u_res["tests_passed"] is False and "unsupported" in u_res["runner_error"]
+
+    # Clone URL resolution: explicit, mirror, and default HTTPS
+    mirrors = tmp_path / "mirrors"
+    (mirrors / "COPUR_demo").mkdir(parents=True)
+    assert IV._resolve_clone_url("COPUR/demo", {"clone_url": "/x"}, {}) == "/x"
+    assert IV._resolve_clone_url("COPUR/demo", {}, {"mirrors_root": str(mirrors)}) == str(mirrors / "COPUR_demo")
+    assert IV._resolve_clone_url("COPUR/other", {}, {}) == "https://github.com/COPUR/other.git"
+
+    # Missing HMAC key fails closed (never produces signed PASS)
+    cfg_nokey = C.independent_verifier_env({"GATE_B_VERIFIER_HMAC_KEY_FILE": str(tmp_path / "no-such.key")})
+    assert IV.load_verifier_hmac_key(cfg_nokey) is None
+    with pytest.raises(ValueError):
+        IV.sign_verdict_payload({"sha": "a" * 40, "verdict": "PASS"}, key=b"")
+
+
+def test_verifier_error_isolation_comment_dedupe_paused_sweep_and_schedule_retry(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Covers listing failure debt isolation, held/unmergeable filtering, comment dedupe, paused sweep, and schedule retry."""
+    from temporalio.testing import WorkflowEnvironment
+    from temporalio.worker import Worker
+    from orchestrator import independent_verifier as IV
+
+    key_file = tmp_path / "v.key"
+    key_file.write_text("secret-key-for-error-isolation-test\n", encoding="utf-8")
+    monkeypatch.setenv("GATE_B_VERIFIER_HMAC_KEY_FILE", str(key_file))
+    monkeypatch.setenv("INDEPENDENT_VERIFIER_LEDGER_PATH", str(tmp_path / "v-ledger.jsonl"))
+
+    # _gh_post_pr_comment success and error
+    posted_cmds: list[list[str]] = []
+    IV._gh_post_pr_comment(
+        "COPUR/chief-orchestrator",
+        5,
+        "body",
+        gh_app_bin="/bin/gh-app",
+        runner=lambda cmd, **kw: (posted_cmds.append(cmd) or (0, "ok", "")),
+    )
+    assert posted_cmds and "comment" in posted_cmds[0]
+    with pytest.raises(RuntimeError, match="gh pr comment failed"):
+        IV._gh_post_pr_comment(
+            "COPUR/chief-orchestrator",
+            5,
+            "body",
+            gh_app_bin="/bin/gh-app",
+            runner=lambda cmd, **kw: (1, "", "rate limited"),
+        )
+
+    # verifier_list_candidates_activity records debt on repo error & skips held/unmergeable/already-verified PRs
+    debt_store = DE.DebtLedgerStore(tmp_path / "debt.jsonl")
+    key = IV.load_verifier_hmac_key(C.independent_verifier_env())
+    assert key is not None
+    signed_existing = IV.sign_verdict_payload(
+        {"sha": "e" * 40, "verdict": "PASS", "bundle_cov": 90.0, "min_module_cov": 88.0, "integrity_ok": True, "open_blockers": 0},
+        key=key,
+    )
+
+    def flaky_lister(repo: str) -> list[dict]:
+        if repo == "COPUR/broken-list":
+            raise RuntimeError("gh api timeout")
+        return [
+            {"number": 146, "headRefOid": "1" * 40, "mergeable": "MERGEABLE", "isDraft": False},  # held
+            {"number": 200, "headRefOid": "2" * 40, "mergeable": "CONFLICTING", "isDraft": False},  # not mergeable
+            {
+                "number": 201,
+                "headRefOid": "e" * 40,
+                "mergeable": "MERGEABLE",
+                "isDraft": False,
+                "author": {"login": "linux-agent-host-pilot[bot]"},
+                "comments": [{"author": {"login": "linux-agent-host-pilot[bot]"}, "body": IV.format_verdict_comment(signed_existing)}],
+            },
+        ]
+
+    IV.set_verifier_runtime_hooks(
+        pr_lister=flaky_lister,
+        debt_store=debt_store,
+        scan_repos=["COPUR/broken-list", "COPUR/chief-orchestrator"],
+    )
+    try:
+        listed = IV.verifier_list_candidates_activity({})
+        assert listed["candidates"] == []
+        assert listed["skipped_verified"] == 1
+        assert len(listed["list_errors"]) == 1
+        assert debt_store.open_debt_for(family="PLT")
+
+        # Post activity refuses unsigned/empty and skips already-posted SHA
+        assert IV.verifier_post_verdict_comment_activity({"repo": "COPUR/chief-orchestrator", "pr_number": 201, "comment_body": ""})["posted"] is False
+        dup_res = IV.verifier_post_verdict_comment_activity(
+            {
+                "repo": "COPUR/chief-orchestrator",
+                "pr_number": 201,
+                "head_sha": "e" * 40,
+                "author": "linux-agent-host-pilot[bot]",
+                "family": "PLT",
+                "comment_body": IV.format_verdict_comment(signed_existing),
+                "signature_status": "signed_hmac_sha256",
+            }
+        )
+        assert dup_res == {"posted": False, "reason": "already_posted"}
+    finally:
+        IV.clear_verifier_runtime_hooks()
+
+    # Paused sweep workflow + status query
+    async def _run_paused() -> tuple[dict, dict]:
+        async with await WorkflowEnvironment.start_time_skipping() as env:
+            async with Worker(
+                env.client,
+                task_queue="chief-plt",
+                workflows=[IV.IndependentVerifierSweepWorkflow],
+            ):
+                handle = await env.client.start_workflow(
+                    IV.IndependentVerifierSweepWorkflow.run,
+                    {"paused": True},
+                    id="/plt/independent-verifier/orchestrator/v01/paused-test",
+                    task_queue="chief-plt",
+                )
+                out = await handle.result()
+                st = await handle.query(IV.IndependentVerifierSweepWorkflow.status)
+                return out, st
+
+    p_out, p_st = asyncio.run(_run_paused())
+    assert p_out["mode"] == "paused" and p_st["mode"] == "paused"
+
+    # Schedule ensure retry succeeds on 2nd attempt and raises after max_attempts
+    flaky_client = MagicMock()
+    flaky_client.create_schedule = AsyncMock(side_effect=[RuntimeError("temp"), None])
+    res_retry = asyncio.run(IV.ensure_independent_verifier_schedule_with_retry(flaky_client, backoff_s=0.0))
+    assert res_retry["already_exists"] is False
+
+    dead_client = MagicMock()
+    dead_client.create_schedule = AsyncMock(side_effect=RuntimeError("down"))
+    with pytest.raises(RuntimeError, match="failed after 2 attempts"):
+        asyncio.run(IV.ensure_independent_verifier_schedule_with_retry(dead_client, max_attempts=2, backoff_s=0.0))
+
+
+def test_unit_real_checkout_runner_activity_and_active_temporal_sweep(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercises real checkout+pytest+cov runner, execute/post activities, and active Temporal Sweep+Child workflows inside tests/unit."""
+    import concurrent.futures
+    import subprocess
+    from temporalio.testing import WorkflowEnvironment
+    from temporalio.worker import Worker
+    from orchestrator import independent_verifier as IV
+
+    repo = tmp_path / "mini-repo"
+    repo.mkdir()
+
+    def g(*args: str) -> str:
+        return subprocess.run(["git", *args], cwd=str(repo), capture_output=True, text=True, check=True).stdout.strip()
+
+    g("init", "-b", "main")
+    g("config", "user.name", "linux-agent-host-pilot[bot]")
+    g("config", "user.email", "373034877+linux-agent-host-pilot[bot]@users.noreply.github.com")
+    (repo / "src").mkdir()
+    (repo / "tests").mkdir()
+    (repo / "src" / "m.py").write_text("def f(x):\n    return x + 1\n", encoding="utf-8")
+    (repo / "tests" / "test_m.py").write_text(
+        "import sys, pathlib\nsys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'src'))\n"
+        "import m\ndef test_f():\n    assert m.f(1) == 2\n",
+        encoding="utf-8",
+    )
+    g("add", ".")
+    g("commit", "-m", "base")
+    base_sha = g("rev-parse", "HEAD")
+
+    g("checkout", "-b", "feat/ok", base_sha)
+    (repo / "src" / "m.py").write_text("def f(x):\n    return x + 1\ndef g(x):\n    return x * 2\n", encoding="utf-8")
+    (repo / "tests" / "test_m.py").write_text(
+        "import sys, pathlib\nsys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'src'))\n"
+        "import m\ndef test_f():\n    assert m.f(1) == 2\ndef test_g():\n    assert m.g(3) == 6\n",
+        encoding="utf-8",
+    )
+    g("add", ".")
+    g("commit", "-m", "feat: add g")
+    head_sha = g("rev-parse", "HEAD")
+    g("checkout", "main")
+
+    key_file = tmp_path / "u.key"
+    key_file.write_text("unit-active-sweep-hmac-key\n", encoding="utf-8")
+    monkeypatch.setenv("GATE_B_VERIFIER_HMAC_KEY_FILE", str(key_file))
+    monkeypatch.setenv("INDEPENDENT_VERIFIER_LEDGER_PATH", str(tmp_path / "u-ledger.jsonl"))
+    monkeypatch.setenv("INDEPENDENT_VERIFIER_WORKSPACE_ROOT", str(tmp_path / "u-ws"))
+
+    posted: list[str] = []
+    debt_store = DE.DebtLedgerStore(tmp_path / "u-debt.jsonl")
+
+    def lister(r: str) -> list[dict]:
+        return [
+            {
+                "number": 7,
+                "headRefOid": head_sha,
+                "baseRefOid": base_sha,
+                "baseRefName": "main",
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "author": {"login": "linux-agent-host-pilot[bot]"},
+                "comments": [],
+                "clone_url": str(repo),
+                "language": "python",
+                "owning_chief": "PLT",
+            },
+            {
+                "number": 8,
+                "headRefOid": "9" * 40,
+                "baseRefOid": base_sha,
+                "baseRefName": "main",
+                "isDraft": False,
+                "mergeable": "MERGEABLE",
+                "author": {"login": "linux-agent-host-pilot[bot]"},
+                "comments": [],
+                "clone_url": str(tmp_path / "missing-origin"),
+                "language": "python",
+                "owning_chief": "DEN",
+            },
+        ]
+
+    IV.set_verifier_runtime_hooks(
+        pr_lister=lister,
+        pr_commenter=lambda r, n, b: posted.append(b),
+        debt_store=debt_store,
+        scan_repos=["COPUR/mini-repo"],
+        python_bin=sys.executable,
+    )
+    try:
+        async def _run() -> dict:
+            async with await WorkflowEnvironment.start_time_skipping() as env:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                    async with Worker(
+                        env.client,
+                        task_queue="chief-plt",
+                        workflows=[IV.IndependentVerifierSweepWorkflow, IV.IndependentVerifierChildWorkflow],
+                        activities=[
+                            IV.verifier_list_candidates_activity,
+                            IV.verifier_execute_pr_head_activity,
+                            IV.verifier_post_verdict_comment_activity,
+                        ],
+                        activity_executor=ex,
+                    ):
+                        return await env.client.execute_workflow(
+                            IV.IndependentVerifierSweepWorkflow.run,
+                            {"paused": False},
+                            id="/plt/independent-verifier/orchestrator/v01/unit-active",
+                            task_queue="chief-plt",
+                        )
+
+        out = asyncio.run(_run())
+    finally:
+        IV.clear_verifier_runtime_hooks()
+
+    assert out["mode"] == "active" and out["candidates_count"] == 2
+    by_pr = {r["pr_number"]: r for r in out["results"]}
+    assert by_pr[7]["verdict"] == "PASS" and by_pr[7]["comment_posted"] is True
+    assert by_pr[8]["verdict"] == "FAIL" and by_pr[8]["debt_id"]
+    assert len(posted) == 2
+    assert len(IV.IndependentVerifierLedger(tmp_path / "u-ledger.jsonl").read_all()) == 2
+
+

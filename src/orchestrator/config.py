@@ -1337,6 +1337,12 @@ def gate_b_prod_env(env: dict[str, str] | None = None) -> dict[str, Any]:
             ("independent-auditor", "engineering-lead", "gate-b-auditor"),
         )
     )
+    automation_auditors = set(
+        _parse_csv_tokens(
+            source.get("GATE_B_AUTOMATION_AUDITORS", ""),
+            ("linux-agent-host-pilot[bot]", "linux-agent-host-pilot", "github-actions[bot]"),
+        )
+    )
     return {
         "mode": "production",
         "paused": source.get("GATE_B_MERGE_PAUSED", "").strip().lower() in ("1", "true", "yes"),
@@ -1347,6 +1353,11 @@ def gate_b_prod_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "activity_timeout_s": activity_timeout_s,
         "gh_app_bin": source.get("GATE_B_GH_APP_BIN", "").strip() or "/opt/agent-host/bin/gh-app",
         "trusted_auditors": trusted_auditors,
+        "automation_auditors": automation_auditors,
+        "verifier_hmac_key_file": _abs(
+            source.get("GATE_B_VERIFIER_HMAC_KEY_FILE", "").strip() or "var/secrets/gate-b-verifier.key"
+        ),
+        "verifier_hmac_key": source.get("GATE_B_VERIFIER_HMAC_KEY", "").strip(),
         "ledger_path": _abs(source.get("GATE_B_LEDGER_PATH", "").strip() or "var/gate-b/gate-b-decisions.jsonl"),
         "decision_store_path": _abs(source.get("GATE_B_DECISION_STORE_PATH", "").strip() or "var/gate-b/decisions.json"),
         "held_prs": held_prs,
@@ -1364,4 +1375,44 @@ def agent_economics_pg_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "admin_user": source.get("AGENT_ECONOMICS_PG_ADMIN_USER", "").strip(),
         "backend": source.get("AGENT_ECONOMICS_LEDGER_BACKEND", "").strip().lower(),
         "under_pytest": bool(source.get("PYTEST_CURRENT_TEST")),
+    }
+
+
+def independent_verifier_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Twelve-Factor settings for the Temporal-native Gate B independent verifier (PLT-735)."""
+    source = os.environ if env is None else env
+    raw_iv = int(source.get("INDEPENDENT_VERIFIER_INTERVAL_S", "").strip() or "600")
+    interval_s = min(3600, max(60, raw_iv))
+    min_cov = float(source.get("INDEPENDENT_VERIFIER_MIN_COV_PCT", "").strip() or "85.0")
+    if min_cov < 85.0:
+        raise ValueError(f"INDEPENDENT_VERIFIER_MIN_COV_PCT cannot be below 85% (got {min_cov})")
+    act_timeout = max(60, int(source.get("INDEPENDENT_VERIFIER_ACTIVITY_TIMEOUT_S", "").strip() or "900"))
+    child_timeout = max(60, int(source.get("INDEPENDENT_VERIFIER_CHILD_TIMEOUT_S", "").strip() or "1200"))
+    automation_auditors = set(
+        _parse_csv_tokens(
+            source.get("GATE_B_AUTOMATION_AUDITORS", ""),
+            ("linux-agent-host-pilot[bot]", "linux-agent-host-pilot", "github-actions[bot]"),
+        )
+    )
+    return {
+        "schedule_id": source.get("INDEPENDENT_VERIFIER_SCHEDULE_ID", "").strip() or "independent-verifier",
+        "interval_s": interval_s,
+        "overlap_policy": (source.get("INDEPENDENT_VERIFIER_OVERLAP_POLICY", "").strip() or "SKIP").upper(),
+        "paused": source.get("INDEPENDENT_VERIFIER_PAUSED", "").strip().lower() in ("1", "true", "yes"),
+        "namespace": source.get("TEMPORAL_NAMESPACE", "").strip() or "agentops",
+        "task_queue": source.get("INDEPENDENT_VERIFIER_TASK_QUEUE", "").strip() or "chief-plt",
+        "activity_timeout_s": act_timeout,
+        "child_timeout_s": child_timeout,
+        "min_coverage_pct": min_cov,
+        "hmac_key_file": _abs(
+            source.get("GATE_B_VERIFIER_HMAC_KEY_FILE", "").strip() or "var/secrets/gate-b-verifier.key"
+        ),
+        "hmac_key": source.get("GATE_B_VERIFIER_HMAC_KEY", "").strip(),
+        "automation_auditors": automation_auditors,
+        "gh_app_bin": source.get("GATE_B_GH_APP_BIN", "").strip() or "/opt/agent-host/bin/gh-app",
+        "ledger_path": _abs(
+            source.get("INDEPENDENT_VERIFIER_LEDGER_PATH", "").strip() or "var/gate-b/verifier-runs.jsonl"
+        ),
+        "workspace_root": source.get("INDEPENDENT_VERIFIER_WORKSPACE_ROOT", "").strip(),
+        "mirrors_root": source.get("INDEPENDENT_VERIFIER_MIRRORS_ROOT", "").strip(),
     }
