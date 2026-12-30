@@ -28,7 +28,7 @@ def test_decision_llm_and_training_defaults_live_in_single_loader():
     assert dl["resource_gate"]["min_reclaimable_gib"] >= 10.0
     assert dl["resource_gate"]["max_swap_mb"] <= 512.0
     assert dl["resource_gate"]["min_free_disk_gb"] >= 15.0
-    assert dl["resource_gate"]["max_load1"] <= 40.0
+    assert dl["resource_gate"]["max_load1"] <= 20.0
     assert dl["eval"]["min_gain_pct"] == 2.0
     assert dl["eval"]["max_per_type_drop_pct"] == 3.0
     assert dl["io_budget"]["max_reads"] >= 1

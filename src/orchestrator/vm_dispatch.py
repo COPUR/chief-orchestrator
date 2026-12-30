@@ -1,0 +1,463 @@
+"""ORCH-82: Portable Linux VM Chief Order Dispatch (UC-PLT-01 / PLT-FS-01 / PLT-F01).
+
+Runs fully inside the Linux VM via /opt/agent-host/bin/agy_dispatch.sh (argv list, no shell,
+no limactl, no Mac keychain, no Mac paths). Feature-flagged (default off), idempotent,
+hold/stop-aware, bounded timeout, and secret-safe.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import logging
+import os
+import pathlib
+import subprocess
+import urllib.request
+from typing import Any, Callable
+
+from temporalio import activity
+
+from . import kaneo_assign
+from .mask import mask
+from .model_routing import MissingRoutingDecisionError
+
+LOG = logging.getLogger(__name__)
+TSI_TZ = dt.timezone(dt.timedelta(hours=3), name="TSİ")
+FORBIDDEN_PORTABILITY_TOKENS = ("limactl", "/Users/", "keychain", "osascript")
+REQUIRED_RESULT_FIELDS = ("family", "order", "exit_code", "conversation_id", "status", "result")
+
+
+class VmDispatchError(RuntimeError):
+    """Base error for VM dispatch failures, carrying structured Temporal outcome."""
+
+    def __init__(self, message: str, outcome: dict | None = None):
+        super().__init__(message)
+        self.outcome = outcome or {}
+
+
+class InvalidFamilyError(VmDispatchError):
+    """Raised when the requested family is not in the configured allowlist."""
+
+
+class HoldBlockedError(VmDispatchError):
+    """Raised when an active hold/stop marker blocks dispatch."""
+
+
+class PortabilityError(VmDispatchError):
+    """Raised when a Mac-only command or path is detected."""
+
+
+class MissingResultFileError(VmDispatchError):
+    """Raised when agy_dispatch.sh produces no readable result JSON file."""
+
+
+class DispatchTimeoutError(VmDispatchError):
+    """Raised when agy_dispatch.sh exceeds the configured bounded timeout."""
+
+
+class VmDispatchFailure(VmDispatchError):
+    """Raised when agy_dispatch.sh exits non-zero or reports status != ok."""
+
+
+class MissingCapabilityTierError(VmDispatchError, MissingRoutingDecisionError):
+    """Raised fail-closed when dispatch has no valid scored routing decision or routed capability_tier."""
+
+
+def _now_tsi() -> str:
+    return dt.datetime.now(TSI_TZ).isoformat(timespec="seconds")
+
+
+def _assert_portable_str(value: str, label: str) -> None:
+    low = value.lower()
+    for token in FORBIDDEN_PORTABILITY_TOKENS:
+        if token.lower() in low:
+            raise PortabilityError(f"{label} violates VM portability rule: contains {token!r}")
+
+
+def _redact(value: Any, secret: str | None) -> Any:
+    if isinstance(value, str):
+        s = value.replace(secret, "[REDACTED]") if secret else value
+        return mask(s)
+    if isinstance(value, dict):
+        return {k: _redact(v, secret) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact(v, secret) for v in value]
+    return value
+
+
+def load_vm_secret(secret_file: str) -> str | None:
+    """Read a VM-local secret file (raw key or KEY=VALUE .env). Never touches Mac keychain or alters permissions."""
+    if not secret_file:
+        return None
+    _assert_portable_str(secret_file, "secret_file")
+    p = pathlib.Path(os.path.expanduser(secret_file))
+    if not p.exists():
+        return None
+    try:
+        raw = p.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("KANEO_API_KEY="):
+            val = s.split("=", 1)[1].strip().strip('"').strip("'")
+            return val or None
+    val = raw.strip()
+    return val or None
+
+
+def validate_family(family: str, allowed_families: list[str]) -> str:
+    allowed = {str(f).strip().upper() for f in (allowed_families or []) if str(f).strip()}
+    if not isinstance(family, str) or not family.strip():
+        raise InvalidFamilyError("family must be a non-empty string")
+    fam = family.strip()
+    if fam != fam.upper() or fam not in allowed:
+        raise InvalidFamilyError(f"unknown or unapproved family {family!r}")
+    return fam
+
+
+def check_hold_markers(hold_dir: str, family: str, card_key: str, released_cards: list[str] | None = None) -> None:
+    released = {str(c).strip() for c in (released_cards or []) if str(c).strip()}
+    if card_key and card_key in released:
+        return
+    base = pathlib.Path(os.path.expanduser(hold_dir))
+    if not base.exists() or not base.is_dir():
+        raise HoldBlockedError(
+            f"dispatch blocked: hold directory missing (fail-closed): {base}",
+            outcome={"status": "blocked", "reason": "hold_dir_missing", "hold_dir": str(base)},
+        )
+    candidates = (f"{family}.hold", f"{family}.stop", "GLOBAL.hold", "GLOBAL.stop", "halt", "stop")
+    for name in candidates:
+        marker = base / name
+        if marker.exists():
+            raise HoldBlockedError(
+                f"dispatch blocked by active marker {marker.name}",
+                outcome={"status": "blocked", "reason": f"marker:{marker.name}"},
+            )
+
+
+def build_dispatch_command(
+    cfg: dict,
+    family: str,
+    order_path: str,
+    conversation_id: str | None = None,
+) -> list[str]:
+    vcfg = cfg["vm_dispatch"]
+    fam = validate_family(family, vcfg.get("families") or [])
+    script_path = str(vcfg.get("script_path") or "/opt/agent-host/bin/agy_dispatch.sh")
+    cmd = [script_path, fam, str(order_path)]
+    if conversation_id:
+        cmd.append(str(conversation_id))
+    for part in cmd:
+        _assert_portable_str(part, "dispatch_command")
+    return cmd
+
+
+def _default_runner(cmd: list[str], *, timeout: int, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, shell=False, text=True, capture_output=True, timeout=timeout, env=dict(env) if env is not None else None)
+
+
+def _load_idempotency_store(state_file: pathlib.Path) -> dict:
+    if not state_file.exists():
+        return {}
+    return json.loads(state_file.read_text(encoding="utf-8"))
+
+
+def _save_idempotency_record(state_file: pathlib.Path, key: str, outcome: dict) -> None:
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    data = _load_idempotency_store(state_file)
+    data[key] = outcome
+    tmp = state_file.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=1, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, state_file)
+
+
+def _extract_result_path(stdout: str) -> pathlib.Path | None:
+    lines = [ln.strip() for ln in (stdout or "").splitlines() if ln.strip()]
+    if not lines:
+        return None
+    return pathlib.Path(os.path.expanduser(lines[-1]))
+
+
+def _parse_result_file(result_path: pathlib.Path | None) -> dict:
+    if result_path is None or not result_path.exists():
+        raise MissingResultFileError(
+            f"missing VM dispatch result JSON: {result_path}",
+            outcome={"status": "failed", "reason": "missing_result_file", "result_path": str(result_path or "")},
+        )
+    try:
+        data = json.loads(result_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise MissingResultFileError(
+            f"unreadable VM dispatch result JSON {result_path}: {exc}",
+            outcome={"status": "failed", "reason": "invalid_result_json", "result_path": str(result_path)},
+        ) from exc
+    if not isinstance(data, dict) or not all(k in data for k in REQUIRED_RESULT_FIELDS):
+        raise MissingResultFileError(
+            f"incomplete VM dispatch result JSON {result_path}",
+            outcome={"status": "failed", "reason": "incomplete_result_json", "result_path": str(result_path)},
+        )
+    return data
+
+
+def _format_kaneo_comment(family: str, order_path: str, status: str, result_path: str, ts_tsi: str) -> str:
+    return (
+        f"[VM-DISPATCH] family={family} order={order_path} status={status} "
+        f"result={result_path} at={ts_tsi} (TSİ)"
+    )
+
+
+def _vm_kaneo_transport(base_url: str, api_key: str):
+    """VM-local HTTP transport for kaneo_assign.KaneoClient (no Docker container, no Mac host)."""
+    def call(method: str, path: str, body: dict | None = None):
+        url = f"{base_url.rstrip('/')}{path}"
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(
+            url,
+            data=data,
+            method=method,
+            headers={"x-api-key": api_key, "content-type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(raw) if raw else {}
+            except ValueError:
+                parsed = {"raw": raw[:500]}
+            return resp.status, parsed
+    return call
+
+
+def _record_kaneo(
+    cfg: dict,
+    vcfg: dict,
+    secret: str | None,
+    card_key: str,
+    task_id: str,
+    comment_text: str,
+    kaneo_poster: Callable[..., dict] | None,
+    kaneo_transport: Callable[..., tuple[int, dict]] | None = None,
+) -> tuple[bool, str]:
+    if not card_key and not task_id:
+        return False, "skipped-no-card"
+    if not secret and kaneo_transport is None:
+        return False, "blocked-on-EL"
+    if kaneo_poster is not None:
+        kaneo_poster(vcfg.get("kaneo_base_url", "http://127.0.0.1:5173"), secret, task_id or card_key, comment_text)
+        return True, "commented"
+    if not task_id:
+        return False, "blocked-no-task-id"
+    transport = kaneo_transport or _vm_kaneo_transport(vcfg.get("kaneo_base_url", "http://127.0.0.1:5173"), secret or "")
+    from . import config as _config
+    base_kaneo = cfg.get("kaneo") or _config.DEFAULTS["kaneo"]
+    kaneo_cfg = {**base_kaneo, "writes_enabled": True}
+    client = kaneo_assign.KaneoClient({"kaneo": kaneo_cfg}, transport=transport)
+    try:
+        res = client.comment(task_id, comment_text, card=card_key)
+    except (kaneo_assign.ProjectRefused, kaneo_assign.OperationRefused) as exc:
+        return False, f"refused:{exc}"
+    ok = res.get("result") == "commented"
+    return ok, str(res.get("result", "failed"))
+
+
+@activity.defn
+def dispatch_vm_chief_order(
+    cfg: dict,
+    family: str,
+    order_path: str,
+    card_key: str = "",
+    attempt_key: str = "",
+    conversation_id: str | None = None,
+    task_id: str = "",
+    capability_tier: str = "",
+    runner: Callable[..., subprocess.CompletedProcess] | None = None,
+    kaneo_poster: Callable[..., dict] | None = None,
+    legacy_dispatch: Callable[[], dict] | None = None,
+    kaneo_transport: Callable[..., tuple[int, dict]] | None = None,
+    routing_decision: dict[str, Any] | None = None,
+    visibility_store: Any = None,
+    refusal_ledger: Any = None,
+) -> dict:
+    """Dispatch a family chief order inside the Linux VM and record outcome in Kaneo + Temporal."""
+    vcfg = cfg["vm_dispatch"]
+    if not vcfg.get("enabled", False):
+        if legacy_dispatch is not None:
+            res = dict(legacy_dispatch())
+        else:
+            res = {"orders": str(order_path), "action": "would_send", "gui_lock": "not_used"}
+        res["mode"] = "legacy_dry_run"
+        return res
+
+    fam = validate_family(family, vcfg.get("families") or [])
+    check_hold_markers(
+        vcfg.get("hold_dir", "~/grok-handover/locks"),
+        fam,
+        card_key,
+        vcfg.get("released_cards") or [],
+    )
+
+    idem_key = attempt_key or f"{card_key}:{order_path}:1"
+    state_file = pathlib.Path(os.path.expanduser(vcfg.get("state_file", "var/vm_dispatch/idempotency.json")))
+    existing = _load_idempotency_store(state_file).get(idem_key)
+    if existing is not None:
+        return {**existing, "idempotent_replay": True}
+
+    cmd = build_dispatch_command(cfg, fam, order_path, conversation_id=conversation_id)
+    timeout_s = int(vcfg.get("timeout_s", 2700))
+    secret = load_vm_secret(vcfg.get("kaneo_secret_file", ""))
+    exec_fn = runner or _default_runner
+    ts_tsi = _now_tsi()
+    from . import config as _cfg_mod
+    import contextlib
+    import inspect as _inspect
+    import re as _re
+    from . import locks as _locks
+    from . import model_routing as _mr
+
+    runner_accepts_env = (runner is None) or ("env" in _inspect.signature(exec_fn).parameters)
+    dispatch_env: dict[str, str] = {**os.environ}
+    routed: dict[str, Any] | None = None
+    norm_tier = str(capability_tier or "").strip().lower()
+    resolved_effort = ""
+
+    effective_routing = routing_decision if routing_decision is not None else vcfg.get("routing_decision")
+    if effective_routing is not None:
+        try:
+            routed = _mr.validate_routing_decision(effective_routing)
+        except (_mr.InvalidRoutingAttributeError, _mr.MissingRoutingDecisionError) as exc:
+            _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=str(exc), ledger=refusal_ledger)
+            raise
+    elif visibility_store is not None:
+        try:
+            routed = _mr.require_routing_decision(card_key or fam, visibility_store=visibility_store)
+        except (_mr.MissingRoutingDecisionError, _mr.InvalidRoutingAttributeError, _mr.RoutingVisibilityUnavailableError) as exc:
+            _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=str(exc), ledger=refusal_ledger)
+            raise
+    else:
+        tier_map = _cfg_mod.chief_feed_env()["tier_effort_map"]
+        if not norm_tier and order_path:
+            op = pathlib.Path(os.path.expanduser(str(order_path)))
+            if op.is_file():
+                otxt = op.read_text(encoding="utf-8", errors="replace")
+                tm = _re.search(r"(?im)^(?:CapabilityTier|Tier|Effort):\s*(\S+)", otxt)
+                if tm:
+                    norm_tier = tm.group(1).strip().lower()
+        if norm_tier and norm_tier in tier_map:
+            routed = _mr.resolve_routing_for_capability_tier(
+                card_key=card_key or fam,
+                family=fam,
+                capability_tier=norm_tier,
+                ledger=refusal_ledger,
+            )
+        elif runner_accepts_env or bool(vcfg.get("require_routed_tier")) or bool(vcfg.get("require_routing")):
+            reason = (
+                f"missing or unknown routed capability_tier {capability_tier!r} and no routing_decision "
+                f"for {card_key or fam}; refusing default effort/model/thinking"
+            )
+            _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=reason, ledger=refusal_ledger)
+            raise MissingCapabilityTierError(reason)
+
+    if routed is not None:
+        resolved_effort = str(routed["effort"])
+        norm_tier = norm_tier or str(routed["tier"]).lower()
+        try:
+            concrete_model = _mr.resolve_adapter_model(str(routed["model"]), resolved_effort)
+        except _mr.InvalidRoutingAttributeError as exc:
+            _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=str(exc), ledger=refusal_ledger)
+            raise
+        declared_concrete = str(routed.get("concrete_model") or "").strip()
+        if declared_concrete and declared_concrete != concrete_model:
+            err = _mr.InvalidRoutingAttributeError(
+                f"routing_decision concrete_model {declared_concrete!r} disagrees with adapter resolution {concrete_model!r}"
+            )
+            _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=str(err), ledger=refusal_ledger)
+            raise err
+        routed = {**routed, "concrete_model": concrete_model}
+        dispatch_env.update(
+            {
+                "AGY_MODEL": concrete_model,
+                "AGY_LOGICAL_MODEL": str(routed["model"]),
+                "AGY_EFFORT": resolved_effort,
+                "AGY_THINKING_MODE": str(routed["thinking_mode"]),
+                "AGY_THINKING_BUDGET": str(routed["thinking_budget"]),
+                "CHIEF_CAPABILITY_TIER": norm_tier,
+            }
+        )
+
+    lcfg = cfg.get("locks") or {}
+    try:
+        with contextlib.ExitStack() as stack:
+            if lcfg.get("enabled"):
+                lm = _locks.LockManager(lcfg)
+                owner = f"vm_dispatch:{fam}:{idem_key}"
+                stack.enter_context(lm.hold(_locks.resources.family_slot(fam), owner))
+                if card_key:
+                    stack.enter_context(lm.hold(_locks.resources.worktree(card_key), owner))
+            if runner_accepts_env:
+                proc = exec_fn(cmd, timeout=timeout_s, env=dispatch_env)
+            else:
+                proc = exec_fn(cmd, timeout=timeout_s)
+    except subprocess.TimeoutExpired as exc:
+        outcome = _redact(
+            {
+                "mode": "vm_dispatch",
+                "family": fam,
+                "order": str(order_path),
+                "card_key": card_key,
+                "attempt_key": idem_key,
+                "exit_code": -1,
+                "conversation_id": conversation_id,
+                "status": "timeout",
+                "result_path": "",
+                "timestamp_tsi": ts_tsi,
+            },
+            secret,
+        )
+        _save_idempotency_record(state_file, idem_key, outcome)
+        comment = _redact(_format_kaneo_comment(fam, str(order_path), "timeout", "", ts_tsi), secret)
+        k_ok, k_st = _record_kaneo(cfg, vcfg, secret, card_key, task_id, comment, kaneo_poster, kaneo_transport)
+        outcome["kaneo_recorded"], outcome["kaneo_status"] = k_ok, k_st
+        raise DispatchTimeoutError(f"VM dispatch timed out after {timeout_s}s", outcome=outcome) from exc
+
+    result_path = _extract_result_path(proc.stdout)
+    parsed = _parse_result_file(result_path)
+    exit_code = int(parsed["exit_code"])
+    status = str(parsed["status"])
+    ok = proc.returncode == 0 and exit_code == 0 and status == "ok"
+    final_status = "ok" if ok else "failed"
+
+    outcome = _redact(
+        {
+            "mode": "vm_dispatch",
+            "family": parsed["family"],
+            "order": parsed["order"],
+            "card_key": card_key,
+            "attempt_key": idem_key,
+            "exit_code": exit_code if exit_code != 0 else proc.returncode,
+            "conversation_id": parsed["conversation_id"],
+            "status": final_status,
+            "result": parsed["result"],
+            "result_path": str(result_path),
+            "timestamp_tsi": ts_tsi,
+            "idempotent_replay": False,
+            "capability_tier": norm_tier,
+            "effort": resolved_effort,
+            "routing_decision": _mr.build_routing_memo(routed) if routed is not None else None,
+        },
+        secret,
+    )
+    comment = _redact(_format_kaneo_comment(fam, str(order_path), final_status, str(result_path), ts_tsi), secret)
+    k_ok, k_st = _record_kaneo(cfg, vcfg, secret, card_key, task_id, comment, kaneo_poster, kaneo_transport)
+    outcome["kaneo_recorded"] = k_ok
+    outcome["kaneo_status"] = k_st
+    _save_idempotency_record(state_file, idem_key, outcome)
+    LOG.info("vm_dispatch completed: family=%s card=%s status=%s", fam, card_key, final_status)
+
+    if not ok:
+        raise VmDispatchFailure(
+            f"VM dispatch failed: family={fam} rc={proc.returncode} exit_code={exit_code} status={status}",
+            outcome=outcome,
+        )
+    return outcome
