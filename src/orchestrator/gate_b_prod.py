@@ -34,6 +34,8 @@ with workflow.unsafe.imports_passed_through():
     from .mask import mask as _mask
 
 ORCHESTRATOR_REPO = "COPUR/chief-orchestrator"
+# Reasons that still refuse a merge: CI not green on the head, or GitHub reports a conflict.
+MERGE_BLOCKING_REASONS = frozenset({"ci_failed", "ci_pending", "not_mergeable"})
 WORKFLOW_ID_PATTERN = "/plt/gate-b-merge/orchestrator/v01/{activity}"
 _GATE_B_HOOKS: dict[str, Any] = {}
 _LOGGER = logging.getLogger("orchestrator.gate_b_prod")
@@ -490,7 +492,11 @@ def evaluate_and_merge_pr_prod(
             if kaneo_commenter is not None and card_key:
                 kaneo_commenter(card_key, msg)
             return rec
-        if reasons:
+        # EL-203: Gate B findings other than CI and mergeability are debt, not merge stoppers
+        # (owner rules 28-29 Dec 2026). A PR whose CI is green on its head and that GitHub reports
+        # mergeable is merged; its findings stay recorded as debt for the family's next work item.
+        hard_block = [r for r in reasons if r in MERGE_BLOCKING_REASONS]
+        if reasons and hard_block:
             status_val = "not_mergeable_skipped" if "not_mergeable" in reasons else "debt_recorded"
             same_prev = (
                 existing is not None

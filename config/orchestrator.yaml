@@ -60,6 +60,32 @@ repos:
         paths: [nodejs/src/services/newsPublishing/guardrails.ts]
         probe: {module: nodejs/src/services/newsPublishing/guardrails.ts, functions: [containsPublishingSecret, redactPublishingData]}
         golden: tests/fixtures/golden/DEN-S2/v1
+  # Additional target repositories, registered before the existing PLT and LEND default entries.
+  - {slug: loanpayment-poc, chief: LEND, repo: COPUR/LoanPayment_POC, queue: chief-lend, enabled: true, test_runner: manifest, gate_a_prefixes: [LP, ELMS]}
+  - {slug: smartdock, chief: PLT, repo: COPUR/SmartDock, queue: chief-plt, enabled: true, test_runner: manifest, gate_a_prefixes: [SMD]}
+  - {slug: redbank-agentive-enterprise-architecture, chief: PLT, repo: COPUR/redbank-agentive-enterprise-architecture, queue: chief-plt, enabled: true, test_runner: manifest}
+  - {slug: ev-pnc-infra-modules, chief: PLT, repo: COPUR/EV_PNC_infra-modules, queue: chief-plt, enabled: true, test_runner: manifest, gate_a_prefixes: [CON]}
+  - {slug: agentive-architecture-fw-v3, chief: PLT, repo: COPUR/AgentiveArchitectureFW_v3, queue: chief-plt, enabled: true, test_runner: manifest, gate_a_prefixes: [XBF]}
+  # EV PnC repositories. Keep the CON default entry below last among CON entries.
+  - {slug: ev-pnc-consent-registry, chief: CON, repo: COPUR/EV_PnC_Consent_registry, queue: chief-con, enabled: true, test_runner: manifest}
+  - {slug: ev-pnc-consent-contracts, chief: CON, repo: COPUR/EV_PnC_Consent_contracts, queue: chief-con, enabled: true, test_runner: manifest}
+  - {slug: ev-pnc-consent-testkit, chief: CON, repo: COPUR/EV_PnC_Consent_testkit, queue: chief-con, enabled: true, test_runner: manifest}
+  - {slug: ev-pnc-consent-infra, chief: CON, repo: COPUR/EV_PnC_Consent_infra, queue: chief-con, enabled: true, test_runner: manifest}
+  - {slug: ev-pnc-consent-docs, chief: CON, repo: COPUR/EV_PnC_Consent_docs, queue: chief-con, enabled: true, test_runner: manifest}
+  - {slug: ev-pnc-invoicing, chief: CON, repo: COPUR/EV_PNC_invoicing, queue: chief-con, enabled: true, test_runner: manifest}
+  - {slug: ev-pnc-planner, chief: CON, repo: COPUR/EV_PNC_planner, queue: chief-con, enabled: true, test_runner: manifest}
+  - {slug: ev-pnc-payments, chief: CON, repo: COPUR/EV_PNC_payments, queue: chief-con, enabled: true, test_runner: manifest}
+  - {slug: ev-pnc-ocpi-emsp, chief: CON, repo: COPUR/EV_PNC_ocpi-emsp, queue: chief-con, enabled: true, test_runner: manifest}
+  - {slug: ev-pnc-hub-gateway, chief: CON, repo: COPUR/EV_PNC_hub-gateway, queue: chief-con, enabled: true, test_runner: manifest}
+  - {slug: ev-pnc-hub-contracts, chief: CON, repo: COPUR/EV_PNC_hub-contracts, queue: chief-con, enabled: true, test_runner: manifest}
+  - {slug: ev-pnc-telemetry, chief: CON, repo: COPUR/EV_PNC_telemetry, queue: chief-con, enabled: true, test_runner: manifest}
+  - {slug: ev-pnc-pilot-analytics, chief: CON, repo: COPUR/EV_PNC_pilot-analytics, queue: chief-con, enabled: true, test_runner: manifest}
+  - {slug: ev-pnc-docs, chief: PLT, repo: COPUR/EV_PNC_docs, queue: chief-plt, enabled: true, test_runner: manifest, gate_a_prefixes: [CON]}
+  - {slug: ev-pnc-infra, chief: CON, repo: COPUR/EV_PNC_infra, queue: chief-con, enabled: true, test_runner: manifest}
+  - {slug: ev-pnc-ocpi-model, chief: CON, repo: COPUR/EV_PNC_ocpi-model, queue: chief-con, enabled: true, test_runner: manifest}
+  - {slug: ev-pnc-simulator, chief: CON, repo: COPUR/EV_PNC_simulator, queue: chief-con, enabled: true, test_runner: manifest}
+  - {slug: ev-pnc-loyalty, chief: CON, repo: COPUR/EV_PNC_loyalty, queue: chief-con, enabled: true, test_runner: manifest}
+  - {slug: ev-pnc-contracts, chief: CON, repo: COPUR/EV_PnC_contracts, queue: chief-con, enabled: true, test_runner: manifest}
   - {slug: con, chief: CON, repo: COPUR/EV_PnC_Consent_decision, enabled: true, test_runner: manifest}
   - {slug: opf, chief: OPF, repo: COPUR/OPF_Agentive_Platform_V4, enabled: true, test_runner: manifest}
   - {slug: msf, chief: MSF, repo: COPUR/MasruFi_Framework, enabled: true, test_runner: manifest}
@@ -83,6 +109,9 @@ kaneo:
     z0hc9rp9wi8l08j5nlhab18k: {project: OPF,  user_id: H0rkmIlSdepK4GKcW4nTAqAxOcSVFhOh, agent: opf-agent}
     fdgk0wqrvruqk4e4dwetv1qp: {project: MSF,  user_id: 82rJFuduuzJL29jg0tJ1R4uR2PrXBQfK, agent: msf-agent}
     rnfye6azt9632o7r1ehm8157: {project: DEN,  user_id: FP3XXQXgsueYPRTktCuoxuanTJsbiNjw, agent: den-agent}
+    jvbzw0s9fbqiqvrdxm0c3jzz: {project: LP,   user_id: BK0oh0bKnVOEVMMm7h4LB2mBLi5FXzrF, agent: elms-agent}
+    avve72woshfaq1trw1egls39: {project: XBF,  user_id: H0rkmIlSdepK4GKcW4nTAqAxOcSVFhOh, agent: opf-agent}
+    t3kd1544vdervmkd6ihm2ulu: {project: SMD,  user_id: Tq3D24XnERkORX6qhAVbgyasIDVzN4jq, agent: platform-agent}
 
 # Chief registry + gateway (Ali, 9 Dec 2026 15:34 Dubai). Shared by the gateway processes and the workers.
 chiefs:
@@ -145,3 +174,59 @@ locks:
   ttl_s: 30.0
   wait_s: 0.0
   namespace: orch
+
+gate_a:
+  additional_projects: [LP, XBF, SMD]
+
+# EV PnC context routing. Every new EV_PnC_<Context>_* repository must be registered
+# here, in repos, and in Gate A CANONICAL_REPO_MAP in the same change.
+ev_pnc:
+  contexts:
+    Consent:
+      default: COPUR/EV_PnC_Consent_registry
+      repos:
+      - COPUR/EV_PnC_Consent_registry
+      - COPUR/EV_PnC_Consent_decision
+      - COPUR/EV_PnC_Consent_contracts
+      - COPUR/EV_PnC_Consent_testkit
+      - COPUR/EV_PnC_Consent_infra
+      - COPUR/EV_PnC_Consent_docs
+    Invoicing:
+      default: COPUR/EV_PNC_invoicing
+      repos:
+      - COPUR/EV_PNC_invoicing
+    Navigation:
+      default: COPUR/EV_PNC_planner
+      repos:
+      - COPUR/EV_PNC_planner
+    Payments:
+      default: COPUR/EV_PNC_payments
+      repos:
+      - COPUR/EV_PNC_payments
+    Roaming:
+      default: COPUR/EV_PNC_ocpi-emsp
+      repos:
+      - COPUR/EV_PNC_ocpi-emsp
+      - COPUR/EV_PNC_hub-gateway
+      - COPUR/EV_PNC_hub-contracts
+    Security:
+      default: null
+      repos: []
+    Telemetry:
+      default: COPUR/EV_PNC_telemetry
+      repos:
+      - COPUR/EV_PNC_telemetry
+      - COPUR/EV_PNC_pilot-analytics
+    Products:
+      default: null
+      repos: []
+    Shared:
+      default: COPUR/EV_PNC_docs
+      repos:
+      - COPUR/EV_PNC_docs
+      - COPUR/EV_PNC_infra
+      - COPUR/EV_PNC_infra-modules
+      - COPUR/EV_PNC_ocpi-model
+      - COPUR/EV_PNC_simulator
+      - COPUR/EV_PNC_loyalty
+      - COPUR/EV_PnC_contracts

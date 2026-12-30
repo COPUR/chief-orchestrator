@@ -37,7 +37,10 @@ def make_cfg(tmp_path, overrides=None, env=None):
                   "release": {"store": "file", "file_dir": str(tmp / "events"), "var_dir": str(tmp / "rv")},
                   "paths": {"var_dir": str(tmp / "var")}}, overrides or {})
     p = tmp / "orchestrator.test.yaml"
-    p.write_text(yaml.safe_dump(merge(base, over)))
+    combined = merge(base, over)
+    if "repos" in (overrides or {}) and "ev_pnc" not in (overrides or {}):
+        combined.pop("ev_pnc", None)
+    p.write_text(yaml.safe_dump(combined))
     return C.load(path=p, env=env or {})
 
 
