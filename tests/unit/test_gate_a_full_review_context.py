@@ -98,3 +98,17 @@ def test_order_gherkin_and_referenced_spec_reach_reviewer_in_full(tmp_path, monk
     assert len(prompts) == 1
     for content in (order, feature, spec, companion):
         assert content in prompts[0]
+
+
+def test_inflight_legacy_draft_finds_order_by_hash(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from orchestrator import gate_a_worker as GW
+
+    intake, _ = _env(tmp_path, monkeypatch)
+    p = intake / "legacy.md"
+    order = "ORDERS v2\nCard: DEN-164\nFamily: DEN\nRepository: COPUR/daily-ev-news-agent\nLegacy order content.\n"
+    p.write_text(order, encoding="utf-8")
+    draft = GW._parse_draft_file(p, hashlib.sha256(p.read_bytes()).hexdigest())
+    legacy = replace(draft, source_order_path="")
+    _, prompts, _ = _run(legacy)
+    assert order in prompts[0]

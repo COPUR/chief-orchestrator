@@ -402,6 +402,7 @@ def _parse_draft_file(draft_path: pathlib.Path, sha: str) -> CardDraft | None:
         done_dependencies=[],
         mapping_chain_complete=mapping_ok,
         card_text=card_text,
+        source_order_path=str(draft_path.resolve()),
     )
 
 
