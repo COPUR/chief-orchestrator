@@ -33,4 +33,3 @@ Feature: Platform architecture reliability and service ownership
     Given an architecture document has incomplete evidence
     When the architect completes plt_ba_observability_traceability
     Then An observability requirement without a source or indicator is reported as incomplete
-
