@@ -704,6 +704,20 @@ def test_r3_4_gate_b_activity_uses_configured_pg_debt_store_and_real_gh_app_merg
             psql_calls.append((list(cmd), kw.get("input") or ""))
             return subprocess.CompletedProcess(cmd, 0, stdout="DEBT-DEN-12345678\n", stderr="")
         gh_calls.append(list(cmd))
+        if "graphql" in cmd:
+            head = next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("head="))
+            data = {"data": {"repository": {
+                "pullRequest": {
+                    "headRefOid": head, "baseRefName": "main", "mergeable": "MERGEABLE",
+                    "baseRef": {
+                        "branchProtectionRule": None, "refUpdateRule": None,
+                        "rules": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+                        "comparison": {"behindBy": 0},
+                    },
+                },
+                "object": {"oid": head, "statusCheckRollup": None},
+            }}}
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(data), stderr="")
         if "view" in cmd:
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"headRefOid": "sha501"}), stderr="")
         if "merge" in cmd:
@@ -758,6 +772,20 @@ def test_r3_4_gate_b_activity_uses_configured_pg_debt_store_and_real_gh_app_merg
     def _fake_subproc_merge_fails(cmd, **kw):
         if "psql" in cmd:
             return subprocess.CompletedProcess(cmd, 0, stdout="DEBT-DEN-12345678\n", stderr="")
+        if "graphql" in cmd:
+            head = next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("head="))
+            data = {"data": {"repository": {
+                "pullRequest": {
+                    "headRefOid": head, "baseRefName": "main", "mergeable": "MERGEABLE",
+                    "baseRef": {
+                        "branchProtectionRule": None, "refUpdateRule": None,
+                        "rules": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+                        "comparison": {"behindBy": 0},
+                    },
+                },
+                "object": {"oid": head, "statusCheckRollup": None},
+            }}}
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(data), stderr="")
         if "view" in cmd:
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"headRefOid": "sha502"}), stderr="")
         if "merge" in cmd:

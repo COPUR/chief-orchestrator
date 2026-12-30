@@ -31,6 +31,12 @@ with workflow.unsafe.imports_passed_through():
     from . import config as _cfg_mod
     from . import debt_escalation as _de
     from .gate_b import GateBDecisionStore
+    from .gate_b_checks import (
+        gh_required_check_snapshot,
+        is_transient_gate_b_error,
+        listed_check_fingerprint,
+        normalize_listed_checks,
+    )
     from .mask import mask as _mask
 
 ORCHESTRATOR_REPO = "COPUR/chief-orchestrator"
@@ -223,6 +229,7 @@ def collect_pr_gate_inputs(
         "dep_adoption_ok": dep_adoption_ok,
         "open_blockers": int(audit.get("open_blockers", 1) if audit.get("marker") else 1),
         "mergeable": str(raw_pr.get("mergeable") or "").upper() == "MERGEABLE",
+        "check_state": normalize_listed_checks(checks),
     }
 
 
@@ -397,6 +404,72 @@ def evaluate_pr_gates(pr: Mapping[str, Any]) -> tuple[dict[str, bool], list[str]
     return gates, reasons
 
 
+def _record_pr_skip(
+    *,
+    pr: Mapping[str, Any],
+    store: GateBDecisionStore,
+    ledger: GateBProductionLedger,
+    debt_store: Any,
+    code: str,
+    detail: str,
+    check_fp: str,
+    fallback_fp: bool = False,
+    gates: Mapping[str, Any] | None = None,
+    previous_debt: list[dict[str, Any]] | None = None,
+    record_store: bool = True,
+) -> dict[str, Any]:
+    repo = str(pr.get("repo") or "").strip()
+    pr_num = int(pr.get("pr_number") or 0)
+    head_sha = str(pr.get("head_sha") or "").strip()
+    family = str(pr.get("owning_chief") or "PLT").strip().upper()
+    pr_ref = f"{repo}#{pr_num}"
+    reason = _mask(detail)[:1000]
+    ds = debt_store if debt_store is not None else _de.open_debt_store()
+    previous = store.get(repo, pr_num, head_sha) if record_store else None
+    if (
+        previous is not None
+        and previous.get("merge_backoff")
+        and previous.get("detail") == reason
+        and list(previous.get("reasons") or []) == [code]
+    ):
+        debts = list(previous.get("merge_debt") or [])
+    else:
+        debts = [
+            ds.record_debt(
+                family=family,
+                repo=repo,
+                card_key=str(pr.get("card_key") or "").strip(),
+                gate="gate_b",
+                finding=_mask(f"gate_b:{code}:{reason}")[:240],
+                severity="major",
+                src_ref=pr_ref,
+            )
+        ]
+    rec = {
+        "status": "debt_recorded",
+        "mode": "production",
+        "repo": repo,
+        "pr_number": pr_num,
+        "card_key": str(pr.get("card_key") or "").strip(),
+        "head_sha": head_sha,
+        "gates": dict(gates or {}),
+        "reasons": [code],
+        "detail": reason,
+        "allow_main_merge": False,
+        "family_blocked": False,
+        "debt_recorded": list(previous_debt or []) + debts,
+        "merge_debt": debts,
+        "merge_backoff": True,
+        "check_fingerprint": check_fp,
+        "fallback_fingerprint": fallback_fp,
+    }
+    if record_store:
+        store.put(repo, pr_num, head_sha, rec)
+    ledger.append(rec)
+    _LOGGER.warning("Gate B skipped %s: %s: %s", pr_ref, code, reason)
+    return rec
+
+
 def evaluate_and_merge_pr_prod(
     *,
     pr: Mapping[str, Any],
@@ -416,6 +489,7 @@ def evaluate_and_merge_pr_prod(
     debt_store: Any = None,
     p0_router: Callable[[dict[str, Any]], Any] | None = None,
     nonblocking_gates: bool | None = None,
+    required_checks_fetcher: Callable[[str, int, str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate a single PR in production mode, merge via GitHub App iff all gates pass, log everywhere."""
     repo = str(pr.get("repo") or "").strip()
@@ -426,8 +500,52 @@ def evaluate_and_merge_pr_prod(
     pr_ref = f"{repo}#{pr_num}"
 
     existing = store.get(repo, pr_num, head_sha)
-    if existing is not None and existing.get("status") in ("merged", "held", "not_mergeable_skipped"):
-        return {**existing, "status": "idempotent_replay"}
+    snapshot: dict[str, Any] | None = None
+
+    def skip(code: str, detail: str, *, gates_now: Mapping[str, Any] | None = None,
+             prior: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        return _record_pr_skip(
+            pr=pr, store=store, ledger=ledger, debt_store=debt_store,
+            code=code, detail=detail,
+            check_fp=str(snapshot["fingerprint"]) if snapshot is not None else listed_check_fingerprint(pr),
+            fallback_fp=snapshot is None,
+            gates=gates_now, previous_debt=prior,
+        )
+
+    if existing is not None:
+        if existing.get("status") in ("merged", "held"):
+            return {**existing, "status": "idempotent_replay"}
+        if existing.get("status") == "not_mergeable_skipped":
+            # Older sweeps made every non-mergeable decision permanent for the head.
+            # Reconsider only candidates that GitHub now reports mergeable with green CI.
+            reconsider = (
+                required_checks_fetcher is not None
+                and bool(pr.get("mergeable"))
+                and str(pr.get("ci_status") or "").lower() == "green"
+            )
+            if not reconsider:
+                return {**existing, "status": "idempotent_replay"}
+        if (
+            required_checks_fetcher is not None
+            and existing.get("merge_backoff")
+            and pr_ref not in held_prs
+            and not pr.get("security_blockers")
+        ):
+            try:
+                snapshot = required_checks_fetcher(repo, pr_num, head_sha)
+            except Exception as exc:
+                if is_transient_gate_b_error(exc):
+                    raise
+                same = (
+                    existing.get("fallback_fingerprint")
+                    and existing.get("check_fingerprint") == listed_check_fingerprint(pr)
+                    and existing.get("detail") == _mask(str(exc))[:1000]
+                )
+                if same:
+                    return {**existing, "status": "idempotent_replay"}
+                return skip("github_pr_error", str(exc))
+            if not existing.get("fallback_fingerprint") and existing.get("check_fingerprint") == snapshot.get("fingerprint"):
+                return {**existing, "status": "idempotent_replay"}
 
     if pr_ref in held_prs:
         rec = {
@@ -558,7 +676,27 @@ def evaluate_and_merge_pr_prod(
             rework_escalator(owning_chief, rec)
         return rec
 
-    live_sha = head_sha_fetcher(repo, pr_num)
+    if required_checks_fetcher is not None:
+        if snapshot is None:
+            try:
+                snapshot = required_checks_fetcher(repo, pr_num, head_sha)
+            except Exception as exc:
+                if is_transient_gate_b_error(exc):
+                    raise
+                return skip("github_pr_error", str(exc), gates_now=gates, prior=debt_recorded)
+        problems = list(snapshot.get("problems") or [])
+        if problems or str(snapshot.get("head_sha") or "") != head_sha:
+            code = str(snapshot.get("code") or "required_checks_not_green")
+            if str(snapshot.get("head_sha") or "") != head_sha:
+                code = "head_sha_drifted"
+                problems = problems or [f"expected {head_sha}, live {snapshot.get('head_sha') or ''}"]
+            gates = dict(gates)
+            if code == "required_checks_not_green" or code == "branch_behind":
+                gates["ci_green"] = False
+            return skip(code, "; ".join(problems), gates_now=gates, prior=debt_recorded)
+        live_sha = str(snapshot["head_sha"])
+    else:
+        live_sha = head_sha_fetcher(repo, pr_num)
     if live_sha != head_sha:
         rec = {
             "status": "blocked",
@@ -576,7 +714,18 @@ def evaluate_and_merge_pr_prod(
 
     try:
         merge_res = merger(repo, pr_num, head_sha)
-    except RuntimeError as exc:
+    except Exception as exc:
+        if is_transient_gate_b_error(exc):
+            raise
+        if required_checks_fetcher is not None:
+            err_low = str(exc).lower()
+            conflict = any(tok in err_low for tok in ("not mergeable", "cannot be cleanly created", "merge conflict", "conflict"))
+            rec = skip("not_mergeable" if conflict else "merge_rejected", str(exc), gates_now=gates, prior=debt_recorded)
+            if rework_escalator is not None:
+                rework_escalator(owning_chief, rec)
+            return rec
+        if not isinstance(exc, RuntimeError):
+            raise
         err_low = str(exc).lower()
         if any(tok in err_low for tok in ("not mergeable", "cannot be cleanly created", "merge conflict", "conflict")):
             eff_ds = debt_store if debt_store is not None else _de.open_debt_store()
@@ -661,26 +810,76 @@ def run_gate_b_production_sweep(
     held_prs: set[str] | None = None,
     debt_store: Any = None,
     p0_router: Callable[[dict[str, Any]], Any] | None = None,
+    required_checks_fetcher: Callable[[str, int, str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run one non-blocking production Gate B sweep; paused=True exits with mode='paused' (never dry-run)."""
     if paused:
         return {"mode": "paused", "results": []}
     holds = held_prs if held_prs is not None else _cfg_mod.gate_b_prod_env()["held_prs"]
     eff_debt = debt_store if debt_store is not None else _GATE_B_HOOKS.get("debt_store")
-    results = [
-        evaluate_and_merge_pr_prod(
-            pr=pr,
-            held_prs=holds,
-            store=store,
-            ledger=ledger,
-            head_sha_fetcher=head_sha_fetcher,
-            merger=merger,
-            debt_store=eff_debt,
-            p0_router=p0_router,
-            nonblocking_gates=True,
-        )
-        for pr in filter_scannable_prs(prs)
-    ]
+    results: list[dict[str, Any]] = []
+    transient: list[Exception] = []
+    for pr in filter_scannable_prs(prs):
+        kwargs: dict[str, Any] = {}
+        if required_checks_fetcher is not None:
+            kwargs["required_checks_fetcher"] = required_checks_fetcher
+        try:
+            results.append(
+                evaluate_and_merge_pr_prod(
+                    pr=pr,
+                    held_prs=holds,
+                    store=store,
+                    ledger=ledger,
+                    head_sha_fetcher=head_sha_fetcher,
+                    merger=merger,
+                    debt_store=eff_debt,
+                    p0_router=p0_router,
+                    nonblocking_gates=True,
+                    **kwargs,
+                )
+            )
+        except Exception as exc:
+            if is_transient_gate_b_error(exc):
+                _LOGGER.warning("Gate B transient error for %s#%s: %s", pr.get("repo"), pr.get("pr_number"), _mask(str(exc)))
+                transient.append(exc)
+                continue
+            if required_checks_fetcher is None:
+                # Preserve the standalone evaluator contract used by existing callers unless
+                # the caller opted into the isolated production sweep.
+                raise
+            try:
+                repo = str(pr.get("repo") or "")
+                num = int(pr.get("pr_number") or 0)
+                saved = store.get(repo, num, str(pr.get("head_sha") or ""))
+                if saved is not None and saved.get("status") == "merged":
+                    # The merge already happened; never turn it into an unmerged decision.
+                    rec = {
+                        "status": "error", "mode": "production", "repo": repo,
+                        "pr_number": num, "head_sha": str(pr.get("head_sha") or ""),
+                        "reasons": ["post_merge_error"], "detail": _mask(str(exc))[:1000],
+                    }
+                    ledger.append(rec)
+                else:
+                    rec = _record_pr_skip(
+                        pr=pr, store=store, ledger=ledger, debt_store=eff_debt,
+                        code="github_pr_error", detail=str(exc),
+                        check_fp=listed_check_fingerprint(pr), fallback_fp=True,
+                    )
+                results.append(rec)
+            except Exception as record_exc:
+                if is_transient_gate_b_error(record_exc):
+                    transient.append(record_exc)
+                else:
+                    _LOGGER.exception("Gate B could not record failure for %s#%s", pr.get("repo"), pr.get("pr_number"))
+                    results.append({
+                        "status": "error", "mode": "production",
+                        "repo": str(pr.get("repo") or ""),
+                        "pr_number": pr.get("pr_number"),
+                        "reasons": ["github_pr_error"],
+                        "detail": _mask(str(exc))[:1000],
+                    })
+    if transient:
+        raise transient[0]
     return {"mode": "production", "results": results}
 
 
@@ -689,6 +888,7 @@ def _collect_live_open_prs(
     *,
     gh_app_bin: str,
     env_cfg: Mapping[str, Any],
+    on_error: Callable[[dict[str, Any], Exception], None] | None = None,
 ) -> list[dict[str, Any]]:
     lister = _GATE_B_HOOKS.get("pr_lister")
     repo_meta: dict[str, tuple[str, str]] = {ORCHESTRATOR_REPO: ("PLT", "python")}
@@ -701,20 +901,46 @@ def _collect_live_open_prs(
                 repo_meta[r] = (chief, lang)
     collected: list[dict[str, Any]] = []
     for repo in configured_scan_repos(orch_cfg):
-        raw_prs = lister(repo) if lister is not None else gh_list_open_prs(repo, gh_app_bin=gh_app_bin)
         chief, lang = repo_meta.get(repo, ("PLT", "python"))
-        for raw_pr in filter_scannable_prs(raw_prs):
-            if "ci_status" in raw_pr and "audit" in raw_pr:
-                collected.append(dict(raw_pr))
-            else:
-                collected.append(
-                    collect_pr_gate_inputs(
-                        repo,
-                        raw_pr,
-                        owning_chief=chief,
-                        repo_language=lang,
-                        trusted_auditors=env_cfg["trusted_auditors"],
-                    )
+        try:
+            raw_prs = lister(repo) if lister is not None else gh_list_open_prs(repo, gh_app_bin=gh_app_bin)
+        except Exception as exc:
+            if on_error is None:
+                raise
+            on_error({"repo": repo, "pr_number": 0, "head_sha": "", "owning_chief": chief}, exc)
+            continue
+        for candidate in raw_prs:
+            try:
+                for raw_pr in filter_scannable_prs([candidate]):
+                    if "ci_status" in raw_pr and "audit" in raw_pr:
+                        collected.append(dict(raw_pr))
+                    else:
+                        collected.append(
+                            collect_pr_gate_inputs(
+                                repo,
+                                raw_pr,
+                                owning_chief=chief,
+                                repo_language=lang,
+                                trusted_auditors=env_cfg["trusted_auditors"],
+                            )
+                        )
+            except Exception as exc:
+                if on_error is None:
+                    raise
+                raw = candidate if isinstance(candidate, Mapping) else {}
+                try:
+                    number = int(raw.get("number") or raw.get("pr_number") or 0)
+                except (TypeError, ValueError):
+                    number = 0
+                on_error(
+                    {
+                        "repo": repo,
+                        "pr_number": number,
+                        "head_sha": str(raw.get("headRefOid") or raw.get("head_sha") or ""),
+                        "owning_chief": chief,
+                        "ci_status": raw.get("ci_status"),
+                    },
+                    exc,
                 )
     return collected
 
@@ -735,11 +961,62 @@ def gate_b_production_sweep_activity(payload: dict[str, Any]) -> dict[str, Any]:
     gh_bin = env_cfg["gh_app_bin"]
     fetcher = _GATE_B_HOOKS.get("head_sha_fetcher") or (lambda r, n: gh_fetch_head_sha(r, n, gh_app_bin=gh_bin))
     merger = _GATE_B_HOOKS.get("merger") or (lambda r, n, s: gh_squash_merge(r, n, s, gh_app_bin=gh_bin))
+    checks_fetcher = _GATE_B_HOOKS.get("required_checks_fetcher") or (
+        lambda r, n, sha: gh_required_check_snapshot(r, n, sha, gh_app_bin=gh_bin, runner=_default_gh_runner)
+    )
+    collection_transient: list[Exception] = []
+    collection_results: list[dict[str, Any]] = []
+
+    def collect_error(item: dict[str, Any], exc: Exception) -> None:
+        if is_transient_gate_b_error(exc):
+            collection_transient.append(exc)
+            return
+        repo = str(item.get("repo") or "")
+        num = int(item.get("pr_number") or 0)
+        sha = str(item.get("head_sha") or "")
+        if num:
+            existing = store.get(repo, num, sha)
+            if existing is not None and existing.get("status") in ("merged", "held"):
+                collection_results.append({**existing, "status": "idempotent_replay"})
+                return
+            if (
+                existing is not None
+                and existing.get("merge_backoff")
+                and existing.get("fallback_fingerprint")
+                and existing.get("check_fingerprint") == listed_check_fingerprint(item)
+                and existing.get("detail") == _mask(str(exc))[:1000]
+            ):
+                collection_results.append({**existing, "status": "idempotent_replay"})
+                return
+            collection_results.append(
+                _record_pr_skip(
+                    pr=item, store=store, ledger=ledger, debt_store=debt_store,
+                    code="github_pr_error", detail=str(exc),
+                    check_fp=listed_check_fingerprint(item), fallback_fp=True,
+                )
+            )
+        else:
+            detail = _mask(str(exc))[:1000]
+            debt = debt_store.record_debt(
+                family=str(item.get("owning_chief") or "PLT"),
+                repo=repo, card_key="", gate="gate_b",
+                finding=_mask(f"gate_b:repo_scan_error:{detail}")[:240],
+                severity="major", src_ref=repo,
+            )
+            rec = {
+                "status": "debt_recorded", "mode": "production", "repo": repo,
+                "pr_number": 0, "head_sha": "", "reasons": ["repo_scan_error"],
+                "detail": detail, "allow_main_merge": False, "family_blocked": False,
+                "debt_recorded": [debt],
+            }
+            ledger.append(rec)
+            collection_results.append(rec)
+
     if "prs" in payload:
         prs = list(payload.get("prs") or [])
     else:
-        prs = _collect_live_open_prs(orch_cfg, gh_app_bin=gh_bin, env_cfg=env_cfg)
-    return run_gate_b_production_sweep(
+        prs = _collect_live_open_prs(orch_cfg, gh_app_bin=gh_bin, env_cfg=env_cfg, on_error=collect_error)
+    out = run_gate_b_production_sweep(
         prs=prs,
         paused=False,
         store=store,
@@ -749,7 +1026,13 @@ def gate_b_production_sweep_activity(payload: dict[str, Any]) -> dict[str, Any]:
         held_prs=env_cfg["held_prs"],
         debt_store=debt_store,
         p0_router=p0_router,
+        required_checks_fetcher=checks_fetcher,
     )
+    if collection_transient:
+        raise collection_transient[0]
+    if collection_results:
+        out["results"] = collection_results + list(out["results"])
+    return out
 
 
 @workflow.defn(name="GateBProductionMergeWorkflow")
