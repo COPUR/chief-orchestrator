@@ -244,7 +244,7 @@ def build_snapshot(
     boards: Mapping[str, Any],
     ledger_rows: list[Mapping[str, Any]] | None,
     dispatch_records: list[Mapping[str, Any]] | None,
-    kaneo_counts: Mapping[str, Mapping[str, int]] | None,
+    kaneo_counts: Mapping[str, Mapping[str, Any]] | None,
     open_debt: Mapping[str, int] | None,
     gate_a_verdicts: Mapping[str, Any] | None,
     gate_b_records: list[Mapping[str, Any]] | None,
@@ -254,6 +254,7 @@ def build_snapshot(
     window_start: dt.datetime,
     now: dt.datetime,
     sources_missing: Iterable[str] = (),
+    feed_facts: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Pure aggregation of all sources into a per-family snapshot."""
     fams = [_norm(f) for f in families]
@@ -315,6 +316,17 @@ def build_snapshot(
             if kc is not None:
                 per[f]["active"] = int(kc.get("active", 0))
                 per[f]["queued"] = int(kc.get("queued", 0))
+
+    # Feed facts: schedule presence, approved/Gate A/held orders, unconverted Kaneo cards
+    for f in fams:
+        ff = (feed_facts or {}).get(f) or {}
+        for k in ("approved_waiting", "gate_a_pending", "held_orders", "feed_schedule"):
+            if k in ff:
+                per[f][k] = ff[k]
+        kc = (kaneo_counts or {}).get(f) if kaneo_counts is not None else None
+        if kc is not None and "ordered_cards" in ff:
+            ordered = set(ff.get("ordered_cards") or set())
+            per[f]["unconverted_cards"] = sum(1 for k in (kc.get("queued_keys") or []) if k.upper() not in ordered)
 
     # Dispatch outcomes by attempt key
     disp_by_attempt: dict[str, Mapping[str, Any]] = {}
@@ -534,6 +546,90 @@ def _quota_waiting_family(family: str) -> bool:
         return False
 
 
+def collect_feed_facts(families: list[str], schedules: set[str] | None) -> dict[str, dict[str, Any]]:
+    """Per family: feed schedule presence, approved orders waiting, Gate A drafts, held orders, unconverted cards."""
+    import hashlib
+
+    out: dict[str, dict[str, Any]] = {f: {} for f in families}
+    try:
+        env_cfg = _cfg.chief_feed_env()
+        od = pathlib.Path(env_cfg["orders_dir"])
+        ap = pathlib.Path(env_cfg["approvals_path"])
+    except Exception:  # noqa: BLE001
+        return out
+    approvals: dict[str, Any] = {}
+    try:
+        approvals = json.loads(ap.read_text(encoding="utf-8")) if ap.is_file() else {}
+    except Exception:  # noqa: BLE001
+        approvals = {}
+    approved_shas = {str(v.get("order_sha256", "")).lower() for v in approvals.values() if isinstance(v, dict)}
+    ledger_seen: set[str] = set()
+    try:
+        from . import chief_feed as CF
+
+        ledger_seen = set(CF.DurableFeedLedger(env_cfg["ledger_path"]).seen_card_keys())
+    except Exception:  # noqa: BLE001
+        ledger_seen = set()
+    idem_cards: set[str] = set()
+    try:
+        d = _read_json(RUNTIME_VAR / "vm_dispatch" / "idempotency.json")
+        vals = d.values() if isinstance(d, dict) else d
+        for v in vals or []:
+            if isinstance(v, dict) and v.get("card_key"):
+                idem_cards.add(str(v["card_key"]).upper())
+        if isinstance(d, dict):
+            for k in d:
+                idem_cards.add(str(k).split(":", 1)[0].upper())
+    except Exception:  # noqa: BLE001
+        pass
+    famset = set(families)
+    ordered_cards: set[str] = set()
+    stats = {f: {"approved_waiting": 0, "gate_a_pending": 0, "held_orders": 0} for f in families}
+    if od.is_dir():
+        for f in od.rglob("*.md"):
+            try:
+                raw = f.read_bytes()
+            except OSError:
+                continue
+            t = raw.decode("utf-8", errors="replace")
+            cm = re.search(r"(?im)^\s*Card:\s*([A-Za-z][A-Za-z0-9]*-\d+)", t)
+            if not cm:
+                continue
+            card = cm.group(1).upper()
+            ordered_cards.add(card)
+            if f.parent != od or f.name.endswith(".card.md") or f.name.startswith("._"):
+                continue
+            fm = re.search(r"(?im)^Family:\s*(\S+)", t)
+            prefix = card.partition("-")[0]
+            fam = prefix if prefix in famset else _norm(fm.group(1) if fm else prefix)
+            if fam not in stats:
+                continue
+            sha = hashlib.sha256(raw).hexdigest().lower()
+            if sha not in approved_shas:
+                stats[fam]["gate_a_pending"] += 1
+                continue
+            if card in ledger_seen or card in idem_cards:
+                continue
+            from . import chief_feed as CF
+
+            try:
+                held = CF._order_text_is_held(t, tuple(env_cfg["order_hold_prefixes"])) or CF._approval_record_is_held(
+                    approvals, card_key=card, sha=sha, phrases=tuple(env_cfg["approval_hold_phrases"])
+                )
+            except Exception:  # noqa: BLE001
+                held = False
+            if held:
+                stats[fam]["held_orders"] += 1
+            else:
+                stats[fam]["approved_waiting"] += 1
+    for f in families:
+        out[f].update(stats[f])
+        out[f]["ordered_cards"] = ordered_cards
+        if schedules is not None:
+            out[f]["feed_schedule"] = f"chief-feed-{f.lower()}" in schedules
+    return out
+
+
 def _idle(p: Mapping[str, Any]) -> str:
     if p["running_now"]:
         return "hayır"
@@ -541,10 +637,37 @@ def _idle(p: Mapping[str, Any]) -> str:
         return "hayır"
     if p["queue_depth"]:
         return "hayır"
-    if p["queue_depth"] is None and p["board_state"] != "yok":
+    reasons: list[str] = []
+    if p.get("feed_schedule") is False:
+        reasons.append("besleme zamanlaması yok")
+    if p.get("feed_reason"):
+        reasons.append(str(p["feed_reason"]))
+    approved = p.get("approved_waiting")
+    gate_a = p.get("gate_a_pending")
+    held = p.get("held_orders")
+    queued = p.get("queued")
+    unconverted = p.get("unconverted_cards")
+    if approved:
+        if _quota_waiting_family(str(p.get("family") or "")):
+            reasons.append(f"kota bekliyor ({approved} onaylı sipariş)")
+        else:
+            reasons.append(f"{approved} onaylı sipariş dispatch bekliyor")
+    elif _quota_waiting_family(str(p.get("family") or "")):
+        reasons.append("kota bekliyor")
+    if gate_a:
+        reasons.append(f"Gate A bekliyor ({gate_a} sipariş)")
+    if held:
+        reasons.append(f"engelli ({held} sipariş)")
+    if unconverted:
+        reasons.append(f"kart var, sipariş yok ({unconverted})")
+    elif unconverted is None and queued:
+        reasons.append(f"kart var, sipariş yok ({queued})")
+    if reasons:
+        return "evet (" + "; ".join(reasons) + ")"
+    if p["queue_depth"] is None and p["board_state"] not in ("yok",):
         return MISSING
-    if _quota_waiting_family(str(p.get("family") or "")):
-        return "evet (kota bekliyor)"
+    if queued is None and "queued" in p and p.get("family") not in ("PLT-BA", "BDAT-BA"):
+        return MISSING
     return "evet (kuyruk boş)"
 
 
@@ -738,7 +861,7 @@ def collect_kaneo(families: list[str], config: Mapping[str, Any]) -> dict[str, d
             ts = tasks(pid)
         except Exception:  # noqa: BLE001
             continue
-        c = {"active": 0, "queued": 0}
+        c: dict[str, Any] = {"active": 0, "queued": 0, "queued_keys": []}
         for t in ts:
             labels = [x.get("name") if isinstance(x, dict) else str(x) for x in (t.get("labels") or [])]
             if kaneo_card_family(slug or f, t.get("title") or "", labels, families) != f:
@@ -748,6 +871,8 @@ def collect_kaneo(families: list[str], config: Mapping[str, Any]) -> dict[str, d
                 c["active"] += 1
             elif st in QUEUED_STATUSES:
                 c["queued"] += 1
+                if t.get("number") is not None:
+                    c["queued_keys"].append(f"{slug or f}-{int(t['number'])}")
         counts[f] = c
     return counts
 
@@ -871,7 +996,20 @@ async def collect_live(*, window_minutes: int, now: dt.datetime | None = None) -
     except Exception:  # noqa: BLE001
         missing.append("gate_b")
 
+    schedules: set[str] | None = None
+    try:
+        from .client import connect as _connect
+
+        cli2 = await _connect()
+        schedules = set()
+        async for sch in await cli2.list_schedules():
+            schedules.add(str(sch.id))
+    except Exception:  # noqa: BLE001
+        schedules = None
+    feed_facts = collect_feed_facts(fams, schedules)
+
     return build_snapshot(
+        feed_facts=feed_facts,
         families=fams, boards=boards, ledger_rows=ledger_rows, dispatch_records=dispatch_records,
         kaneo_counts=kaneo, open_debt=open_debt, debt_rows=debt_rows, gate_a_verdicts=gate_a, gate_b_records=gate_b,
         running_cards=running_dispatch_cards(), repo_family=repo_family_map(c),

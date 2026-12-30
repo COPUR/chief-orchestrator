@@ -139,7 +139,9 @@ def test_platform_feed_serves_delegated_families_after_priority_orders(tmp_path,
         )
 
     assert nxt()["card_key"] == "PLT-743"
-    assert nxt(seen={"PLT-743"})["card_key"] == card
+    # Each card family now has its own feed schedule; the platform feed no longer takes its orders.
+    assert nxt(seen={"PLT-743"}) is None
+    assert nxt(family=prefix)["card_key"] == card
     assert nxt(family="DEN") is None
     (holds / f"{prefix}.hold").write_text("hold")
-    assert nxt(seen={"PLT-743"}) is None
+    assert nxt(family=prefix) is None
