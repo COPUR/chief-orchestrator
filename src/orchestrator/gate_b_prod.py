@@ -424,7 +424,7 @@ def evaluate_and_merge_pr_prod(
     pr_ref = f"{repo}#{pr_num}"
 
     existing = store.get(repo, pr_num, head_sha)
-    if existing is not None and existing.get("status") in ("merged", "held"):
+    if existing is not None and existing.get("status") in ("merged", "held", "not_mergeable_skipped"):
         return {**existing, "status": "idempotent_replay"}
 
     if pr_ref in held_prs:
