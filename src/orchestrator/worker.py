@@ -7,7 +7,7 @@ from .workflows import CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProg
 ACTS = [A.mac_guard, A.kaneo_card, A.render_spec, A.dispatch, VMD.dispatch_vm_chief_order, A.pr_snapshot, A.evaluate_ci, A.evaluate_approvals,
         A.tdd_gate, A.policy_gate, A.security_scan, A.zerosec_scan, A.merge_decision, A.kaneo_done, A.nudge, A.escalate, A.list_open_prs, A.record_sweep,
         TLLM.start_colab_llm_session, TLLM.stop_colab_llm_session,
-        CF.chief_feed_inspect_board, CF.chief_feed_next_approved_order, CF.chief_feed_enqueue_order, CF.ba_mvp_iteration_generate,
+        CF.chief_feed_inspect_board, CF.chief_feed_next_approved_order, CF.chief_feed_enqueue_order, CF.ba_mvp_iteration_generate, CF.chief_feed_cap_rework_intake,
         GBP.gate_b_production_sweep_activity,
         DE.escalate_tier_activity, DE.redraft_bad_input_activity,
         MR.routing_compute_decision] + RW.ACTIVITIES + A.LIVE_ACTIVITIES
