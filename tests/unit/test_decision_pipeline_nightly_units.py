@@ -164,3 +164,14 @@ def test_nightly_loop_skip_night_leak_night_and_failure_stops_in_finally(tmp_pat
     assert "units_used" in fail_res
     assert len(adapter_fail.stopped_sessions) == 1
     assert hasattr(NL, "NightlyDecisionTrainingWorkflow")
+
+
+def test_nightly_loop_feature_parses_scenarios():
+    import pathlib
+    from gherkin.parser import Parser
+    from gherkin.token_scanner import TokenScanner
+
+    feat = pathlib.Path(__file__).resolve().parents[2] / "tests/acceptance/features/plt/24_nightly_decision_training_loop.feature"
+    doc = Parser().parse(TokenScanner(feat.read_text(encoding="utf-8")))
+    scenarios = [ch["scenario"] for ch in doc["feature"]["children"] if ch.get("scenario")]
+    assert len(scenarios) == 2
