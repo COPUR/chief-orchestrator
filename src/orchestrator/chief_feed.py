@@ -2017,6 +2017,7 @@ def plan_cap_rework_intake(
     family_has_open_debt: bool = False,
     kaneo_creator: Callable[..., dict[str, Any]] | None = None,
     debt_recorder: Callable[..., Any] | None = None,
+    kaneo_project: str | None = None,
 ) -> dict[str, Any]:
     """Write one Gate A intake rework order for the family's oldest eligible open PR."""
     from . import model_routing as _mr
@@ -2128,7 +2129,7 @@ def plan_cap_rework_intake(
 
     creator = kaneo_creator or _RUNTIME_HOOKS.get("kaneo_creator") or create_kaneo_ba_card
     title = fam_u + " cap rework PR #" + str(int(chosen["number"])) + ": rebase, fix CI, clear Gate B debt"
-    created = creator(family=fam_u, project=fam_u, title=title, description=title)
+    created = creator(family=fam_u, project=str(kaneo_project or fam_u), title=title, description=title)
     card_key = str(created.get("card_key") or "").strip().upper()
     task_id = str(created.get("task_id") or "").strip()
     if not re.fullmatch(r"[A-Z][A-Z0-9]*-[1-9][0-9]*", card_key):
@@ -2275,4 +2276,5 @@ def chief_feed_cap_rework_intake(payload: dict[str, Any]) -> dict[str, Any]:
         gate_b_reasons=reasons,
         family_has_open_debt=bool(open_debts),
         debt_recorder=store.record_debt,
+        kaneo_project=str(fam_meta.get("kaneo_project") or fam_u.split("-", 1)[0]).strip().upper(),
     )
