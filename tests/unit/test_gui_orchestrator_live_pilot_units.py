@@ -168,3 +168,11 @@ def test_live_pilot_released_resource_gate_and_halt_handling(tmp_path):
     OWF.halt_orchestrator_activity(c_live, reason="Dur", actor=lead, runtime=rt_ok)
     res_halt = OWF.run_live_pilot_delivery(c_live, {"key": "ORCH-34", "chief": "PLT", "title": "After halt"}, actor=actor, runtime=rt_ok)
     assert res_halt["status"] == "halted" and res_halt["touched_live_gui"] is False
+
+
+def test_live_pilot_feature_parses_scenarios():
+    feature = pathlib.Path(__file__).resolve().parents[2] / "tests" / "acceptance" / "features" / "plt" / "31_gui_orchestrator_live_pilot_flag.feature"
+    text = feature.read_text(encoding="utf-8")
+    assert "@PLT-305" in text and "@ORCH-34" in text
+    scenarios = [line.strip() for line in text.splitlines() if line.strip().startswith("Scenario:")]
+    assert len(scenarios) == 5
