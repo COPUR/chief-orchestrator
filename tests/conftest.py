@@ -2,7 +2,13 @@
 install_runtime_debt_store) must not leak into later tests. A leaked Postgres debt store makes
 chief_feed_next_approved_order raise on hosts without that container, and Temporal retries it forever."""
 
+import os
+
 import pytest
+
+# Session marker inherited by subprocesses: test processes must never write the
+# production agent_economics schema (see orchestrator.test_isolation).
+os.environ["AGENT_ECONOMICS_TEST_SESSION"] = "1"
 
 
 @pytest.fixture(autouse=True)

@@ -1367,6 +1367,7 @@ def agent_economics_pg_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "admin_user": source.get("AGENT_ECONOMICS_PG_ADMIN_USER", "").strip(),
         "backend": source.get("AGENT_ECONOMICS_LEDGER_BACKEND", "").strip().lower(),
         "under_pytest": bool(source.get("PYTEST_CURRENT_TEST")),
+        "test_session": source.get("AGENT_ECONOMICS_TEST_SESSION", "").strip() == "1",
     }
 
 

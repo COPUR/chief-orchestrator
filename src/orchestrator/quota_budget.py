@@ -166,12 +166,15 @@ class PgBudgetStore:
         sql = (
             f"SELECT DISTINCT upper(card_key) FROM {self.inner.schema}.quota_floor_waits w "
             f"WHERE ts >= now() - (:'mins' || ' minutes')::interval "
-            f"AND (:'fam' = '' OR upper(family) = :'fam') "
+            f"AND (:'fam' = '' OR upper(family) = :'fam') "            f"AND NOT EXISTS (SELECT 1 FROM {self.inner.schema}.ledger_exclusions x "
+            f"WHERE x.source_table = 'quota_floor_waits' AND x.row_id = w.id) "
             f"AND NOT EXISTS ("
             f"  SELECT 1 FROM {self.inner.schema}.routing_ledger l "
             f"  WHERE upper(l.card_key) = upper(w.card_key) "
             f"  AND l.recorded_at > w.ts "
             f"  AND COALESCE(l.event, '') <> 'routing_refused'"
+            f"  AND NOT EXISTS (SELECT 1 FROM {self.inner.schema}.ledger_exclusions x "
+            f"  WHERE x.source_table = 'routing_ledger' AND x.row_id = l.id)"
             f");"
         )
         out = self.inner._psql(sql, variables={"mins": str(int(window_minutes)), "fam": fam})
@@ -185,8 +188,10 @@ class PgBudgetStore:
 
     def count_waiting(self, *, window_minutes: int = 60) -> int:
         sql = (
-            f"SELECT count(DISTINCT card_key) FROM {self.inner.schema}.quota_floor_waits "
-            f"WHERE ts >= now() - (:'mins' || ' minutes')::interval;"
+            f"SELECT count(DISTINCT card_key) FROM {self.inner.schema}.quota_floor_waits w "
+            f"WHERE ts >= now() - (:'mins' || ' minutes')::interval "
+            f"AND NOT EXISTS (SELECT 1 FROM {self.inner.schema}.ledger_exclusions x "
+            f"WHERE x.source_table = 'quota_floor_waits' AND x.row_id = w.id);"
         )
         out = self.inner._psql(sql, variables={"mins": str(int(window_minutes))}).strip()
         try:
@@ -199,7 +204,8 @@ class PgBudgetStore:
             f"SELECT COALESCE(tier, ''), COALESCE(sum(estimated_cost), 0) "
             f"FROM {self.inner.schema}.routing_ledger "
             f"WHERE recorded_at >= now() - interval '60 minutes' "
-            f"AND COALESCE(event, '') <> 'routing_refused' "
+            f"AND COALESCE(event, '') <> 'routing_refused' "            f"AND NOT EXISTS (SELECT 1 FROM {self.inner.schema}.ledger_exclusions x "
+            f"WHERE x.source_table = 'routing_ledger' AND x.row_id = {self.inner.schema}.routing_ledger.id) "
             f"GROUP BY 1;"
         )
         out = self.inner._psql(sql)
@@ -211,7 +217,7 @@ class PgBudgetStore:
         return units
 
 
-def evaluate_admission(decision: Mapping[str, Any]) -> dict[str, Any]:
+def evaluate_admission(decision: Mapping[str, Any], *, consume_pace: bool = False) -> dict[str, Any]:
     band = str(decision.get("quota_band") or "GREEN").upper()
     tier = str(decision.get("tier") or "").upper()
     floored = bool(
@@ -243,6 +249,15 @@ def evaluate_admission(decision: Mapping[str, Any]) -> dict[str, Any]:
         units_used_hour=float(units.get(tier, 0.0)),
         hourly_budget=budget,
     )
+    if verdict.get("admit") and not floored and band == "RED":
+        from . import quota_pace as _qp
+
+        pace_verdict = _qp.evaluate_pace(decision, consume=consume_pace)
+        verdict["pace"] = pace_verdict
+        if pace_verdict.get("wait"):
+            verdict.update({"admit": False, "wait": True, "reason": str(pace_verdict.get("reason"))})
+        else:
+            verdict["pace_reason"] = str(pace_verdict.get("reason"))
     verdict.update({
         "band": band,
         "tier": tier,
