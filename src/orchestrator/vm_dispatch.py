@@ -393,7 +393,16 @@ def dispatch_vm_chief_order(
             )
             _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=str(err), ledger=refusal_ledger)
             raise err
-        routed = {**routed, "concrete_model": concrete_model}
+        from . import agent_economics_ledger as _ael_complete
+
+        try:
+            routed = _ael_complete.complete_live_routing(
+                {**routed, "concrete_model": concrete_model},
+                evidence=_ael_complete.order_debt_evidence(order_path),
+            )
+        except (_mr.InvalidRoutingAttributeError, _mr.MissingRoutingDecisionError) as exc:
+            _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=str(exc), ledger=refusal_ledger)
+            raise
         dispatch_env.update(
             {
                 "AGY_MODEL": concrete_model,

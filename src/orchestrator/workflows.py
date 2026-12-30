@@ -332,6 +332,8 @@ class ChiefWorkflow:
                             "routing_decision": c.get("routing_decision"),
                             "role": c.get("role") or "implementer",
                             "repo": c.get("repo") or "",
+                            **({"band": c["band"]} if c.get("band") else {}),
+                            **({"debt_ids": list(c["debt_ids"])} if c.get("debt_ids") else {}),
                         },
                         start_to_close_timeout=timedelta(seconds=60),
                         schedule_to_close_timeout=timedelta(seconds=90),
