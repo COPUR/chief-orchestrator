@@ -751,22 +751,25 @@ def _upsert_routing_search_attributes(decision: Mapping[str, Any]) -> None:
     valid = validate_routing_decision(decision)
     if not str(valid.get("band") or "").strip():
         raise InvalidRoutingAttributeError("missing required routing attribute: band")
-    thinking_val = f"{valid['thinking_mode']}:{valid['thinking_budget']}"
-    attrs = [
-        ROUTING_TIER_SA.value_set(str(valid["tier"])),
-        ROUTING_MODEL_SA.value_set(str(valid["model"])),
-        ROUTING_BAND_SA.value_set(str(valid["band"])),
-        ROUTING_EFFORT_SA.value_set(str(valid["effort"])),
-        ROUTING_THINKING_SA.value_set([thinking_val]),
-    ]
+    thinking_vals = [f"{valid['thinking_mode']}:{valid['thinking_budget']}"]
     qband = str(valid.get("quota_band") or "").strip().upper()
     if qband:
-        try:
-            workflow.upsert_search_attributes(attrs + [ROUTING_QUOTA_BAND_SA.value_set(qband)])
-            return
-        except Exception:
-            pass
-    workflow.upsert_search_attributes(attrs)
+        thinking_vals.append(f"quota_band:{qband}")
+    orig_tier = str(valid.get("original_tier") or "").strip().upper()
+    capped_tier = str(valid.get("capped_tier") or valid["tier"]).strip().upper()
+    if orig_tier:
+        thinking_vals.append(f"orig_tier:{orig_tier}")
+    if capped_tier:
+        thinking_vals.append(f"capped_tier:{capped_tier}")
+    workflow.upsert_search_attributes(
+        [
+            ROUTING_TIER_SA.value_set(str(valid["tier"])),
+            ROUTING_MODEL_SA.value_set(str(valid["model"])),
+            ROUTING_BAND_SA.value_set(str(valid["band"])),
+            ROUTING_EFFORT_SA.value_set(str(valid["effort"])),
+            ROUTING_THINKING_SA.value_set(thinking_vals),
+        ]
+    )
 
 
 @workflow.defn(name="RoutingDecisionWorkflow")
