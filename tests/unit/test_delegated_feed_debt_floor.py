@@ -83,10 +83,12 @@ def _debt(store):
                              src_ref="COPUR/example-loans#39")["debt_id"]
 
 
-@pytest.mark.parametrize("feeder", ["ELMS", "LEND"])
+@pytest.mark.parametrize("feeder", ["ELMS"])
 def test_delegated_feed_uses_host_family_debt_and_waits(feed, feeder):
     did = _debt(feed["store"])
     feed["write"](floor=False)
+    # The host feed (LEND) does not own ELMS-nnn cards; only the ELMS card feed does.
+    assert asyncio.run(CF.chief_feed_next_approved_order("LEND", [], [])) is None
     out = asyncio.run(CF.chief_feed_next_approved_order(feeder, [], []))
     assert out is not None
     assert out["debt_ids"] == [did]

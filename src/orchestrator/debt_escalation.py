@@ -270,6 +270,9 @@ class DebtLedgerStore:
             orphan = _is_duplicate(rec) and (state.get(str(rec.get("duplicate_of") or "")) or {}).get("status") != "open"
             wrong = (rec.get("status") == "resolved" and rec.get("resolve_reason") == "no_longer_reported"
                      and str(rec.get("gate") or "").lower() == "gate_b" and not is_gate_b_reported_debt(rec))
+            wrong = wrong or (rec.get("status") == "resolved" and rec.get("resolve_reason") == "no_longer_reported"
+                              and str(rec.get("gate") or "").lower() == "gate_a"
+                              and str(rec.get("resolve_ref") or "").startswith("gate-a-approval:"))
             if orphan or wrong:
                 fams.add(str(rec.get("family") or "").strip().upper())
         return sorted(f for f in fams if f)
@@ -648,6 +651,8 @@ where ((d.status = 'duplicate' or (d.status = 'resolved' and d.resolve_reason = 
    or (d.status = 'resolved' and d.resolve_reason = 'no_longer_reported' and lower(d.gate) = 'gate_b'
        and (lower(d.finding) not like 'gate_b:%'
             or btrim(split_part(substr(lower(d.finding), 8), ':', 1)) not in ({codes})))
+   or (d.status = 'resolved' and d.resolve_reason = 'no_longer_reported' and lower(d.gate) = 'gate_a'
+       and d.resolve_ref like 'gate-a-approval:%')
 order by d.family;
 """
         return [line.strip() for line in self._psql([], sql).splitlines() if line.strip()]

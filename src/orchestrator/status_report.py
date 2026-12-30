@@ -264,7 +264,7 @@ def build_snapshot(
     for f in fams:
         per[f] = {
             "family": f, "active": None, "queued": None, "queue_depth": None, "board_state": "yok",
-            "runs": [], "gate_a": None, "gate_b": None,
+            "runs": [], "held_rows": [], "gate_a": None, "gate_b": None,
             "durations": [], "tokens": None, "cost": None,
             "open_debt": None, "prs_opened": set(), "prs_merged": set(), "prs_blocked": set(),
             "ci": {}, "errors": 0, "timeouts": 0, "last_activity": None, "running_now": [],
@@ -327,6 +327,10 @@ def build_snapshot(
         if kc is not None and "ordered_cards" in ff:
             ordered = set(ff.get("ordered_cards") or set())
             per[f]["unconverted_cards"] = sum(1 for k in (kc.get("queued_keys") or []) if k.upper() not in ordered)
+            dispatched = set(ff.get("dispatched_cards") or set())
+            per[f]["done_still_queued"] = sorted(
+                k.upper() for k in (kc.get("queued_keys") or []) if k.upper() in dispatched
+            )
 
     # Dispatch outcomes by attempt key
     disp_by_attempt: dict[str, Mapping[str, Any]] = {}
@@ -351,6 +355,15 @@ def build_snapshot(
                 if m:
                     per[f]["prs_opened"].add(f"{m.group(1)}#{m.group(2)}")
 
+    waited_cards: set[str] = set()
+    try:
+        from . import quota_budget as _qb_held
+        _store = _qb_held.PgBudgetStore()
+        waited_cards = set(_store.waiting_cards(window_minutes=24 * 60)) | set(_store.pace_waiting_cards(window_minutes=24 * 60))
+        waited_cards |= _recent_pace_wait_cards()
+    except Exception:  # noqa: BLE001
+        waited_cards = set()
+
     # Routing ledger: one line per agent run
     if ledger_rows is not None:
         rows = []
@@ -367,9 +380,7 @@ def build_snapshot(
         for ts, f, row in rows:
             d = disp_by_attempt.get(str(row.get("attempt_key") or ""))
             res = (d or {}).get("result") or {}
-            dur = _num(res.get("duration_seconds"))
-            if dur is not None and dur > 6 * 3600:
-                dur = None  # implausible recorded value: show as missing
+            dur = _run_duration(d, res, ts)
             usage = res.get("usage") if isinstance(res.get("usage"), dict) else {}
             tokens = row.get("tokens")
             if tokens is None and usage.get("total_tokens") is not None:
@@ -410,6 +421,13 @@ def build_snapshot(
                 "cost": _num(row.get("estimated_cost")),
                 "at": ts,
             }
+            card_u = str(row.get("card_key") or "").strip().upper()
+            running_cards = {str(c).split(":", 1)[0].strip().upper() for c in per[f]["running_now"]}
+            if (d is None and not refused and dispatch_records is not None and card_u not in running_cards
+                    and card_u in waited_cards):
+                # Routing was recorded but no agent started (quota/pace wait, hold): not a run.
+                per[f].setdefault("held_rows", []).append(run)
+                continue
             per[f]["runs"].append(run)
             if dur is not None:
                 per[f]["durations"].append(dur)
@@ -625,9 +643,37 @@ def collect_feed_facts(families: list[str], schedules: set[str] | None) -> dict[
     for f in families:
         out[f].update(stats[f])
         out[f]["ordered_cards"] = ordered_cards
+        out[f]["dispatched_cards"] = ledger_seen | idem_cards
         if schedules is not None:
             out[f]["feed_schedule"] = f"chief-feed-{f.lower()}" in schedules
     return out
+
+
+def _run_duration(d: Mapping[str, Any] | None, res: Mapping[str, Any], started: dt.datetime | None) -> float | None:
+    """Wall-clock duration of one agent run.
+
+    agy's duration_seconds is the age of the (family-reused) conversation, not the run, so a run that
+    took minutes can show hours. Prefer dispatch start -> result file modification time.
+    """
+    reported = _num(res.get("duration_seconds"))
+    wall: float | None = None
+    path = str((d or {}).get("result_path") or "")
+    if path and started is not None:
+        try:
+            end = dt.datetime.fromtimestamp(pathlib.Path(path).stat().st_mtime, tz=dt.timezone.utc)
+            st = started if started.tzinfo else started.replace(tzinfo=dt.timezone.utc)
+            delta = (end - st).total_seconds()
+            if 0 < delta <= 6 * 3600:
+                wall = delta
+        except OSError:
+            wall = None
+    if wall is not None:
+        if reported is None or reported > wall + 60:
+            return wall
+        return reported
+    if reported is not None and reported > 6 * 3600:
+        return None
+    return reported
 
 
 def _idle(p: Mapping[str, Any]) -> str:
@@ -658,9 +704,12 @@ def _idle(p: Mapping[str, Any]) -> str:
         reasons.append(f"Gate A bekliyor ({gate_a} sipariş)")
     if held:
         reasons.append(f"engelli ({held} sipariş)")
+    done_queued = p.get("done_still_queued") or []
+    if done_queued:
+        reasons.append(f"iş çalıştı, Kaneo durumu güncellenmedi ({', '.join(done_queued[:4])})")
     if unconverted:
         reasons.append(f"kart var, sipariş yok ({unconverted})")
-    elif unconverted is None and queued:
+    elif unconverted is None and queued and not done_queued:
         reasons.append(f"kart var, sipariş yok ({queued})")
     if reasons:
         return "evet (" + "; ".join(reasons) + ")"
@@ -707,6 +756,10 @@ def render_family(p: Mapping[str, Any], now: dt.datetime) -> list[str]:
             lines.append(f" • … +{len(p['runs']) - MAX_RUN_LINES} çalışma")
     else:
         lines.append("ajan çalışması: 0" if p.get("_ledger_available", True) else f"ajan çalışması: {MISSING} (ledger)")
+    held_rows = p.get("held_rows") or []
+    if held_rows:
+        held_s = ", ".join(f"{h['card']} {h['tier']}" for h in held_rows[:6])
+        lines.append(f"başlatılmayan/bekletilen yönlendirme: {len(held_rows)} ({held_s})")
     durs = p["durations"]
     dur_s = f"ort {_fmt_dur(sum(durs) / len(durs))}, maks {_fmt_dur(max(durs))}" if durs else MISSING
     cost = MISSING if p["cost"] is None else f"{p['cost']:.3f}"
@@ -729,6 +782,9 @@ def render_report(snapshot: Mapping[str, Any], *, kind: str = "15dk", header_lin
             f"{ws.astimezone(TSI).strftime('%H:%M')}–{now.astimezone(TSI).strftime('%H:%M')}",
             f"Aileler: {len(fams)} ({', '.join(p['family'] for p in fams)})"]
     head.extend(header_lines)
+    paused = snapshot.get("paused_feeds")
+    if paused:
+        head.append(f"Beslemeler duraklatıldı (dağıtım/drain): {len(paused)} ({', '.join(paused)})")
     if snapshot.get("sources_missing"):
         head.append("Kaynak eksik: " + ", ".join(snapshot["sources_missing"]))
 
@@ -997,24 +1053,36 @@ async def collect_live(*, window_minutes: int, now: dt.datetime | None = None) -
         missing.append("gate_b")
 
     schedules: set[str] | None = None
+    paused_feeds: list[str] = []
     try:
         from .client import connect as _connect
 
         cli2 = await _connect()
         schedules = set()
+        paused_feeds = []
         async for sch in await cli2.list_schedules():
             schedules.add(str(sch.id))
+            if str(sch.id).startswith("chief-feed-"):
+                try:
+                    desc = await cli2.get_schedule_handle(str(sch.id)).describe()
+                    if desc.schedule.state.paused:
+                        paused_feeds.append(str(sch.id))
+                except Exception:  # noqa: BLE001
+                    pass
     except Exception:  # noqa: BLE001
         schedules = None
     feed_facts = collect_feed_facts(fams, schedules)
 
-    return build_snapshot(
+    snap = build_snapshot(
         feed_facts=feed_facts,
         families=fams, boards=boards, ledger_rows=ledger_rows, dispatch_records=dispatch_records,
         kaneo_counts=kaneo, open_debt=open_debt, debt_rows=debt_rows, gate_a_verdicts=gate_a, gate_b_records=gate_b,
         running_cards=running_dispatch_cards(), repo_family=repo_family_map(c),
         window_start=window_start, now=now, sources_missing=missing,
     )
+    if isinstance(snap, dict):
+        snap["paused_feeds"] = sorted(paused_feeds) if schedules is not None else None
+    return snap
 
 
 def daily_window_minutes(now: dt.datetime) -> int:

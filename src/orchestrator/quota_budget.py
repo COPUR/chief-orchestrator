@@ -186,6 +186,36 @@ class PgBudgetStore:
                 cards.add(token)
         return cards
 
+    def pace_waiting_cards(self, *, window_minutes: int = 180) -> set[str]:
+        """Cards whose latest pace-keeper decision was a wait and that never started an agent since.
+
+        A pace wait (family turn or bucket) releases the card from the chief queue, and the feed
+        ledger already marks it fed, so without this the card is never retried.
+        """
+        s = self.inner.schema
+        sql = (
+            f"SELECT DISTINCT upper(e.card_key) FROM {s}.quota_pace_events e "
+            f"WHERE NOT e.admitted AND e.ts >= now() - (:'mins' || ' minutes')::interval "
+            f"AND NOT EXISTS (SELECT 1 FROM {s}.quota_pace_events a WHERE upper(a.card_key) = upper(e.card_key) "
+            f"  AND a.admitted AND a.ts > e.ts) "
+            f"AND NOT EXISTS (SELECT 1 FROM {s}.quota_pace_events n WHERE upper(n.card_key) = upper(e.card_key) "
+            f"  AND NOT n.admitted AND n.ts > e.ts) "
+            f"AND NOT EXISTS (SELECT 1 FROM {s}.routing_ledger l WHERE upper(l.card_key) = upper(e.card_key) "
+            f"  AND l.recorded_at > e.ts AND l.status = 'dispatched' "
+            f"  AND NOT EXISTS (SELECT 1 FROM {s}.ledger_exclusions x WHERE x.source_table = 'routing_ledger' AND x.row_id = l.id))"
+        )
+        try:
+            out = self.inner._psql(sql, variables={"mins": str(int(window_minutes))})
+        except Exception:
+            return set()
+        import re
+        cards: set[str] = set()
+        for line in out.splitlines():
+            token = line.strip().upper()
+            if re.fullmatch(r"[A-Z][A-Z0-9]*-[0-9]+", token):
+                cards.add(token)
+        return cards
+
     def count_waiting(self, *, window_minutes: int = 60) -> int:
         sql = (
             f"SELECT count(DISTINCT card_key) FROM {self.inner.schema}.quota_floor_waits w "

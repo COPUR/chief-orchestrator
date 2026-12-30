@@ -181,8 +181,10 @@ def test_later_gate_a_approval_resolves_card_debt(tmp_path):
     approvals = {"MSF-9": {"approved_by": "orchestrator-gate-a", "approved_at": "2999-01-01T00:00:00+00:00"}}
     res = DR.reconcile_debt(store, families=["MSF"], apply=True, audit_path=tmp_path / "audit.jsonl",
                             pr_info=_pr({}), gate_a_approvals=approvals)
-    assert d["debt_id"] not in _open_ids(store)
-    assert res["resolved"]["no_longer_reported"] == 1
+    # Gate A writes its approval right after recording findings: the approval is the same review,
+    # so the findings stay open debt for the family's next job.
+    assert d["debt_id"] in _open_ids(store)
+    assert res["resolved"].get("no_longer_reported", 0) == 0
 
 
 def test_gate_a_approval_before_debt_does_not_resolve(tmp_path):

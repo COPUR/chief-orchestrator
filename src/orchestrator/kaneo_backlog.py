@@ -71,6 +71,8 @@ FAMILY_DEFAULT_REPO: dict[str, str] = {
     "MSF": "COPUR/MasruFi_Framework",
     "DEN": "COPUR/daily-ev-news-agent",
     "CON": "COPUR/EV_PnC_Consent_decision",
+    "PLT-BA": "COPUR/fintechbankx-platform-observability-sre-operations",
+    "BDAT-BA": "COPUR/fintechbankx-governance-architecture-enablement-enterprise-architecture",
 }
 
 QUEUED_STATUSES = {"to-do", "planned", "backlog"}

@@ -277,9 +277,9 @@ def test_gate_a_superseded_debt_does_not_uplift_before_next_reconciliation(routi
     routing["approvals"]["ELMS-181"] = {"approved_at": FUTURE}
     res = _dispatch(routing, tmp_path, [d["debt_id"]])
     assert res["ok"] is True, res
-    assert res["decision"]["tier"] == "T3"
-    assert res["decision"]["debt_ids"] == []
-    assert res["decision"]["debt_escalation"] is False
+    # A later approval timestamp belongs to the same Gate A review; its findings remain debt.
+    assert d["debt_id"] in res["decision"]["debt_ids"]
+    assert res["decision"]["debt_escalation"] is True
 
 
 def test_partial_supersession_keeps_only_open_debt_and_escalation(routing, tmp_path):

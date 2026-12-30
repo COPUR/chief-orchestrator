@@ -166,12 +166,11 @@ def superseded_ref(
         if gate_b_reason_code(str(d.get("finding") or "")) not in reasons:
             return f"{ref[0]}#{ref[1]}@{later.get('timestamp_utc')}"
     elif gate == "gate_a":
-        ap = (gate_a_approvals or {}).get(str(d.get("card_key") or "").strip())
-        if not isinstance(ap, Mapping):
-            return None
-        at = _parse_ts(ap.get("approved_at"))
-        if at is not None and created is not None and at > created:
-            return f"gate-a-approval:{d.get('card_key')}"
+        # Gate A writes the approval right after it records its findings as debt, so a later
+        # approval timestamp is the same review, not a later decision that clears the findings.
+        # Owner rule: Gate A findings stay debt for the family's next job until that debt is
+        # cleared explicitly. They are never superseded by the approval of the reviewed card.
+        return None
     return None
 
 
@@ -244,6 +243,22 @@ def plan_family(
         if (d.get("status") == "resolved" and d.get("resolve_reason") == "no_longer_reported"
                 and str(d.get("gate") or "").lower() == "gate_b" and not _de.is_gate_b_reported_debt(d)):
             if active(d):
+                remaining.append(d)
+
+    carried = _HOOKS.get("carried_debt_ids")
+    if carried is None:
+        carried = carried_debt_ids()
+    for d in all_debts or []:
+        did = str(d.get("debt_id") or "")
+        if did in seen or carried is None:
+            continue
+        if (d.get("status") == "resolved" and d.get("resolve_reason") == "no_longer_reported"
+                and str(d.get("gate") or "").lower() == "gate_a"
+                and str(d.get("resolve_ref") or "").startswith("gate-a-approval:")):
+            # Wrongly resolved by the approval of the same review. Reopen it unless a dispatch
+            # already carried it as debt.
+            if did not in carried:
+                seen.add(did)
                 remaining.append(d)
 
     def order_key(x: Mapping[str, Any]) -> tuple[str, str]:
@@ -495,6 +510,20 @@ def run_configured_reconcile(*, apply: bool, families: list[str] | None = None) 
     audit = _HOOKS.get("audit_path") or default_audit_path()
     return reconcile_debt(store, families=families, apply=apply, audit_path=audit, pr_info=pr_info,
                           gate_b_history=history, gate_a_approvals=approvals)
+
+
+def carried_debt_ids() -> set[str] | None:
+    """Debt ids that a routed dispatch already carried, or None when the routing ledger is unavailable."""
+    try:
+        from . import agent_economics_ledger as _ael
+        led = _ael.PgAgentEconomicsLedger()
+        out = led._psql(  # noqa: SLF001 - read-only query on the append-only routing ledger
+            f"SELECT DISTINCT jsonb_array_elements_text(debt_ids) FROM {led.schema}.routing_ledger "
+            "WHERE debt_escalation AND NOT COALESCE(backfilled, false)"
+        )
+    except Exception:
+        return None
+    return {ln.strip() for ln in str(out).splitlines() if ln.strip().startswith("DEBT-")}
 
 
 def active_dispatch_debt(debts: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
