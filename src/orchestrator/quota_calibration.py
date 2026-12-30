@@ -11,7 +11,7 @@ Every 5-minute quota snapshot recalibrates from observed consumption:
   into a RED concurrency cap: max(1, floor(target / per-session burn)).
 
 Token usage is read from the local agy conversation stores (read-only). The result is
-stored in Postgres (quota_pace_calibration) and read by the pace keeper. Nothing here
+stored in a local JSON file under the runtime state directory and read by the pace keeper. Nothing here
 calls an external service; if calibration is unavailable the keeper keeps its previous
 behaviour.
 """
@@ -347,49 +347,44 @@ def compute_calibration(
 # ---------------------------------------------------------------- Postgres
 
 
-class PgCalibrationStore:
-    def __init__(self) -> None:
-        from .quota_governor import PgQuotaStore
+def calibration_path() -> pathlib.Path:
+    """Calibration file beside the runtime ledger state (var/ is not tracked)."""
+    from . import config as _cfg
 
-        self.inner = PgQuotaStore()
+    return pathlib.Path(_cfg.ROOT) / "var" / "agent-economics" / "quota_pace_calibration.json"
 
-    @property
-    def schema(self) -> str:
-        return self.inner.schema
 
-    def ensure(self) -> None:
-        s = self.schema
-        self.inner._psql(
-            f"CREATE TABLE IF NOT EXISTS {s}.quota_pace_calibration ("
-            "id bigserial PRIMARY KEY, ts timestamptz NOT NULL DEFAULT now(), data jsonb NOT NULL);"
-        )
+class FileCalibrationStore:
+    """Latest calibration in a local JSON file (atomic replace), plus weekly snapshots from Postgres."""
+
+    def __init__(self, path: pathlib.Path | None = None) -> None:
+        self.path = path or calibration_path()
 
     def write(self, data: Mapping[str, Any]) -> None:
-        self.ensure()
-        payload = json.dumps(dict(data)).replace("'", "''")
-        self.inner._psql(f"INSERT INTO {self.schema}.quota_pace_calibration (data) VALUES ('{payload}'::jsonb);")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = dict(data)
+        payload["written_at"] = time.time()
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp, self.path)
 
     def latest(self, *, max_age_minutes: int = 60) -> dict[str, Any] | None:
-        s = self.schema
         try:
-            out = self.inner._psql(
-                f"SELECT data FROM {s}.quota_pace_calibration WHERE ts >= now() - interval '{int(max_age_minutes)} minutes' "
-                "ORDER BY ts DESC LIMIT 1;"
-            )
-        except Exception:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
             return None
-        for line in out.splitlines():
-            line = line.strip()
-            if line.startswith("{"):
-                try:
-                    return json.loads(line)
-                except ValueError:
-                    return None
-        return None
+        if not isinstance(data, dict):
+            return None
+        if time.time() - float(data.get("written_at") or 0.0) > max_age_minutes * 60:
+            return None
+        return data
 
     def weekly_series(self, *, hours: float) -> list[tuple[float, float]]:
-        s = self.schema
-        out = self.inner._psql(
+        from .quota_governor import PgQuotaStore
+
+        inner = PgQuotaStore()
+        s = inner.schema
+        out = inner._psql(
             f"SELECT extract(epoch from ts), remaining_pct FROM {s}.quota_snapshots "
             f"WHERE pool = 'Gemini Models' AND \"window\" = 'weekly' AND ts >= now() - interval '{int(hours * 60)} minutes' ORDER BY ts;"
         )
@@ -420,7 +415,7 @@ def latest_calibration(*, store: Any = None, ttl_s: float = 60.0) -> dict[str, A
     if store is None and _CACHE["data"] is not None and now - float(_CACHE["ts"]) < ttl_s:
         return dict(_CACHE["data"])
     try:
-        data = (store or PgCalibrationStore()).latest()
+        data = (store or FileCalibrationStore()).latest()
     except Exception:
         data = None
     if store is None:
@@ -432,7 +427,7 @@ def latest_calibration(*, store: Any = None, ttl_s: float = 60.0) -> dict[str, A
 def recalibrate(*, pace_target: float, store: Any = None, now: float | None = None, cdir: pathlib.Path | None = None) -> dict[str, Any]:
     """Recompute calibration from snapshots and local agy token usage, and persist it."""
     now = float(now or time.time())
-    st = store or PgCalibrationStore()
+    st = store or FileCalibrationStore()
     weekly = st.weekly_series(hours=CALIBRATION_LOOKBACK_H)
     convs = load_conversations(cdir or conversations_dir(), since=now - 24 * 3600.0)
     data = compute_calibration(weekly=weekly, convs=convs, pace_target=pace_target, now=now)
