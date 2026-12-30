@@ -423,3 +423,125 @@ def test_replayer_patched_ledger_refusal_history_is_deterministic(tmp_path, monk
              if e.HasField("activity_task_scheduled_event_attributes")]
     assert "routing_record_dispatch" in names and "dispatch_vm_chief_order" not in names, names
     _replay("refused", hist)
+
+
+@pytest.mark.parametrize("family", ["OPF", "PLT"])
+def test_replayer_long_lived_chief_records_routing_after_upgrade(tmp_path, monkeypatch, family):
+    """One long-lived chief run: old cards replay unchanged; cards after the upgrade get routing attributes."""
+    from temporalio import workflow
+    from temporalio.worker import Replayer, UnsandboxedWorkflowRunner
+    from orchestrator import agent_economics_ledger as AEL
+    from orchestrator import model_routing as MR
+    from orchestrator import workflows as WF
+
+    admin = _pg_schema(monkeypatch)
+    ledger = AEL.production_ledger()
+    cfg = _cfg(tmp_path)
+    cfg["vm_dispatch"]["families"] = [family]
+    original_patched = workflow.patched
+    dispatched: list[str] = []
+
+    def pre_ledger_patched(patch_id: str) -> bool:
+        if patch_id.startswith("chief-dispatch-routing-ledger-v1"):
+            return False
+        return original_patched(patch_id)
+
+    @activity.defn(name="dispatch_vm_chief_order")
+    def dispatch(cfg_, fam, order_p, card_key="", attempt_key="", conversation_id=None, task_id="", capability_tier="") -> dict:
+        dispatched.append(card_key)
+        return {"card_key": card_key, "family": fam, "status": "ok", "exit_code": 0}
+
+    @activity.defn(name="routing_record_refusal_debt")
+    def refusal_debt(payload: dict) -> dict:
+        return {"debt_id": "test-debt"}
+
+    old_cards = [f"{family}-9801", f"{family}-9802"]
+    new_cards = [f"{family}-9803", f"{family}-9804"]
+    bands = ["S2", "S4"]
+    tq = f"journey-long-lived-{family.lower()}"
+    wid = f"chief-{family}"
+
+    async def _run():
+        async with await WorkflowEnvironment.start_local() as env:
+            await _register(env.client)
+            ex = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+            acts = [dispatch, AEL.routing_record_dispatch, refusal_debt]
+            h = await env.client.start_workflow(
+                WF.ChiefWorkflow.run, {"chief": family, "wip": 1, "vm_dispatch_cfg": cfg}, id=wid, task_queue=tq
+            )
+            run_id = h.result_run_id
+
+            async def send(card: str, done: int, band: str):
+                order = _order(tmp_path, card)
+                decision = MR.compute_routing_decision(card_key=card, family=family, role="implementer", band=band)
+                await h.signal("enqueue", {
+                    "card_key": card, "order_path": str(order), "attempt_key": f"{card}:j1",
+                    "capability_tier": decision["effort"], "routing_decision": decision,
+                })
+                board = {}
+                for _ in range(300):
+                    board = await h.query("board")
+                    if board.get("done", 0) >= done:
+                        return decision, board
+                    await asyncio.sleep(0.1)
+                raise AssertionError(f"{card} did not finish: {board}")
+
+            monkeypatch.setattr(workflow, "patched", pre_ledger_patched)
+            try:
+                async with Worker(env.client, task_queue=tq, workflows=[WF.ChiefWorkflow], activities=acts,
+                                  activity_executor=ex, workflow_runner=UnsandboxedWorkflowRunner()):
+                    for i, card in enumerate(old_cards, 1):
+                        await send(card, i, "S2")
+            finally:
+                monkeypatch.setattr(workflow, "patched", original_patched)
+
+            old_hist = await h.fetch_history()
+            assert dispatched == old_cards
+            assert ledger.read_all() == []
+            old_sa = (await h.describe()).search_attributes
+            assert not old_sa.get("RoutingEffort")
+            await Replayer(workflows=[WF.ChiefWorkflow]).replay_workflow(old_hist)
+
+            async with Worker(env.client, task_queue=tq, workflows=[WF.ChiefWorkflow], activities=acts,
+                              activity_executor=ex):
+                for i, (card, band) in enumerate(zip(new_cards, bands), len(old_cards) + 1):
+                    decision, board = await send(card, i, band)
+                    desc = await h.describe()
+                    assert desc.run_id == run_id, "the same long-lived chief run must continue"
+                    sa = desc.search_attributes
+                    assert list(sa.get("RoutingEffort") or []) == [decision["effort"]], (dict(sa), board)
+                    assert list(sa.get("RoutingTier") or []) == [decision["tier"]]
+                    assert list(sa.get("RoutingModel") or []) == [decision["model"]]
+                    assert list(sa.get("RoutingBand") or []) == [decision["band"]]
+                    assert list(sa.get("RoutingThinking") or []) == [
+                        f"{decision['thinking_mode']}:{decision['thinking_budget']}"
+                    ]
+                    current = await h.query("current_routing")
+                    assert current.get("card_key") == card, current
+
+            hist = await h.fetch_history()
+            await Replayer(workflows=[WF.ChiefWorkflow]).replay_workflow(hist)
+            await h.terminate()
+            return hist
+
+    try:
+        hist = asyncio.run(_run())
+        assert dispatched == old_cards + new_cards
+        rows = ledger.read_all()
+        assert [r["card_key"] for r in rows] == new_cards
+        for r in rows:
+            assert str(r["resolved_model"]).startswith(("gemini-4-neon-", "gemini-4-carbon-"))
+            assert isinstance(r["escalated"], bool) and isinstance(r["debt_escalation"], bool)
+        markers = [
+            e.marker_recorded_event_attributes.details["patch-data"].payloads[0].data.decode()
+            for e in hist.events
+            if e.HasField("marker_recorded_event_attributes")
+            and "patch-data" in e.marker_recorded_event_attributes.details
+        ]
+        routing_markers = [json.loads(m)["id"] for m in markers if "chief-dispatch-routing-ledger-v1" in m]
+        assert routing_markers == [
+            "chief-dispatch-routing-ledger-v1-3",
+            "chief-dispatch-routing-ledger-v1-4",
+        ], routing_markers
+    finally:
+        admin.drop_test_schema()
