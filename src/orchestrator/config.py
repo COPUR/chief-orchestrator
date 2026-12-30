@@ -311,6 +311,12 @@ DEFAULTS = {
             "verify_records_file": "var/gui-delivery/verify-records.jsonl",
             "io_budget": {"max_reads": 4, "max_writes": 2, "max_network_calls": 1, "max_latency_ms": 300},
         },
+        "live_pilot": {
+            "enabled": False,
+            "lead_released": False,
+            "pilot_chief": "PLT",
+            "evidence_file": "var/gui-delivery/live-pilot-evidence.jsonl",
+        },
         "io_budget": {"max_reads": 6, "max_writes": 6, "max_network_calls": 1, "max_latency_ms": 500},
     },
     "decision_pipeline": {
@@ -712,6 +718,11 @@ def _validate_gui_orchestrator(c):
     vib = vf["io_budget"]
     for k in ("max_reads", "max_writes", "max_network_calls", "max_latency_ms"):
         _req(type(vib.get(k)) is int and vib[k] >= 1, f"gui_orchestrator.verify.io_budget.{k} must be an integer >= 1")
+    lp = go["live_pilot"]
+    _req(isinstance(lp.get("enabled"), bool), "gui_orchestrator.live_pilot.enabled must be true or false")
+    _req(isinstance(lp.get("lead_released"), bool), "gui_orchestrator.live_pilot.lead_released must be true or false")
+    _req(isinstance(lp.get("pilot_chief"), str) and bool(lp["pilot_chief"].strip()),
+         "gui_orchestrator.live_pilot.pilot_chief must be non-empty")
 
 
 def _validate_decision_pipeline(c):
@@ -1033,6 +1044,7 @@ def load(path=None, env=None) -> dict:
     tr["artifact_dir"] = _abs(tr["artifact_dir"])
     c["gui_orchestrator"]["halt_state_file"] = _abs(c["gui_orchestrator"]["halt_state_file"])
     c["gui_orchestrator"]["verify"]["verify_records_file"] = _abs(c["gui_orchestrator"]["verify"]["verify_records_file"])
+    c["gui_orchestrator"]["live_pilot"]["evidence_file"] = _abs(c["gui_orchestrator"]["live_pilot"]["evidence_file"])
     ch = c["decision_pipeline"]["chain"]
     for k in ("output_dir", "state_file", "summaries_db", "merge_log_path"):
         ch[k] = _abs(ch[k])

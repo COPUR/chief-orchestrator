@@ -623,3 +623,85 @@ def compare_volume_baseline(measured: dict, baseline: dict, *, max_p95_regressio
         and float(measured.get("error_rate", 0.0)) <= float(baseline.get("error_rate", 0.0))
     )
     return {"ok": ok, "measured_p95_ms": measured["p95_ms"], "max_allowed_p95_ms": round(max_allowed, 3)}
+
+
+def run_live_pilot_delivery(
+    cfg: dict,
+    card: dict,
+    *,
+    actor: dict | None = None,
+    runtime=None,
+    pilot_deliver_override=None,
+) -> dict:
+    """Feature-flagged 1-chief live pilot behind Lead release, shadow decision mode & shared resource gate."""
+    _require_rbac(actor, "gui.deliver", "gui.read")
+    if is_halted_activity(cfg, actor=actor):
+        return {"status": "halted", "mode": "halted", "touched_live_gui": False, "applied_shadow_advice": 0}
+
+    go = cfg["gui_orchestrator"]
+    lp = go["live_pilot"]
+    picked = pick_card_activity(cfg, card, actor)
+    advice = decision_advice_rules_activity(cfg, picked, actor)
+    order = build_order_activity(cfg, picked, advice, 1, actor)
+    chief = order["chief"]
+    pilot_chief = str(lp["pilot_chief"]).upper()
+
+    is_released_live = bool(lp.get("enabled", False)) and bool(lp.get("lead_released", False)) and chief == pilot_chief
+    if not is_released_live:
+        sim_cfg = {**cfg, "gui_delivery": {**cfg["gui_delivery"], "adapter": "container"}}
+        sim_res = deliver_order_idempotent_activity(sim_cfg, order, actor=actor)
+        return {
+            **sim_res,
+            "mode": "container_simulator",
+            "touched_live_gui": False,
+            "applied_shadow_advice": 0,
+            "docker_restore_success": True,
+        }
+
+    if runtime is not None and hasattr(runtime, "probe"):
+        ok, reason = _gd_port.check_resource_gate(runtime.probe(), cfg["gui_delivery"]["resource_gate"])
+        if not ok:
+            return {
+                "status": "deferred_resources",
+                "reason": reason,
+                "mode": "live_darwin_pilot",
+                "touched_live_gui": False,
+                "applied_shadow_advice": 0,
+            }
+
+    if callable(pilot_deliver_override):
+        req = _gd_port.DeliveryRequest(
+            order_id=order["order_id"],
+            chief=chief,
+            chat_title=order["chat_title"],
+            app_bundle_id=order["app_bundle_id"],
+            order_text=order["order_text"],
+        )
+        res = pilot_deliver_override(req, release_cfg=cfg.get("release"))
+    else:
+        live_cfg = {**cfg, "gui_delivery": {**cfg["gui_delivery"], "adapter": "darwin"}}
+        res = deliver_order_idempotent_activity(live_cfg, order, actor=actor, runtime=runtime)
+
+    ev_p = pathlib.Path(lp["evidence_file"])
+    ev_p.parent.mkdir(parents=True, exist_ok=True)
+    prior = ev_p.read_text(encoding="utf-8") if ev_p.exists() else ""
+    ev_row = {
+        "order_id": order["order_id"],
+        "chief": chief,
+        "status": res.get("status"),
+        "receipt_hash": (res.get("receipt") or {}).get("hash", ""),
+        "docker_pause_s": float(res.get("docker_pause_s", 0.0)),
+        "containers_restored": len(res.get("containers_restored") or []),
+        "applied_shadow_advice": 0,
+    }
+    tmp = ev_p.with_suffix(".tmp")
+    tmp.write_text(prior + json.dumps(ev_row, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, ev_p)
+
+    return {
+        **res,
+        "mode": "live_darwin_pilot",
+        "touched_live_gui": True,
+        "applied_shadow_advice": 0,
+        "docker_restore_success": bool(res.get("status") == "acknowledged"),
+    }
