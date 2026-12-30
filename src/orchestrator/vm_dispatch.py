@@ -6,13 +6,16 @@ hold/stop-aware, bounded timeout, and secret-safe.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import fcntl
 import json
 import logging
 import os
 import pathlib
 import re
 import subprocess
+import tempfile
 import urllib.request
 from typing import Any, Callable
 
@@ -183,19 +186,44 @@ def _default_runner(cmd: list[str], *, timeout: int, env: dict[str, str] | None 
     return subprocess.run(cmd, shell=False, text=True, capture_output=True, timeout=timeout, env=dict(env) if env is not None else None)
 
 
+def _resolve_state_file(state_file: str | pathlib.Path) -> pathlib.Path:
+    """Absolute path for the idempotency store; relative paths resolve against the runtime root, never cwd."""
+    p = pathlib.Path(os.path.expanduser(str(state_file)))
+    if not p.is_absolute():
+        p = pathlib.Path(__file__).resolve().parents[2] / p
+    return p
+
+
 def _load_idempotency_store(state_file: pathlib.Path) -> dict:
+    state_file = _resolve_state_file(state_file)
     if not state_file.exists():
         return {}
     return json.loads(state_file.read_text(encoding="utf-8"))
 
 
 def _save_idempotency_record(state_file: pathlib.Path, key: str, outcome: dict) -> None:
+    """Atomically record one outcome: exclusive lock file, unique temp file, fsync, os.replace."""
+    state_file = _resolve_state_file(state_file)
     state_file.parent.mkdir(parents=True, exist_ok=True)
-    data = _load_idempotency_store(state_file)
-    data[key] = outcome
-    tmp = state_file.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=1, sort_keys=True), encoding="utf-8")
-    os.replace(tmp, state_file)
+    lock_path = state_file.with_name(state_file.name + ".lock")
+    with open(lock_path, "a", encoding="utf-8") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            data = _load_idempotency_store(state_file)
+            data[key] = outcome
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{state_file.name}.", suffix=".tmp", dir=state_file.parent)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(data, indent=1, sort_keys=True))
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_name, state_file)
+            except BaseException:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(tmp_name)
+                raise
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
 def _extract_result_path(stdout: str) -> pathlib.Path | None:
@@ -323,7 +351,7 @@ def dispatch_vm_chief_order(
     )
 
     idem_key = attempt_key or f"{card_key}:{order_path}:1"
-    state_file = pathlib.Path(os.path.expanduser(vcfg.get("state_file", "var/vm_dispatch/idempotency.json")))
+    state_file = _resolve_state_file(vcfg.get("state_file", "var/vm_dispatch/idempotency.json"))
     existing = _load_idempotency_store(state_file).get(idem_key)
     if existing is not None:
         return {**existing, "idempotent_replay": True}

@@ -1727,6 +1727,42 @@ def collect_full(cfg: dict, state: dict, now: float) -> Report:
     return r
 
 
+DISPATCH_DONE_RE = re.compile(r"vm_dispatch completed: family=(\S+) card=(\S+) status=(\S+)")
+DISPATCH_WINDOW_S = 15 * 60
+DISPATCH_MIN_ATTEMPTS = 5
+DISPATCH_FAILURE_RATIO = 0.5
+
+
+def dispatch_outcomes(lines: list[str]) -> tuple[int, int]:
+    """(attempts, failures) from vm_dispatch completion log lines."""
+    attempts = failures = 0
+    for line in lines:
+        m = DISPATCH_DONE_RE.search(line)
+        if not m:
+            continue
+        attempts += 1
+        if m.group(3).strip().lower() not in ("ok", "done", "completed"):
+            failures += 1
+    return attempts, failures
+
+
+def check_dispatch_failure_rate(cfg: dict, r: Report, now: float,
+                               reader: Callable[[float, float], list[str]] | None = None) -> None:
+    """Alert when more than half of the dispatch attempts in the last 15 minutes failed (at least 5 attempts)."""
+    if reader is None:
+        def reader(since: float, until: float) -> list[str]:
+            return cmd(["journalctl", "--no-pager", "-o", "cat", "-u", "chief-orch*",
+                        f"--since=@{since:.0f}", f"--until=@{until:.0f}"], timeout=60, check=False).splitlines()
+    attempts, failures = dispatch_outcomes(reader(now - DISPATCH_WINDOW_S, now))
+    r.checked.add("dispatch")
+    if attempts >= DISPATCH_MIN_ATTEMPTS and failures / attempts > DISPATCH_FAILURE_RATIO:
+        pct = round(100 * failures / attempts)
+        r.add("dispatch", "dispatch:failure-rate",
+              f"Son 15 dakikada {attempts} dispatch denemesinin {failures} tanesi başarısız (%{pct}); "
+              "dispatch altyapısını (DNS, agy parametreleri, konuşma kimlikleri) kontrol edin",
+              recovery="Dispatch başarısızlık oranı yeniden %50 veya altında")
+
+
 def collect_watchdog(cfg: dict, state: dict, now: float) -> Report:
     r = Report()
     r.checked.add("watchdog-check")
@@ -1745,6 +1781,11 @@ def collect_watchdog(cfg: dict, state: dict, now: float) -> Report:
         r.add("core-containers", "container:ah-postgres", "ah-postgres konteyneri kontrol edilemedi",
               recovery="ah-postgres konteyneri yeniden çalışıyor")
     check_postgres(r)
+    try:
+        check_dispatch_failure_rate(cfg, r, now)
+    except Exception:
+        r.add("dispatch", "check:dispatch", "Dispatch başarısızlık oranı kontrol edilemedi",
+              recovery="Dispatch başarısızlık oranı yeniden kontrol edilebiliyor")
     if watchdog_temporal_health(cfg):
         r.checked.add("temporal")
     else:
