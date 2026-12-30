@@ -87,7 +87,11 @@ cat > "$RUN/inner.sh" <<'INNER'
 #!/usr/bin/env bash
 RUN="$1"
 mapfile -d '' -t ARGS < "$RUN/argv"
-cd "$(cat "$RUN/cwd")" 2>/dev/null || cd "$HOME"
+if [ -n "$CHIEF_DISPATCH_WORKSPACE" ]; then
+  cd "$CHIEF_DISPATCH_WORKSPACE" || exit 2
+else
+  cd "$(cat "$RUN/cwd")" 2>/dev/null || cd "$HOME"
+fi
 AGY="$(cat "$RUN/agy")"
 touch "$RUN/started"
 printf '\033[1m[agy-in-rex]\033[0m %s  family=%s  session=%s\n' "$(date '+%Y-%m-%d %H:%M:%S %Z')" "${CHIEF_FAMILY:-?}" "${SESSION_LABEL:-?}"

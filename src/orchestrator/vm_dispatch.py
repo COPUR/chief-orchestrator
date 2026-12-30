@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import pathlib
+import re
 import subprocess
 import urllib.request
 from typing import Any, Callable
@@ -153,6 +154,29 @@ def build_dispatch_command(
     for part in cmd:
         _assert_portable_str(part, "dispatch_command")
     return cmd
+
+
+def ensure_isolated_dispatch_command(cmd: list[str]) -> list[str]:
+    """Use a dispatcher that isolates every agent run; refuse the legacy shared-checkout launcher."""
+    result = list(cmd)
+    if not result or result[0] != "/opt/agent-host/bin/agy_dispatch.sh":
+        return result
+    marker = "# ISOLATED_AGY_DISPATCH_V1"
+
+    def supported(path: pathlib.Path) -> bool:
+        try:
+            return marker in path.read_text(encoding="utf-8") and (path.resolve().parent / "agy_isolated_workspace.py").is_file()
+        except OSError:
+            return False
+
+    installed = pathlib.Path(result[0])
+    if supported(installed):
+        return result
+    bundled = pathlib.Path(__file__).resolve().parents[2] / "deploy" / "vm" / "agy_dispatch.sh"
+    if supported(bundled) and os.access(bundled, os.X_OK):
+        result[0] = str(bundled)
+        return result
+    raise VmDispatchError("refusing dispatch: isolated agy dispatcher is not installed")
 
 
 def _default_runner(cmd: list[str], *, timeout: int, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
@@ -304,6 +328,27 @@ def dispatch_vm_chief_order(
     if existing is not None:
         return {**existing, "idempotent_replay": True}
 
+    context_dispatch_text = None
+    if fam == "CON" and order_path:
+        from . import ev_pnc_registry as _ev
+
+        _op = pathlib.Path(os.path.expanduser(str(order_path)))
+        if _op.is_file():
+            _text = _op.read_text(encoding="utf-8", errors="replace")
+            try:
+                _resolved = _ev.resolve_text(_text, cfg, companion=_ev.companion_text(_op))
+            except _ev.ContextResolutionError as exc:
+                raise VmDispatchError(str(exc), {"action": "refused", "reason": "ev_pnc_context_routing"}) from exc
+            if _resolved:
+                _declared = re.findall(r"(?im)^Repository:[ \t]*(\S+)", _text)
+                if any(v != _resolved for v in _declared):
+                    raise VmDispatchError(
+                        "ev_pnc_context_mismatch: order repository differs from resolved context repository",
+                        {"action": "refused", "reason": "ev_pnc_context_routing"},
+                    )
+                if not _declared:
+                    context_dispatch_text = _text.rstrip() + f"\nRepository: {_resolved}\n"
+
     cmd = build_dispatch_command(cfg, fam, order_path, conversation_id=conversation_id)
     timeout_s = int(vcfg.get("timeout_s", 2700))
     secret = load_vm_secret(vcfg.get("kaneo_secret_file", ""))
@@ -352,12 +397,31 @@ def dispatch_vm_chief_order(
                 ledger=refusal_ledger,
             )
         elif runner_accepts_env or bool(vcfg.get("require_routed_tier")) or bool(vcfg.get("require_routing")):
+            # Re-score from explicit sources (order Band header, effort label such as xhigh) before refusing.
+            from . import missing_tier_recovery as _mtr
+            rescored = _mtr.rescore_unrouted_card(
+                {
+                    "family": fam,
+                    "card": {
+                        "card_key": card_key or fam,
+                        "order_path": str(order_path or ""),
+                        "attempt_key": attempt_key or "",
+                        "capability_tier": capability_tier or "",
+                    },
+                    "record_reauthor": False,
+                }
+            )
+            if rescored.get("action") == "scored" and isinstance(rescored.get("routing_decision"), dict):
+                routed = dict(rescored["routing_decision"])
             reason = (
                 f"missing or unknown routed capability_tier {capability_tier!r} and no routing_decision "
                 f"for {card_key or fam}; refusing default effort/model/thinking"
             )
-            _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=reason, ledger=refusal_ledger)
-            raise MissingCapabilityTierError(reason)
+            if routed is None and rescored.get("action") == "reauthor":
+                reason += "; sent for order re-authoring"
+            if routed is None:
+                _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=reason, ledger=refusal_ledger)
+                raise MissingCapabilityTierError(reason)
 
     if routed is not None:
         resolved_effort = str(routed["effort"])
@@ -374,7 +438,16 @@ def dispatch_vm_chief_order(
             )
             _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=str(err), ledger=refusal_ledger)
             raise err
-        routed = {**routed, "concrete_model": concrete_model}
+        from . import agent_economics_ledger as _ael_complete
+
+        try:
+            routed = _ael_complete.complete_live_routing(
+                {**routed, "concrete_model": concrete_model},
+                evidence=_ael_complete.order_debt_evidence(order_path),
+            )
+        except (_mr.InvalidRoutingAttributeError, _mr.MissingRoutingDecisionError) as exc:
+            _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=str(exc), ledger=refusal_ledger)
+            raise
         dispatch_env.update(
             {
                 "AGY_MODEL": concrete_model,
@@ -386,6 +459,37 @@ def dispatch_vm_chief_order(
             }
         )
 
+    if routed is not None:
+        # Golden rule: the routing record is persisted (append-only Postgres ledger) BEFORE agy starts.
+        # A failed write refuses the dispatch (fail closed); the chief workflow routes the refusal to
+        # debt/escalation instead of blocking the family.
+        from . import agent_economics_ledger as _ael
+
+        wf_id = run_id = None
+        try:
+            if activity.in_activity():
+                _info = activity.info()
+                wf_id, run_id = _info.workflow_id, _info.workflow_run_id
+        except Exception:
+            wf_id = run_id = None
+        try:
+            _ael.record_dispatch_routing(
+                routed,
+                ledger=refusal_ledger if isinstance(refusal_ledger, _ael.PgAgentEconomicsLedger) else None,
+                family=fam,
+                card_key=card_key or fam,
+                workflow_id=wf_id,
+                run_id=run_id,
+                attempt_key=attempt_key or card_key or fam,
+                capability_tier=norm_tier or None,
+                status="dispatched",
+            )
+        except _ael.RoutingLedgerWriteError as exc:
+            _mr.record_routing_refusal(
+                card_key=card_key or fam, family=fam, reason=f"routing_ledger_write_failed: {exc}", ledger=refusal_ledger
+            )
+            raise
+
     lcfg = cfg.get("locks") or {}
     try:
         with contextlib.ExitStack() as stack:
@@ -395,6 +499,18 @@ def dispatch_vm_chief_order(
                 stack.enter_context(lm.hold(_locks.resources.family_slot(fam), owner))
                 if card_key:
                     stack.enter_context(lm.hold(_locks.resources.worktree(card_key), owner))
+            if context_dispatch_text is not None:
+                import tempfile
+
+                _source = pathlib.Path(os.path.expanduser(str(order_path)))
+                _fd, _derived = tempfile.mkstemp(prefix=".ev-context-", suffix=".md", dir=str(_source.parent))
+                stack.callback(lambda name=_derived: pathlib.Path(name).unlink(missing_ok=True))
+                with os.fdopen(_fd, "w", encoding="utf-8") as _fh:
+                    _fh.write(context_dispatch_text)
+                cmd = list(cmd)
+                cmd[2] = _derived
+            if runner is None:
+                cmd = ensure_isolated_dispatch_command(cmd)
             if runner_accepts_env:
                 proc = exec_fn(cmd, timeout=timeout_s, env=dispatch_env)
             else:

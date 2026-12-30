@@ -74,6 +74,16 @@ def families_from_config(cfg: dict[str, Any]) -> dict[str, dict[str, str]]:
             "chief_workflow_id": f"{_FAMILY_PREFIX}{fam}",
             "repo": repo_name,
         }
+        if fam == "CON" and isinstance(cfg.get("ev_pnc"), dict):
+            routing = {
+                "ev_pnc": cfg["ev_pnc"],
+                "repos": [
+                    {"repo": r.get("repo"), "enabled": r.get("enabled", True)}
+                    for r in cfg.get("repos") or []
+                    if isinstance(r, dict)
+                ],
+            }
+            out[fam]["ev_pnc_routing"] = json.dumps(routing)
     return out
 
 
@@ -198,12 +208,21 @@ def _default_agy_drafter(
     cmd = ["agy", "-p", prompt, "--effort", eff, "--mode", "plan"]
     if model and str(model).strip():
         cmd.extend(["--model", str(model).strip()])
-    r = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-    )
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="agy-intake-") as isolated:
+        git_dir = pathlib.Path(isolated) / ".git"
+        (git_dir / "objects").mkdir(parents=True)
+        (git_dir / "refs" / "heads").mkdir(parents=True)
+        (git_dir / "HEAD").write_text("ref: refs/heads/isolated" + chr(10), encoding="utf-8")
+        (git_dir / "config").write_text("[core]" + chr(10) + "repositoryformatversion = 0" + chr(10) + "bare = false" + chr(10), encoding="utf-8")
+        r = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            cwd=isolated,
+        )
     if r.returncode != 0:
         raise RuntimeError(f"agy draft failed rc={r.returncode}")
     content = r.stdout.strip() or prompt
@@ -216,8 +235,19 @@ _REPO_LINE_RE = re.compile(r"(?im)^\s*(?:[-*]\s*)?\*?\*?(?:Repository|Hedef\s+re
 _REPO_TOKEN_RE = re.compile(r"\b[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\b")
 
 
-def extract_target_repo(description: str, family_spec: dict[str, str]) -> str:
+def extract_target_repo(description: str, family_spec: dict[str, str], *, card: dict[str, Any] | None = None) -> str:
     """Resolve target repo from card's Repository or Hedef repo line; multiple repos -> UNCONFIRMED; PLT never defaults to COPUR/n8n-mcp."""
+    if str(family_spec.get("chief") or "").upper() == "CON":
+        from ..ev_pnc_registry import ContextResolutionError, resolve_text
+
+        encoded = family_spec.get("ev_pnc_routing")
+        routing = json.loads(encoded) if encoded else None
+        try:
+            resolved = resolve_text(description, routing, card=card)
+        except ContextResolutionError:
+            return "UNCONFIRMED"
+        if resolved is not None:
+            return resolved
     repos: list[str] = []
     for m in _REPO_LINE_RE.finditer(str(description or "")):
         raw = m.group(1).split("·", 1)[0].strip().strip("`")
@@ -291,7 +321,17 @@ def draft_order_for_card(
     title = str(card.get("title") or card_key).strip()
     card_ctx_path.write_text(f"# {card_key}: {title}\n\n{desc}\n", encoding="utf-8")
 
-    target_repo = extract_target_repo(desc, family_spec)
+    target_repo = extract_target_repo(desc, family_spec, card=card)
+    context_target = None
+    if str(family_spec.get("chief") or "").upper() == "CON":
+        from ..ev_pnc_registry import ContextResolutionError, resolve_text
+
+        encoded = family_spec.get("ev_pnc_routing")
+        try:
+            context_target = resolve_text(desc, json.loads(encoded) if encoded else None, card=card)
+        except ContextResolutionError as exc:
+            card_ctx_path.unlink(missing_ok=True)
+            return {"action": "blocked_context_routing", "order_path": "", "created": False, "reason": str(exc)}
     sizing_ctx = card_sizing_instructions_for_role("drafter", [target_repo])
     prompt = (
         f"Read {card_ctx_path} and draft a concise ORDERS v2 order for {family_spec['chief']} "
@@ -319,6 +359,23 @@ def draft_order_for_card(
         fails[fail_key] = int(fails.get(fail_key, 0)) + 1
         _save_json(fp, fails)
         return {"action": "invalid_draft_discarded", "order_path": "", "created": False, "attempted": True}
+    if context_target is not None:
+        drafted = re.findall(r"(?im)^Repository:[ \t]*(\S+)", draft_text)
+        if any(value != context_target for value in drafted):
+            order_path.unlink(missing_ok=True)
+            return {"action": "invalid_draft_discarded", "order_path": "", "created": False, "attempted": True,
+                    "reason": "drafted repository differs from the card context"}
+        if not drafted:
+            draft_text = draft_text.rstrip() + f"\nRepository: {context_target}\n"
+            order_path.write_text(draft_text, encoding="utf-8")
+        from ..ev_pnc_registry import metadata as _ev_metadata
+
+        declared = _ev_metadata(desc)["contexts"]
+        card_context = str(card.get("context") or card.get("Context") or "").strip()
+        context_name = card_context or (declared[0] if declared else "")
+        if context_name and not _ev_metadata(draft_text)["contexts"]:
+            draft_text = draft_text.rstrip() + f"\nContext: {context_name}\n"
+            order_path.write_text(draft_text, encoding="utf-8")
     rules_line = rules_line_for_repo(target_repo)
     if rules_line not in draft_text:
         order_path.write_text(draft_text.rstrip() + "\n" + rules_line + "\n", encoding="utf-8")
@@ -500,6 +557,8 @@ def poll_once(
                 "task_id": str(raw.get("task_id") or raw.get("id") or ""),
                 "project": proj,
                 "description": str(raw.get("description") or ""),
+                **({"labels": raw["labels"]} if raw.get("labels") else {}),
+                **({"context": raw.get("context") or raw.get("Context")} if raw.get("context") or raw.get("Context") else {}),
             }
             desc_hash = hashlib.sha256(f"{card_key}\n{card['description']}".encode("utf-8")).hexdigest()[:12]
             existing_order = pathlib.Path(os.path.expanduser(str(orders_dir))) / f"{card_key.lower()}-{desc_hash}.md"

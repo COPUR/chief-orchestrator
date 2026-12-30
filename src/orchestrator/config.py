@@ -543,6 +543,12 @@ def _apply_env(c, env):
 
 
 def _validate(c):
+    if "ev_pnc" in c:
+        from .ev_pnc_registry import registry_errors
+
+        problems = registry_errors(c)
+        if problems:
+            raise ConfigError("ev_pnc registry: " + "; ".join(problems))
     w = c["web"]
     if w["host"] not in LOOPBACK:
         raise ConfigError("web.host must be a loopback address")
@@ -1330,6 +1336,8 @@ def chief_feed_env(env: dict[str, str] | None = None) -> dict[str, Any]:
             source.get("CHIEF_FEED_FAMILIES", ""),
             ("PLT", "DEN", "CON", "OPF", "MSF", "LEND", "CBDC"),
         ),
+        "include_architecture_feeds": not bool(source.get("CHIEF_FEED_FAMILIES", "").strip()),
+        "active_families_explicit": bool(source.get("CHIEF_FEED_FAMILIES", "").strip()),
         "ensure_queue": source.get("CHIEF_FEED_ENSURE_QUEUE", "").strip() or "chief-plt",
         "initial_paused_families": _parse_csv_tokens(
             source.get("CHIEF_FEED_INITIAL_PAUSED_FAMILIES", ""),
@@ -1406,3 +1414,32 @@ def gate_b_prod_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "decision_store_path": _abs(source.get("GATE_B_DECISION_STORE_PATH", "").strip() or "var/gate-b/decisions.json"),
         "held_prs": held_prs,
     }
+
+
+def agent_economics_pg_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Twelve-Factor settings for the dedicated append-only agent-economics Postgres ledger (no secrets: access is via docker exec psql)."""
+    source = os.environ if env is None else env
+    return {
+        "schema": source.get("AGENT_ECONOMICS_PG_SCHEMA", "").strip(),
+        "container": source.get("AGENT_ECONOMICS_PG_CONTAINER", "").strip(),
+        "db": source.get("AGENT_ECONOMICS_PG_DB", "").strip(),
+        "user": source.get("AGENT_ECONOMICS_PG_USER", "").strip(),
+        "admin_user": source.get("AGENT_ECONOMICS_PG_ADMIN_USER", "").strip(),
+        "backend": source.get("AGENT_ECONOMICS_LEDGER_BACKEND", "").strip().lower(),
+        "under_pytest": bool(source.get("PYTEST_CURRENT_TEST")),
+    }
+
+
+def health_monitor_settings(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Optional local overrides for VM health monitoring (non-secret JSON)."""
+    import json
+
+    source = os.environ if env is None else env
+    path = pathlib.Path(source.get("VM_HEALTH_MONITOR_CONFIG", "").strip()
+                or "/opt/agent-host/vm-health-watchdog/config.json")
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("health monitor settings must be an object")
+    return data

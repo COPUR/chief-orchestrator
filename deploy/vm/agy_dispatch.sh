@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # agy_dispatch.sh FAM ORDER_FILE [CONVERSATION_ID]
 # Portable Linux VM chief dispatcher supporting per-order Model and Effort settings (PLT-162 / UC-PLT-59).
+# ISOLATED_AGY_DISPATCH_V1
 set -euo pipefail
 
 FAM="${1:?family, e.g. LEND}"
@@ -62,14 +63,43 @@ ARGS=(-p "$PROMPT" --output-format json --print-timeout "$TIMEOUT" --effort "$EF
 TS="$(date +%Y%m%d-%H%M%S)"
 OUT="$RESULT_DIR/$FAM-$TS.json"
 RAW="$RESULT_DIR/$FAM-$TS.raw.json"
+
+# Every dispatch gets an independent clone. CHIEF_WORK_DIR only identifies a possible source checkout.
+ISOLATION="$(cd "$(dirname "$0")" && pwd)/agy_isolated_workspace.py"
+[[ -f "$ISOLATION" ]] || { echo "isolated dispatch helper missing: refusing dispatch" >&2; exit 2; }
+DISPATCH_META="$(python3 "$ISOLATION" prepare "$FAM" "$ORDER")" || { echo "cannot prepare isolated dispatch workspace" >&2; exit 2; }
+finish_isolation() {
+  python3 "$ISOLATION" finish "$DISPATCH_META" >&2 || true
+}
+trap finish_isolation EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+python3 "$ISOLATION" guard "$DISPATCH_META"
+WORK_DIR="$(python3 "$ISOLATION" get "$DISPATCH_META" workspace)"
+RUN_DIR="$(python3 "$ISOLATION" get "$DISPATCH_META" run)"
+ISOLATED_BRANCH="$(python3 "$ISOLATION" get "$DISPATCH_META" branch)"
+RECOVERED="$(python3 "$ISOLATION" get "$DISPATCH_META" recovered)"
+
+ISOLATION_NOTE="Your isolated Git workspace is $WORK_DIR (branch $ISOLATED_BRANCH). Run all repository commands and edits there, even if the order or an earlier conversation mentions a shared checkout. Do not modify shared family checkouts under $HOME/agent-work or the orchestrator runtime. For another repository, clone it beside this workspace inside $RUN_DIR."
+if [[ -n "$RECOVERED" ]]; then
+  ISOLATION_NOTE="$ISOLATION_NOTE Previous unpublished work: $RECOVERED."
+fi
+ARGS[1]="$PROMPT"$'\n\n'"$ISOLATION_NOTE"
+
 set +e
-( cd "$WORK_DIR" 2>/dev/null || cd "$HOME"; CHIEF_FAMILY="$FAM" agy "${ARGS[@]}" ) > "$RAW" 2> "$RESULT_DIR/$FAM-$TS.err"
+(
+  cd "$WORK_DIR" || exit 2
+  export PATH="$RUN_DIR/bin:$PATH"
+  export CHIEF_WORK_DIR="$WORK_DIR" CHIEF_DISPATCH_WORKSPACE="$WORK_DIR"
+  CHIEF_FAMILY="$FAM" agy "${ARGS[@]}"
+) > "$RAW" 2> "$RESULT_DIR/$FAM-$TS.err"
 RC=$?
 set -e
+if [[ ! -e "$RAW" ]]; then : > "$RAW"; fi
 
-python3 - "$RAW" "$OUT" "$FAM" "$ORDER" "$RC" "$STATE_DIR/$FAM.conversation" <<'PY'
+python3 - "$RAW" "$OUT" "$FAM" "$ORDER" "$RC" "$STATE_DIR/$FAM.conversation" "$WORK_DIR" <<'PY'
 import json, sys
-raw, out, fam, order, rc, convfile = sys.argv[1:7]
+raw, out, fam, order, rc, convfile, workspace = sys.argv[1:8]
 rc = int(rc)
 try:
     data = json.load(open(raw))
@@ -83,6 +113,7 @@ if isinstance(data, dict):
 if conv:
     open(convfile, "w").write(conv)
 json.dump({"family": fam, "order": order, "exit_code": rc, "conversation_id": conv,
+           "workspace": workspace,
            "status": "ok" if rc == 0 else "failed", "result": data}, open(out, "w"), ensure_ascii=False, indent=1)
 print(out)
 PY

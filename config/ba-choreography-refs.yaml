@@ -365,8 +365,12 @@ families:
     - slug: cbdc_settlement_sweep_back
       title: CBDC settlement timeout sweep-back and reconciliation
       use_case_id: UC-CB-03
-      feature_set_id: ELMS-FS-23
-      feature_id: ELMS-F23
+      spec_status: spec_missing
+      spec_missing_reason: >-
+        UC-CB-03 has no feature specification defining its feature set and feature IDs.
+        ELMS-FS-23 and ELMS-F23 belong to UC-ELMS-23 and must not be used for this use case.
+      feature_set_id: null
+      feature_id: null
       happy_scenario: Cross-border CBDC settlement finalizes atomically within liquidity
         window and records settlement receipt
       negative_scenario: Timed-out settlement triggers compensating sweep-back to
@@ -384,3 +388,162 @@ families:
         x: 1
       band: S3
       story_points: 5
+  PLT-BA:
+    repo: COPUR/fintechbankx-platform-observability-sre-operations
+    workspace_rel: PLT/fbx-obs-sre
+    kaneo_project: PLT
+    repo_language: python
+    family_namespace: fam-plt-ba
+    ba_role: business-architect
+    feature_dir: tests/features/plt-ba
+    choreography_ref: docs/README.md
+    mandate_ref: Platform business architecture, service objectives, and operational recovery
+    mvp_track: Platform architecture reliability and service ownership
+    spec_source: orchestrator
+    spec_source_path: docs/architecture/ba-backlog/plt-ba.feature
+    continuous_backlog: true
+    stage_generated_specs: true
+    increments:
+    - slug: plt_ba_service_slo_ownership
+      title: Platform service objective ownership and recovery documentation
+      use_case_id: UC-BA-01
+      feature_set_id: BA-FS-01
+      feature_id: BA-F01
+      happy_scenario: Each platform service objective identifies its owning role, measurement, and recovery
+        runbook
+      negative_scenario: A service objective without an owner or recovery runbook is reported as an architecture
+        gap
+      cosmic_fps:
+      - name: Read and record architecture evidence
+        e: 1
+        r: 2
+        w: 1
+        x: 1
+      - name: Report missing architecture evidence
+        e: 1
+        r: 1
+        w: 0
+        x: 1
+      band: S2
+      story_points: 3
+    - slug: plt_ba_platform_failure_modes
+      title: Platform failure mode and business continuity architecture review
+      use_case_id: UC-BA-01
+      feature_set_id: BA-FS-01
+      feature_id: BA-F01
+      happy_scenario: Platform failure modes are linked to business impact, detection signals, and recovery
+        procedures
+      negative_scenario: A failure mode without detection or recovery evidence is recorded as an architecture
+        gap
+      cosmic_fps:
+      - name: Read and record architecture evidence
+        e: 1
+        r: 2
+        w: 1
+        x: 1
+      - name: Report missing architecture evidence
+        e: 1
+        r: 1
+        w: 0
+        x: 1
+      band: S2
+      story_points: 3
+    - slug: plt_ba_observability_traceability
+      title: Platform observability requirements traceability
+      use_case_id: UC-BA-01
+      feature_set_id: BA-FS-01
+      feature_id: BA-F01
+      happy_scenario: Observability requirements trace from business capability to service indicators and
+        alerts
+      negative_scenario: An observability requirement without a source or indicator is reported as incomplete
+      cosmic_fps:
+      - name: Read and record architecture evidence
+        e: 1
+        r: 2
+        w: 1
+        x: 1
+      - name: Report missing architecture evidence
+        e: 1
+        r: 1
+        w: 0
+        x: 1
+      band: S2
+      story_points: 3
+  BDAT-BA:
+    repo: COPUR/fintechbankx-governance-architecture-enablement-enterprise-architecture
+    workspace_rel: PLT/fbx-ea
+    kaneo_project: PLT
+    repo_language: python
+    family_namespace: fam-bdat-ba
+    ba_role: business-architect
+    feature_dir: tests/features/bdat-ba
+    choreography_ref: docs/README.md
+    mandate_ref: Business, Data, Application and Technology architecture alignment across banking capabilities
+    mvp_track: Cross-domain banking business architecture
+    spec_source: orchestrator
+    spec_source_path: docs/architecture/ba-backlog/bdat-ba.feature
+    continuous_backlog: true
+    stage_generated_specs: true
+    increments:
+    - slug: bdat_ba_capability_service_traceability
+      title: Banking capability to service catalog traceability
+      use_case_id: UC-BDAT-01
+      feature_set_id: BDAT-FS-01
+      feature_id: BDAT-F01
+      happy_scenario: Each banking business capability is linked to its supporting services and owning domain
+      negative_scenario: A banking capability without a supporting service or owner is reported as a traceability
+        gap
+      cosmic_fps:
+      - name: Read and record architecture evidence
+        e: 1
+        r: 2
+        w: 1
+        x: 1
+      - name: Report missing architecture evidence
+        e: 1
+        r: 1
+        w: 0
+        x: 1
+      band: S2
+      story_points: 3
+    - slug: bdat_ba_business_data_ownership
+      title: Banking business entity and data ownership alignment
+      use_case_id: UC-BDAT-01
+      feature_set_id: BDAT-FS-01
+      feature_id: BDAT-F01
+      happy_scenario: Each business entity has one authoritative data owner and documented consuming domains
+      negative_scenario: Conflicting or missing data ownership is reported with the affected business entity
+      cosmic_fps:
+      - name: Read and record architecture evidence
+        e: 1
+        r: 2
+        w: 1
+        x: 1
+      - name: Report missing architecture evidence
+        e: 1
+        r: 1
+        w: 0
+        x: 1
+      band: S2
+      story_points: 3
+    - slug: bdat_ba_service_continuity_catalog
+      title: Banking service continuity requirements catalog
+      use_case_id: UC-BDAT-01
+      feature_set_id: BDAT-FS-01
+      feature_id: BDAT-F01
+      happy_scenario: Critical banking services document business continuity requirements and dependencies
+      negative_scenario: A critical banking service without continuity requirements is reported as an architecture
+        gap
+      cosmic_fps:
+      - name: Read and record architecture evidence
+        e: 1
+        r: 2
+        w: 1
+        x: 1
+      - name: Report missing architecture evidence
+        e: 1
+        r: 1
+        w: 0
+        x: 1
+      band: S2
+      story_points: 3
