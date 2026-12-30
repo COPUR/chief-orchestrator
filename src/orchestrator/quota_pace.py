@@ -104,6 +104,51 @@ def choose_turn(
     return None
 
 
+def calibrated_cost(tier: str, *, source: str = "feed", calibration: Mapping[str, Any] | None = None) -> float | None:
+    """Expected lifetime weekly-% cost of one run at this tier, from the stored calibration."""
+    if calibration is None:
+        try:
+            from . import quota_calibration as QC
+
+            calibration = QC.latest_calibration()
+        except Exception:
+            calibration = None
+    if not calibration:
+        return None
+    costs = calibration.get("tier_cost_pct") or {}
+    key = "GATE_A" if str(source or "").startswith(("gate_a", "intake")) else str(tier or "").upper()
+    val = costs.get(key)
+    if val is None and key == "GATE_A":
+        val = costs.get(str(tier or "").upper())
+    try:
+        val = float(val)
+    except (TypeError, ValueError):
+        return None
+    return val if val > 0 else None
+
+
+def concurrency_verdict(*, calibration: Mapping[str, Any] | None = None, running: int | None = None) -> dict[str, Any] | None:
+    """RED concurrency cap from calibration. None when no calibrated cap exists."""
+    if calibration is None:
+        try:
+            from . import quota_calibration as QC
+
+            calibration = QC.latest_calibration()
+        except Exception:
+            calibration = None
+    if not calibration or calibration.get("concurrency_cap") is None:
+        return None
+    cap = max(1, int(calibration.get("concurrency_cap") or 1))
+    if running is None:
+        try:
+            running = sum(int(v or 0) for v in QB.count_running_agy_by_tier().values())
+        except Exception:
+            return None
+    if int(running) >= cap:
+        return {"admit": False, "wait": True, "reason": f"pace_concurrency:{int(running)}>={cap}", "concurrency_cap": cap, "running": int(running)}
+    return {"admit": True, "wait": False, "reason": "pace_concurrency_ok", "concurrency_cap": cap, "running": int(running)}
+
+
 class PgPaceStore:
 
     """Pace bucket and family turns in Postgres (agent_economics)."""
@@ -274,9 +319,13 @@ def evaluate_pace(decision: Mapping[str, Any], *, consume: bool, store: Any = No
         units = QB.PgBudgetStore().units_last_hour()
     except Exception:
         units = {}
-    cost = tier_pct_cost(tier, burn_pct_per_hr=burn, units_by_tier_last_hour=units)
+    cal_cost = calibrated_cost(tier, source="feed")
+    cost = cal_cost if cal_cost is not None else tier_pct_cost(tier, burn_pct_per_hr=burn, units_by_tier_last_hour=units)
     if pace <= 0.0:
         return {"admit": True, "wait": False, "reason": "pace_target_unknown"}
+    conc = concurrency_verdict()
+    if conc is not None and conc.get("wait"):
+        return {**conc, "burn": burn, "pace": pace, "cost_pct": cost}
     try:
         st = store or PgPaceStore()
         verdict = st.admit(
@@ -328,7 +377,11 @@ def charge_launch(
     except Exception:
         units = {}
     tier_u = str(tier or "").upper()
-    cost = tier_pct_cost(tier_u, burn_pct_per_hr=burn, units_by_tier_last_hour=units)
+    cal_cost = calibrated_cost(tier_u, source=source)
+    cost = cal_cost if cal_cost is not None else tier_pct_cost(tier_u, burn_pct_per_hr=burn, units_by_tier_last_hour=units)
+    conc = concurrency_verdict()
+    if conc is not None and conc.get("wait"):
+        return {**conc, "cost_pct": cost}
     try:
         st = store or PgPaceStore()
         verdict = st.charge(family=family, card_key=card_key, tier=tier_u, cost=cost, pace=pace, burn=burn, source=source)

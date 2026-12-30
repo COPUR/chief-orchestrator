@@ -2645,14 +2645,15 @@ def ba_mvp_iteration_generate(payload: dict[str, Any]) -> dict[str, Any]:
     from . import quota_governor as _qg
     qstate = _qg.get_current_quota_state()
     if isinstance(qstate, dict) and str(qstate.get("band") or "").upper() == _qg.BAND_RED:
-        open_debts = _read_open_debts(fam_u)
-        if not open_debts:
-            return {
-                "status": "paused_quota_red",
-                "family": fam_u,
-                "reason": "new feature sets paused during RED quota band",
-                "route_via_gate_a": False,
-            }
+        # RED pauses new BA increments for every family. Open gate debt is carried by the
+        # family's next dispatched job; it does not justify drafting new increments, each of
+        # which costs a Gate A review and later a chief run.
+        return {
+            "status": "paused_quota_red",
+            "family": fam_u,
+            "reason": "new feature sets paused during RED quota band",
+            "route_via_gate_a": False,
+        }
     refs_path = str(payload.get("ba_refs_path") or "").strip() or env_cfg["ba_refs_path"]
     explicit_roots = env_cfg.get("explicit_family_repo_roots") or {}
     sandbox_features_mode = bool(env_cfg.get("ba_features_dir_overridden")) and not payload.get("family_repo_root") and fam_u not in explicit_roots

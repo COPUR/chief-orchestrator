@@ -83,9 +83,22 @@ def run_quota_snapshot_once(
     if prev is None or state["transitioned"] or alerted:
         st.record_band_transition(state, alerted=alerted)
 
+    calibration: dict[str, Any] = {}
+    try:
+        from . import quota_calibration as QC
+
+        calibration = QC.recalibrate(pace_target=float(state.get("pace_target_pct_per_hr") or 0.0))
+    except Exception as exc:
+        LOG.warning("pace calibration skipped: %s", type(exc).__name__)
+        calibration = {"error": type(exc).__name__}
+
     return {
         "inserted": inserted,
         "alerted": alerted,
+        "pace_calibration": {
+            k: calibration.get(k)
+            for k in ("weekly_pct_per_million", "tier_cost_pct", "concurrency_cap", "session_pct_per_hr", "stored", "error")
+        },
         **state,
     }
 
