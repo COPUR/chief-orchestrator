@@ -176,9 +176,9 @@ def test_rework_escalation_and_green_de_escalation_in_temporal_workflow(tmp_path
     finally:
         MR.clear_routing_runtime_hooks()
 
-    # Verify all 6 search attributes were upserted (Tier, Model, Band, Effort, Thinking, QuotaBand)
+    # Verify all 5 search attributes were upserted (Tier, Model, Band, Effort, Thinking)
     assert len(upserted) >= 2
-    assert len(upserted[0]) == 6
+    assert len(upserted[0]) == 5
 
 
 def test_temporal_routing_workflow_and_reconcile_schedule_idempotent(tmp_path, monkeypatch):
