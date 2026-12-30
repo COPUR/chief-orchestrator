@@ -99,13 +99,36 @@ def scan_prompt_for_leaks(prompt: str) -> str | None:
     return None
 
 
+def sanitize_egress_text(text: str) -> str:
+    """Scrub secrets, host paths, hostnames, and Python tracebacks from outgoing Telegram text."""
+    out = mask(str(text or "")).replace("***MASKED***", "[redacted]")
+    out = re.sub(r"Traceback \(most recent call last\):\n(?:[ \t]+.*\n)+", "[trace-redacted] ", out)
+    out = re.sub(r'File\s+["\'][^"\']+["\'],\s*line\s+\d+(?:,\s*in\s+\S+)?', "[trace-redacted]", out)
+    out = re.sub(
+        r"(?<![A-Za-z0-9._:/-])/(?:home|Users|opt|var|etc|tmp|private|root|srv|mnt|media|usr/local|proc|sys)(?:/[^\s'\"`)\]},;]+)+",
+        "[path-redacted]",
+        out,
+    )
+    out = re.sub(r"(?<![A-Za-z0-9._-])~/[^\s'\"`)\]},;]+", "[path-redacted]", out)
+    out = re.sub(r"\b[A-Za-z]:\\(?:[^\s'\"`)\]},;\\]+\\)*[^\s'\"`)\]},;\\]+", "[path-redacted]", out)
+    out = re.sub(r"(?<![A-Za-z0-9._-])\.\.?/[^\s'\"`)\]},;]+", "[path-redacted]", out)
+    out = re.sub(r"\b[A-Za-z0-9._-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\b", "[host-redacted]", out)
+    out = re.sub(
+        r"\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:local|internal|lan|home\.arpa)\b",
+        "[host-redacted]",
+        out,
+        flags=re.IGNORECASE,
+    )
+    return out
+
+
 def format_llm_reply_chunks(
     text: str,
     *,
     show_think: bool = False,
     auth_header: str = "",
 ) -> list[str]:
-    """Redact secrets/auth header, strip <think> unless enabled, preserve code blocks, and split <= 4096 chars."""
+    """Redact secrets/auth header/paths/traces, strip <think> unless enabled, preserve clean text, and split <= 4096 chars."""
     out = str(text or "")
     if not show_think:
         out = _THINK_RE.sub("", out)
@@ -113,7 +136,7 @@ def format_llm_reply_chunks(
     out = _CTRL_RE.sub("", out)
     if auth_header:
         out = out.replace(auth_header, "[redacted]")
-    out = mask(out).replace("***MASKED***", "[redacted]").strip()
+    out = sanitize_egress_text(out).strip()
     if not out:
         return ["(empty advisory reply)"]
 
@@ -208,14 +231,14 @@ class TelegramColabLLMController:
                 try:
                     usage = self._colab.usage()
                 except Exception as exc:
-                    self._sender(self._owner, f"LLM status failed: {mask(str(exc))}")
+                    self._sender(self._owner, f"LLM status failed: {sanitize_egress_text(str(exc))}")
                     return {"ok": False, "code": "status_failed"}
                 self.daily_units_used = self._ledger.observe_balance(float(usage.get("included_pro_plus", 0.0)))
             else:
                 try:
                     self._colab.usage()
                 except Exception as exc:
-                    self._sender(self._owner, f"LLM status failed: {mask(str(exc))}")
+                    self._sender(self._owner, f"LLM status failed: {sanitize_egress_text(str(exc))}")
                     return {"ok": False, "code": "status_failed"}
             if self._wf is not None and self.active_session:
                 wf_st = self._wf.query(self.active_session)
@@ -240,7 +263,7 @@ class TelegramColabLLMController:
             try:
                 usage = self._colab.usage()
             except Exception as exc:
-                self._sender(self._owner, f"LLM startup failed: {mask(str(exc))}")
+                self._sender(self._owner, f"LLM startup failed: {sanitize_egress_text(str(exc))}")
                 return {"ok": False, "code": "startup_failed"}
             included = float(usage.get("included_pro_plus", 0.0))
             if self._ledger is not None:
@@ -258,7 +281,7 @@ class TelegramColabLLMController:
             try:
                 self._colab.new(sid, gpu=self._profile.get("gpu", "L4"))
             except Exception as exc:
-                self._sender(self._owner, f"LLM startup failed: {mask(str(exc))}")
+                self._sender(self._owner, f"LLM startup failed: {sanitize_egress_text(str(exc))}")
                 return {"ok": False, "code": "startup_failed"}
             self.active_session = sid
             self.active_auth_header = auth_header
@@ -266,7 +289,7 @@ class TelegramColabLLMController:
                 self._colab.exec_launch(sid, script)
             except Exception as exc:
                 self._teardown("startup_failed")
-                self._sender(self._owner, f"LLM startup failed: {mask(str(exc))}")
+                self._sender(self._owner, f"LLM startup failed: {sanitize_egress_text(str(exc))}")
                 return {"ok": False, "code": "startup_failed"}
 
             self.last_activity_ts = self._clock()

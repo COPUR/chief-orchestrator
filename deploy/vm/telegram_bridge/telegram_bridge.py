@@ -29,11 +29,14 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import re
+import socket
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -68,21 +71,114 @@ _REDACT = [
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),            # GitHub tokens
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b"),                # Google API keys
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),                      # AWS access keys
     re.compile(r"\btskey-[A-Za-z0-9-]{10,}\b"),               # Tailscale keys
+    re.compile(r"\bcio_[A-Za-z0-9_-]{20,}\b"),                # Intake tokens
+    re.compile(r"\bcgw_[A-Za-z0-9_-]{20,}\b"),                # Gateway tokens
+    re.compile(r"\bATATT[A-Za-z0-9_=-]{20,}\b"),              # Atlassian tokens
+    re.compile(r"\bfigd_[A-Za-z0-9_-]{20,}\b"),               # Figma tokens
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
-    re.compile(r"(?i)\b(password|passwd|secret|token|api[_-]?key)\s*[:=]\s*\S+"),
+    re.compile(r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._+/=-]{12,}"),
+    re.compile(r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key)\s*[:=]\s*\S+"),
 ]
+_TRACEBACK_BLOCK_RE = re.compile(r"Traceback \(most recent call last\):\n(?:[ \t]+.*\n)+")
+_TRACE_FILE_LINE_RE = re.compile(r'File\s+["\'][^"\']+["\'],\s*line\s+\d+(?:,\s*in\s+\S+)?')
+_ABS_UNIX_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9._:/-])/(?:home|Users|opt|var|etc|tmp|private|root|srv|mnt|media|usr/local|proc|sys)(?:/[^\s'\"`)\]},;]+)+"
+)
+_TILDE_PATH_RE = re.compile(r"(?<![A-Za-z0-9._-])~/[^\s'\"`)\]},;]+")
+_WIN_PATH_RE = re.compile(r"\b[A-Za-z]:\\(?:[^\s'\"`)\]},;\\]+\\)*[^\s'\"`)\]},;\\]+")
+_REL_PATH_RE = re.compile(r"(?<![A-Za-z0-9._-])\.\.?/[^\s'\"`)\]},;]+")
+_USER_AT_HOST_RE = re.compile(r"\b[A-Za-z0-9._-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\b")
+_LOCAL_HOSTNAME_RE = re.compile(
+    r"\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:local|internal|lan|home\.arpa)\b", re.IGNORECASE
+)
 _CODEY = re.compile(r"```.*?```", re.S)
+
+
+def _redact_secrets_only(text: str) -> str:
+    out = str(text or "")
+    for rx in _REDACT:
+        out = rx.sub("[redacted]", out)
+    return out
+
+
+def _scrub_host_identifiers(text: str, *, scrub_active_user: bool = False) -> str:
+    out = _TRACEBACK_BLOCK_RE.sub("[trace-redacted] ", text)
+    out = _TRACE_FILE_LINE_RE.sub("[trace-redacted]", out)
+    out = _ABS_UNIX_PATH_RE.sub("[path-redacted]", out)
+    out = _TILDE_PATH_RE.sub("[path-redacted]", out)
+    out = _WIN_PATH_RE.sub("[path-redacted]", out)
+    out = _REL_PATH_RE.sub("[path-redacted]", out)
+    out = _USER_AT_HOST_RE.sub("[host-redacted]", out)
+    out = _LOCAL_HOSTNAME_RE.sub("[host-redacted]", out)
+    try:
+        host = (socket.gethostname() or "").strip()
+    except OSError:
+        host = ""
+    if len(host) >= 4 and host.lower() not in ("localhost",):
+        out = re.sub(rf"\b{re.escape(host)}\b", "[host-redacted]", out, flags=re.IGNORECASE)
+    if scrub_active_user:
+        try:
+            user = (os.environ.get("USER") or getpass.getuser() or "").strip()
+        except Exception:
+            user = ""
+        if len(user) >= 4 and user.lower() not in ("root", "user", "owner", "admin", "runner"):
+            out = re.sub(rf"\b{re.escape(user)}\b", "[user-redacted]", out, flags=re.IGNORECASE)
+    return out
 
 
 def sanitize(text: str) -> str:
     text = _CODEY.sub("[code omitted]", text or "")
-    for rx in _REDACT:
-        text = rx.sub("[redacted]", text)
+    text = _redact_secrets_only(text)
+    text = _scrub_host_identifiers(text, scrub_active_user=False)
     text = "".join(ch for ch in text if ch in "\n\t" or ord(ch) >= 32)
     if len(text) > MAX_LEN:
         text = text[: MAX_LEN - 3] + "..."
     return text
+
+
+def sanitize_error_text(text: str) -> str:
+    """Scrub secrets, host paths, usernames, hostnames, and tracebacks from error text."""
+    out = _redact_secrets_only(str(text or ""))
+    out = _scrub_host_identifiers(out, scrub_active_user=True)
+    out = " ".join(out.split())
+    if len(out) > 240:
+        out = out[:237] + "..."
+    return out
+
+
+def format_error_reply(
+    exc: BaseException,
+    *,
+    code: str = "bridge_error",
+    log_path: Path | None = None,
+) -> str:
+    """Log secret-masked structured diagnostics locally and return a concise safe Telegram error reply."""
+    safe_code = re.sub(r"[^a-z0-9_.-]+", "_", str(code or "bridge_error").strip().lower()) or "bridge_error"
+    exc_type = type(exc).__name__
+    diag_record = {
+        "ts": time.time(),
+        "code": safe_code,
+        "exc_type": exc_type,
+        "message": _redact_secrets_only(str(exc)),
+        "traceback": _redact_secrets_only("".join(traceback.format_exception(type(exc), exc, exc.__traceback__))),
+    }
+    try:
+        target_log = log_path if log_path is not None else (state_dir() / "bridge-errors.jsonl")
+        target_log.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(target_log), os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, (json.dumps(diag_record, ensure_ascii=False) + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+    print(json.dumps({"event": "bridge_error", "code": safe_code, "exc_type": exc_type}), file=sys.stderr)
+    safe_summary = sanitize_error_text(str(exc))
+    if safe_summary:
+        return sanitize(f"Bridge error [{safe_code}] ({exc_type}): {safe_summary}")
+    return sanitize(f"Bridge error [{safe_code}] ({exc_type}); please retry.")
 
 
 def state_dir() -> Path:
@@ -271,8 +367,7 @@ def handle_update(tg: Telegram, upd: dict, llm_controller=None) -> None:
             try:
                 llm_controller.handle_command(str(chat), text)
             except Exception as exc:
-                print(f"update error: {type(exc).__name__}", file=sys.stderr)
-                tg.send(f"LLM bridge error ({type(exc).__name__}); please retry.")
+                tg.send(format_error_reply(exc, code="llm_command_error"))
     elif text.split("@")[0] in ("/status", "/durum"):
         tg.send(status_text())
     elif text.split("@")[0] in ("/start", "/help"):
