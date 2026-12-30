@@ -197,3 +197,14 @@ def test_merge_gate_validation_rejects_bad_config(mutate):
     mutate(c["merge_gate"])
     with pytest.raises(C.ConfigError):
         C._validate_merge_gate(c)
+
+
+def test_family_merge_gate_feature_parses_scenarios():
+    import pathlib
+    from gherkin.parser import Parser
+    from gherkin.token_scanner import TokenScanner
+
+    feat = pathlib.Path(__file__).resolve().parents[2] / "tests/acceptance/features/plt/06_family_merge_gate.feature"
+    doc = Parser().parse(TokenScanner(feat.read_text(encoding="utf-8")))
+    scenarios = [ch["scenario"] for ch in doc["feature"]["children"] if ch.get("scenario")]
+    assert len(scenarios) == 2
