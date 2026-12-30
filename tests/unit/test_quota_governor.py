@@ -62,6 +62,7 @@ def test_burn_pace_and_band_green_amber_red():
     # GREEN: weekly 80%, 5h 85%, pace = 0.8%/hr, burn = 0.5%/hr <= pace
     snaps_green = [
         {"ts": (now - timedelta(minutes=60)).isoformat(), "pool": QG.QUOTA_POOL_GEMINI, "window": "weekly", "remaining_pct": 80.5, "reset_at": reset},
+        {"ts": (now - timedelta(minutes=30)).isoformat(), "pool": QG.QUOTA_POOL_GEMINI, "window": "weekly", "remaining_pct": 80.25, "reset_at": reset},
         {"ts": now.isoformat(), "pool": QG.QUOTA_POOL_GEMINI, "window": "weekly", "remaining_pct": 80.0, "reset_at": reset},
         {"ts": now.isoformat(), "pool": QG.QUOTA_POOL_GEMINI, "window": "five_hour", "remaining_pct": 85.0, "reset_at": reset},
     ]
@@ -75,6 +76,7 @@ def test_burn_pace_and_band_green_amber_red():
     # AMBER: burn 1.2%/hr > pace 0.8%/hr (but <= 2*pace)
     snaps_amber = [
         {"ts": (now - timedelta(minutes=60)).isoformat(), "pool": QG.QUOTA_POOL_GEMINI, "window": "weekly", "remaining_pct": 81.2, "reset_at": reset},
+        {"ts": (now - timedelta(minutes=30)).isoformat(), "pool": QG.QUOTA_POOL_GEMINI, "window": "weekly", "remaining_pct": 80.6, "reset_at": reset},
         {"ts": now.isoformat(), "pool": QG.QUOTA_POOL_GEMINI, "window": "weekly", "remaining_pct": 80.0, "reset_at": reset},
         {"ts": now.isoformat(), "pool": QG.QUOTA_POOL_GEMINI, "window": "five_hour", "remaining_pct": 85.0, "reset_at": reset},
     ]
@@ -257,5 +259,73 @@ def test_quota_status_report_line():
     store.insert_snapshots(QG.parse_agy_usage(SAMPLE_USAGE, now_utc=now))
     line = mod.render_quota_window_status(window_minutes=15, store=store, now_utc=now)
     assert "Kota: Gemini haftalık %79, 5s %85" in line
-    assert "band=GREEN" in line
+    assert "band=AMBER" in line  # single snapshot is insufficient history, never GREEN
     assert "tierler(15dk): T1=2 T2=4 T3=1 T4=0" in line
+
+
+def test_insufficient_history_is_never_green():
+    now = datetime(2026, 12, 30, 14, 36, tzinfo=timezone.utc)
+    reset = "2027-01-05T23:13:42+00:00"
+    one = [
+        {"ts": now.isoformat(), "pool": QG.QUOTA_POOL_GEMINI, "window": "weekly", "remaining_pct": 78.0, "reset_at": reset},
+        {"ts": now.isoformat(), "pool": QG.QUOTA_POOL_GEMINI, "window": "five_hour", "remaining_pct": 78.0, "reset_at": reset},
+    ]
+    m = QG.compute_burn_and_pace(one, now_utc=now)
+    assert m["insufficient_history"] is True
+    band = QG.evaluate_quota_band(m, now_utc=now)
+    assert band["band"] == "AMBER"
+    assert "insufficient_history" in band["reason"]
+
+    # Two snapshots spanning under 15 minutes are also insufficient.
+    short = [
+        {"ts": (now - timedelta(minutes=10)).isoformat(), "pool": QG.QUOTA_POOL_GEMINI, "window": "weekly", "remaining_pct": 79.0, "reset_at": reset},
+        {"ts": (now - timedelta(minutes=5)).isoformat(), "pool": QG.QUOTA_POOL_GEMINI, "window": "weekly", "remaining_pct": 78.5, "reset_at": reset},
+        {"ts": now.isoformat(), "pool": QG.QUOTA_POOL_GEMINI, "window": "weekly", "remaining_pct": 78.4, "reset_at": reset},
+        {"ts": now.isoformat(), "pool": QG.QUOTA_POOL_GEMINI, "window": "five_hour", "remaining_pct": 78.0, "reset_at": reset},
+    ]
+    m2 = QG.compute_burn_and_pace(short, now_utc=now)
+    assert m2["insufficient_history"] is True
+    assert QG.evaluate_quota_band(m2, now_utc=now)["band"] != "GREEN"
+
+
+def test_backfilled_observations_yield_red_and_override_recent_green():
+    """81% at 17:00, 79% at 17:10, 78% at 17:36 TSİ: burn ~5%/hr vs pace ~0.51%/hr -> RED."""
+    now = datetime(2026, 12, 30, 14, 36, tzinfo=timezone.utc)  # 17:36 TSİ
+    reset = "2027-01-05T23:13:42+00:00"
+    snaps = [
+        {"ts": datetime(2026, 12, 30, 14, 0, tzinfo=timezone.utc).isoformat(), "pool": QG.QUOTA_POOL_GEMINI, "window": "weekly", "remaining_pct": 81.0, "reset_at": reset, "source": "backfill"},
+        {"ts": datetime(2026, 12, 30, 14, 10, tzinfo=timezone.utc).isoformat(), "pool": QG.QUOTA_POOL_GEMINI, "window": "weekly", "remaining_pct": 79.0, "reset_at": reset, "source": "backfill"},
+        {"ts": now.isoformat(), "pool": QG.QUOTA_POOL_GEMINI, "window": "weekly", "remaining_pct": 78.0, "reset_at": reset, "source": "live"},
+        {"ts": now.isoformat(), "pool": QG.QUOTA_POOL_GEMINI, "window": "five_hour", "remaining_pct": 78.0, "reset_at": reset, "source": "live"},
+    ]
+    m = QG.compute_burn_and_pace(snaps, now_utc=now)
+    assert m["insufficient_history"] is False
+    assert m["snapshot_count"] == 3
+    assert m["burn_span_minutes"] == pytest.approx(36.0, abs=0.1)
+    assert m["burn_rate_pct_per_hr"] == pytest.approx(5.0, abs=0.05)
+    assert m["pace_target_pct_per_hr"] == pytest.approx(0.51, abs=0.02)
+    # A GREEN recorded one minute earlier from a single snapshot must not hold.
+    band = QG.evaluate_quota_band(
+        m,
+        prev_band="GREEN",
+        prev_band_entered_at=now - timedelta(minutes=1),
+        now_utc=now,
+    )
+    assert band["raw_band"] == "RED"
+    assert band["band"] == "RED"
+    assert band["hysteresis_held"] is False
+    assert "burn_over_2x_pace" in band["reason"]
+
+
+def test_hysteresis_still_holds_relaxation_for_15_minutes():
+    now = datetime(2026, 12, 30, 14, 30, tzinfo=timezone.utc)
+    green_metrics = {
+        "stale": False, "weekly_remaining_pct": 80.0, "five_hour_remaining_pct": 85.0,
+        "burn_rate_pct_per_hr": 0.1, "pace_target_pct_per_hr": 0.8, "hours_to_reset": 100.0,
+        "insufficient_history": False, "snapshot_count": 4, "burn_span_minutes": 60.0,
+    }
+    held = QG.evaluate_quota_band(
+        green_metrics, prev_band="AMBER", prev_band_entered_at=now - timedelta(minutes=10), now_utc=now
+    )
+    assert held["band"] == "AMBER"
+    assert held["hysteresis_held"] is True

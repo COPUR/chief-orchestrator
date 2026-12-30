@@ -222,6 +222,9 @@ def compute_burn_and_pace(
             "projected_hours_to_exhaustion": None,
             "latest_ts": None,
             "reset_at": None,
+            "snapshot_count": 0,
+            "burn_span_minutes": 0.0,
+            "insufficient_history": True,
         }
 
     latest_dt, latest_w = weekly_rows[-1]
@@ -237,16 +240,23 @@ def compute_burn_and_pace(
         hours_to_reset = max(0.01, (reset_dt - now).total_seconds() / 3600.0)
         pace_target = weekly_pct / hours_to_reset
 
+    # Burn uses whatever history is available inside the last 60 minutes.
+    # Fewer than 3 weekly snapshots, or a span under 15 minutes, is insufficient
+    # history: the band may not be GREEN (see evaluate_quota_band).
     cutoff = latest_dt - timedelta(minutes=max(1, int(burn_window_minutes)))
     window_rows = [(dt, r) for dt, r in weekly_rows if dt >= cutoff]
     burn_rate = 0.0
+    span_minutes = 0.0
     if len(window_rows) >= 2:
         first_dt, first_r = window_rows[0]
         elapsed_s = (latest_dt - first_dt).total_seconds()
+        span_minutes = max(0.0, elapsed_s / 60.0)
         if elapsed_s >= 60.0:
             delta = float(first_r["remaining_pct"]) - weekly_pct
             if delta > 0.0:
                 burn_rate = delta / (elapsed_s / 3600.0)
+    snapshot_count = len(window_rows)
+    insufficient_history = snapshot_count < 3 or span_minutes < 15.0
 
     projected_hrs = (weekly_pct / burn_rate) if burn_rate > 0.0 else None
 
@@ -262,6 +272,9 @@ def compute_burn_and_pace(
         "projected_hours_to_exhaustion": round(projected_hrs, 4) if projected_hrs is not None else None,
         "latest_ts": latest_dt.isoformat(timespec="seconds"),
         "reset_at": reset_dt.isoformat(timespec="seconds") if reset_dt else None,
+        "snapshot_count": snapshot_count,
+        "burn_span_minutes": round(span_minutes, 2),
+        "insufficient_history": insufficient_history,
     }
 
 
@@ -322,14 +335,25 @@ def evaluate_quota_band(
             raw_band = BAND_GREEN
             reasons.append("within_pace")
 
+        if bool(metrics.get("insufficient_history")) and raw_band == BAND_GREEN:
+            raw_band = BAND_AMBER
+            reasons.append(
+                f"insufficient_history(snapshots={metrics.get('snapshot_count')},"
+                f"span_min={metrics.get('burn_span_minutes')})"
+            )
+
     prev_u = str(prev_band or "").strip().upper()
     prev_dt = _parse_ts(prev_band_entered_at)
     hysteresis_held = False
     effective_band = raw_band
 
+    severity = {BAND_GREEN: 0, BAND_AMBER: 1, BAND_RED: 2}
     if prev_u in VALID_BANDS and prev_u != raw_band and prev_dt is not None:
         held_minutes = (now - prev_dt).total_seconds() / 60.0
-        if held_minutes < float(hysteresis_minutes):
+        # Hold only a relaxation (toward GREEN). A move to a stricter band applies immediately,
+        # so a GREEN recorded from a single snapshot cannot mask RED burn for 15 minutes.
+        relaxing = severity.get(raw_band, 0) < severity.get(prev_u, 0)
+        if relaxing and held_minutes < float(hysteresis_minutes):
             effective_band = prev_u
             hysteresis_held = True
             reasons.append(f"hysteresis_hold({prev_u},raw={raw_band},{held_minutes:.1f}m<{hysteresis_minutes}m)")
@@ -488,9 +512,9 @@ class PgQuotaStore:
         inserted = 0
         for row in rows:
             sql = (
-                f'INSERT INTO {self.schema}.quota_snapshots (ts, pool, "window", remaining_pct, reset_at) '
+                f'INSERT INTO {self.schema}.quota_snapshots (ts, pool, "window", remaining_pct, reset_at, source) '
                 f"VALUES (:'ts'::timestamptz, :'pool', :'win', :'pct'::double precision, "
-                f"NULLIF(:'reset_at', '')::timestamptz);"
+                f"NULLIF(:'reset_at', '')::timestamptz, :'source');"
             )
             self._psql(
                 sql,
@@ -500,6 +524,7 @@ class PgQuotaStore:
                     "win": str(row["window"]),
                     "pct": str(float(row["remaining_pct"])),
                     "reset_at": str(row.get("reset_at") or ""),
+                    "source": str(row.get("source") or "live"),
                 },
             )
             inserted += 1
