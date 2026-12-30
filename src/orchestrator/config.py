@@ -372,6 +372,18 @@ DEFAULTS = {
             "run_log_dir": "var/decision-llm/nightly-runs",
             "io_budget": {"max_reads": 16, "max_writes": 12, "max_network_calls": 1, "max_latency_ms": 1500},
         },
+        "shadow_mode": {
+            # Off by default until promoted via configured workflow
+            "enabled": False,
+            "record_file": "var/decision-llm/shadow_records.jsonl",
+            "proposals_file": "var/decision-llm/gate_proposals.jsonl",
+            "io_budget": {"max_reads": 4, "max_writes": 3, "max_network_calls": 1, "max_latency_ms": 300},
+        },
+        "advisory_mode": {
+            # Off by default; agreement_threshold is TO BE DECIDED by owner / Lead (None = fail-closed)
+            "enabled": False,
+            "agreement_threshold": None,
+        },
     },
     "anonymization": {
         "enabled": False,
@@ -755,7 +767,14 @@ def _validate_decision_pipeline(c):
          "decision_pipeline.nightly_loop.min_new_labelled_examples must be an integer >= 1")
     _req(float(nl.get("estimated_units_per_run", 0.0)) > 0.0,
          "decision_pipeline.nightly_loop.estimated_units_per_run must be > 0")
-    for sub_name in ("chain", "labelling", "area", "colab_masking", "mistake_memory", "stratified_eval", "nightly_loop"):
+    sm = dp["shadow_mode"]
+    _req(isinstance(sm.get("enabled"), bool), "decision_pipeline.shadow_mode.enabled must be true or false")
+    am = dp["advisory_mode"]
+    _req(isinstance(am.get("enabled"), bool), "decision_pipeline.advisory_mode.enabled must be true or false")
+    athr = am.get("agreement_threshold")
+    _req(athr is None or 0.0 <= float(athr) <= 1.0,
+         "decision_pipeline.advisory_mode.agreement_threshold must be None or 0..1")
+    for sub_name in ("chain", "labelling", "area", "colab_masking", "mistake_memory", "stratified_eval", "nightly_loop", "shadow_mode"):
         ib = dp[sub_name]["io_budget"]
         for k in ("max_reads", "max_writes", "max_latency_ms"):
             _req(type(ib.get(k)) is int and ib[k] >= 1, f"decision_pipeline.{sub_name}.io_budget.{k} must be an integer >= 1")
@@ -1057,6 +1076,9 @@ def load(path=None, env=None) -> dict:
     c["decision_pipeline"]["colab_masking"]["export_dir"] = _abs(c["decision_pipeline"]["colab_masking"]["export_dir"])
     c["decision_pipeline"]["mistake_memory"]["store_file"] = _abs(c["decision_pipeline"]["mistake_memory"]["store_file"])
     c["decision_pipeline"]["nightly_loop"]["run_log_dir"] = _abs(c["decision_pipeline"]["nightly_loop"]["run_log_dir"])
+    sm = c["decision_pipeline"]["shadow_mode"]
+    sm["record_file"] = _abs(sm["record_file"])
+    sm["proposals_file"] = _abs(sm["proposals_file"])
     ar = c["arena"]
     for k in ("summaries_db", "locks_dir", "watch_state_file"):
         ar[k] = _abs(ar[k])
