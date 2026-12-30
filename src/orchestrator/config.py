@@ -1276,6 +1276,7 @@ def chief_feed_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         ),
         "max_ba_redrafts": int(source.get("CHIEF_FEED_MAX_BA_REDRAFTS", "").strip() or "2"),
         "max_open_prs_per_family": int(source.get("CHIEF_FEED_MAX_OPEN_PRS", "").strip() or "3"),
+        "cap_rework_pending_timeout_s": int(source.get("CHIEF_FEED_CAP_REWORK_PENDING_TIMEOUT_S", "").strip() or "7200"),
         "ba_generation_paused": source.get("CHIEF_FEED_BA_PAUSED", "").strip().lower() in ("1", "true", "yes"),
         "gate_a_verdicts_path": _abs(
             source.get("GATE_A_VERDICTS_PATH", "").strip() or "var/gate-a/gate-a-verdicts.json"
