@@ -34,7 +34,7 @@ def test_clean_change_is_clean_and_sets_search_attributes(run_in_worker, monkeyp
 
 
 def test_planted_cve_blocks_and_is_recorded_on_dashboard_attributes(run_in_worker, monkeypatch, local_repo):
-    # Ali's decision (9 Dec 2026): only CRITICAL blocks, so the planted dependency must carry a critical advisory
+    # Owner's decision (9 Dec 2026): only CRITICAL blocks, so the planted dependency must carry a critical advisory
     # (lodash 4.17.4: CVE-2019-10744, critical).
     head = local_repo.branch("vuln", {"package.json": json.dumps({"name": "fx", "dependencies": {"lodash": "4.17.4"}}),
                                       "package-lock.json": json.dumps(lock("4.17.4"))})
@@ -54,7 +54,7 @@ def test_planted_high_cve_is_recorded_but_does_not_block(run_in_worker, monkeypa
 
 
 def test_den_sweep_schedule_stays_paused(run_in_worker):
-    """Rule (Ali 9 Dec 05:53, generalised 07:08): den-sweep is paused IF AND ONLY IF the DEN PAT keychain entry is missing.
+    """Rule (the owner 9 Dec 05:53, generalised 07:08): den-sweep is paused IF AND ONLY IF the DEN PAT keychain entry is missing.
     Existence check only (no -w): the token is never read or printed."""
     async def scenario(c, q):
         d = await c.get_schedule_handle("den-sweep").describe()

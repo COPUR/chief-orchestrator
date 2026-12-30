@@ -2,23 +2,23 @@
 The chief copies this file byte-for-byte to tests/journey/test_golden_principles_locked_journey.py and MUST NOT change it.
 Its sha256 is recorded in the order; any change fails the gate.
 
-Source: Ali, 25 Dec 2026 11:52 TSİ "golden principles" for all orchestrator agents (provider-agnostic) and gates;
+Source: the owner, 25 Dec 2026 11:52 TSİ "golden principles" for all orchestrator agents (provider-agnostic) and gates;
 11:53 TSİ line-by-line account of every source file.
 
 Contract the implementation must satisfy (repo root = parents[2] of this file):
 1. policy/golden-principles/ contains:
    sources/<same relative paths as the handover sources> for all source files (the 12 earlier files and
-   v4.0-ali-1211/: Ali's .docx originals, .v4.txt extractions, reextracted/*.reextracted.md, t1175ua6.txt,
+   v4.0-owner-1211/: the owner's .docx originals, .v4.txt extractions, reextracted/*.reextracted.md, t1175ua6.txt,
    t1175ua7.txt, REEXTRACTION-NOTE.md), SOURCES.sha256,
    modules/00-core-governance.md, modules/10-db-jpa.md, modules/20-go-rust-async.md,
    modules/30-kafka-rabbitmq-redis.md, modules/40-security-oidc-k8s.md (neutral Markdown, YAML front matter),
    rules-index.yaml, DECISION-LOG.md, TRACEABILITY.md, traceability.csv.
    traceability.csv columns: file,line_start,line_end,excerpt_sha256_16,rule_id,severity,target,normative,status,note,canonical_ref
    (extra columns allowed). canonical_ref names the v4 master line or canonical module line that holds the content.
-   Canonical source of truth: Ali's v4.0 files uploaded 25 Dec 2026 12:11-12:13 TSİ (DEC-12): the v4.0 master
-   v4.0-ali-1211/t1175ua6.txt and the v4.0 modules (reextracted/*.reextracted.md from the .docx; sync-ai-rules.v4.txt).
+   Canonical source of truth: the owner's v4.0 files uploaded 25 Dec 2026 12:11-12:13 TSİ (DEC-12): the v4.0 master
+   v4.0-owner-1211/t1175ua6.txt and the v4.0 modules (reextracted/*.reextracted.md from the .docx; sync-ai-rules.v4.txt).
    Earlier files are "superseded-by-author (v4.0 files 12:11)" and map through canonical_ref to a v4.0 line.
-   Ali, 25 Dec 2026 12:05 TSİ: the consolidation is his own optimization; his content is not re-merged or re-worded.
+   Owner, 25 Dec 2026 12:05 TSİ: the consolidation is his own optimization; his content is not re-merged or re-worded.
    Owner decisions 25 Dec 2026 12:23 TSİ (DEC-13): the Expand & Contract zero-downtime migration rule is restored into
    10-db-jpa as CRITICAL with new id RULE-DB-13; the earlier concurrent-update locking rule is not restored (covered by the
    owner's banking locking rule, DEC-07). DEC-14: where a v4.0 module line and the master table differ in severity, the
@@ -43,7 +43,7 @@ Contract the implementation must satisfy (repo root = parents[2] of this file):
    validate_traceability(policy_dir) -> list[str]   (empty list = valid)
        errors when a source line is missing, a normative line lacks rule_id/severity/target/status,
        a mapped RULE-ID has no enforcement target, an excerpt hash mismatches, a normative row has no canonical_ref to an
-       existing file:line, a row is still "present in earlier version, absent in v4.0 (Ali to decide)" or still awaits a
+       existing file:line, a row is still "present in earlier version, absent in v4.0 (the owner to decide)" or still awaits a
        decision, a restored row is not RULE-DB-13 CRITICAL, or a corrected line does not name a DEC- id.
    ROLES: iterable containing at least "chief", "business-architect", "drafter", "gate_a_checker",
        "gate_b_reviewer", "subagent_worker".
@@ -73,32 +73,32 @@ SOURCE_FILES = [
     "mdc/30-kafka-rabbitmq-redis.mdc",
     "mdc/40-security-oidc-k8s.mdc",
     "mdc/sync-ai-rules.sh",
-    "v4.0-ali-1211/t1175ua6.txt",
-    "v4.0-ali-1211/t1175ua7.txt",
-    "v4.0-ali-1211/00-core-governance.v4.txt",
-    "v4.0-ali-1211/10-db-jpa.v4.txt",
-    "v4.0-ali-1211/20-go-rust-async.v4.txt",
-    "v4.0-ali-1211/30-kafka-rabbitmq-redis.v4.txt",
-    "v4.0-ali-1211/40-security-oidc-k8s.v4.txt",
-    "v4.0-ali-1211/sync-ai-rules.v4.txt",
-    "v4.0-ali-1211/reextracted/00-core-governance.reextracted.md",
-    "v4.0-ali-1211/reextracted/10-db-jpa.reextracted.md",
-    "v4.0-ali-1211/reextracted/20-go-rust-async.reextracted.md",
-    "v4.0-ali-1211/reextracted/30-kafka-rabbitmq-redis.reextracted.md",
-    "v4.0-ali-1211/reextracted/40-security-oidc-k8s.reextracted.md",
-    "v4.0-ali-1211/reextracted/sync-ai-rules.reextracted.md",
+    "v4.0-owner-1211/t1175ua6.txt",
+    "v4.0-owner-1211/t1175ua7.txt",
+    "v4.0-owner-1211/00-core-governance.v4.txt",
+    "v4.0-owner-1211/10-db-jpa.v4.txt",
+    "v4.0-owner-1211/20-go-rust-async.v4.txt",
+    "v4.0-owner-1211/30-kafka-rabbitmq-redis.v4.txt",
+    "v4.0-owner-1211/40-security-oidc-k8s.v4.txt",
+    "v4.0-owner-1211/sync-ai-rules.v4.txt",
+    "v4.0-owner-1211/reextracted/00-core-governance.reextracted.md",
+    "v4.0-owner-1211/reextracted/10-db-jpa.reextracted.md",
+    "v4.0-owner-1211/reextracted/20-go-rust-async.reextracted.md",
+    "v4.0-owner-1211/reextracted/30-kafka-rabbitmq-redis.reextracted.md",
+    "v4.0-owner-1211/reextracted/40-security-oidc-k8s.reextracted.md",
+    "v4.0-owner-1211/reextracted/sync-ai-rules.reextracted.md",
 ]
 DOCX_FILES = [
-    "v4.0-ali-1211/00-core-governance.docx",
-    "v4.0-ali-1211/10-db-jpa.docx",
-    "v4.0-ali-1211/20-go-rust-async.docx",
-    "v4.0-ali-1211/30-kafka-rabbitmq-redis.docx",
-    "v4.0-ali-1211/40-security-oidc-k8s.docx",
-    "v4.0-ali-1211/sync-ai-rules.docx",
+    "v4.0-owner-1211/00-core-governance.docx",
+    "v4.0-owner-1211/10-db-jpa.docx",
+    "v4.0-owner-1211/20-go-rust-async.docx",
+    "v4.0-owner-1211/30-kafka-rabbitmq-redis.docx",
+    "v4.0-owner-1211/40-security-oidc-k8s.docx",
+    "v4.0-owner-1211/sync-ai-rules.docx",
 ]
-CANONICAL_PREFIX = "v4.0-ali-1211/"
+CANONICAL_PREFIX = "v4.0-owner-1211/"
 SUPERSEDED = "superseded-by-author (v4.0 files 12:11)"
-ABSENT = "present in earlier version, absent in v4.0 (Ali to decide)"
+ABSENT = "present in earlier version, absent in v4.0 (the owner to decide)"
 MODULES = ["10-db-jpa", "20-go-rust-async", "30-kafka-rabbitmq-redis", "40-security-oidc-k8s"]
 ADAPTERS = {"agents-md", "gemini-md", "claude", "cursor", "orchestrator-skill"}
 FINDING = re.compile(r"^\[(BLOCKER|CRITICAL|STANDARD)\]\[RULE-[A-Z0-9]+-[0-9]+\] [^:\s]+:\d+ .+")
@@ -337,7 +337,7 @@ def test_canonical_source_is_v4_0_and_owner_decisions_are_applied():
         if r["normative"].strip().lower() not in ("yes", "true", "1"):
             continue
         assert r["status"] != ABSENT, f"row still pending an owner decision {r['file']}:{r['line_start']}"
-        assert r.get("decision_for_ali", "").strip() == "", f"row still awaits a decision {r['file']}:{r['line_start']}"
+        assert r.get("decision_for_owner", "").strip() == "", f"row still awaits a decision {r['file']}:{r['line_start']}"
         refs = [x.strip() for x in r["canonical_ref"].split(";") if x.strip()]
         assert refs, f"normative line without canonical_ref {r['file']}:{r['line_start']}"
         assert all(_ref_exists(x) for x in refs), f"canonical_ref does not resolve {r['file']}:{r['line_start']}: {refs}"

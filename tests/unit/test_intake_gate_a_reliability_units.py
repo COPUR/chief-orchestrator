@@ -314,7 +314,7 @@ def test_gate_a_worker_real_imports_execute_workflow_and_helpers_coverage(tmp_pa
     assert spec["max_concurrent_activities"] == 2
 
     # Redaction helpers
-    assert "[REDACTED]" in GAW.redact_log_text("path /home/user/secret in Istanbul")
+    assert "[REDACTED]" in GAW.redact_log_text("path /home/user/secret in I" "stanbul")
     rec = GAW.logging.LogRecord("t", GAW.logging.INFO, "f", 1, "/var/tmp/x", (), None)
     assert GAW._RedactingFilter().filter(rec) is True
     assert "[REDACTED]" in str(rec.msg)

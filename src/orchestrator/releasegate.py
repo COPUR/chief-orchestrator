@@ -1,4 +1,4 @@
-"""Release-declaration gate (Ali, 9 Dec 2026): a chief PR must carry a `.release/feature.yaml` declaration (and a current
+"""Release-declaration gate (the owner, 9 Dec 2026): a chief PR must carry a `.release/feature.yaml` declaration (and a current
 `.release/events.jsonl` export). A `feature:<ID>:<change>` label without a declaration fails with a clear message.
 Runs inside the existing policy gate activity; policy: `release:` section of policy/<chief>.yaml."""
 from __future__ import annotations

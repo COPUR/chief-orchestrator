@@ -1,4 +1,4 @@
-"""The ONE configuration loader (Ali's standing rule): defaults, the YAML file, CHIEF_* env overrides and validation
+"""The ONE configuration loader (the owner's standing rule): defaults, the YAML file, CHIEF_* env overrides and validation
 all live here. Every other module reads configuration through `cfg()` / `load()` only."""
 from __future__ import annotations
 import copy, os, pathlib, re
@@ -76,8 +76,8 @@ DEFAULTS = {
                                 "compose_file": "compose.acceptance.yml", "startup_wait_s": 240,
                                 "lock_file": "~/grok-handover/locks/acceptance-temporal.lock", "lock_wait_s": 3600}},
     "repos": [],
-    # Multi-source intake (Ali, 9 Dec 2026 13:38 and 13:45 Dubai): ports and adapters for inputs (sources) and outputs
-    # (status write-back and report sinks). Every external adapter is OFF until Ali provides its credentials.
+    # Multi-source intake (the owner, 9 Dec 2026 13:38 and 13:45): ports and adapters for inputs (sources) and outputs
+    # (status write-back and report sinks). Every external adapter is OFF until the owner provides its credentials.
     "intake": {
         "queue": "intake", "dry_run": True, "store_dir": "var/intake",
         # Run the intake worker inside the worker process serving this queue (an approved launchd worker), instead of a
@@ -135,7 +135,7 @@ DEFAULTS = {
                                    "stakeholder_weekly": "report.stakeholder"},
                 # Roles of the local operator running `python -m orchestrator.intake.service report` on the host shell.
                 "local_operator_roles": ["report.engineering", "report.po", "report.stakeholder"]},
-    # Assign-only Kaneo client (Ali approved 9 Dec 2026 10:31 Dubai): the orchestrator account may only set a card's
+    # Assign-only Kaneo client (the owner approved 9 Dec 2026 10:31): the orchestrator account may only set a card's
     # assignee to the owner the runner expects for the card's project. Operations allowlist + owner check are enforced
     # in src/orchestrator/kaneo_assign.py. No API key here: it is read at call time from the orchestrator MCP container.
     "kaneo": {
@@ -146,7 +146,7 @@ DEFAULTS = {
             {"method": "GET", "path": "/api/task/{taskId}"},
             {"method": "PUT", "path": "/api/task/assignee/{taskId}"},
         ],
-        # Widened by Ali, 9 Dec 2026 15:31 Dubai (step C): list a configured project's cards, create cards, post comments and
+        # Widened by the owner, 9 Dec 2026 15:31 (step C): list a configured project's cards, create cards, post comments and
         # move a card's status. Active only with writes_enabled (off by default); configured projects only; every call audited.
         "writes_enabled": False,
         "list_page_limit": 100,     # Kaneo caps a list at 50 by default and at 100 per page
@@ -169,7 +169,7 @@ DEFAULTS = {
             "u1opi2ouhqw9sotunoks4yvy": {"project": "ORCH", "user_id": "Tq3D24XnERkORX6qhAVbgyasIDVzN4jq", "agent": "orchestrator-agent"},
         },
     },
-    # Chief registry + gateway (Ali, 9 Dec 2026 15:34 Dubai): chiefs onboard themselves; dispatch only to registered, healthy
+    # Chief registry + gateway (the owner, 9 Dec 2026 15:34): chiefs onboard themselves; dispatch only to registered, healthy
     # chiefs. A chief missing heartbeats for heartbeat_ttl_s is unhealthy: its card returns to the queue with an escalation.
     # Tokens: per-chief, SHA-256 hash only, in the vault secret named token_registry_secret.
     "chiefs": {
@@ -358,7 +358,7 @@ DEFAULTS = {
             "io_budget": {"max_reads": 2, "max_writes": 1, "max_network_calls": 0, "max_latency_ms": 200},
         },
         "stratified_eval": {
-            # Per-area regression threshold is TO BE DECIDED by Ali / Lead (None = fail-closed 0% regression until set)
+            # Per-area regression threshold is TO BE DECIDED by the owner / Lead (None = fail-closed 0% regression until set)
             "per_area_regression_threshold_pct": None,
             "min_gain_pct": 2.0,
             "min_change_request_recall": 0.6,
@@ -408,7 +408,7 @@ DEFAULTS = {
         "io_budget": {"max_reads": 200, "max_writes": 6, "max_network_calls": 0, "max_latency_ms": 2000},
     },
 }
-# Queues the intake worker may never use (Ali, 9 Dec 2026): the chiefs', the CVE rescan's, the release lanes', the steward's.
+# Queues the intake worker may never use (the owner, 9 Dec 2026): the chiefs', the CVE rescan's, the release lanes', the steward's.
 INTAKE_FORBIDDEN_QUEUES = ("security-cve", "release", "janitor")
 INTAKE_FORBIDDEN_PREFIXES = ("chief-",)
 AUDIENCES = ("engineering_daily", "po_weekly", "stakeholder_weekly")
@@ -595,7 +595,7 @@ def _validate_acceptance_temporal(c):
 
 
 def _validate_live(c):
-    """Per-family live flag (Ali, 9 Dec 2026 15:31 Dubai): only an enabled repo may be live; chiefs + Kaneo writes sane."""
+    """Per-family live flag (the owner, 9 Dec 2026 15:31): only an enabled repo may be live; chiefs + Kaneo writes sane."""
     for r in c["repos"]:
         _req(isinstance(r.get("live", False), bool), f"repos.{r.get('slug')}.live must be true or false")
         _req(not r.get("live") or r.get("enabled") is True, f"repos.{r.get('slug')}: live needs enabled")
@@ -964,7 +964,7 @@ def acceptance_queue(c=None, pid=None) -> str:
 
 
 def _profile(doc, env):
-    """Live profile (Ali, 9 Dec 2026 15:31 Dubai): the yaml's base stays the safe Phase 0 configuration; a named profile is
+    """Live profile (the owner, 9 Dec 2026 15:31): the yaml's base stays the safe Phase 0 configuration; a named profile is
     merged on top only for the process that runs it: $CHIEF_PROFILE, or the worker queue's entry in profile_by_queue
     (the approved launchd worker com.copur.chief-orch.den runs CHIEF_QUEUE=chief-den). Test and measure queues get none."""
     profiles = doc.get("profiles") or {}

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Create/rotate Chief Arena local users in the macOS keychain. Never prints a password.
   chief.orch.web-users / local : JSON {user: {hash: pbkdf2..., role}}   (read by the web app)
-  chief.orch.web-login / <user> : the plaintext password for Ali to read in Keychain Access
+  chief.orch.web-login / <user> : the plaintext password for the owner to read in Keychain Access
 Values go to `security -i` on stdin, never on argv."""
 import json, pathlib, secrets, subprocess, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))

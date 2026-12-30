@@ -445,10 +445,10 @@ external:
     where: 'macOS keychain (container: /run/secrets)'
     status: external
   jira-cloud:
-    where: '<site>.atlassian.net (Jira Cloud REST v3; off until Ali provides site and token)'
+    where: '<site>.atlassian.net (Jira Cloud REST v3; off until the owner provides site and token)'
     status: external
   figma-api:
-    where: api.figma.com (REST v1 and Webhooks V2; off until Ali provides a token)
+    where: api.figma.com (REST v1 and Webhooks V2; off until the owner provides a token)
     status: external
   ollama:
     where: 127.0.0.1:11434 (optional local model for the chat refiner; off by default)

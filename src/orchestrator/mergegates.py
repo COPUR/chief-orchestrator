@@ -1,4 +1,4 @@
-"""The live merge gates (Ali, 9 Dec 2026 15:31 Dubai). A DEN pull request is merged only when ALL of these are true:
+"""The live merge gates (the owner, 9 Dec 2026 15:31). A DEN pull request is merged only when ALL of these are true:
 CI green; coverage strictly above 85 % with no exclusions (no coverage-config gaming, no added ignore pragmas); the
 cumulative regression manifest passes with no test deleted, skipped, weakened or missing; an architect approval exists
 on the current head (evaluate_approvals only counts reviews on the exact head SHA). TDD, security and policy programs

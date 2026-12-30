@@ -1,5 +1,5 @@
 [Unit]
-Description=Orchestrator 15-minute status report to Ali on Telegram (deterministic, no LLM)
+Description=Orchestrator 15-minute status report to the owner on Telegram (deterministic, no LLM)
 After=network-online.target docker.service
 Wants=network-online.target
 

@@ -1,5 +1,5 @@
 """Functional (9 Dec 2026): measurement never runs the live-queue acceptance tests while launchd workers are installed.
-Superseded by Ali's approval of 9 Dec 2026 09:58 Dubai: measurement ALWAYS runs the full suite (Phase 0 and canary
+Superseded by the owner's approval of 9 Dec 2026 09:58: measurement ALWAYS runs the full suite (Phase 0 and canary
 included) on isolated queues, gated only by waiting for mac_guard, never by skipping. The three tests below keep their
 names but now assert that rule; none was deleted."""
 import os, pathlib, subprocess, stat

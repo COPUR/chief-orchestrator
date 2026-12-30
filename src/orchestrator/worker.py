@@ -21,7 +21,7 @@ WORKFLOWS = [CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, Polic
 
 def build_workers(client, c, ex=None, *, serve_architecture_feeds=False):
     """The queue's worker plus, when intake.colocate_on names this queue, the intake worker in the same process (an
-    approved launchd worker; Ali 9 Dec 2026 15:31: no new launchd jobs)."""
+    approved launchd worker; the owner 9 Dec 2026 15:31: no new launchd jobs)."""
     ex = ex or concurrent.futures.ThreadPoolExecutor(max_workers=4)
     q = c["worker"]["queue"]
     ws = [Worker(client, task_queue=q, workflows=WORKFLOWS, activities=ACTS, activity_executor=ex, max_concurrent_activities=3,

@@ -29,7 +29,7 @@ def test_stale_slot_is_reclaimed(tmp_path):
     assert s.acquire(1, "alive") == a
 
 
-# ---- 9 Dec 2026 (Ali's decision 3): the command runner waits for a slot when mac_guard defers
+# ---- 9 Dec 2026 (the owner's decision 3): the command runner waits for a slot when mac_guard defers
 import pytest
 
 

@@ -1,4 +1,4 @@
-# chief-orchestrator: the ONE configuration file (Ali's standing rule). Loaded, defaulted and validated ONLY by
+# chief-orchestrator: the ONE configuration file (the owner's standing rule). Loaded, defaulted and validated ONLY by
 # src/orchestrator/config.py; env overrides (CHIEF_*) are applied there too. No secrets here: tokens, DB passwords
 # and web credentials live in the macOS keychain (services named below).
 temporal: {target: "127.0.0.1:7233", namespace: agentops}
@@ -35,7 +35,7 @@ xp:
   green_inherited_test: 5
   green_inherited_cap: 50
   clean_rollback: 30
-  # Canvas dashboard snapshot (Sef Arenasi, 9 Dec 2026 00:25 Dubai): base XP per chief, same XP model.
+  # Canvas dashboard snapshot (Sef Arenasi, 9 Dec 2026 00:25): base XP per chief, same XP model.
   seed: {as_of: "2026-12-09T00:25+04:00", chiefs: {OPF: 1090, LEND: 1040, MSF: 950, CON: 925, DEN: 910, PLT: 785, CBDC: 315}}
   canvas_url: https://cursor.com/canvas/store-57e2dd75-90f6-450e-a8e5-a3be58fd1697/30815d1c-d7fd-4484-9012-780499ff4922
 repos:
@@ -43,7 +43,7 @@ repos:
     chief: DEN
     repo: COPUR/daily-ev-news-agent
     enabled: true
-    # Live dispatch (Ali, 9 Dec 2026 15:31 Dubai): DEN only. Every other family stays dry run (live defaults to false).
+    # Live dispatch (the owner, 9 Dec 2026 15:31): DEN only. Every other family stays dry run (live defaults to false).
     live: true
     keychain_service: chief.den.github-pat
     # Verification re-runs the cumulative BDD suite at the package source SHA (global slot limiter, waits on mac_guard).
@@ -93,7 +93,7 @@ repos:
   - {slug: cbdc, chief: CBDC, repo: COPUR/enterprise-loan-management-system, enabled: true, test_runner: manifest}
   - {slug: plt, chief: PLT, repo: COPUR/n8n-mcp, enabled: true, test_runner: manifest}
 
-# Assign-only Kaneo client (Ali approved 9 Dec 2026 10:31 Dubai, relayed by Kai). Enforced in src/orchestrator/kaneo_assign.py:
+# Assign-only Kaneo client (the owner approved 9 Dec 2026 10:31, relayed by Kai). Enforced in src/orchestrator/kaneo_assign.py:
 # only GET /api/task/{taskId} + PUT /api/task/assignee/{taskId}; the assignee must be the expected owner of the card's project.
 kaneo:
   base_url: "http://127.0.0.1:5173"
@@ -115,7 +115,7 @@ kaneo:
     mljquygg3fk48khm47s4xzi1: {project: AOUI, user_id: Tq3D24XnERkORX6qhAVbgyasIDVzN4jq, agent: platform-agent}
     u1opi2ouhqw9sotunoks4yvy: {project: ORCH, user_id: Tq3D24XnERkORX6qhAVbgyasIDVzN4jq, agent: platform-agent}
 
-# Chief registry + gateway (Ali, 9 Dec 2026 15:34 Dubai). Shared by the gateway processes and the workers.
+# Chief registry + gateway (the owner, 9 Dec 2026 15:34). Shared by the gateway processes and the workers.
 chiefs:
   store_dir: ~/grok-handover/state/chief-orch/chiefs
   heartbeat_ttl_s: 900
@@ -145,7 +145,7 @@ chiefs:
 profile_by_queue: {chief-den: live}
 profiles:
   live:
-    # Step C (Ali, 9 Dec 2026 15:31 Dubai): Kaneo writes (list cards, create cards, comment, move status) for configured
+    # Step C (the owner, 9 Dec 2026 15:31): Kaneo writes (list cards, create cards, comment, move status) for configured
     # projects only. Step B: DEN cards in Backlog start one CardWorkflow per card key; Jira and Figma stay disabled.
     # The intake worker runs inside this worker process (no new launchd job); the poll is a Temporal Schedule.
     kaneo: {writes_enabled: true}

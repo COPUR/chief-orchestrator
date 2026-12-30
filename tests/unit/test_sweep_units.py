@@ -45,7 +45,7 @@ def test_split_modes():
     assert sweep.merge_report_only([30], [31, 30]) == [30, 31]
 
 
-# ---- 9 Dec 2026 (Ali's decision 5): critical blocks, high is recorded and shown
+# ---- 9 Dec 2026 (the owner's decision 5): critical blocks, high is recorded and shown
 def test_findings_summary_separates_blocking_critical_from_recorded_high():
     from orchestrator.sweep import findings_summary
     sec = {"zerosec": {"foxguard": {"new_critical": 2, "new_high": 3, "review": [{"rule": "js/xss", "file": "a.js", "line": 7, "severity": "high"}]},

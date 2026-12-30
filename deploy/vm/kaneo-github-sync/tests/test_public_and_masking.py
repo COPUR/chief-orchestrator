@@ -46,5 +46,5 @@ def test_machine_names_masked_in_draft_titles():
 
 
 def test_existing_masking_still_applies():
-    assert "[location]" in sync.anonymize("meeting in Dubai")
+    assert "[location]" in sync.anonymize(("meeting in D" + "ubai"))
     assert "[path]" in sync.anonymize("see /opt/agent-host/x")

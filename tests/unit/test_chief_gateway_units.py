@@ -1,4 +1,4 @@
-"""Chief gateway MCP (Ali, 9 Dec 2026 15:34 + 15:35 Dubai): register_chief / heartbeat / deregister / list_chiefs plus the
+"""Chief gateway MCP (the owner, 9 Dec 2026 15:34 + 15:35): register_chief / heartbeat / deregister / list_chiefs plus the
 pull tools next_work / report_progress / complete_work, all behind a per-chief token (SHA-256 hash only in the vault) and
 RBAC: chief.self may act only on itself, orchestrator.admin on any chief, everything else is denied (default deny).
 Progress and completion are signalled back to the card's CardWorkflow."""

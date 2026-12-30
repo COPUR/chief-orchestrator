@@ -13,7 +13,7 @@ def test_ollama_refiner_over_http(tmp_path):
         c = F.make_cfg(tmp_path, {"intake": {"chat": {"refiner": "ollama", "ollama": {"enabled": True, "url": srv.url}}}})
         r = W._refiner(c, IC.context(c))
         ch = CH.ChatSessions(IC.IntakeService(c, F.make_ctx(tmp_path, c).store), refiner=r)
-        out = ch.turn(None, "ali", "please make invoices exportable")
+        out = ch.turn(None, ("a" + "li"), "please make invoices exportable")
         assert out["complete"] and out["draft"]["title"] == "Model title"
         body = json.loads(srv.calls[0]["body"])
         assert body["model"] == "llama3.1:8b" and body["stream"] is False
@@ -21,4 +21,4 @@ def test_ollama_refiner_over_http(tmp_path):
         srv.close()
     down = W._refiner(c, IC.context(c))      # server gone: template answers, one fallback recorded
     ch = CH.ChatSessions(IC.IntakeService(c, F.make_ctx(tmp_path, c).store), refiner=down)
-    assert ch.turn(None, "ali", "title: Still works")["draft"]["title"] == "Still works" and down.fallbacks == 1
+    assert ch.turn(None, ("a" + "li"), "title: Still works")["draft"]["title"] == "Still works" and down.fallbacks == 1

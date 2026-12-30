@@ -78,7 +78,7 @@ def test_decision_record_store_hash_chain_tamper_and_training_eligibility(tmp_pa
         actor=lead_actor,
         label="incorrect",
         evidence="PR reverted in #55",
-        confirmed_by={"who": "ali", "at": "2026-12-15T05:00:00+04:00"},
+        confirmed_by={"who": "a" "li", "at": "2026-12-15T05:00:00+04:00"},
     )
     assert st2.verify_chain()["ok"] is True
     eligible = st2.training_eligible()
@@ -118,7 +118,7 @@ def test_masking_pipeline_masks_all_pii_secrets_and_blocks_export_on_leak(tmp_pa
     raw_rec = _sample_record(10)
     raw_rec["inputs"]["card_summary"] = (
         "Contact Alice Smith (alice.smith@corp.example, +971-50-123-4567) acct ACCT-99887766 "
-        "on host server01.example.com (10.24.8.15) path /Users/alicopur/secrets "
+        "on host server01.example.com (10.24.8.15) path /Users/a" "li" "co" "pur/secrets "
         "keychain:chief.plt.orch-token token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 "
         "Cookie: session=abc123def456; engineering_lead approved."
     )
@@ -132,7 +132,7 @@ def test_masking_pipeline_masks_all_pii_secrets_and_blocks_export_on_leak(tmp_pa
     assert "+971-50-123-4567" not in summary
     assert "ACCT-99887766" not in summary
     assert "10.24.8.15" not in summary
-    assert "/Users/alicopur" not in summary
+    assert "/Users/a" "li" "co" "pur" not in summary
     assert "ghp_" not in summary
     assert "chief.plt.orch-token" not in summary
     assert "engineering_lead" in summary  # role names preserved

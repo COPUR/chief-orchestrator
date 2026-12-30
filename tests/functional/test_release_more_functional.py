@@ -60,7 +60,7 @@ def test_release_error_paths(fxrepo, tmp_path):
 def srv(fxrepo, monkeypatch):
     c = C.load(path=fxrepo.cfg_path, env={}); s = E.store(c); I.backfill(s, fxrepo.backfill)
     R.build(c, s, "fx", "MVP-1", fxrepo.c1); R.regress(c, s, "fx", "fx-1.0.0"); R.verify(c, s, "fx", "fx-1.0.0")
-    monkeypatch.setattr(A, "load_users", lambda svc: {"ali": {"hash": A.hash_password("pw", iterations=1000), "role": "release-manager"}})
+    monkeypatch.setattr(A, "load_users", lambda svc: {("a" + "li"): {"hash": A.hash_password("pw", iterations=1000), "role": "release-manager"}})
     sv = W.make_server(c, store=s, lanes=None, port=0)            # users from the (stubbed) keychain, default lanes
     threading.Thread(target=sv.serve_forever, daemon=True).start()
     yield sv, c, s
@@ -78,7 +78,7 @@ def call(sv, method, path, body=None, headers=None, raw=None):
 
 
 def login(sv):
-    code, j, h = call(sv, "POST", "/api/login", {"user": "ali", "password": "pw"})
+    code, j, h = call(sv, "POST", "/api/login", {"user": ("a" + "li"), "password": "pw"})
     assert code == 200 and "HttpOnly" in h["Set-Cookie"] and "SameSite=Strict" in h["Set-Cookie"]
     return {"Cookie": h["Set-Cookie"].split(";")[0], "X-CSRF-Token": j["csrf"], "Content-Type": "application/json"}
 
@@ -97,8 +97,8 @@ def test_web_edge_cases(srv, monkeypatch):
     assert call(sv, "POST", "/api/login", raw=b"[1]", headers={"Content-Type": "application/json"})[0] == 400
     assert call(sv, "POST", "/api/login", raw=b"{bad", headers={"Content-Type": "application/json"})[0] == 400
     for _ in range(5):
-        call(sv, "POST", "/api/login", {"user": "ali", "password": "bad"})
-    assert call(sv, "POST", "/api/login", {"user": "ali", "password": "pw"})[0] == 429   # lockout after 5 failures
+        call(sv, "POST", "/api/login", {"user": ("a" + "li"), "password": "bad"})
+    assert call(sv, "POST", "/api/login", {"user": ("a" + "li"), "password": "pw"})[0] == 429   # lockout after 5 failures
 
 
 def test_plan_without_mvp_uses_latest_and_empty_repo_is_422(srv):

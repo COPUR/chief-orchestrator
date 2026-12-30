@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run the WHOLE cumulative suite (Phase 0 and canary included) with REAL coverage (no omits, no pragmas) and write var/kpi.json.
-# Ali, 9 Dec 2026 09:58 Dubai: measurement always runs the full suite on isolated queues; it is gated only by waiting for
+# Owner, 9 Dec 2026 09:58: measurement always runs the full suite on isolated queues; it is gated only by waiting for
 # mac_guard, never by skipping tests.
 # Isolated queues: CHIEF_QUEUE=chief-measure-$$ for workers started by tests, CHIEF_ACCEPTANCE_QUEUE=chief-acceptance-$$
 # for the Phase 0 acceptance worker. Neither is a live queue served by the launchd workers; config refuses that.

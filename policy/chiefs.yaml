@@ -51,7 +51,7 @@ chiefs:
     max_nudges: 3
   CBDC:
     task_queue: chief-cbdc
-    repos: [COPUR/enterprise-loan-management-system]  # Gap 3: unchanged pending EL/Ali decision
+    repos: [COPUR/enterprise-loan-management-system]  # Gap 3: unchanged pending EL/owner decision
     github_app: linux-agent-host-pilot
     wip_limit: 2
     activities_per_second: 2

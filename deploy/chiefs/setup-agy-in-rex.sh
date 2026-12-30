@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # setup-agy-in-rex.sh - install deploy/chiefs/agy-in-rex and route /opt/agent-host/bin/agy_dispatch.sh through it.
-# EL-127 (Ali, 24 Dec 2026 14:32 TSI: "agy seflere buradan baglansin"). Idempotent. Restarts no worker:
+# EL-127 (the owner, 24 Dec 2026 14:32 TSI: "agy seflere buradan baglansin"). Idempotent. Restarts no worker:
 # agy_dispatch.sh is replaced atomically (rename), so a dispatch already running keeps its old copy, and the
 # next dispatch of every family picks up the new one.
 #

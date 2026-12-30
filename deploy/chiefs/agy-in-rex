@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# agy-in-rex - run the agy CLI inside the family's named Rex session (chief-<family>), so Ali can attach
+# agy-in-rex - run the agy CLI inside the family's named Rex session (chief-<family>), so the owner can attach
 # from the Rex app (Mac/iPhone over Tailscale, agent-host.tail2fc9d0.ts.net:7297), watch the live agy run
 # and step in. Called by /opt/agent-host/bin/agy_dispatch.sh in place of agy, with agy's own arguments.
 #
-# EL-127 (Ali, 24 Dec 2026 14:32 TSI: "agy seflere buradan baglansin").
+# EL-127 (the owner, 24 Dec 2026 14:32 TSI: "agy seflere buradan baglansin").
 #
 # Contract with the caller (same as agy):
 #   - stdin is passed to agy (some callers pipe the prompt)

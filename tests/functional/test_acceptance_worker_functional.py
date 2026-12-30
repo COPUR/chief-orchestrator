@@ -1,4 +1,4 @@
-"""Functional (Ali approved 9 Dec 2026 09:58 Dubai): the Phase 0 acceptance worker runs on its own queue and the A2 kill
+"""Functional (the owner approved 9 Dec 2026 09:58): the Phase 0 acceptance worker runs on its own queue and the A2 kill
 targets only the worker the test started (tracked pid + CHIEF_QUEUE read from the process), never a launchd worker."""
 import os, pathlib, signal, subprocess, sys, time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "src"))

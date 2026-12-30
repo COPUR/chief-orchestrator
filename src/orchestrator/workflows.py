@@ -144,7 +144,7 @@ class CardWorkflow:
         return not self.aborted
 
     async def _live_dispatch(self, inp, card, spec) -> bool:
-        """Live (Ali, 9 Dec 2026 15:31/15:34/15:35 Dubai): only a registered, healthy chief gets the card; it pulls it with
+        """Live (the owner, 9 Dec 2026 15:31/15:34/15:35): only a registered, healthy chief gets the card; it pulls it with
         next_work. While waiting for its report the chief's heartbeat is checked every health_check_s; a lapsed chief's
         card returns to the queue (escalation recorded) and is dispatched again to the next healthy chief."""
         chief, key = inp["chief"], inp["card_key"]

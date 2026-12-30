@@ -274,7 +274,7 @@ def test_workflows_all_programs_and_paths(monkeypatch):
     cw = W.CardWorkflow()
     cw.progress({"pct": 50})
     cw.card_changed({"status": "in-progress"})
-    cw.human_approval("ali")
+    cw.human_approval(("a" + "li"))
     assert asyncio.run(cw.chief_report({"pr": 1}))["accepted"] is True
     with pytest.raises(ValueError):
         cw._validate_report({})

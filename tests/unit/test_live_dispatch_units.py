@@ -1,4 +1,4 @@
-"""Live dispatch for DEN only (Ali, 9 Dec 2026 15:31 Dubai). Unit level:
+"""Live dispatch for DEN only (the owner, 9 Dec 2026 15:31). Unit level:
 - per-family live flag in the single config loader (repos[].live, only with enabled), chiefs section validated;
 - the four merge gates (CI green, coverage > 85 with no exclusions, cumulative manifest passes with nothing deleted or
   skipped, architect approval on the current head) plus TDD / security / policy;
@@ -124,7 +124,7 @@ def test_ci_and_architect_approval_gates():
     assert "security" in MG.blocking(MG.merge_gates(tdd=tdd(), **{**GOOD, "sec": {"ok": False}}))
 
 
-# ---------------------------------------------------------------- Kaneo client (widened, Ali 15:31)
+# ---------------------------------------------------------------- Kaneo client (widened, the owner 15:31)
 class FakeT:
     def __init__(self):
         self.calls = []
