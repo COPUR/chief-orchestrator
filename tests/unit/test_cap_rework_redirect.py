@@ -181,3 +181,26 @@ def test_temporal_feed_redirects_cap_reached_to_rework_intake(monkeypatch):
     assert calls and calls[0]["family"] == "DEN"
     assert state["branch"] == "cap-rework"
     assert state["next_card"] == "DEN-201"
+
+
+def test_lend_rework_uses_configured_kaneo_project(tmp_path):
+    seen = {}
+
+    def creator(**kwargs):
+        seen.update(kwargs)
+        return {"card_key": "ELMS-163", "task_id": "task-lend"}
+
+    res = CF.plan_cap_rework_intake(
+        "LEND",
+        repo="COPUR/enhanced-loan-management",
+        open_prs=[{"number": 26, "title": "oldest", "headRefName": "feat/lend", "headRefOid": "lll", "createdAt": "2026-12-25T16:11:07Z"}],
+        intake_dir=tmp_path / "intake",
+        state_path=tmp_path / "state.json",
+        gate_b_reasons={"26": ["ci_failed", "coverage_below_85", "manifest_broken"]},
+        family_has_open_debt=True,
+        kaneo_creator=creator,
+        kaneo_project="ELMS",
+    )
+    assert seen["project"] == "ELMS"
+    assert res["card_key"] == "ELMS-163"
+    assert res["pr_number"] == 26
