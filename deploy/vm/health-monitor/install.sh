@@ -14,6 +14,7 @@ ROOT=$(cd "$HERE/../../.." && pwd)
 DEST=/opt/agent-host/vm-health-watchdog
 install -d -m 755 "$DEST"
 install -m 755 "$ROOT/src/orchestrator/health_monitor.py" "$DEST/health_monitor.py"
+install -m 644 "$ROOT/src/orchestrator/telegram_send.py" "$DEST/telegram_send.py"
 sed -e "s|SERVICE_USER|$SERVICE_USER|g" -e "s|SERVICE_HOME|$SERVICE_HOME|g" \
   "$HERE/vm-health-watchdog.service" > /etc/systemd/system/vm-health-watchdog.service
 chmod 644 /etc/systemd/system/vm-health-watchdog.service

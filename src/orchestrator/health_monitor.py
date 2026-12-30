@@ -155,27 +155,39 @@ def sanitize(text: str, cfg: dict | None = None) -> str:
     return text
 
 
+def _telegram_send_module():
+    """Shared sender (DNS fallback + failure accounting), as package or sibling file."""
+    try:
+        from . import telegram_send as ts  # package import
+        return ts
+    except ImportError:
+        import importlib.util
+
+        path = Path(__file__).resolve().with_name("telegram_send.py")
+        spec = importlib.util.spec_from_file_location("telegram_send", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+        return mod
+
+
 def send_telegram(cfg: dict, text: str) -> dict:
-    """Use the orchestrator's existing Telegram credentials and owner chat."""
+    """Use the orchestrator's existing Telegram credentials and owner chat.
+
+    Delivery goes through the shared sender: system DNS first, public-DNS fallback
+    (1.1.1.1/8.8.8.8, pinned IP, correct SNI and Host) with backoff. Consecutive
+    failures are counted in the monitor state dir; after 2 an alert goes out
+    through the fallback path.
+    """
     e = read_env_file(cfg["telegram_env"])
     token = e.get("TELEGRAM_BOT_TOKEN", "")
     chat = e.get("TELEGRAM_ALLOWED_CHAT_ID") or e.get("TELEGRAM_CHAT_ID", "")
     if not token or not chat:
         raise RuntimeError("telegram configuration missing")
-    payload = json.dumps({"chat_id": chat, "text": sanitize(text, cfg),
-                          "disable_web_page_preview": True}).encode("utf-8")
-    req = urllib.request.Request(
-        f"{cfg['telegram_api']}/bot{token}/sendMessage", data=payload,
-        headers={"Content-Type": "application/json"}, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            result = json.loads(resp.read().decode("utf-8"))
-    except Exception as exc:
-        # Exception strings can contain the request URL; never propagate them.
-        raise RuntimeError(f"telegram delivery failed ({type(exc).__name__})") from None
-    if not result.get("ok"):
-        raise RuntimeError("telegram delivery rejected")
-    return {"message_id": (result.get("result") or {}).get("message_id"),
+    ts = _telegram_send_module()
+    res = ts.deliver(token, chat, sanitize(text, cfg), state_dir=cfg["state_dir"], source="health-monitor")
+    if not res.get("ok"):
+        raise RuntimeError(f"telegram delivery failed ({res.get('error')})")
+    return {"message_id": res.get("message_id"),
             "sent_at": dt.datetime.now().astimezone().isoformat(timespec="seconds")}
 
 
