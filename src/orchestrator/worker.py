@@ -70,6 +70,7 @@ def install_runtime_debt_store(c: dict):
         return None
     debt_store = DE.open_debt_store(c)
     CF.set_chief_feed_runtime_hooks(debt_store=debt_store)
+    CF._RUNTIME_HOOKS["recheck_dispatch_debt"] = True
     GBP.set_gate_b_runtime_hooks(debt_store=debt_store)
     return debt_store
 

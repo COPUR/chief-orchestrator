@@ -407,6 +407,29 @@ async def _dispatch_pending(client: Any, fam: str, state_path: pathlib.Path) -> 
     return changed
 
 
+_RECONCILE_LOCK_TIMEOUT_S = 40.0
+
+
+async def _wait_for_reconcile_lock(fd: int, fam: str) -> None:
+    import asyncio
+    import fcntl
+    import time
+
+    from temporalio.exceptions import ApplicationError
+
+    deadline = time.monotonic() + _RECONCILE_LOCK_TIMEOUT_S
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                # A retryable failure, never a silent successful skip.
+                raise ApplicationError(f"timed out waiting for refusal reconciliation lock for {fam}")
+            await asyncio.sleep(min(0.05, remaining))
+
+
 @activity.defn(name="reconcile_missing_tier_refusals")
 async def reconcile_missing_tier_refusals_activity(family: str) -> dict[str, Any]:
     """Scan chief history for past missing-tier refusals; close, redispatch or send each for re-authoring once."""
@@ -419,9 +442,23 @@ async def reconcile_missing_tier_refusals_activity(family: str) -> dict[str, Any
     fam = str(family or "").strip().upper()
     rdir = default_reauthor_dir()
     state_path = rdir / "missing-tier-reconcile.json"
+    skipped = {"family": fam, "status": "skipped_no_live_chief", "results": []}
     try:
+        from temporalio.client import WorkflowExecutionStatus
+        from temporalio.service import RPCError, RPCStatusCode
+
         client = await connect()
+        handle = client.get_workflow_handle(f"chief-{fam}")
+        describe = getattr(handle, "describe", None)
+        if callable(describe):
+            desc = await describe()
+            if desc.status not in (None, WorkflowExecutionStatus.RUNNING):
+                return skipped
         refusals = await _history_refusals(client, f"chief-{fam}", fam)
+    except RPCError as exc:
+        if exc.status == RPCStatusCode.NOT_FOUND:
+            return skipped
+        return {"family": fam, "status": "history_unreadable", "error": type(exc).__name__, "results": []}
     except Exception as exc:  # history unreadable: report, never block the feed
         return {"family": fam, "status": "history_unreadable", "error": type(exc).__name__, "results": []}
 
@@ -436,11 +473,9 @@ async def reconcile_missing_tier_refusals_activity(family: str) -> dict[str, Any
         return {"family": fam, "status": "dispatch_records_unreadable", "error": type(exc).__name__, "results": []}
 
     rdir.mkdir(parents=True, exist_ok=True)
+    # All families write the same state file, so they serialize on one lock and wait their turn.
     with open(rdir / ".reconcile.lock", "a", encoding="utf-8") as lock:
-        try:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return {"family": fam, "status": "busy", "results": []}
+        await _wait_for_reconcile_lock(lock.fileno(), fam)
         out = reconcile_refused_cards(
             refusals, state_path=state_path, reauthor_dir=rdir, dispatch_records=records, redispatch=True
         )

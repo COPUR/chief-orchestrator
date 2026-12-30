@@ -1742,6 +1742,9 @@ def attach_open_debt_to_approved_order(
     fam_u = str(family or "").strip().upper()
     repo = str(order.get("repo") or "").strip() or None
     open_debts = _read_open_debts(fam_u, repo, debt_store=debt_store)
+    if _RUNTIME_HOOKS.get("recheck_dispatch_debt"):
+        from . import debt_reconcile as _dr
+        open_debts = _dr.active_dispatch_debt(open_debts)
     open_debts, _debt_sel = _select_dispatch_debt(open_debts, pr_state=pr_state)
     debt_ids = [str(d["debt_id"]) for d in open_debts if d.get("debt_id")]
     if not debt_ids:

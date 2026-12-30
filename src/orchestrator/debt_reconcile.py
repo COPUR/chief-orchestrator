@@ -3,10 +3,11 @@
 Applies, in order:
   (a) resolve open debt whose source PR is closed (source_pr_closed) or merged and landed
       (source_pr_merged). A merged PR whose merge is not confirmed landed stays open.
-  (b) deduplicate identical findings per family on repo, rule/category, file and normalized
-      message; the oldest stays canonical and the others become duplicates linked to it.
-  (c) resolve a finding that a later Gate B decision on the same PR, or a later Gate A approval
-      of the same card, no longer reports (no_longer_reported).
+  (b) resolve a finding that a later Gate B decision on the same PR, or a later Gate A approval
+      of the same card, no longer reports (no_longer_reported). Internal orchestrator debt is excluded.
+  (c) deduplicate identical findings per family on repo, rule/category, file and normalized
+      message; the oldest still-active finding stays canonical and the others link to it.
+      Repair duplicates whose canonical is no longer open.
 
 Dry-run plans and audits without changing debt. Apply is idempotent: only open rows change.
 """
@@ -131,17 +132,62 @@ def _latest_gate_b_after(history: list[Mapping[str, Any]], repo: str, number: in
     return best
 
 
+def index_gate_b_history(history: list[Mapping[str, Any]] | None) -> dict[tuple[str, int], list[Mapping[str, Any]]]:
+    idx: dict[tuple[str, int], list[Mapping[str, Any]]] = {}
+    for rec in history or []:
+        try:
+            key = (str(rec.get("repo") or ""), int(rec.get("pr_number")))
+        except (TypeError, ValueError):
+            continue
+        idx.setdefault(key, []).append(rec)
+    return idx
+
+
+def superseded_ref(
+    d: Mapping[str, Any],
+    *,
+    gate_b_index: Mapping[tuple[str, int], list[Mapping[str, Any]]],
+    gate_a_approvals: Mapping[str, Mapping[str, Any]] | None = None,
+) -> str | None:
+    """Evidence that a later gate decision superseded this debt, or None if it is still active."""
+    gate = str(d.get("gate") or "").lower()
+    created = _parse_ts(d.get("created_at"))
+    if gate == "gate_b":
+        # Internal orchestrator debt is closed only when its source PR ends or it is explicitly cleared.
+        if not _de.is_gate_b_reported_debt(d):
+            return None
+        ref = _de.debt_pr_ref(d)
+        if ref is None:
+            return None
+        later = _latest_gate_b_after(list(gate_b_index.get(ref, [])), ref[0], ref[1], created)
+        if later is None:
+            return None
+        reasons = {str(x).strip().lower() for x in (later.get("reasons") or [])}
+        if gate_b_reason_code(str(d.get("finding") or "")) not in reasons:
+            return f"{ref[0]}#{ref[1]}@{later.get('timestamp_utc')}"
+    elif gate == "gate_a":
+        ap = (gate_a_approvals or {}).get(str(d.get("card_key") or "").strip())
+        if not isinstance(ap, Mapping):
+            return None
+        at = _parse_ts(ap.get("approved_at"))
+        if at is not None and created is not None and at > created:
+            return f"gate-a-approval:{d.get('card_key')}"
+    return None
+
+
 def plan_family(
     open_debts: list[Mapping[str, Any]],
     *,
     pr_info: Callable[[str, int], Mapping[str, Any] | None],
     gate_b_history: list[Mapping[str, Any]] | None = None,
     gate_a_approvals: Mapping[str, Mapping[str, Any]] | None = None,
+    all_debts: list[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     actions: list[dict[str, Any]] = []
     notes: list[dict[str, Any]] = []
     remaining: list[Mapping[str, Any]] = []
     pr_cache: dict[tuple[str, int], Mapping[str, Any] | None] = {}
+    b_index = index_gate_b_history(gate_b_history)
 
     def info(ref: tuple[str, int]) -> Mapping[str, Any] | None:
         if ref not in pr_cache:
@@ -151,57 +197,94 @@ def plan_family(
                 pr_cache[ref] = None
         return pr_cache[ref]
 
-    for d in open_debts:
+    def emit(d: Mapping[str, Any], reason: str, ref: str, *, note: str = "", duplicate_of: str = "") -> None:
+        act = _action(d, reason, ref, note=note, duplicate_of=duplicate_of)
         if str(d.get("status") or "open").lower() != "open":
-            continue
+            act["repair"] = True
+            act["target_status"] = "open" if reason == "reopened" else ("duplicate" if reason == "duplicate" else "resolved")
+            act["expected"] = {
+                "status": str(d.get("status") or ""),
+                "resolve_reason": str(d.get("resolve_reason") or ""),
+                "duplicate_of": str(d.get("duplicate_of") or ""),
+            }
+        actions.append(act)
+
+    def active(d: Mapping[str, Any]) -> bool:
         ref = _de.debt_pr_ref(d)
         if ref is not None:
             st = info(ref) or {}
             state = str(st.get("state") or "").strip().lower()
             if state == "closed":
-                actions.append(_action(d, "source_pr_closed", f"{ref[0]}#{ref[1]}"))
-                continue
+                emit(d, "source_pr_closed", f"{ref[0]}#{ref[1]}")
+                return False
             if state == "merged":
                 if st.get("landed") is True:
-                    actions.append(_action(d, "source_pr_merged", f"{ref[0]}#{ref[1]}", note="accepted_and_superseded"))
-                    continue
+                    emit(d, "source_pr_merged", f"{ref[0]}#{ref[1]}", note="accepted_and_superseded")
+                    return False
                 notes.append(_action(d, "merge_not_landed" if st.get("landed") is False else "merge_landing_unknown",
                                      f"{ref[0]}#{ref[1]}"))
-        remaining.append(d)
+        evidence = superseded_ref(d, gate_b_index=b_index, gate_a_approvals=gate_a_approvals)
+        if evidence is not None:
+            emit(d, "no_longer_reported", evidence)
+            return False
+        return True
+
+    seen: set[str] = set()
+    for d in open_debts:
+        if str(d.get("status") or "open").lower() != "open":
+            continue
+        seen.add(str(d.get("debt_id") or ""))
+        if active(d):
+            remaining.append(d)
+
+    for d in all_debts or []:
+        did = str(d.get("debt_id") or "")
+        if did in seen:
+            continue
+        if (d.get("status") == "resolved" and d.get("resolve_reason") == "no_longer_reported"
+                and str(d.get("gate") or "").lower() == "gate_b" and not _de.is_gate_b_reported_debt(d)):
+            if active(d):
+                remaining.append(d)
+
+    def order_key(x: Mapping[str, Any]) -> tuple[str, str]:
+        return (str(x.get("created_at") or ""), str(x.get("debt_id") or ""))
 
     groups: dict[tuple[str, ...], list[Mapping[str, Any]]] = {}
     for d in remaining:
         groups.setdefault(dedup_key(d), []).append(d)
-    survivors: list[Mapping[str, Any]] = []
-    for items in groups.values():
-        ordered = sorted(items, key=lambda x: (str(x.get("created_at") or ""), str(x.get("debt_id") or "")))
-        canonical = ordered[0]
-        survivors.append(canonical)
-        for dup in ordered[1:]:
-            actions.append(_action(dup, "duplicate", str(canonical.get("debt_id") or ""),
-                                   duplicate_of=str(canonical.get("debt_id") or "")))
 
-    approvals = gate_a_approvals or {}
-    for d in survivors:
-        gate = str(d.get("gate") or "").lower()
-        created = _parse_ts(d.get("created_at"))
-        if gate == "gate_b":
-            ref = _de.debt_pr_ref(d)
-            if ref is None:
-                continue
-            later = _latest_gate_b_after(gate_b_history or [], ref[0], ref[1], created)
-            if later is None:
-                continue
-            reasons = {str(x).strip().lower() for x in (later.get("reasons") or [])}
-            if gate_b_reason_code(str(d.get("finding") or "")) not in reasons:
-                actions.append(_action(d, "no_longer_reported", f"{ref[0]}#{ref[1]}@{later.get('timestamp_utc')}"))
-        elif gate == "gate_a":
-            ap = approvals.get(str(d.get("card_key") or "").strip())
-            if not isinstance(ap, Mapping):
-                continue
-            at = _parse_ts(ap.get("approved_at"))
-            if at is not None and created is not None and at > created:
-                actions.append(_action(d, "no_longer_reported", f"gate-a-approval:{d.get('card_key')}"))
+    canonical_by_key: dict[tuple[str, ...], str] = {}
+    open_canonical: set[str] = set()
+    for key, items in groups.items():
+        # Existing open debt stays canonical ahead of previously closed records.
+        ordered = sorted(items, key=lambda x: (str(x.get("status") or "open").lower() != "open", order_key(x)))
+        canonical = ordered[0]
+        cid = str(canonical.get("debt_id") or "")
+        canonical_by_key[key] = cid
+        open_canonical.add(cid)
+        if str(canonical.get("status") or "open").lower() != "open":
+            emit(canonical, "reopened", str(canonical.get("src_ref") or "reconcile"), note="internal_debt_wrongly_resolved")
+        for dup in ordered[1:]:
+            emit(dup, "duplicate", cid, duplicate_of=cid)
+
+    orphans: list[Mapping[str, Any]] = []
+    for d in all_debts or []:
+        if _de._is_duplicate(d) and str(d.get("duplicate_of") or "") not in open_canonical:
+            orphans.append(d)
+    for d in sorted(orphans, key=order_key):
+        if not active(d):
+            continue
+        key = dedup_key(d)
+        cid = canonical_by_key.get(key)
+        if cid is None:
+            cid = str(d.get("debt_id") or "")
+            canonical_by_key[key] = cid
+            open_canonical.add(cid)
+            emit(d, "reopened", str(d.get("src_ref") or "reconcile"), note="orphaned_duplicate_promoted")
+        elif str(d.get("duplicate_of") or "") != cid or d.get("status") != "duplicate":
+            emit(d, "duplicate", cid, duplicate_of=cid, note="orphaned_duplicate_relinked")
+    # Make replacement canonical records open before linking other records to them.
+    actions.sort(key=lambda a: 0 if a.get("reason") == "reopened" else 1)
     return {"actions": actions, "notes": notes}
 
 
@@ -238,8 +321,16 @@ def reconcile_debt(
 ) -> dict[str, Any]:
     mode = "apply" if apply else "dry_run"
     run_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    fams = [str(f).strip().upper() for f in (families or store.families_with_open_debt()) if str(f).strip()]
+    selected = families
+    if not selected:
+        selected = list(store.families_with_open_debt())
+        repair_families = getattr(store, "families_needing_repair", None)
+        if callable(repair_families):
+            selected = sorted(set(selected) | set(repair_families()))
+    fams = [str(f).strip().upper() for f in selected if str(f).strip()]
     resolved = {r: 0 for r in REASONS}
+    reopened = 0
+    repaired_closed = 0
     before: dict[str, int] = {}
     after: dict[str, int] = {}
     audit: list[dict[str, Any]] = []
@@ -247,25 +338,43 @@ def reconcile_debt(
     for fam in fams:
         rows = list(store.open_debt_for(family=fam))
         before[fam] = len(rows)
-        plan = plan_family(rows, pr_info=pr_info, gate_b_history=gate_b_history, gate_a_approvals=gate_a_approvals)
+        read_all = getattr(store, "all_debt_for", None)
+        all_rows = list(read_all(family=fam)) if callable(read_all) else None
+        plan = plan_family(rows, pr_info=pr_info, gate_b_history=gate_b_history, gate_a_approvals=gate_a_approvals,
+                           all_debts=all_rows)
         for note in plan["notes"]:
             notes_count += 1
             audit.append({**note, "mode": mode, "run_at": run_at, "applied": False})
         for act in plan["actions"]:
             changed = False
             if apply:
-                out = store.mark_resolved(act["debt_id"], reason=act["reason"], ref=act["ref"] or act["src_ref"] or "reconcile",
-                                          duplicate_of=act.get("duplicate_of") or "")
+                if act.get("repair"):
+                    out = store.apply_debt_repair(
+                        act["debt_id"], expected=act["expected"], status=act["target_status"],
+                        reason="" if act["target_status"] == "open" else act["reason"],
+                        ref=act["ref"] or act["src_ref"] or "reconcile",
+                        duplicate_of=act.get("duplicate_of") or "",
+                    )
+                else:
+                    out = store.mark_resolved(act["debt_id"], reason=act["reason"], ref=act["ref"] or act["src_ref"] or "reconcile",
+                                              duplicate_of=act.get("duplicate_of") or "")
                 changed = bool(out.get("changed"))
             if (not apply) or changed:
-                resolved[act["reason"]] = resolved.get(act["reason"], 0) + 1
+                if act.get("repair"):
+                    if act.get("target_status") == "open":
+                        reopened += 1
+                    else:
+                        repaired_closed += 1
+                else:
+                    resolved[act["reason"]] = resolved.get(act["reason"], 0) + 1
                 audit.append({**act, "mode": mode, "run_at": run_at, "applied": bool(apply and changed)})
         after[fam] = len(store.open_debt_for(family=fam))
     audit.append({"event": "reconcile_run", "mode": mode, "run_at": run_at, "families": fams,
-                  "before": before, "after": after, "resolved": resolved, "notes": notes_count})
+                  "before": before, "after": after, "resolved": resolved, "reopened": reopened, "repaired_closed": repaired_closed,
+                    "notes": notes_count})
     _append_audit(pathlib.Path(audit_path), audit)
     return {"mode": mode, "run_at": run_at, "before": before, "after": after, "resolved": resolved,
-            "notes": notes_count, "families": fams}
+            "reopened": reopened, "repaired_closed": repaired_closed, "notes": notes_count, "families": fams}
 
 
 def _gh_env() -> dict[str, str]:
@@ -386,6 +495,141 @@ def run_configured_reconcile(*, apply: bool, families: list[str] | None = None) 
     audit = _HOOKS.get("audit_path") or default_audit_path()
     return reconcile_debt(store, families=families, apply=apply, audit_path=audit, pr_info=pr_info,
                           gate_b_history=history, gate_a_approvals=approvals)
+
+
+def active_dispatch_debt(debts: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Return debt that is open and has not been superseded by a later gate decision."""
+    if not debts:
+        return []
+    history = _HOOKS.get("gate_b_history")
+    approvals = _HOOKS.get("gate_a_approvals")
+    if history is None:
+        history = load_gate_b_history() if any(str(d.get("gate") or "").lower() == "gate_b" for d in debts) else []
+    if approvals is None:
+        approvals = load_gate_a_approvals() if any(str(d.get("gate") or "").lower() == "gate_a" for d in debts) else {}
+    idx = index_gate_b_history(history)
+    return [
+        dict(d) for d in debts
+        if str(d.get("status") or "open").lower() == "open"
+        and superseded_ref(d, gate_b_index=idx, gate_a_approvals=approvals) is None
+    ]
+
+
+def recheck_routing_debt(payload: Mapping[str, Any], decision: Mapping[str, Any]) -> dict[str, Any]:
+    """Final routing check: only debt still active at dispatch routing may raise the tier."""
+    from . import chief_feed as CF
+    from . import model_routing as MR
+
+    out = dict(decision)
+    store = CF._RUNTIME_HOOKS.get("debt_store")
+    ids: list[str] = []
+    for raw in list(out.get("debt_ids") or []) + list(payload.get("debt_ids") or []):
+        did = str(raw).strip()
+        if did and did not in ids:
+            ids.append(did)
+    if store is None or not ids:
+        return out
+
+    families: list[str] = []
+    fam = str(payload.get("family") or out.get("family") or "").strip().upper()
+    if fam:
+        families.append(fam)
+    for did in ids:
+        m = re.match(r"^DEBT-([A-Z][A-Z0-9]*)-", did)
+        if m and m.group(1) not in families:
+            families.append(m.group(1))
+
+    rows: list[dict[str, Any]] = []
+    for f in families:
+        rows.extend(store.open_debt_for(family=f))
+    by_id = {str(d.get("debt_id") or ""): d for d in rows}
+
+    repo = str(payload.get("repo") or "").strip()
+    attached = [by_id[i] for i in ids if i in by_id]
+    relevant = list(attached)
+    alternatives = [
+        d for d in rows
+        if str(d.get("family") or "").upper() == fam
+        and (not repo or str(d.get("repo") or "") == repo)
+        and str(d.get("debt_id") or "") not in ids
+    ]
+    current = {str(d["debt_id"]): d for d in active_dispatch_debt(relevant + alternatives)}
+    lookup = CF._RUNTIME_HOOKS.get("pr_state_lookup") or CF._pr_state_lookup
+
+    def eligible(items: list[dict[str, Any]], limit: int) -> list[str]:
+        selected = _de.select_debt_for_dispatch(items, limit=limit, pr_state=lookup)
+        chosen = set(selected["escalating_ids"])
+        return [str(d["debt_id"]) for d in items if str(d["debt_id"]) in chosen]
+
+    kept = eligible([current[i] for i in ids if i in current], max(1, len(ids)))
+    dropped = [i for i in ids if i not in kept]
+    original = [str(i) for i in (out.get("debt_ids") or [])]
+    if not dropped and kept == original:
+        return out
+
+    try:
+        limit = _de.debt_attach_limit()
+    except Exception:
+        limit = _de.DEFAULT_DEBT_ATTACH_LIMIT
+    limit = min(limit, _de.DEFAULT_DEBT_ATTACH_LIMIT)
+
+    # If every carried debt ended, other real open debt for the same family/repo still raises the tier.
+    replacements: list[str] = []
+    if dropped and not kept:
+        candidates = [current[str(d["debt_id"])] for d in alternatives if str(d["debt_id"]) in current]
+        selected = _de.select_debt_for_dispatch(candidates, limit=limit, pr_state=lookup)
+        replacements = list(selected["escalating_ids"])
+    final_ids = (kept + replacements)[:limit]
+
+    note = ""
+    if dropped:
+        note += " dispatch_recheck_removed=" + ",".join(dropped)
+    if replacements:
+        note += " dispatch_recheck_added=" + ",".join(replacements)
+
+    if kept and kept == original[:len(kept)] and len(kept) == len(original) and kept == final_ids:
+        return out
+    if kept and out.get("debt_escalation") is True:
+        # Remaining real debt still escalates; preserve the already scored decision.
+        rationale = re.sub(r" debt_escalation=true debt_ids=\S+(?: uplift=\+\d+)?", "", str(out.get("rationale") or ""))
+        uplift = int(out.get("tier_uplift") or 0)
+        out["debt_ids"] = final_ids
+        out["rationale"] = rationale + f" debt_escalation=true debt_ids={','.join(final_ids)} uplift=+{uplift}" + note
+        return out
+
+    band = _de.resolve_recovery_band({"band": out.get("band"), "routing_decision": out,
+                                      "capability_tier": payload.get("capability_tier")})
+    if not band:
+        band = _de.resolve_recovery_band(payload)
+    if not band:
+        raise MR.MissingRoutingDecisionError("refusing dispatch recheck: no scored band")
+
+    if not final_ids and payload.get("order_path"):
+        op = pathlib.Path(os.path.expanduser(str(payload["order_path"])))
+        if op.is_file():
+            header = op.read_text(encoding="utf-8", errors="replace").split("\n\n", 1)[0]
+            target = re.search(r"(?im)^RoutingTier:[ \t]*(T[1-4])[ \t]*$", header)
+            rework = re.search(r"(?im)^ReworkPr:[ \t]*\d+[ \t]*$", header)
+            if target and rework:
+                # Cap rework stores a reduced band to compensate for debt uplift; keep its per-PR budget tier.
+                target_band = "S" + target.group(1).upper()[1:]
+                if target_band > band:
+                    band = target_band
+
+    rounds = int(out.get("rework_round") or 0)
+    fresh = dict(MR.compute_routing_decision(
+        card_key=str(out.get("card_key") or payload.get("card_key") or fam),
+        family=fam,
+        role=str(out.get("role") or payload.get("role") or "implementer"),
+        band=band,
+        risk_flags=list(out.get("flags") or []),
+        failed_rounds=rounds,
+        debt_ids=final_ids,
+    ))
+    if out.get("prompt_sha256"):
+        fresh["prompt_sha256"] = out["prompt_sha256"]
+    fresh["rationale"] = str(fresh.get("rationale") or "") + note
+    return fresh
 
 
 @activity.defn(name="debt_reconcile_activity")
