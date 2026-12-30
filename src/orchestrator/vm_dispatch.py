@@ -348,9 +348,9 @@ def _record_kaneo(
     if not task_id and card_key:
         # Orders without a TaskId header (e.g. LP-21) still belong to a Kaneo card: resolve it by card key.
         try:
-            import os
+            from . import config as _cfg_lookup
             from . import gate_a_worker as _gaw
-            cfg_path = os.environ.get("CHIEF_CONFIG", "")
+            cfg_path = _cfg_lookup.gate_a_runtime_env()["config_path"]
             task_id = _gaw._resolve_kaneo_task_id(
                 vcfg.get("kaneo_base_url", "http://127.0.0.1:5173"), secret or "", card_key, cfg_path=cfg_path
             ) or ""
