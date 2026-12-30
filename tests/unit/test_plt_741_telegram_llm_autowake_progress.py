@@ -309,3 +309,93 @@ def test_bridge_routes_plain_owner_text_wires_queue_and_copies_stay_identical(tm
     assert (ROOT / "src" / "orchestrator" / "telegram_colab_llm.py").read_bytes() == (
         BRIDGE_DIR / "telegram_colab_llm.py"
     ).read_bytes()
+
+
+def test_health_503_exhaustion_waking_enqueue_manual_llm_on_drain_and_cli_check_health(tmp_path, monkeypatch):
+    import subprocess
+    from unittest.mock import MagicMock
+
+    # 1. Corrupted queue file recovers cleanly as empty
+    bad_q = tmp_path / "corrupt.json"
+    bad_q.write_text("{not-json", encoding="utf-8")
+    assert len(TLLM.DurablePromptQueue(bad_q)) == 0
+    bad_q.write_text('{"not": "list"}', encoding="utf-8")
+    assert len(TLLM.DurablePromptQueue(bad_q)) == 0
+
+    # 2. /health 503 exhaustion tears down session, notifies owner, and retains queue
+    qpath = tmp_path / "q_health.json"
+    queue = TLLM.DurablePromptQueue(qpath)
+    now = [3000.0]
+    sent: list[tuple[str, str]] = []
+    colab_h503 = _FakeColab(included_units=20.0, health_always_503=True)
+    ctrl_h = TLLM.TelegramColabLLMController(
+        owner_chat_id="100000001",
+        colab=colab_h503,
+        sender=lambda cid, txt: sent.append((cid, txt)),
+        llm_querier=lambda p, _a: f"ans:{p}",
+        clock=lambda: now[0],
+        prompt_queue=queue,
+        health_checker=colab_h503.check_health,
+        sleep_fn=lambda s: now.__setitem__(0, now[0] + s),
+    )
+    r_h = ctrl_h.handle_command("100000001", "wait for health")
+    assert r_h["ok"] is False and r_h["code"] == "l4_503_exhausted"
+    assert colab_h503.sessions() == [], "half-started runtime must be torn down on health exhaustion"
+    assert len(queue) == 1
+
+    # 3. Non-503 health error tears down immediately
+    colab_bad = _FakeColab(included_units=20.0)
+    ctrl_bad = TLLM.TelegramColabLLMController(
+        owner_chat_id="100000001",
+        colab=colab_bad,
+        sender=lambda cid, txt: sent.append((cid, txt)),
+        llm_querier=lambda p, _a: "ok",
+        prompt_queue=queue,
+        health_checker=lambda _s, _a: (_ for _ in ()).throw(RuntimeError("fatal crash")),
+        sleep_fn=lambda _s: None,
+    )
+    r_bad = ctrl_bad.handle_command("100000001", "/llm_on")
+    assert r_bad["ok"] is False and r_bad["code"] == "startup_failed"
+    assert colab_bad.sessions() == []
+
+    # 4. Manual /llm_on warm-up drains retained queue; waking=True queues without duplicate wake
+    colab_ok = _FakeColab(included_units=20.0)
+    served_list: list[str] = []
+    ctrl_ok = TLLM.TelegramColabLLMController(
+        owner_chat_id="100000001",
+        colab=colab_ok,
+        sender=lambda cid, txt: sent.append((cid, txt)),
+        llm_querier=lambda p, _a: (served_list.append(p) or f"ok:{p}"),
+        prompt_queue=queue,
+        health_checker=colab_ok.check_health,
+        sleep_fn=lambda _s: None,
+    )
+    ctrl_ok.waking = True
+    r_wk = ctrl_ok.handle_command("100000001", "second while waking")
+    assert r_wk["ok"] is True and r_wk["queued"] is True and r_wk["waking"] is True
+    assert ctrl_ok.resume_pending_queue()["waking"] is True
+    ctrl_ok.waking = False
+
+    r_on = ctrl_ok.handle_command("100000001", "/llm_on")
+    assert r_on["ok"] is True and r_on["served"] == 2
+    assert served_list == ["wait for health", "second while waking"]
+    assert ctrl_ok.resume_pending_queue() == {"ok": True, "served": 0}
+
+    # Pre-queued item drained via resume_pending_queue when session is already active
+    queue.enqueue("third while active", ts=3500.0)
+    r_act = ctrl_ok.resume_pending_queue()
+    assert r_act["ok"] is True and r_act["served"] == 1
+
+    # 5. RealColabLLMCli.check_health executes /health probe via colab upload+exec
+    seen_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, **kw):
+        seen_cmds.append(list(cmd))
+        return MagicMock(returncode=0, stdout="200\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    cli = TLLM.RealColabLLMCli(cli_bin="colab")
+    assert cli.check_health("llm-h1", "hdr-" + "a1b2c3d4") is True
+    assert seen_cmds[0][:4] == ["colab", "upload", "--session", "llm-h1"]
+    assert seen_cmds[1][:4] == ["colab", "exec", "--session", "llm-h1"]
+
