@@ -1,0 +1,14 @@
+[Unit]
+Description=Nightly ML Training Pipeline (PLT-165 / UC-PLT-62)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=__NIGHTLY_ML_USER__
+WorkingDirectory=/opt/agent-host/nightly-ml
+Environment=PATH=__NIGHTLY_ML_HOME__/.local/bin:/opt/agent-host/bin:/usr/local/bin:/usr/bin:/bin
+Environment=NIGHTLY_ML_UNIT_BUDGET=10
+Environment=NIGHTLY_ML_DRY_RUN_DRIVE=1
+ExecStart=/opt/agent-host/nightly-ml/nightly.sh
+NoNewPrivileges=yes

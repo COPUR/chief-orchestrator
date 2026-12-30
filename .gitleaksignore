@@ -1,0 +1,2 @@
+# synthetic non-credential test fixture in locked commit 4a3290fd
+4a3290fd7cfe713bac0c40f8fd0501ea4d688ca8:tests/journey/test_telegram_colab_llm_bridge_locked_journey.py:generic-api-key:126

@@ -1,4 +1,4 @@
-# Free-only CI (Ali, 9 Dec 2026): self-hosted runners only (label copur-free), never a hosted runner, never a paid service.
+# Free-only CI: public repositories use free standard GitHub-hosted Linux runners (Ali, 30 Dec 2026); private repositories use self-hosted runners (label copur-free). Never a paid service.
 # The FULL measurement (bin/measure.sh: unit + functional + integration + acceptance on the isolated acceptance Temporal,
 # coverage >= 85 % branch, kpi.json met) needs the Mac host (keychain, mac_guard, Docker, Temporal) and is run locally on the
 # exact commit before every push; its result is pasted into the PR. These jobs are the host-independent gates.
@@ -14,15 +14,48 @@ permissions:
   contents: read
 jobs:
   docs-and-hygiene:
-    runs-on: [self-hosted, copur-free, linux, arm64]
+    runs-on: "${{ github.event.repository.visibility == 'public' && 'ubuntu-24.04' || fromJSON('[\"self-hosted\", \"copur-free\", \"linux\", \"arm64\"]') }}"
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - name: Set up Python on GitHub-hosted runner
+        if: runner.environment == 'github-hosted'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
       - name: Install pinned dependencies
         run: |
           python3 -m venv .venv-ci
           ln -sfn .venv-ci .venv
           .venv-ci/bin/pip install --quiet -r requirements-dev.txt
+          .venv-ci/bin/pip install --quiet --extra-index-url https://download.pytorch.org/whl/cpu torch==2.6.0+cpu transformers==5.27.1 peft==0.22.0
+      - name: Install checksum-verified security scanners
+        if: runner.environment == 'github-hosted'
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/ci-security-tools"
+          mkdir -p "$dir"
+          curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o "$dir/gitleaks.tar.gz"
+          curl -fsSL https://github.com/aquasecurity/trivy/releases/download/v0.74.0/trivy_0.74.0_Linux-64bit.tar.gz -o "$dir/trivy.tar.gz"
+          curl -fsSL https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64 -o "$dir/osv-scanner"
+          cd "$dir"
+          cat > checksums <<'SUMS'
+          551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz
+          2ae6fe3ee734b7fdf11335663e18c75ea12dccc76062f09f164a3b0f8be4371a  trivy.tar.gz
+          fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8  osv-scanner
+          SUMS
+          sha256sum -c checksums
+          tar xzf gitleaks.tar.gz gitleaks
+          tar xzf trivy.tar.gz trivy
+          chmod +x gitleaks trivy osv-scanner
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Provide runtime Python for systemd verification
+        if: runner.environment == 'github-hosted'
+        run: |
+          sudo mkdir -p /opt/agent-host/chief-orch-runtime/.venv/bin
+          sudo ln -s "$GITHUB_WORKSPACE/.venv-ci/bin/python" /opt/agent-host/chief-orch-runtime/.venv/bin/python
       - name: Docs check, repo hygiene, auth/RBAC, single-loader, and compose limit gates
         run: PYTHONPATH=src .venv-ci/bin/python -m pytest tests/unit/test_docs_architecture.py tests/unit/test_repo_hygiene.py tests/unit/test_auth_units.py tests/unit/test_config_units.py tests/unit/test_container_limits_units.py -q -p no:cacheprovider
       - name: Intake and reports, host-independent (unit + adapter contract + functional; fakes on loopback, no live calls)
@@ -45,13 +78,33 @@ jobs:
             tests/functional/test_release_cli_functional.py \
             tests/functional/test_release_functional.py \
             tests/functional/test_release_more_functional.py \
-            -q -p no:cacheprovider --cov=src/orchestrator --cov-config=.coveragerc --cov-report=term-missing:skip-covered --cov-fail-under=85
+            -q -p no:cacheprovider --cov=src/orchestrator --cov=deploy/vm/nightly-ml --cov-config=.coveragerc --cov-report=term-missing:skip-covered --cov-fail-under=85
   shift-left-security:
-    runs-on: [self-hosted, copur-free, linux, arm64]
+    runs-on: "${{ github.event.repository.visibility == 'public' && 'ubuntu-24.04' || fromJSON('[\"self-hosted\", \"copur-free\", \"linux\", \"arm64\"]') }}"
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Install checksum-verified security scanners
+        if: runner.environment == 'github-hosted'
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/ci-security-tools"
+          mkdir -p "$dir"
+          curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o "$dir/gitleaks.tar.gz"
+          curl -fsSL https://github.com/aquasecurity/trivy/releases/download/v0.74.0/trivy_0.74.0_Linux-64bit.tar.gz -o "$dir/trivy.tar.gz"
+          curl -fsSL https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64 -o "$dir/osv-scanner"
+          cd "$dir"
+          cat > checksums <<'SUMS'
+          551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz
+          2ae6fe3ee734b7fdf11335663e18c75ea12dccc76062f09f164a3b0f8be4371a  trivy.tar.gz
+          fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8  osv-scanner
+          SUMS
+          sha256sum -c checksums
+          tar xzf gitleaks.tar.gz gitleaks
+          tar xzf trivy.tar.gz trivy
+          chmod +x gitleaks trivy osv-scanner
+          echo "$dir" >> "$GITHUB_PATH"
       - name: gitleaks (all history), osv-scanner (lockfiles), trivy fs (no critical findings)
         run: bash bin/ci-security.sh
