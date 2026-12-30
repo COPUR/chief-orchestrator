@@ -56,7 +56,7 @@ flowchart LR
 
 ## 6.5 Supply chain and CI
 
-Free-only: self-hosted runners only, no hosted-runner workflow, no paid API. Gates before any push: full local measurement
+Free-only: standard GitHub-hosted Linux runners when public, self-hosted runners when private, no paid API. Gates before any push: full local measurement
 (`bin/measure.sh`), gitleaks over history, osv-scanner on lockfiles, trivy fs for critical findings. The CI workflow adds the
 host-independent subset on the self-hosted runner.
 

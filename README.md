@@ -89,7 +89,7 @@ external component that is not in `docs/architecture/inventory.yaml`, if an inve
 (on `main`, or on the branch recorded in `branch-files.lock`), or if any Mermaid block does not parse with the real Mermaid
 parser (`tools/mermaid-check`). After a branch changes, refresh the lock with `python tools/docs_snapshot.py write`.
 
-**CI** (`.github/workflows/ci.yml`) is free-only: self-hosted runners only (label `copur-free`), no hosted runners, no paid
+**CI** (`.github/workflows/ci.yml`) is free-only: free standard GitHub-hosted Linux runners when public, self-hosted runners (label `copur-free`) when private, no paid
 service. It runs the docs and hygiene tests and the shift-left security gate (`bin/ci-security.sh`: gitleaks over the whole
 history, osv-scanner on lockfiles, trivy for critical findings). The full measurement needs the Mac host and is run locally on
 the exact commit before each push.
