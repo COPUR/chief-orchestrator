@@ -722,4 +722,13 @@ def render_quota_window_status(
     return (
         f"Kota: Gemini haftalık {w_s}, 5s {f_s} | band={state['band']}{stale_tag} | "
         f"yakım={burn:.2f}%/sa (hedef={pace:.2f}%/sa) | tierler({label}): {tier_str}"
+        f" | bekleyen_floored={_waiting_floored(window_minutes)}"
     )
+
+
+def _waiting_floored(window_minutes: int) -> int:
+    try:
+        from . import quota_budget as _qb
+        return int(_qb.PgBudgetStore().count_waiting(window_minutes=window_minutes))
+    except Exception:
+        return 0

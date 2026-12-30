@@ -506,6 +506,41 @@ def dispatch_vm_chief_order(
                 wf_id, run_id = _info.workflow_id, _info.workflow_run_id
         except Exception:
             wf_id = run_id = None
+        from . import quota_budget as _qb
+        try:
+            verdict = _qb.evaluate_admission(routed)
+        except Exception:
+            verdict = {"admit": True, "wait": False, "reason": "budget_check_unavailable"}
+        if verdict.get("wait"):
+            try:
+                _qb.PgBudgetStore().record_wait(
+                    family=fam,
+                    card_key=card_key or fam,
+                    tier=str(verdict.get("tier") or ""),
+                    band=str(verdict.get("band") or ""),
+                    reason=str(verdict.get("reason") or ""),
+                )
+            except Exception:
+                pass
+            return {
+                "mode": "vm_dispatch",
+                "family": fam,
+                "order": str(order_path),
+                "card_key": card_key,
+                "attempt_key": idem_key,
+                "status": "quota_wait",
+                "reason": str(verdict.get("reason") or "quota_budget"),
+                "tier": str(verdict.get("tier") or ""),
+                "quota_band": str(verdict.get("band") or ""),
+                "bucket": {
+                    "running": verdict.get("running"),
+                    "units_used_hour": verdict.get("units_used_hour"),
+                    "hourly_budget": verdict.get("hourly_budget"),
+                    "reason": verdict.get("reason"),
+                },
+                "waited_seconds": 0,
+                "routing_decision": _mr.build_routing_memo(routed),
+            }
         try:
             _ael.record_dispatch_routing(
                 routed,

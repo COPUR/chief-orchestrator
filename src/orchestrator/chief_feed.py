@@ -2084,6 +2084,28 @@ async def chief_feed_next_approved_order(
             return None
         try:
             enriched = attach_open_debt_to_approved_order(family, nxt)
+            rd_budget = enriched.get("routing_decision") if isinstance(enriched.get("routing_decision"), dict) else {}
+            if rd_budget:
+                from . import quota_budget as _qb
+                verdict = _qb.evaluate_admission(rd_budget)
+                if verdict.get("wait"):
+                    try:
+                        _qb.PgBudgetStore().record_wait(
+                            family=str(family),
+                            card_key=str(enriched.get("card_key") or ""),
+                            tier=str(verdict.get("tier") or ""),
+                            band=str(verdict.get("band") or ""),
+                            reason=str(verdict.get("reason") or ""),
+                        )
+                    except Exception:
+                        pass
+                    ak = str(nxt.get("attempt_key") or "")
+                    ck = str(nxt.get("card_key") or "").strip().upper()
+                    if ak:
+                        skipped_attempts.add(ak)
+                    if ck:
+                        skipped_cards.add(ck)
+                    continue
             if in_red:
                 # RED band: feed priority queues (stalled backlog first, then gate debt) and T1/T2 work;
                 # pause brand-new non-priority feature sets so quota is preserved without idling chiefs.

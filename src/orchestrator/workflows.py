@@ -475,6 +475,21 @@ class ChiefWorkflow:
                         *vmd_args,
                         minutes=50,
                     )
+                if (
+                    isinstance(outcome, dict)
+                    and str(outcome.get("status") or "").lower() == "quota_wait"
+                    and workflow.patched("quota-floor-wait-v1")
+                ):
+                    self.recoveries.append({
+                        "action": "quota_floor_wait",
+                        "family": chief,
+                        "card_key": c.get("card_key", ""),
+                        "reason": outcome.get("reason", ""),
+                        "bucket": outcome.get("bucket"),
+                    })
+                    await workflow.sleep(timedelta(minutes=5))
+                    self.queue.append({**c, "quota_waited_seconds": int(c.get("quota_waited_seconds") or 0) + 300})
+                    return
                 self.vm_dispatches.append(outcome)
                 completed_ok = True
             else:
