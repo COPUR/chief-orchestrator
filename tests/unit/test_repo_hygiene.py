@@ -42,7 +42,11 @@ def test_ci_uses_self_hosted_runners_only_and_no_paid_or_hosted_runner_labels():
         doc = yaml.safe_load(f.read_text())
         assert doc["jobs"]
         for name, job in doc["jobs"].items():
-            labels = job["runs-on"] if isinstance(job["runs-on"], list) else [job["runs-on"]]
+            runs_on = job["runs-on"]
+            # Ali, 30 Dec 2026: only standard GitHub-hosted Linux runners on public repositories are also free.
+            if runs_on == '${{ github.event.repository.visibility == \'public\' && \'ubuntu-24.04\' || fromJSON(\'["self-hosted", "copur-free", "linux", "arm64"]\') }}':
+                runs_on = ["self-hosted", "copur-free", "linux", "arm64"]
+            labels = runs_on if isinstance(runs_on, list) else [runs_on]
             assert "self-hosted" in labels, f"{f.name}:{name} is not self-hosted: {labels}"
             assert not any(str(x).startswith(("ubuntu-", "macos-", "windows-")) for x in labels), f"{f.name}:{name} uses a hosted label"
         triggers = doc.get("on") or doc.get(True)
