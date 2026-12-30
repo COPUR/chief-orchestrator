@@ -33,4 +33,3 @@ Feature: Cross-domain banking business architecture
     Given an architecture document has incomplete evidence
     When the architect completes bdat_ba_service_continuity_catalog
     Then A critical banking service without continuity requirements is reported as an architecture gap
-

@@ -234,8 +234,6 @@ CANONICAL_REPO_MAP: dict[str, set[str]] = {
     },
     "PLT": {
         "COPUR/chief-orchestrator",
-        "COPUR/fintechbankx-platform-observability-sre-operations",
-        "COPUR/fintechbankx-governance-architecture-enablement-enterprise-architecture",
         "COPUR/EV_PNC_docs",
         "COPUR/SmartDock",
         "COPUR/redbank-agentive-enterprise-architecture",
@@ -278,6 +276,18 @@ class RepoRegistry:
     def validate(self, card_key: str, family: str, target_repo: str) -> tuple[bool, str]:
         prefix = card_key.split("-", 1)[0].upper() if "-" in card_key else ""
         fam = family.upper().strip()
+        architecture_repos = {
+            "PLT-BA": "COPUR/fintechbankx-platform-observability-sre-operations",
+            "BDAT-BA": "COPUR/fintechbankx-governance-architecture-enablement-enterprise-architecture",
+        }
+        if fam in architecture_repos:
+            expected = architecture_repos[fam]
+            if prefix == "PLT" and target_repo == expected:
+                return True, "ok"
+            allowed = self._mapping.get(fam, {expected})
+            if target_repo in allowed and prefix in ("PLT", fam):
+                return True, "ok"
+            return False, f"repo mismatch for {card_key}: got {target_repo}, allowed {sorted(allowed)}"
         allowed = self._mapping.get(prefix) or self._mapping.get(fam)
         if not allowed:
             return False, f"unknown family/prefix ({prefix or fam})"
