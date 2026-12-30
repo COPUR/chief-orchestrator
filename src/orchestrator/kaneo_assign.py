@@ -24,6 +24,7 @@ import urllib.error
 import urllib.request
 
 from . import config as _config
+from . import temporal_memory_audit as _tma
 
 _ID = r"[A-Za-z0-9_-]+"
 
@@ -51,12 +52,7 @@ def _canon(rec: dict) -> bytes:
 
 
 def _last_hash(path: pathlib.Path) -> str:
-    if not path.exists():
-        return "0" * 64
-    last = ""
-    for line in path.read_text().splitlines():
-        if line.strip():
-            last = line
+    last = _tma.read_last_nonempty_line(path)
     return json.loads(last)["hash"] if last else "0" * 64
 
 
@@ -72,19 +68,16 @@ def append_audit(path: pathlib.Path, rec: dict) -> dict:
 
 
 def verify_audit_chain(path: pathlib.Path) -> bool:
-    prev = "0" * 64
-    if not path.exists():
-        return True
-    for line in path.read_text().splitlines():
-        if not line.strip():
-            continue
-        rec = json.loads(line)
-        if rec.get("prev_hash") != prev:
-            return False
-        if hashlib.sha256(prev.encode() + _canon(rec)).hexdigest() != rec.get("hash"):
-            return False
-        prev = rec["hash"]
-    return True
+    return _tma.verify_hash_chain_stream(
+        path,
+        prev_field="prev_hash",
+        hash_field="hash",
+        hash_fn=lambda prev, rec: hashlib.sha256(prev.encode() + _canon(rec)).hexdigest(),
+    )
+
+
+def recent_audit(path: pathlib.Path, limit: int = 50) -> list[dict]:
+    return _tma.read_recent_jsonl(path, limit=limit)
 
 
 def container_transport(cfg: dict):
