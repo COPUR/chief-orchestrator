@@ -1006,6 +1006,7 @@ def _http_call_with_503_retry(
     return 503, {}
 
 
+
 def confirm_kaneo_task(
     task_id: str,
     card_key: str,
@@ -1083,6 +1084,166 @@ def create_kaneo_ba_card(
     if should_confirm:
         confirm_kaneo_task(task_id, card_key, env_cfg=cfg_data, transport=transport)
     return {"card_key": card_key, "task_id": task_id, "project": proj_u}
+
+
+_CARD_KEY_TOKEN = re.compile(r"(?<![A-Za-z0-9])([A-Za-z][A-Za-z0-9]*)[-_]([0-9]+)(?![0-9])")
+_CARD_KEY_LINE = re.compile(r"(?im)^Card:\s*([A-Za-z][A-Za-z0-9]*-[0-9]+)\s*$")
+_CARD_KEY_ALLOC_ATTEMPTS = 10
+
+
+def _card_key_tokens(text: str) -> set[str]:
+    return {f"{m.group(1).upper()}-{int(m.group(2))}" for m in _CARD_KEY_TOKEN.finditer(str(text or ""))}
+
+
+def _card_keys_in_dir(directory: pathlib.Path) -> set[str]:
+    keys: set[str] = set()
+    if not directory.is_dir():
+        return keys
+    for p in directory.rglob("*"):
+        if not p.is_file() or p.name.startswith("._"):
+            continue
+        keys |= _card_key_tokens(p.name)
+        if p.suffix == ".md":
+            try:
+                for m in _CARD_KEY_LINE.finditer(p.read_text(encoding="utf-8", errors="replace")):
+                    keys |= _card_key_tokens(m.group(1))
+            except OSError:
+                continue
+    return keys
+
+
+def collect_used_card_keys(
+    intake_dir: str | pathlib.Path,
+    *,
+    approvals_path: str | pathlib.Path | None = None,
+    ledger_path: str | pathlib.Path | None = None,
+) -> set[str]:
+    """Card keys already taken by intake orders, quarantine, the feed ledger, or Gate A approvals."""
+    root = pathlib.Path(intake_dir)
+    used: set[str] = set()
+    for d in (root, root / ".debt-dispatched", root.parent / "intake-quarantine"):
+        used |= _card_keys_in_dir(d)
+    env_cfg = _cfg_mod.chief_feed_env()
+    default_orders = pathlib.Path(str(env_cfg.get("orders_dir") or "")).expanduser()
+    try:
+        is_live_intake = root.resolve() == default_orders.resolve()
+    except OSError:
+        is_live_intake = False
+    ap = approvals_path
+    lp = ledger_path
+    if is_live_intake:
+        ap = ap or env_cfg.get("approvals_path")
+        lp = lp or env_cfg.get("ledger_path")
+    if ap:
+        try:
+            data = json.loads(pathlib.Path(ap).read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                for k in data:
+                    used |= _card_key_tokens(str(k))
+        except (OSError, json.JSONDecodeError):
+            pass
+    if lp:
+        try:
+            data = json.loads(pathlib.Path(lp).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            data = {}
+        if isinstance(data, dict):
+            for k in data.get("card_keys") or []:
+                used |= _card_key_tokens(str(k))
+            oq = data.get("outage_requeue") or {}
+            if isinstance(oq, dict):
+                for k in oq:
+                    used |= _card_key_tokens(str(k))
+            for a in data.get("attempt_keys") or []:
+                used |= _card_key_tokens(str(a).split(":", 1)[0])
+    return used
+
+
+def list_kaneo_project_card_keys(
+    project: str,
+    *,
+    exclude_task_id: str = "",
+    env_cfg: Mapping[str, Any] | None = None,
+    transport: Callable[[str, str, dict[str, Any] | None, dict[str, str]], tuple[int, dict[str, Any]]] | None = None,
+) -> set[str]:
+    """Card keys of every existing Kaneo task in the project, except the task just created."""
+    cfg_data = dict(env_cfg) if env_cfg is not None else _cfg_mod.chief_feed_env()
+    proj_u = str(project or "").strip().upper()
+    project_id = str((cfg_data.get("kaneo_project_map") or {}).get(proj_u) or "").strip()
+    if not project_id:
+        raise RuntimeError(f"Kaneo project id not configured for project {proj_u}")
+    api_key = _resolve_kaneo_api_key(cfg_data)
+    if not api_key:
+        raise RuntimeError("Kaneo API credentials not configured")
+    base_url = str(cfg_data.get("kaneo_base_url") or "http://127.0.0.1:5173").rstrip("/")
+    headers = {"x-api-key": api_key, "content-type": "application/json"}
+    keys: set[str] = set()
+    page = 1
+    while True:
+        try:
+            status, resp = _http_call_with_503_retry(
+                "GET", f"{base_url}/api/task/tasks/{project_id}?page={page}&pageSize=50", None, headers, transport=transport
+            )
+        except Exception as exc:
+            raise RuntimeError(_redact_error(f"Kaneo task list failed: {type(exc).__name__}: {exc}", api_key)) from None
+        if status != 200 or not isinstance(resp, dict):
+            raise RuntimeError(f"Kaneo task list returned HTTP {status} for project {proj_u}")
+        data = resp.get("data")
+        columns = data.get("columns") if isinstance(data, dict) else data
+        for col in columns or []:
+            tasks = col.get("tasks") if isinstance(col, dict) and "tasks" in col else [col]
+            for t in tasks or []:
+                if not isinstance(t, dict) or t.get("number") is None:
+                    continue
+                if exclude_task_id and str(t.get("id") or "") == exclude_task_id:
+                    continue
+                keys.add(f"{proj_u}-{int(t['number'])}")
+        pag = resp.get("pagination") or {}
+        total_pages = int(pag.get("totalPages") or 1) if isinstance(pag, dict) else 1
+        if page >= total_pages:
+            return keys
+        page += 1
+
+
+def allocate_unique_card_key(
+    creator: Callable[..., dict[str, Any]],
+    *,
+    family: str,
+    project: str,
+    title: str,
+    description: str,
+    intake_dir: str | pathlib.Path,
+    approvals_path: str | pathlib.Path | None = None,
+    check_kaneo: bool = False,
+    kaneo_lister: Callable[..., set[str]] | None = None,
+) -> dict[str, Any]:
+    """Create a Kaneo card whose key is not already used in intake, the feed ledger, approvals, or Kaneo.
+
+    A Kaneo project counter can hand out a number that an order written outside Kaneo already
+    uses. Such a key is never reused: another Kaneo card is created until the key is free.
+    """
+    used = collect_used_card_keys(intake_dir, approvals_path=approvals_path)
+    rejected: list[str] = []
+    for _ in range(_CARD_KEY_ALLOC_ATTEMPTS):
+        created = creator(family=family, project=project, title=title, description=description)
+        if not isinstance(created, dict) or not str(created.get("card_key") or "").strip():
+            raise RuntimeError("Kaneo creator returned invalid card result")
+        key = str(created["card_key"]).strip().upper()
+        taken = set(used)
+        if check_kaneo or kaneo_lister is not None:
+            lister = kaneo_lister or list_kaneo_project_card_keys
+            taken |= {str(k).upper() for k in lister(project, exclude_task_id=str(created.get("task_id") or ""))}
+        if key not in taken and key not in rejected:
+            out = dict(created)
+            out["card_key"] = key
+            if rejected:
+                out["rejected_colliding_keys"] = list(rejected)
+            return out
+        rejected.append(key)
+    raise RuntimeError("card key allocation kept colliding with existing keys: " + ",".join(rejected))
+
+
+create_kaneo_ba_card._live_kaneo = True  # type: ignore[attr-defined]
 
 
 def _approved_sha_map(approvals_path: pathlib.Path | None) -> set[str]:
@@ -1581,19 +1742,22 @@ def generate_ba_mvp_iteration(
     else:
         creator = kaneo_creator or _RUNTIME_HOOKS.get("kaneo_creator")
         task_id = ""
-        if creator is not None:
-            k_res = creator(family=fam_u, project=kaneo_project, title=title, description=card_summary)
-            if not isinstance(k_res, dict) or not str(k_res.get("card_key") or "").strip():
-                raise RuntimeError("Kaneo creator returned invalid card result")
+        # Only the real Kaneo creator talks to Kaneo; injected or patched creators are checked against files only.
+        live_kaneo = creator is None and require_kaneo and getattr(create_kaneo_ba_card, "_live_kaneo", False)
+        if creator is not None or require_kaneo:
+            k_res = allocate_unique_card_key(
+                creator or create_kaneo_ba_card,
+                family=fam_u,
+                project=kaneo_project,
+                title=title,
+                description=card_summary,
+                intake_dir=out_dir,
+                approvals_path=app_p,
+                check_kaneo=live_kaneo,
+            )
             card_key = str(k_res["card_key"]).strip().upper()
             task_id = str(k_res.get("task_id") or "").strip()
             if require_kaneo and not task_id:
-                raise RuntimeError(f"Kaneo card {card_key} missing confirmed TaskId")
-        elif require_kaneo:
-            k_res = create_kaneo_ba_card(family=fam_u, project=kaneo_project, title=title, description=card_summary)
-            card_key = str(k_res["card_key"]).strip().upper()
-            task_id = str(k_res.get("task_id") or "").strip()
-            if not task_id:
                 raise RuntimeError(f"Kaneo card {card_key} missing confirmed TaskId")
         else:
             card_key = f"{kaneo_project}-1"
@@ -3093,7 +3257,15 @@ def plan_cap_rework_intake(
 
     creator = kaneo_creator or _RUNTIME_HOOKS.get("kaneo_creator") or create_kaneo_ba_card
     title = fam_u + " cap rework PR #" + str(int(chosen["number"])) + ": rebase, fix CI, clear Gate B debt"
-    created = creator(family=fam_u, project=str(kaneo_project or fam_u), title=title, description=title)
+    created = allocate_unique_card_key(
+        creator,
+        family=fam_u,
+        project=str(kaneo_project or fam_u),
+        title=title,
+        description=title,
+        intake_dir=out_dir,
+        check_kaneo=getattr(creator, "_live_kaneo", False),
+    )
     card_key = str(created.get("card_key") or "").strip().upper()
     task_id = str(created.get("task_id") or "").strip()
     if not re.fullmatch(r"[A-Z][A-Z0-9]*-[1-9][0-9]*", card_key):
