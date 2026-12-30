@@ -155,3 +155,26 @@ def test_blocked_agent_result_is_recorded_as_agent_blocked(tmp_path):
     assert "no such directory" in rec["agent_blocked_reason"]
     assert comments and "agent_blocked" in comments[0]
     assert err.value
+
+
+def test_skipped_requeued_card_does_not_block_other_cards(tmp_path, monkeypatch):
+    from orchestrator import model_routing as mr
+
+    ledger_path, idem, shas = _setup(tmp_path, monkeypatch, [("MSF-71", "MSF"), ("MSF-90", "MSF")])
+    ledger = cf.DurableFeedLedger(ledger_path)
+    base = f"MSF-71:{shas['MSF-71'][:12]}"
+    ledger.record(card_key="MSF-71", attempt_key=base)
+    ledger.mark_outage_requeue("MSF-71", {"status": "pending", "generation": 1})
+    calls = []
+
+    def attach(family, order):
+        calls.append(order["card_key"])
+        if order["card_key"] == "MSF-71":
+            raise mr.MissingRoutingDecisionError("missing scored band")
+        return order
+
+    monkeypatch.setattr(cf, "attach_open_debt_to_approved_order", attach)
+    nxt = asyncio.run(cf.chief_feed_next_approved_order("MSF", [], []))
+    assert nxt is not None and nxt["card_key"] == "MSF-90"
+    assert calls == ["MSF-71", "MSF-90"]
+    assert "MSF-71" in cf.DurableFeedLedger(ledger_path).outage_requeue_pending()
