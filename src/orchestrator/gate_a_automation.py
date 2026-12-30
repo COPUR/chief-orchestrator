@@ -53,6 +53,9 @@ class RoleModelConfig:
     provider: str
     model: str
     effort: str
+    context_window: int = 0
+    max_output_tokens: int = 0
+    thinking_budget: int = 0
 
 
 @dataclass(frozen=True)
@@ -201,14 +204,22 @@ def order_drafting_topological(
 
 CANONICAL_REPO_MAP: dict[str, set[str]] = {
     "LP": {"COPUR/LoanPayment_POC"},
-    "LEND": {"COPUR/enhanced-loan-management"},
-    "ELMS": {"COPUR/enhanced-loan-management", "COPUR/enterprise-loan-management-system"},
+    "LEND": {"COPUR/enhanced-loan-management", "COPUR/LoanPayment_POC"},
+    "ELMS": {"COPUR/enhanced-loan-management", "COPUR/enterprise-loan-management-system", "COPUR/LoanPayment_POC"},
     "CBDC": {"COPUR/enterprise-loan-management-system"},
     "OPF": {"COPUR/OPF_Agentive_Platform_V4"},
     "DEN": {"COPUR/daily-ev-news-agent"},
     "MSF": {"COPUR/MasruFi_Framework"},
     "CON": {"COPUR/EV_PnC_Consent_decision"},
-    "PLT": {"COPUR/chief-orchestrator", "COPUR/EV_PNC_docs"},
+    "PLT": {
+        "COPUR/chief-orchestrator",
+        "COPUR/EV_PNC_docs",
+        "COPUR/SmartDock",
+        "COPUR/redbank-agentive-enterprise-architecture",
+        "COPUR/EV_PNC_infra-modules",
+    },
+    "SMD": {"COPUR/SmartDock"},
+    "XBF": {"COPUR/AgentiveArchitectureFW_v3"},
 }
 
 
@@ -226,6 +237,12 @@ class RepoRegistry:
             repo = str(entry.get("repo", "")).strip()
             if chief and repo:
                 mapping.setdefault(chief, set()).add(repo)
+            extra = entry.get("gate_a_prefixes") or []
+            if repo and isinstance(extra, (list, tuple)):
+                for prefix in extra:
+                    name = str(prefix).upper().strip()
+                    if name:
+                        mapping.setdefault(name, set()).add(repo)
         return cls(mapping)
 
     @classmethod
@@ -365,6 +382,7 @@ class CardDraft:
     done_dependencies: list[str] = field(default_factory=list)
     mapping_chain_complete: bool = True
     card_text: str | None = None
+    source_order_path: str = ""
 
 
 def _has_embedded_gherkin(card_text: str | None) -> bool:
@@ -534,8 +552,11 @@ def _escalated_gate_a_checker(inp: GateAChecklistInput) -> tuple[RoleModelConfig
             provider=checker.provider,
             model=str(decision["concrete_model"]),
             effort=str(decision["effort"]),
+            context_window=int(decision.get("context_window") or 0),
+            max_output_tokens=int(decision.get("max_output_tokens") or 0),
+            thinking_budget=int(decision.get("thinking_budget") or 0),
         ),
-        {k: decision.get(k) for k in ("tier", "concrete_model", "effort", "band", "rationale")},
+        {k: decision.get(k) for k in ("tier", "concrete_model", "effort", "band", "rationale", "context_window")},
     )
 
 
@@ -549,6 +570,18 @@ def _gate_a_infra_record(
         "model": role.model,
         "effort": role.effort,
     }
+
+
+async def _run_reviewer(checker: Any, role: RoleModelConfig, draft: CardDraft, context: dict[str, Any]) -> Any:
+    """Run one review and retain the adapter's input accounting for the verdict."""
+    from .gate_a_review_context import REVIEW_CONTEXT
+
+    context.clear()
+    token = REVIEW_CONTEXT.set(context)
+    try:
+        return await asyncio.to_thread(checker.run_checklist, role, draft)
+    finally:
+        REVIEW_CONTEXT.reset(token)
 
 
 async def _execute_nonblocking_gate_a(
@@ -565,6 +598,7 @@ async def _execute_nonblocking_gate_a(
     direct = attempt == 0
     if direct:
         attempt = 1
+    review_context: dict[str, Any] = {}
 
     while True:
         _emit_gate_a_heartbeat(f"nonblocking-checklist:{d.card_key}:{attempt}")
@@ -582,7 +616,7 @@ async def _execute_nonblocking_gate_a(
             exhausted = True
         else:
             try:
-                gaps = list(await asyncio.to_thread(checker.run_checklist, role, d))
+                gaps = list(await _run_reviewer(checker, role, d, review_context))
             except (OSError, TimeoutError, subprocess.SubprocessError) as exc:
                 gaps = await asyncio.to_thread(evaluate_checklist_gaps, d)
                 gaps.append("provider_timeout" if isinstance(exc, TimeoutError) else "provider_error")
@@ -676,6 +710,8 @@ async def _execute_nonblocking_gate_a(
         if failures:
             res["infra_failures"] = failures
         res["reviewer"] = {"model": role.model, "effort": role.effort}
+        if review_context:
+            res["reviewer_context"] = dict(review_context)
         if escalation:
             res["escalated_routing"] = escalation
         if inp.report_path:
@@ -735,7 +771,8 @@ async def execute_gate_a(
 
     subagent_actions: list[str] = []
     _emit_gate_a_heartbeat(f"checklist:{inp.draft.card_key}:0")
-    gaps = await asyncio.to_thread(checker.run_checklist, inp.roles.gate_a_checker, inp.draft)
+    review_context: dict[str, Any] = {}
+    gaps = await _run_reviewer(checker, inp.roles.gate_a_checker, inp.draft, review_context)
     attempt = 0
     while gaps and attempt < inp.max_retries:
         attempt += 1
@@ -746,7 +783,7 @@ async def execute_gate_a(
                 subagent_actions.append(gap)
                 fixed_any = True
         _emit_gate_a_heartbeat(f"checklist:{inp.draft.card_key}:{attempt}")
-        gaps = await asyncio.to_thread(checker.run_checklist, inp.roles.gate_a_checker, inp.draft)
+        gaps = await _run_reviewer(checker, inp.roles.gate_a_checker, inp.draft, review_context)
         if not fixed_any:
             break
 
@@ -773,6 +810,8 @@ async def execute_gate_a(
             "subagent_actions": subagent_actions,
         }
 
+    if review_context:
+        res["reviewer_context"] = dict(review_context)
     if inp.report_path:
         _append_report(Path(inp.report_path), res)
     if kaneo_comment is not None:
@@ -942,7 +981,17 @@ async def run_gate_a_activity(inp: GateAChecklistInput) -> dict[str, Any]:
         )
         if _RUNTIME_HOOKS.get("persist_verdicts"):
             try:
+                review_ctx = result.get("reviewer_context") or {}
                 await asyncio.to_thread(record_gate_a_rejection, inp.draft, result)
+                if review_ctx.get("trimmed"):
+                    await asyncio.to_thread(
+                        _update_gate_a_verdict,
+                        inp.draft.order_sha256,
+                        lambda old: {
+                            **(old or {"card_key": inp.draft.card_key, "status": result.get("status", "")}),
+                            "reviewer_context": dict(review_ctx),
+                        },
+                    )
             except Exception as exc:
                 # The watcher reconciles completed Temporal workflows and retries persistence.
                 _GATE_A_LOGGER.error(

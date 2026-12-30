@@ -402,6 +402,7 @@ def _parse_draft_file(draft_path: pathlib.Path, sha: str) -> CardDraft | None:
         done_dependencies=[],
         mapping_chain_complete=mapping_ok,
         card_text=card_text,
+        source_order_path=str(draft_path.resolve()),
     )
 
 
@@ -647,6 +648,10 @@ async def process_intake_once(
             for meta in expected_owners.values()
             if isinstance(meta, dict) and meta.get("project")
         }
+        # Gate A-only project prefixes do not change Kaneo assignment ownership.
+        extra_projects = (cfg_data.get("gate_a") or {}).get("additional_projects") or []
+        if configured_slugs and isinstance(extra_projects, (list, tuple)):
+            configured_slugs.update(str(p).strip().upper() for p in extra_projects if str(p).strip())
         if configured_slugs and proj not in configured_slugs:
             reason = f"unknown_project:{proj}"
             logging.getLogger("gate_a_worker").warning("quarantining %s: %s", ck, _mask_secret(reason))

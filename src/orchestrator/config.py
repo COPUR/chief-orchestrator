@@ -1276,6 +1276,7 @@ def chief_feed_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         ),
         "max_ba_redrafts": int(source.get("CHIEF_FEED_MAX_BA_REDRAFTS", "").strip() or "2"),
         "max_open_prs_per_family": int(source.get("CHIEF_FEED_MAX_OPEN_PRS", "").strip() or "3"),
+        "cap_rework_pending_timeout_s": int(source.get("CHIEF_FEED_CAP_REWORK_PENDING_TIMEOUT_S", "").strip() or "7200"),
         "ba_generation_paused": source.get("CHIEF_FEED_BA_PAUSED", "").strip().lower() in ("1", "true", "yes"),
         "gate_a_verdicts_path": _abs(
             source.get("GATE_A_VERDICTS_PATH", "").strip() or "var/gate-a/gate-a-verdicts.json"
@@ -1343,6 +1344,20 @@ def gate_b_prod_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "ledger_path": _abs(source.get("GATE_B_LEDGER_PATH", "").strip() or "var/gate-b/gate-b-decisions.jsonl"),
         "decision_store_path": _abs(source.get("GATE_B_DECISION_STORE_PATH", "").strip() or "var/gate-b/decisions.json"),
         "held_prs": held_prs,
+    }
+
+
+def agent_economics_pg_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Twelve-Factor settings for the dedicated append-only agent-economics Postgres ledger (no secrets: access is via docker exec psql)."""
+    source = os.environ if env is None else env
+    return {
+        "schema": source.get("AGENT_ECONOMICS_PG_SCHEMA", "").strip(),
+        "container": source.get("AGENT_ECONOMICS_PG_CONTAINER", "").strip(),
+        "db": source.get("AGENT_ECONOMICS_PG_DB", "").strip(),
+        "user": source.get("AGENT_ECONOMICS_PG_USER", "").strip(),
+        "admin_user": source.get("AGENT_ECONOMICS_PG_ADMIN_USER", "").strip(),
+        "backend": source.get("AGENT_ECONOMICS_LEDGER_BACKEND", "").strip().lower(),
+        "under_pytest": bool(source.get("PYTEST_CURRENT_TEST")),
     }
 
 

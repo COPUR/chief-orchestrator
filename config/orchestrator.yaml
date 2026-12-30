@@ -60,6 +60,12 @@ repos:
         paths: [nodejs/src/services/newsPublishing/guardrails.ts]
         probe: {module: nodejs/src/services/newsPublishing/guardrails.ts, functions: [containsPublishingSecret, redactPublishingData]}
         golden: tests/fixtures/golden/DEN-S2/v1
+  # Additional target repositories, registered before the existing PLT and LEND default entries.
+  - {slug: loanpayment-poc, chief: LEND, repo: COPUR/LoanPayment_POC, queue: chief-lend, enabled: true, test_runner: manifest, gate_a_prefixes: [LP, ELMS]}
+  - {slug: smartdock, chief: PLT, repo: COPUR/SmartDock, queue: chief-plt, enabled: true, test_runner: manifest, gate_a_prefixes: [SMD]}
+  - {slug: redbank-agentive-enterprise-architecture, chief: PLT, repo: COPUR/redbank-agentive-enterprise-architecture, queue: chief-plt, enabled: true, test_runner: manifest}
+  - {slug: ev-pnc-infra-modules, chief: PLT, repo: COPUR/EV_PNC_infra-modules, queue: chief-plt, enabled: true, test_runner: manifest}
+  - {slug: agentive-architecture-fw-v3, chief: PLT, repo: COPUR/AgentiveArchitectureFW_v3, queue: chief-plt, enabled: true, test_runner: manifest, gate_a_prefixes: [XBF]}
   - {slug: con, chief: CON, repo: COPUR/EV_PnC_Consent_decision, enabled: true, test_runner: manifest}
   - {slug: opf, chief: OPF, repo: COPUR/OPF_Agentive_Platform_V4, enabled: true, test_runner: manifest}
   - {slug: msf, chief: MSF, repo: COPUR/MasruFi_Framework, enabled: true, test_runner: manifest}
@@ -145,3 +151,6 @@ locks:
   ttl_s: 30.0
   wait_s: 0.0
   namespace: orch
+
+gate_a:
+  additional_projects: [LP, XBF, SMD]

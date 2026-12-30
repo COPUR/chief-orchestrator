@@ -14,6 +14,8 @@ with workflow.unsafe.imports_passed_through():
     from . import debt_escalation as DE
     from . import mergegates as MG
     from . import vm_dispatch as VMD
+    from . import model_routing as MR
+    from . import agent_economics_ledger as AEL
     from .sweep import select_prs, is_report_only, merge_report_only, findings_summary
 
 CHIEF = SearchAttributeKey.for_keyword("Chief")
@@ -273,12 +275,20 @@ class CardWorkflow:
                 "kpi_status": getattr(self, "kpi_status", "n/a"), "kpis": getattr(self, "kpis", [])}
 
 
+_MISSING_TIER_REFUSAL = "missing or unknown routed capability_tier"
+
+
 @workflow.defn
 class ChiefWorkflow:
     """Long-lived per-chief loop: WIP-capped child CardWorkflows; continue-as-new keeps history small."""
     def __init__(self):
         self.queue, self.running, self.done, self.vm_dispatches, self.recoveries = [], 0, 0, [], []
         self._vm_cfg = None
+        self._routing: dict = {}
+
+    @workflow.query
+    def current_routing(self) -> dict:
+        return dict(getattr(self, "_routing", {}) or {})
 
     @workflow.signal
     def enqueue(self, card: dict) -> None:
@@ -302,8 +312,136 @@ class ChiefWorkflow:
         completed_ok = False
         vm_cfg = self._vm_cfg if self._vm_cfg is not None else _config.cfg()
         vm_enabled = bool((vm_cfg.get("vm_dispatch") or {}).get("enabled"))
+        record_routing_v1 = False
+        if workflow.in_workflow() and vm_enabled:
+            # Temporal memoizes a patch id for the whole run. Long-lived chief runs replayed after this
+            # deploy evaluate a run-wide id during replay (marker absent -> false) and keep false for every
+            # later card, so each card gets its own patch id (same pattern as chief-card-failure-recovery-v2).
+            record_routing_v1 = workflow.patched(
+                f"chief-dispatch-routing-ledger-v1-{getattr(self, '_card_sequence', 0)}"
+            )
+        routing_refused = False
         try:
-            if vm_enabled:
+            if vm_enabled and record_routing_v1:
+                try:
+                    rec = await workflow.execute_activity(
+                        "routing_record_dispatch",
+                        {
+                            "family": chief,
+                            "card_key": c.get("card_key", ""),
+                            "attempt_key": c.get("attempt_key", ""),
+                            "order_path": c.get("order_path", ""),
+                            "capability_tier": c.get("capability_tier", ""),
+                            "routing_decision": c.get("routing_decision"),
+                            "role": c.get("role") or "implementer",
+                            "repo": c.get("repo") or "",
+                            **({"band": c["band"]} if c.get("band") else {}),
+                            **({"debt_ids": list(c["debt_ids"])} if c.get("debt_ids") else {}),
+                        },
+                        start_to_close_timeout=timedelta(seconds=60),
+                        schedule_to_close_timeout=timedelta(seconds=90),
+                        retry_policy=RetryPolicy(maximum_attempts=2, initial_interval=timedelta(seconds=1)),
+                    )
+                except Exception as exc:
+                    rec = {"ok": False, "reason": "routing_record_failed"}
+                    cause_txt = str(exc)
+                    _c = getattr(exc, "cause", None) or exc.__cause__
+                    _depth = 0
+                    while _c is not None and _depth < 5:
+                        cause_txt += " | " + str(_c)
+                        _c = getattr(_c, "cause", None) or _c.__cause__
+                        _depth += 1
+                    if (
+                        "not registered" in cause_txt
+                        or "NotFoundError" in cause_txt
+                        or not workflow.in_workflow()
+                        or "Not in workflow" in cause_txt
+                        or "workflow event loop" in cause_txt
+                    ):
+                        # A worker that does not host the routing activity cannot record here; the dispatch
+                        # activity itself still persists the ledger row fail-closed before agy starts.
+                        rec = {"ok": False, "unrecorded_here": True, "reason": "routing_record_dispatch not registered"}
+                    else:
+                        rec = {"ok": False, "reason": f"routing_ledger_write_failed: {type(exc).__name__}: {cause_txt[:160]}"}
+                if isinstance(rec, dict) and rec.get("unrecorded_here"):
+                    pass
+                elif not isinstance(rec, dict) or not rec.get("ok"):
+                    routing_refused = True
+                    reason = str((rec or {}).get("reason") if isinstance(rec, dict) else "routing record missing")
+                    self.recoveries.append(
+                        {
+                            "action": "routing_record_refused",
+                            "family": chief,
+                            "card_key": c.get("card_key", ""),
+                            "reason": reason[:240],
+                            "family_idle": False,
+                        }
+                    )
+                    self.vm_dispatches.append(
+                        {"card_key": c.get("card_key", ""), "status": "refused", "reason": "routing_record_not_persisted"}
+                    )
+                    try:
+                        await workflow.execute_activity(
+                            "routing_record_refusal_debt",
+                            {
+                                "family": chief,
+                                "card_key": c.get("card_key", ""),
+                                "attempt_key": c.get("attempt_key", ""),
+                                "repo": c.get("repo") or "",
+                                "reason": reason[:240],
+                            },
+                            start_to_close_timeout=timedelta(seconds=30),
+                            retry_policy=RetryPolicy(maximum_attempts=2),
+                        )
+                    except Exception:
+                        pass
+                    if (
+                        _MISSING_TIER_REFUSAL in reason or "MissingCapabilityTierError" in reason
+                    ) and workflow.patched(f"chief-predispatch-missing-tier-v1-{getattr(self, '_card_sequence', 0)}"):
+                        # The pre-dispatch routing step refused an unscorable card: request order re-authoring once.
+                        try:
+                            rescored = await workflow.execute_activity(
+                                "rescore_unrouted_card",
+                                {"family": chief, "card": dict(c)},
+                                start_to_close_timeout=timedelta(seconds=60),
+                                retry_policy=RetryPolicy(maximum_attempts=2),
+                            )
+                        except Exception as exc:
+                            self.recoveries.append(
+                                {"action": "reauthor_request_failed", "family": chief,
+                                 "card_key": c.get("card_key", ""), "reason": type(exc).__name__}
+                            )
+                        else:
+                            if isinstance(rescored, dict) and rescored.get("action") == "reauthor":
+                                self.recoveries.append(
+                                    {"action": "sent_for_reauthoring", "family": chief, "card_key": c.get("card_key", ""),
+                                     "reason": "missing capability tier and no scored band; order re-authoring requested"}
+                                )
+                                self.vm_dispatches.append(
+                                    {"card_key": c.get("card_key", ""), "status": "sent_for_reauthoring",
+                                     "reason": "missing_capability_tier_unscorable"}
+                                )
+                            elif (
+                                isinstance(rescored, dict) and rescored.get("action") == "scored"
+                                and isinstance(rescored.get("routing_decision"), dict)
+                                and int(c.get("recovery_attempt") or 0) < 1
+                            ):
+                                self.queue.append(
+                                    {**c, "recovery_attempt": int(c.get("recovery_attempt") or 0) + 1,
+                                     "attempt_key": f"{c.get('attempt_key') or c.get('card_key')}:rescore-1",
+                                     "routing_decision": rescored["routing_decision"]}
+                                )
+                else:
+                    decision = dict(rec.get("decision") or {})
+                    self._routing = decision
+                    MR._upsert_routing_search_attributes(decision)
+                    workflow.upsert_memo({"routing_decision": dict(rec.get("memo") or decision)})
+                    c = {**c, "routing_decision": decision}
+            if vm_enabled and routing_refused:
+                # Fail closed: no agy start without a persisted routing record. The refusal is already
+                # recorded as gate debt for the family's next work item; the loop continues (never idle).
+                pass
+            elif vm_enabled:
                 call_cfg = vm_cfg
                 # Only activity input changes here; command order and types remain replay-compatible.
                 if c.get("routing_decision") is not None:
@@ -344,6 +482,14 @@ class ChiefWorkflow:
                 completed_ok = True
         except Exception as exc:
             if not use_recovery_v1:
+                # Legacy replay path: a detached task's refusal must not surface as an unretrieved task exception
+                # on every worker restart. Record it once; no new commands, so replay stays deterministic.
+                legacy_txt = str(exc) + str(getattr(exc, "cause", "") or "")
+                if "missing or unknown routed capability_tier" in legacy_txt or "MissingCapabilityTierError" in legacy_txt:
+                    self.vm_dispatches.append(
+                        {"card_key": c.get("card_key", ""), "status": "refused", "reason": "missing_capability_tier"}
+                    )
+                    return
                 raise
             err_txt = str(exc)
             recovery_attempt = int(c.get("recovery_attempt") or 0)
@@ -351,7 +497,48 @@ class ChiefWorkflow:
             if vm_enabled and recovery_attempt < max_recoveries:
                 is_bad_input = any(tok in err_txt.lower() for tok in ("unmapped", "invalid_spec", "missing_card", "bad_input"))
                 resolved_band = DE.resolve_recovery_band(c)
-                if not is_bad_input and not resolved_band:
+                cause_txt = str(getattr(exc, "cause", "") or "")
+                missing_tier = "missing or unknown routed capability_tier" in (err_txt + cause_txt) or (
+                    "MissingCapabilityTierError" in (err_txt + cause_txt)
+                )
+                if (
+                    missing_tier
+                    and not is_bad_input
+                    and workflow.in_workflow()
+                    and workflow.patched(f"chief-missing-tier-reauthor-v2-{getattr(self, '_card_sequence', 0)}")
+                ):
+                    # Dispatch already tried to re-score; an unscorable card goes to order re-authoring once.
+                    rescored = await workflow.execute_activity(
+                        "rescore_unrouted_card",
+                        {"family": chief, "card": dict(c)},
+                        start_to_close_timeout=timedelta(seconds=60),
+                        retry_policy=RetryPolicy(maximum_attempts=2),
+                    )
+                    if isinstance(rescored, dict) and rescored.get("action") == "scored" and isinstance(
+                        rescored.get("routing_decision"), dict
+                    ):
+                        self.recoveries.append(
+                            {"action": "rescored_missing_tier", "family": chief, "card_key": c.get("card_key", ""),
+                             "band": rescored.get("band"), "band_source": rescored.get("band_source")}
+                        )
+                        self.queue.append(
+                            {
+                                **c,
+                                "recovery_attempt": recovery_attempt + 1,
+                                "attempt_key": f"{c.get('attempt_key') or c.get('card_key')}:rescore-{recovery_attempt + 1}",
+                                "routing_decision": rescored["routing_decision"],
+                            }
+                        )
+                    else:
+                        self.recoveries.append(
+                            {"action": "sent_for_reauthoring", "family": chief, "card_key": c.get("card_key", ""),
+                             "reason": "missing capability tier and no scored band; order re-authoring requested"}
+                        )
+                        self.vm_dispatches.append(
+                            {"card_key": c.get("card_key", ""), "status": "sent_for_reauthoring",
+                             "reason": "missing_capability_tier_unscorable"}
+                        )
+                elif not is_bad_input and not resolved_band:
                     self.recoveries.append(
                         {
                             "action": "refused_missing_band",
@@ -406,7 +593,7 @@ class ChiefWorkflow:
                 self.vm_dispatches.append({"card_key": c.get("card_key", ""), "status": "failed", "error": err_txt[:200]})
         finally:
             self.running -= 1
-            if completed_ok or not use_recovery_v1:
+            if completed_ok or not use_recovery_v1 or routing_refused:
                 self.done += 1
 
     @workflow.run

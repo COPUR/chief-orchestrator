@@ -15,7 +15,7 @@ import subprocess
 from typing import Any, Callable, Mapping
 
 from temporalio import activity, workflow
-from temporalio.common import SearchAttributeKey
+from temporalio.common import RetryPolicy, SearchAttributeKey
 
 with workflow.unsafe.imports_passed_through():
     import asyncio
@@ -77,6 +77,66 @@ def _resolve_debt_store(debt_store: Any = None) -> tuple[Any, bool]:
         return _RUNTIME_HOOKS["debt_store"], True
     from . import debt_escalation as _de
     return _de.open_debt_store(), False
+
+
+_PR_STATE_CACHE: dict[str, tuple[float, dict[int, str]]] = {}
+_PR_STATE_TTL_S = 600.0
+
+
+def _repo_pr_states(repo: str) -> dict[int, str]:
+    """One cached 'gh pr list --state all' per repository (open/closed/merged by number)."""
+    now = time.monotonic()
+    hit = _PR_STATE_CACHE.get(repo)
+    if hit is not None and now - hit[0] < _PR_STATE_TTL_S:
+        return hit[1]
+    env = dict(os.environ)
+    if not env.get("GH_TOKEN"):
+        tok_script = pathlib.Path("/opt/agent-host/bin/gh-app-token.sh")
+        if tok_script.is_file():
+            tok_proc = subprocess.run([str(tok_script)], capture_output=True, text=True, timeout=15, shell=False, check=False)
+            if tok_proc.returncode == 0 and tok_proc.stdout.strip():
+                env["GH_TOKEN"] = tok_proc.stdout.strip()
+    states: dict[int, str] = {}
+    proc = subprocess.run(
+        ["gh", "pr", "list", "-R", str(repo), "--state", "all", "--limit", "1000", "--json", "number,state"],
+        capture_output=True, text=True, timeout=30, shell=False, check=False, env=env,
+    )
+    if proc.returncode == 0:
+        for item in json.loads(proc.stdout or "[]"):
+            if isinstance(item, dict) and item.get("number") is not None:
+                states[int(item["number"])] = str(item.get("state") or "").strip().lower()
+    _PR_STATE_CACHE[repo] = (now, states)
+    return states
+
+
+def _pr_state_lookup(repo: str, number: int) -> str | None:
+    """Return 'open' | 'closed' | 'merged' for a PR, or None when unknown (unknown is never stale)."""
+    hook = _RUNTIME_HOOKS.get("pr_state_lookup")
+    if hook is not None:
+        return hook(repo, number)
+    try:
+        return _repo_pr_states(str(repo)).get(int(number))
+    except Exception:
+        return None
+
+
+def _select_dispatch_debt(
+    open_debts: list[dict[str, Any]],
+    *,
+    pr_state: Any = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Cap open debt for one dispatch to the highest-severity real, non-stale items."""
+    from . import debt_escalation as _de
+
+    if not open_debts:
+        return [], {"attached": [], "escalating_ids": [], "deferred_count": 0, "stale_count": 0}
+    lookup = pr_state if pr_state is not None else _pr_state_lookup
+    try:
+        limit = _de.debt_attach_limit()
+    except Exception:
+        limit = _de.DEFAULT_DEBT_ATTACH_LIMIT
+    sel = _de.select_debt_for_dispatch(open_debts, limit=limit, pr_state=lookup)
+    return list(sel["attached"]), sel
 
 
 def _read_open_debts(family: str, repo: str | None = None, *, debt_store: Any = None) -> list[dict[str, Any]]:
@@ -230,6 +290,8 @@ class DurableFeedLedger:
         self._attempt_keys: set[str] = set()
         self._card_keys: set[str] = set()
         self._skipped_unscored: dict[str, dict[str, str]] = {}
+        self._cap_budgets: dict[str, dict[str, Any]] = {}
+        self._cap_dirty: set[str] = set()
         self._load()
 
     def _load(self) -> None:
@@ -243,23 +305,88 @@ class DurableFeedLedger:
             self._attempt_keys = {str(k) for k in (data.get("attempt_keys") or []) if k}
             self._card_keys = {str(k).upper() for k in (data.get("card_keys") or []) if k}
             raw_skip = data.get("skipped_unscored")
+            raw_budget = data.get("cap_rework_budget")
+            if isinstance(raw_budget, dict):
+                self._cap_budgets = json.loads(json.dumps(raw_budget))
             if isinstance(raw_skip, dict):
                 self._skipped_unscored = {
                     str(k): dict(v) for k, v in raw_skip.items() if k and isinstance(v, dict)
                 }
 
     def _save(self) -> None:
+        import fcntl
+        import uuid
+
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-        payload_obj: dict[str, Any] = {
-            "attempt_keys": sorted(self._attempt_keys),
-            "card_keys": sorted(self._card_keys),
-        }
-        if self._skipped_unscored:
-            payload_obj["skipped_unscored"] = dict(sorted(self._skipped_unscored.items()))
-        payload = json.dumps(payload_obj, indent=1, sort_keys=True)
-        tmp.write_text(payload, encoding="utf-8")
-        os.replace(tmp, self.path)
+        lock_path = self.path.with_name(self.path.name + ".lock")
+        with lock_path.open("a+", encoding="utf-8") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                disk: dict[str, Any] = {}
+                if self.path.is_file():
+                    try:
+                        loaded = json.loads(self.path.read_text(encoding="utf-8"))
+                    except ValueError:
+                        if self._cap_budgets or self._cap_dirty:
+                            raise RuntimeError("chief feed ledger is unreadable; refusing to overwrite rework budget")
+                        loaded = {}
+                    if isinstance(loaded, dict):
+                        disk = loaded
+                # Family workers share this ledger; merge so a stale instance cannot erase another family's budget.
+                self._attempt_keys.update(str(k) for k in (disk.get("attempt_keys") or []) if k)
+                self._card_keys.update(str(k).upper() for k in (disk.get("card_keys") or []) if k)
+                disk_skip = disk.get("skipped_unscored")
+                if isinstance(disk_skip, dict):
+                    merged_skip = dict(disk_skip)
+                    merged_skip.update(self._skipped_unscored)
+                    self._skipped_unscored = merged_skip
+                disk_budget = disk.get("cap_rework_budget")
+                budgets = dict(disk_budget) if isinstance(disk_budget, dict) else {}
+                for key in self._cap_dirty:
+                    budgets[key] = self._cap_budgets[key]
+                payload_obj: dict[str, Any] = dict(disk)
+                payload_obj.update({
+                    "attempt_keys": sorted(self._attempt_keys),
+                    "card_keys": sorted(self._card_keys),
+                })
+                if self._skipped_unscored:
+                    payload_obj["skipped_unscored"] = dict(sorted(self._skipped_unscored.items()))
+                if budgets:
+                    payload_obj["cap_rework_budget"] = budgets
+                payload = json.dumps(payload_obj, indent=1, sort_keys=True)
+                tmp = self.path.with_name(self.path.name + "." + uuid.uuid4().hex + ".tmp")
+                try:
+                    if self.path.is_file():
+                        mode = self.path.stat().st_mode & 0o777
+                    else:
+                        mode = 0o644
+                    tmp.write_text(payload, encoding="utf-8")
+                    os.chmod(tmp, mode)
+                    os.replace(tmp, self.path)
+                finally:
+                    if tmp.exists():
+                        tmp.unlink()
+                self._cap_budgets = json.loads(json.dumps(budgets))
+                self._cap_dirty.clear()
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+    def rework_budgets(self) -> dict[str, Any]:
+        if self.path.is_file():
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise RuntimeError("chief feed ledger is not an object; refusing to reset rework budget")
+            budgets = data.get("cap_rework_budget") or {}
+            if not isinstance(budgets, dict):
+                raise RuntimeError("chief feed rework budget is invalid")
+            return json.loads(json.dumps(budgets))
+        return {}
+
+    def save_rework_budgets(self, entries: Mapping[str, Any]) -> None:
+        for key, value in entries.items():
+            self._cap_budgets[key] = json.loads(json.dumps(value))
+            self._cap_dirty.add(key)
+        self._save()
 
     def record(self, *, card_key: str, attempt_key: str) -> None:
         if card_key:
@@ -962,6 +1089,7 @@ def generate_ba_mvp_iteration(
     routing_decision: Mapping[str, Any] | None = None,
     open_prs_fetcher: Callable[[str], list[dict[str, Any]]] | None = None,
     max_open_prs: int | None = None,
+    exhausted_rework_budget_ledger: DurableFeedLedger | None = None,
 ) -> dict[str, Any]:
     """Generate a full BA MVP-iteration chain (UC->FS->feature->Gherkin->Kaneo card->card.md+order.md) for Gate A."""
     refs_p = _resolve_ba_refs_path(ba_refs_path)
@@ -1077,6 +1205,9 @@ def generate_ba_mvp_iteration(
         and require_family_checkout
     ):
         fetcher = _fetch_open_prs_for_repo
+    if fetcher is None and exhausted_rework_budget_ledger is not None:
+        fetcher = _fetch_open_prs_for_repo
+    exhausted_fallback = False
     if fetcher is not None:
         try:
             open_prs = list(fetcher(repo) or [])
@@ -1088,7 +1219,16 @@ def generate_ba_mvp_iteration(
                 "route_via_gate_a": False,
             }
         cap = int(max_open_prs) if max_open_prs is not None else int(env_cfg.get("max_open_prs_per_family", 3))
-        if cap > 0 and len(open_prs) >= cap and not reuse_card_key:
+        if exhausted_rework_budget_ledger is not None and open_prs:
+            durable = exhausted_rework_budget_ledger.rework_budgets()
+            exhausted_fallback = all(
+                isinstance(pr, Mapping)
+                and pr.get("number") is not None
+                and str((durable.get(_cap_budget_key(fam_u, repo, pr["number"])) or {}).get("status") or "") == "exhausted"
+                and bool((durable.get(_cap_budget_key(fam_u, repo, pr["number"])) or {}).get("debt_recorded"))
+                for pr in open_prs
+            )
+        if cap > 0 and len(open_prs) >= cap and not reuse_card_key and not exhausted_fallback:
             return {
                 "status": "ba_open_pr_cap_reached",
                 "family": fam_u,
@@ -1108,6 +1248,12 @@ def generate_ba_mvp_iteration(
         family=fam_u,
         existing_dedupe_keys=open_pr_keys | intake_keys,
     )
+    if inc == {} and inc_status == "ba_no_novel_increment" and exhausted_fallback:
+        followup = _cap_fallback_increment(
+            fam_meta, fam_u, existing_feats | open_pr_slugs | intake_slugs, open_pr_keys | intake_keys
+        )
+        if followup is not None:
+            inc, inc_status = followup, "ok"
     if inc == {} or (inc is None and (require_kaneo or require_family_checkout)):
         fail_st = inc_status if inc == {} else "ba_mapping_unresolved"
         return {
@@ -1261,6 +1407,7 @@ def generate_ba_mvp_iteration(
     gaps_note = f"RefinedGaps: {','.join(redraft_gaps)}\n" if redraft_gaps else ""
 
     open_debts: list[dict[str, Any]] = _read_open_debts(fam_u, repo, debt_store=debt_store)
+    open_debts, _debt_sel = _select_dispatch_debt(open_debts)
     debt_ids: list[str] = [str(d["debt_id"]) for d in open_debts if d.get("debt_id")]
     routed_decision: dict[str, Any] | None = None
     scored_band: str | None = None
@@ -1536,7 +1683,12 @@ def find_next_approved_order_for_family(
         card_u = card_key.upper()
         order_fam = (fam_m.group(1).strip().upper() if fam_m else card_u.partition("-")[0])
         if order_fam != fam_u:
-            continue
+            # SmartDock and the architecture family use the existing platform chief.
+            delegated = fam_u == "PLT" and order_fam in ("SMD", "XBF") and card_u.partition("-")[0] == order_fam
+            if not delegated:
+                continue
+            if hold_dir is not None and _is_family_held(pathlib.Path(hold_dir), order_fam):
+                continue
         attempt_key = f"{card_key}:{sha[:12]}"
         if attempt_key in seen_att or card_u in seen_cards:
             continue
@@ -1580,11 +1732,17 @@ def attach_open_debt_to_approved_order(
     order: dict[str, Any],
     *,
     debt_store: Any = None,
+    pr_state: Any = None,
 ) -> dict[str, Any]:
-    """Attach open family/repo DEBT ('Debt to clear', <=1500c) and debt-escalated routing to an approved order."""
+    """Attach open family/repo DEBT ('Debt to clear', <=1500c) and debt-escalated routing to an approved order.
+
+    Only open, real, non-trivial, non-stale debt is attached, capped to debt.attach_limit highest-severity items.
+    A dispatch whose debt is only voided, stale or trivial is returned unchanged and scored normally.
+    """
     fam_u = str(family or "").strip().upper()
     repo = str(order.get("repo") or "").strip() or None
     open_debts = _read_open_debts(fam_u, repo, debt_store=debt_store)
+    open_debts, _debt_sel = _select_dispatch_debt(open_debts, pr_state=pr_state)
     debt_ids = [str(d["debt_id"]) for d in open_debts if d.get("debt_id")]
     if not debt_ids:
         return order
@@ -1730,6 +1888,9 @@ def ba_mvp_iteration_generate(payload: dict[str, Any]) -> dict[str, Any]:
             require_kaneo=True,
             family_repo_root=fam_repo_root,
             require_family_checkout=require_checkout,
+            exhausted_rework_budget_ledger=(
+                DurableFeedLedger(env_cfg["ledger_path"]) if payload.get("exhausted_rework_fallback") is True else None
+            ),
         )
     except Exception as exc:
         secret = _resolve_kaneo_api_key(env_cfg)
@@ -1753,6 +1914,8 @@ class BaMvpIterationWorkflow:
             "family_namespace": family_namespace(str(cfg.get("family") or "")),
             "route_via_gate_a": True,
         }
+        if cfg.get("exhausted_rework_fallback") is True and workflow.patched("cap-rework-exhausted-ba-child-v1"):
+            payload["exhausted_rework_fallback"] = True
         return await workflow.execute_activity(
             "ba_mvp_iteration_generate",
             payload,
@@ -1815,6 +1978,18 @@ class ChiefFeedWorkflow:
             self._branch = "none"
             self._upsert_visibility()
             return self.state()
+
+        if workflow.patched("feed-missing-tier-reconcile-v1"):
+            # Past routing refusals (legacy cards with no tier) are re-scored or sent for re-authoring once.
+            try:
+                await workflow.execute_activity(
+                    "reconcile_missing_tier_refusals",
+                    self._family,
+                    start_to_close_timeout=timedelta(seconds=60),
+                    retry_policy=RetryPolicy(maximum_attempts=2),
+                )
+            except Exception:
+                pass
 
         board = await workflow.execute_activity(
             "chief_feed_inspect_board",
@@ -1888,9 +2063,735 @@ class ChiefFeedWorkflow:
         if ba_status in ("submitted_to_gate_a", "pending_ba_draft_exists"):
             self._next_card = str((ba_res or {}).get("card_key") or "")
             self._branch = "ba-iteration"
+        elif ba_status == "ba_open_pr_cap_reached" and workflow.patched("cap-reached-rework-v1"):
+            try:
+                rw = await workflow.execute_activity(
+                    "chief_feed_cap_rework_intake",
+                    {"family": self._family, "ba_refs_path": str(cfg.get("ba_refs_path") or "")},
+                    start_to_close_timeout=timedelta(minutes=3),
+                    schedule_to_close_timeout=timedelta(minutes=4),
+                    retry_policy=RetryPolicy(maximum_attempts=3),
+                )
+            except Exception as exc:
+                rw = {"status": "cap_rework_failed", "error": str(exc)}
+            rw_status = str((rw or {}).get("status") or "failed")
+            self._ba_status = rw_status
+            if rw_status in ("submitted_to_gate_a", "cap_rework_pending_gate_a"):
+                self._next_card = str((rw or {}).get("card_key") or "")
+                self._branch = "cap-rework"
+                self._ba_error = ""
+            elif rw_status == "cap_rework_no_eligible_pr" and workflow.patched("cap-rework-exhausted-ba-fallback-v1"):
+                fallback = await workflow.execute_child_workflow(
+                    BaMvpIterationWorkflow.run,
+                    {
+                        "family": self._family,
+                        "ba_refs_path": str(cfg.get("ba_refs_path") or ""),
+                        "exhausted_rework_fallback": True,
+                    },
+                    id=f"ba-mvp-{self._family.lower()}-{workflow.uuid4().hex[:8]}",
+                )
+                fb_status = str((fallback or {}).get("status") or "failed")
+                self._ba_status = fb_status
+                if fb_status in ("submitted_to_gate_a", "pending_ba_draft_exists"):
+                    self._next_card = str((fallback or {}).get("card_key") or "")
+                    self._branch = "ba-iteration"
+                    self._ba_error = ""
+                else:
+                    self._next_card = ""
+                    self._ba_error = str((fallback or {}).get("error") or fb_status)
+                    self._branch = "none"
+            else:
+                self._next_card = ""
+                self._ba_error = str((rw or {}).get("error") or rw_status)
+                self._branch = "none"
         else:
             self._next_card = ""
             self._ba_error = str((ba_res or {}).get("error") or "ba_generation_failed")
             self._branch = "none"
         self._upsert_visibility()
         return self.state()
+
+
+_CAP_TIER_EFFORT = {"T1": "low", "T2": "medium", "T3": "high", "T4": "xhigh"}
+_CAP_TIER_PREBUMP_BAND = {"T2": "S1", "T3": "S2", "T4": "S3"}
+
+
+def _cap_tier_index(tier: str) -> int:
+    order = ("T1", "T2", "T3", "T4")
+    t = str(tier or "").strip().upper()
+    return order.index(t) if t in order else -1
+
+
+def score_cap_rework_band(reasons: list[str] | None) -> tuple[str, str]:
+    """Score a rework band from the PR's recorded Gate B reasons. Never returns an unscored default."""
+    rs = {str(r).strip().lower() for r in (reasons or []) if str(r).strip()}
+    points = 1  # rebase onto main is always in scope
+    notes = ["rebase"]
+    if "ci_failed" in rs:
+        points += 1
+        notes.append("ci_failed")
+    if "not_mergeable" in rs:
+        points += 1
+        notes.append("not_mergeable")
+    if len(rs) >= 3:
+        points += 1
+        notes.append("gate_findings=" + str(len(rs)))
+    band = "S" + str(min(4, max(1, points)))
+    return band, ",".join(notes)
+
+
+def _load_cap_state(path: pathlib.Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_cap_state(path: pathlib.Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=1, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _latest_gate_b_reasons(repo: str, pr_number: int, decisions_path: pathlib.Path | None = None) -> list[str]:
+    path = decisions_path or pathlib.Path("var/gate-b/decisions.json")
+    if not path.is_file():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    prefix = repo + "#" + str(int(pr_number)) + "@"
+    latest: dict[str, Any] | None = None
+    latest_at = ""
+    if isinstance(data, dict):
+        for key, val in data.items():
+            if not str(key).startswith(prefix) or not isinstance(val, dict):
+                continue
+            stamp = str(val.get("decided_at") or val.get("updated_at") or key)
+            if latest is None or stamp >= latest_at:
+                latest = val
+                latest_at = stamp
+    if not latest:
+        return []
+    reasons = latest.get("reasons") or []
+    return [str(r) for r in reasons if str(r).strip()]
+
+
+def _family_mapping_fields(intake_dir: pathlib.Path, family: str) -> dict[str, str]:
+    fam_l = family.lower()
+    found: dict[str, str] = {}
+    if intake_dir.is_dir():
+        files = sorted(intake_dir.glob("ba-mvp-" + fam_l + "-*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for p in files:
+            if p.name.endswith(".card.md"):
+                continue
+            text = p.read_text(encoding="utf-8", errors="replace")
+            for field in ("UseCaseId", "FeatureSetId", "FeatureId", "Gherkin", "ChoreographyRef"):
+                m = re.search(r"(?im)^" + field + r":\s*(\S+)", text)
+                if m and field not in found:
+                    found[field] = m.group(1).strip()
+            if {"UseCaseId", "FeatureSetId", "FeatureId"} <= set(found):
+                break
+    return found
+
+
+def _cap_budget_key(family: str, repo: str, pr_number: Any) -> str:
+    return f"{str(family).strip().upper()}|{str(repo).strip()}|{int(pr_number)}"
+
+
+def _cap_order_fields(path: pathlib.Path) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return fields
+    for line in text.splitlines():
+        key, sep, value = line.partition(":")
+        if sep and key in {"Card", "Family", "Repository", "RoutingTier", "ReworkPr", "ReworkHead"}:
+            fields.setdefault(key, value.strip())
+    return fields
+
+
+def _migrate_cap_budget(family: str, repo: str, out_dir: pathlib.Path, fam_state: Mapping[str, Any],
+                        ledger: DurableFeedLedger) -> dict[str, Any]:
+    """Seed the durable per-PR budget from earlier orders and the legacy compatibility state."""
+    budgets = ledger.rework_budgets()
+    changed: dict[str, Any] = {}
+
+    def add(pr: Any, card: Any, tier: Any, head: Any, status: str = "dispatched") -> None:
+        try:
+            num = int(pr)
+        except (TypeError, ValueError):
+            return
+        card_s = str(card or "").strip().upper()
+        key = _cap_budget_key(family, repo, num)
+        entry = budgets.get(key)
+        if entry is None:
+            entry = {"family": family, "repo": repo, "pr_number": num, "attempts": [], "status": "dispatched"}
+            budgets[key] = entry
+            changed[key] = entry
+        attempts = entry.setdefault("attempts", [])
+        if card_s and not any(str(a.get("card_key") or "").upper() == card_s for a in attempts):
+            attempts.append({"card_key": card_s, "tier": str(tier or "T3").upper(), "head_sha": str(head or "")})
+            changed[key] = entry
+        if status == "exhausted" and entry.get("status") != "exhausted":
+            entry["status"] = "exhausted"
+            entry["debt_recorded"] = True  # legacy feed recorded debt before marking the PR exhausted
+            changed[key] = entry
+
+    paths = sorted(out_dir.glob("cap-rework-*.md")) if out_dir.is_dir() else []
+    debt_dir = out_dir / ".debt-dispatched"
+    if debt_dir.is_dir():
+        paths.extend(sorted(debt_dir.glob("cap-rework-*.md")))
+    for path in paths:
+        if path.name.endswith(".card.md") or not path.is_file():
+            continue
+        f = _cap_order_fields(path)
+        if f.get("Family", "").upper() == family and f.get("Repository") == repo:
+            add(f.get("ReworkPr"), f.get("Card"), f.get("RoutingTier"), f.get("ReworkHead"))
+
+    for num, rec in (fam_state.get("prs") or {}).items():
+        if isinstance(rec, Mapping):
+            add(num, rec.get("card_key"), rec.get("tier"), rec.get("head_sha"), str(rec.get("status") or "dispatched"))
+    pending = fam_state.get("pending")
+    if isinstance(pending, Mapping):
+        add(pending.get("pr_number"), pending.get("card_key"), pending.get("tier"), pending.get("head_sha"))
+    if changed:
+        ledger.save_rework_budgets(changed)
+    return budgets
+
+
+def _cap_outcome_matches(rec: Any, family: str, pending: Mapping[str, Any]) -> bool:
+    if not isinstance(rec, Mapping):
+        return False
+    rec_family = str(rec.get("family") or "").strip().upper()
+    if rec_family and rec_family != family:
+        return False
+    card = str(pending.get("card_key") or "").strip().upper()
+    rec_card = str(rec.get("card_key") or "").strip().upper()
+    if rec_card:
+        return bool(card) and rec_card == card
+    order = pathlib.Path(str(rec.get("order") or "")).name
+    stem = pathlib.Path(str(pending.get("order_path") or "")).stem
+    if not order or not stem:
+        return False
+    return order == stem + ".md" or re.fullmatch(re.escape(stem) + r"-[0-9a-f]+\.md", order) is not None
+
+
+_CAP_TERMINAL_STATUSES = {"ok", "done", "failed", "timeout", "timed_out", "error", "cancelled", "canceled", "skipped_duplicate"}
+
+
+def read_cap_rework_outcome(family: str, pending: Mapping[str, Any], env_cfg: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Find a pending rework card's actual outcome in Temporal, the dispatch ledger, or agy result files."""
+    fam_u = family.strip().upper()
+    card = str(pending.get("card_key") or "").strip().upper()
+    candidates: list[tuple[str, Mapping[str, Any]]] = []
+    try:
+        qfn = _RUNTIME_HOOKS.get("board_querier") or _default_board_querier
+        board = qfn(f"chief-{fam_u}")
+    except Exception:
+        board = None
+    if isinstance(board, Mapping):
+        for group in ("queued", "running"):
+            values = board.get(group)
+            if isinstance(values, list):
+                for item in values:
+                    item_card = str(item.get("card_key") or item.get("card") or "") if isinstance(item, Mapping) else str(item)
+                    if item_card.strip().upper() == card:
+                        return {"status": "active", "source": "temporal"}
+        for item in board.get("vm_dispatches") or []:
+            if isinstance(item, Mapping):
+                candidates.append(("temporal", item))
+
+    vcfg = _cfg_mod.cfg().get("vm_dispatch") or {}
+    dispatch_path = pathlib.Path(_cfg_mod._abs(str(vcfg.get("state_file") or "var/vm_dispatch/idempotency.json")))
+    if dispatch_path.is_file():
+        data = _vmd_mod._load_idempotency_store(dispatch_path)
+        if isinstance(data, Mapping):
+            for item in data.values():
+                if isinstance(item, Mapping):
+                    candidates.append(("dispatch", item))
+
+    def terminal(items: list[tuple[str, Mapping[str, Any]]]) -> dict[str, Any] | None:
+        found: dict[str, Any] | None = None
+        for source, item in items:
+            status = str(item.get("status") or "").strip().lower()
+            if status in _CAP_TERMINAL_STATUSES and _cap_outcome_matches(item, fam_u, pending):
+                result = item.get("result")
+                structured = result.get("structured_output") if isinstance(result, Mapping) else None
+                if not isinstance(structured, Mapping):
+                    structured = item.get("structured_output") if isinstance(item.get("structured_output"), Mapping) else {}
+                # Prefer a structured result matching the card; stale conversation output must not leak across cards.
+                structured_card = str(structured.get("card") or card).strip().upper()
+                detail = ""
+                if structured_card == card:
+                    detail = str(structured.get("blocked_reason") or "")
+                    if not detail and str(structured.get("status") or "") in {"blocked", "failed", "needs_decision"}:
+                        detail = str(structured.get("summary") or "")
+                found = {
+                    "status": status,
+                    "source": source,
+                    "attempt_key": str(item.get("attempt_key") or ""),
+                    "detail": _mask_text(detail)[:500],
+                }
+        return found
+
+    outcome = terminal(candidates)
+    # Prefer the dispatch record, which includes the latest recovery attempt.
+    dispatch_outcome = terminal([c for c in candidates if c[0] == "dispatch"])
+    if dispatch_outcome is not None:
+        return dispatch_outcome
+    if outcome is not None:
+        return outcome
+
+    result_dir = pathlib.Path(_cfg_mod._abs(str(vcfg.get("result_dir") or "~/grok-handover/var/agy-results")))
+    if not result_dir.is_dir():
+        return None
+    # agy result filenames start with the family and a sortable timestamp.
+    files = sorted(result_dir.glob(f"{fam_u}-*.json"), reverse=True)
+    stem = pathlib.Path(str(pending.get("order_path") or "")).stem
+    for path in files:
+        try:
+            raw = path.read_text(encoding="utf-8", errors="replace")
+            if stem not in raw and card not in raw:
+                continue
+            item = json.loads(raw)
+        except (OSError, ValueError):
+            continue
+        found = terminal([("agy_result", item)]) if isinstance(item, Mapping) else None
+        if found is not None:
+            return found
+    return None
+
+
+def reconcile_cap_rework_pending(family: str, pending: Mapping[str, Any], *, ledger: DurableFeedLedger,
+                                 outcome_reader: Callable[[str, Mapping[str, Any]], dict[str, Any] | None] | None,
+                                 timeout_s: float | None) -> dict[str, Any] | None:
+    fam_u = family.strip().upper()
+    card = str(pending.get("card_key") or "").strip().upper()
+    outcome = outcome_reader(fam_u, pending) if outcome_reader is not None else None
+    if outcome and outcome.get("status") == "active":
+        return {"status": "active"}
+    if outcome and str(outcome.get("status") or "").lower() in _CAP_TERMINAL_STATUSES:
+        attempt = str(outcome.get("attempt_key") or f"{card}:reconciled")
+        ledger.record(card_key=card, attempt_key=attempt)
+        return dict(outcome)
+    if timeout_s is not None and timeout_s > 0:
+        created = pending.get("created_at")
+        if created is None:
+            path = pathlib.Path(str(pending.get("order_path") or ""))
+            try:
+                created = path.stat().st_mtime
+            except OSError:
+                created = None
+        if created is None or time.time() - float(created) >= float(timeout_s):
+            ledger.record(card_key=card, attempt_key=f"{card}:rework-timeout")
+            return {"status": "timeout", "source": "pending_timeout", "detail": f"pending rework timed out after {int(timeout_s)}s"}
+    return None
+
+
+def _cap_budget_exhausted(entry: Mapping[str, Any] | None) -> bool:
+    if not entry:
+        return False
+    if str(entry.get("status") or "") == "exhausted":
+        return True
+    attempts = list(entry.get("attempts") or [])
+    return any(_cap_tier_index(str(a.get("tier") or "")) >= 3 for a in attempts) or len(attempts) >= 2
+
+
+def _cap_fallback_increment(fam_meta: Mapping[str, Any], family: str, used: set[str],
+                            used_keys: set[tuple[str, str, str]]) -> dict[str, Any] | None:
+    """Create a distinct follow-up scope only when the capped family has exhausted every open PR's rework."""
+    valid = []
+    for inc in fam_meta.get("increments") or []:
+        if not isinstance(inc, dict):
+            continue
+        ids = [str(inc.get(k) or "").strip() for k in ("use_case_id", "feature_set_id", "feature_id")]
+        if all(ids) and not any("unmapped" in x.lower() for x in ids):
+            valid.append(inc)
+    if not valid:
+        return None
+    themes = [
+        ("idempotency", "idempotent handling of repeated requests"),
+        ("audit trail", "auditable state transitions"),
+        ("input validation", "validation of malformed input"),
+        ("concurrency", "safe handling of concurrent updates"),
+        ("recovery", "recovery from transient downstream failures"),
+        ("observability", "observable failures and operational diagnostics"),
+    ]
+    n = 1
+    while True:
+        base = valid[(n - 1) % len(valid)]
+        theme, description = themes[((n - 1) // len(valid)) % len(themes)]
+        base_slug = str(base.get("slug") or base.get("feature_id") or family).strip().lower().replace("-", "_")
+        slug = f"{base_slug}_followup_{n}"
+        suffix = f" (follow-up {n})"
+        title = f"{str(base.get('title') or family).strip()}: {theme}{suffix}"
+        key = ba_increment_dedupe_key(family, str(base["feature_id"]), title)
+        if f"{slug}.feature" not in used and key not in used_keys:
+            out = dict(base)
+            out.update({
+                "slug": slug,
+                "title": title,
+                "happy_scenario": f"The service provides {description} for {str(base.get('title') or family).strip()}",
+            })
+            return out
+        n += 1
+
+
+
+def plan_cap_rework_intake(
+    family: str,
+    *,
+    repo: str,
+    open_prs: list[Mapping[str, Any]],
+    intake_dir: str | pathlib.Path,
+    state_path: str | pathlib.Path,
+    dispatched_cards: set[str] | None = None,
+    gate_b_reasons: Mapping[str, list[str]] | None = None,
+    family_has_open_debt: bool = False,
+    kaneo_creator: Callable[..., dict[str, Any]] | None = None,
+    debt_recorder: Callable[..., Any] | None = None,
+    kaneo_project: str | None = None,
+    budget_ledger: DurableFeedLedger | None = None,
+    outcome_reader: Callable[[str, Mapping[str, Any]], dict[str, Any] | None] | None = None,
+    pending_timeout_s: float | None = None,
+) -> dict[str, Any]:
+    """Write one Gate A intake rework order for the family's oldest eligible open PR."""
+    from . import model_routing as _mr
+
+    fam_u = str(family or "").strip().upper()
+    out_dir = pathlib.Path(intake_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    st_path = pathlib.Path(state_path)
+    state = _load_cap_state(st_path)
+    fam_state = dict(state.get(fam_u) or {})
+    prs_state: dict[str, Any] = dict(fam_state.get("prs") or {})
+    dispatched = {str(c).strip().upper() for c in (dispatched_cards or set()) if str(c).strip()}
+
+    budgets: dict[str, Any] = {}
+    if budget_ledger is not None:
+        budgets = _migrate_cap_budget(fam_u, repo, out_dir, fam_state, budget_ledger)
+
+    pending = fam_state.get("pending") if isinstance(fam_state.get("pending"), dict) else None
+    if pending:
+        pcard = str(pending.get("card_key") or "").strip().upper()
+        ppath = pathlib.Path(str(pending.get("order_path") or ""))
+        reconciled = None
+        if budget_ledger is not None and pcard:
+            reconciled = reconcile_cap_rework_pending(
+                fam_u, pending, ledger=budget_ledger, outcome_reader=outcome_reader,
+                timeout_s=pending_timeout_s,
+            )
+            if reconciled and reconciled.get("status") != "active":
+                dispatched.add(pcard)
+        if budget_ledger is not None and pcard and (not reconciled or reconciled.get("status") != "active") and not ppath.is_file():
+            # A missing order without a recorded outcome still consumed its reserved attempt.
+            budget_ledger.record(card_key=pcard, attempt_key=f"{pcard}:missing-order")
+            dispatched.add(pcard)
+        if reconciled and reconciled.get("status") != "active":
+            key = _cap_budget_key(fam_u, repo, pending.get("pr_number"))
+            entry = budgets.get(key)
+            if entry is not None:
+                entry["last_outcome"] = {
+                    "card_key": pcard,
+                    "status": str(reconciled.get("status") or ""),
+                    "source": str(reconciled.get("source") or ""),
+                    "detail": str(reconciled.get("detail") or ""),
+                }
+                budget_ledger.save_rework_budgets({key: entry})
+        if reconciled and reconciled.get("status") == "active":
+            return {
+                "status": "cap_rework_pending_gate_a",
+                "family": fam_u,
+                "card_key": pcard,
+                "pr_number": pending.get("pr_number"),
+                "order_path": str(ppath),
+                "route_via_gate_a": True,
+            }
+        if pcard and pcard not in dispatched and ppath.is_file():
+            return {
+                "status": "cap_rework_pending_gate_a",
+                "family": fam_u,
+                "card_key": pcard,
+                "pr_number": pending.get("pr_number"),
+                "order_path": str(ppath),
+                "route_via_gate_a": True,
+            }
+        if pcard and pcard in dispatched:
+            rec = dict(prs_state.get(str(pending.get("pr_number"))) or {})
+            rec.update({
+                "head_sha": pending.get("head_sha"),
+                "tier": pending.get("tier"),
+                "card_key": pcard,
+                "status": "dispatched",
+            })
+            prs_state[str(pending.get("pr_number"))] = rec
+        fam_state.pop("pending", None)
+
+    ranked = sorted(
+        [dict(p) for p in open_prs if isinstance(p, Mapping) and p.get("number") is not None],
+        key=lambda p: (str(p.get("createdAt") or ""), int(p.get("number") or 0)),
+    )
+    chosen: dict[str, Any] | None = None
+    target_tier = ""
+    score_note = ""
+    base_tier = ""
+    tiers = ("T1", "T2", "T3", "T4")
+    for pr in ranked:
+        num = str(int(pr["number"]))
+        head = str(pr.get("headRefOid") or pr.get("head_sha") or "")
+        prev = prs_state.get(num) if isinstance(prs_state.get(num), dict) else None
+        reasons = []
+        if gate_b_reasons and num in gate_b_reasons:
+            reasons = list(gate_b_reasons.get(num) or [])
+        band, score_note = score_cap_rework_band(reasons)
+        base = _mr.compute_routing_decision(
+            card_key=fam_u + "-CAP",
+            family=fam_u,
+            role="implementer",
+            band=band,
+        )
+        base_tier = str(base.get("tier") or "")
+        scored_target_idx = min(3, max(2, _cap_tier_index(base_tier) + 1))
+        key = _cap_budget_key(fam_u, repo, num)
+        entry = budgets.get(key) if budget_ledger is not None else None
+        if budget_ledger is None and prev and str(prev.get("status") or "") in {"dispatched", "failed", "exhausted"}:
+            entry = {
+                "family": fam_u, "repo": repo, "pr_number": int(num),
+                "attempts": [{"card_key": prev.get("card_key"), "tier": prev.get("tier"), "head_sha": prev.get("head_sha")}],
+                "status": prev.get("status"),
+                "debt_recorded": str(prev.get("status")) == "exhausted",
+            }
+        if entry:
+            attempts = list(entry.get("attempts") or [])
+            if _cap_budget_exhausted(entry):
+                if not entry.get("debt_recorded"):
+                    last = attempts[-1] if attempts else {}
+                    details = [str(r) for r in reasons]
+                    outcome = entry.get("last_outcome") or {}
+                    if outcome:
+                        details.append("last rework outcome=" + str(outcome.get("status") or ""))
+                        if outcome.get("detail"):
+                            details.append(str(outcome["detail"]))
+                    if not details:
+                        details.append("rework budget exhausted; PR remains open")
+                    if debt_recorder is not None:
+                        debt_recorder(
+                            family=fam_u,
+                            repo=repo,
+                            card_key=str(last.get("card_key") or fam_u),
+                            gate="gate_b",
+                            finding="cap_rework_exhausted_top_tier pr#" + num + " head " + head[:12] + "; reasons: " + "; ".join(details),
+                            severity="major",
+                            src_ref=repo + "#" + num,
+                        )
+                    entry["debt_recorded"] = debt_recorder is not None
+                entry["status"] = "exhausted"
+                if budget_ledger is not None and budgets.get(key) is not None:
+                    current = budget_ledger.rework_budgets().get(key)
+                    if current != entry:
+                        budget_ledger.save_rework_budgets({key: entry})
+                last_card = (attempts[-1].get("card_key") if attempts else "") or ""
+                prs_state[num] = {
+                    "head_sha": head,
+                    "tier": str((attempts[-1].get("tier") if attempts else "") or "T4"),
+                    "card_key": last_card,
+                    "status": "exhausted",
+                }
+                continue
+            if attempts:
+                scored_target_idx = 3
+        chosen = pr
+        target_tier = tiers[scored_target_idx]
+        break
+
+    fam_state["prs"] = prs_state
+    state[fam_u] = fam_state
+    if chosen is None:
+        _save_cap_state(st_path, state)
+        return {
+            "status": "cap_rework_no_eligible_pr",
+            "family": fam_u,
+            "error": "no eligible open PR remains for cap rework",
+            "route_via_gate_a": False,
+        }
+
+    effort = _CAP_TIER_EFFORT[target_tier]
+    routed = _mr.resolve_routing_for_capability_tier(
+        card_key=fam_u + "-CAP",
+        family=fam_u,
+        capability_tier=effort,
+    )
+    model = str(routed.get("concrete_model") or routed.get("model") or "")
+    if "neon" not in model and "carbon" not in model:
+        raise _mr.InvalidRoutingAttributeError("cap rework routed outside neon/carbon: " + model)
+
+    creator = kaneo_creator or _RUNTIME_HOOKS.get("kaneo_creator") or create_kaneo_ba_card
+    title = fam_u + " cap rework PR #" + str(int(chosen["number"])) + ": rebase, fix CI, clear Gate B debt"
+    created = creator(family=fam_u, project=str(kaneo_project or fam_u), title=title, description=title)
+    card_key = str(created.get("card_key") or "").strip().upper()
+    task_id = str(created.get("task_id") or "").strip()
+    if not re.fullmatch(r"[A-Z][A-Z0-9]*-[1-9][0-9]*", card_key):
+        raise RuntimeError("Kaneo creator returned invalid card key " + repr(card_key))
+
+    mapping = _family_mapping_fields(out_dir, fam_u)
+    uc = mapping.get("UseCaseId") or "unmapped"
+    fs = mapping.get("FeatureSetId") or "unmapped"
+    fi = mapping.get("FeatureId") or "unmapped"
+    gherkin = mapping.get("Gherkin") or ("features/" + fam_u.lower() + "/cap-rework.feature")
+    branch = str(chosen.get("headRefName") or "")
+    head = str(chosen.get("headRefOid") or "")
+    num = int(chosen["number"])
+    if family_has_open_debt:
+        band_line = _CAP_TIER_PREBUMP_BAND.get(target_tier, "S3")
+    else:
+        band_line = {"T1": "S1", "T2": "S2", "T3": "S3", "T4": "S4"}[target_tier]
+    stem = "cap-rework-" + fam_u.lower() + "-pr" + str(num) + "-" + card_key.lower()
+    order_path = out_dir / (stem + ".md")
+    card_path = out_dir / (stem + ".card.md")
+    lines = [
+        "ORDERS v2",
+        "Card: " + card_key,
+        "Family: " + fam_u,
+        "Repository: " + repo,
+        "Branch: " + branch,
+        "Band: " + band_line,
+        "CapabilityTier: " + effort,
+        "Effort: " + effort,
+        "Model: " + model,
+        "RoutingTier: " + target_tier,
+        "DebtEscalation: true",
+        "UseCaseId: " + uc,
+        "FeatureSetId: " + fs,
+        "FeatureId: " + fi,
+        "Gherkin: " + gherkin,
+        "Spec: " + card_path.name,
+    ]
+    if task_id:
+        lines.append("TaskId: " + task_id)
+    lines.extend([
+        "ReworkPr: " + str(num),
+        "ReworkHead: " + head,
+        "Scope: Cap-reached rework for oldest open PR #" + str(num) + " (" + repo + "#" + str(num) + ", branch " + branch + ", head " + head[:12] + "). Fetch origin/main, rebase the PR branch onto origin/main, fix failing CI, and clear this PR's Gate B debt and findings (independent audit, coverage, manifest, open blockers). Push the updated branch to the same PR. Do not open a new PR.",
+        "Gates: 0 tests deleted/skipped/weakened; coverage >= 85%; free self-hosted CI; PR only, no merge/deploy/restart.",
+        "RoutingRationale: scored band from Gate B reasons (" + score_note + "); base tier " + base_tier + "; debt escalation target " + target_tier + " " + model + "/" + effort + ".",
+        "",
+    ])
+    card_lines = [
+        "# " + card_key + ": " + title,
+        "",
+        "- Card: " + card_key,
+        "- Family: " + fam_u,
+        "- Repository: " + repo,
+        "- UseCaseId: " + uc,
+        "- FeatureSetId: " + fs,
+        "- FeatureId: " + fi,
+        "- Gherkin: " + gherkin,
+        "",
+        "@" + card_key + " @cap-rework",
+        "Feature: " + title,
+        "  Scenario: Oldest open PR #" + str(num) + " is rebased and its Gate B findings are cleared",
+        "    Given open PR #" + str(num) + " is the oldest open pull request for " + fam_u,
+        "    When the chief rebases it onto main, fixes failing CI, and clears Gate B debt",
+        "    Then the same pull request is updated and no new pull request is opened",
+        "",
+    ]
+    order_path.write_text("\n".join(lines), encoding="utf-8")
+    card_path.write_text("\n".join(card_lines), encoding="utf-8")
+    fam_state["pending"] = {
+        "pr_number": num,
+        "card_key": card_key,
+        "head_sha": head,
+        "tier": target_tier,
+        "order_path": str(order_path),
+    }
+    if budget_ledger is not None:
+        fam_state["pending"]["created_at"] = time.time()
+        key = _cap_budget_key(fam_u, repo, num)
+        budgets = budget_ledger.rework_budgets()
+        entry = budgets.get(key) or {"family": fam_u, "repo": repo, "pr_number": num, "attempts": [], "status": "dispatched"}
+        entry["attempts"].append({"card_key": card_key, "tier": target_tier, "head_sha": head})
+        entry["status"] = "dispatched"
+        budget_ledger.save_rework_budgets({key: entry})
+    state[fam_u] = fam_state
+    _save_cap_state(st_path, state)
+    uplift = max(0, _cap_tier_index(target_tier) - _cap_tier_index(base_tier))
+    return {
+        "status": "submitted_to_gate_a",
+        "family": fam_u,
+        "card_key": card_key,
+        "pr_number": num,
+        "order_path": str(order_path),
+        "tier": target_tier,
+        "effort": effort,
+        "model": model,
+        "base_tier": base_tier,
+        "tier_uplift": uplift,
+        "route_via_gate_a": True,
+    }
+
+
+def _fetch_open_prs_with_heads(repo: str) -> list[dict[str, Any]]:
+    env = dict(os.environ)
+    if not env.get("GH_TOKEN"):
+        tok_script = pathlib.Path("/opt/agent-host/bin/gh-app-token.sh")
+        if tok_script.is_file():
+            tok_proc = subprocess.run([str(tok_script)], capture_output=True, text=True, timeout=15, shell=False, check=False)
+            if tok_proc.returncode == 0 and tok_proc.stdout.strip():
+                env["GH_TOKEN"] = tok_proc.stdout.strip()
+    proc = subprocess.run(
+        ["gh", "pr", "list", "-R", str(repo), "--state", "open", "--limit", "100", "--json", "number,title,headRefName,headRefOid,createdAt"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        shell=False,
+        check=False,
+        env=env,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError("gh pr list failed for " + str(repo) + ": rc=" + str(proc.returncode))
+    data = json.loads(proc.stdout or "[]")
+    return [dict(x) for x in data if isinstance(x, dict)]
+
+
+@activity.defn(name="chief_feed_cap_rework_intake")
+def chief_feed_cap_rework_intake(payload: dict[str, Any]) -> dict[str, Any]:
+    env_cfg = _cfg_mod.chief_feed_env()
+    fam_u = str(payload.get("family") or "").strip().upper()
+    refs_path = str(payload.get("ba_refs_path") or "").strip() or env_cfg["ba_refs_path"]
+    refs = yaml.safe_load(pathlib.Path(_resolve_ba_refs_path(refs_path)).read_text(encoding="utf-8"))
+    fam_meta = ((refs or {}).get("families") or {}).get(fam_u) or {}
+    repo = str(fam_meta.get("repo") or "").strip()
+    if not repo:
+        return {"status": "cap_rework_repo_unresolved", "family": fam_u, "error": "repo unresolved for " + fam_u}
+    open_prs = _fetch_open_prs_with_heads(repo)
+    reasons: dict[str, list[str]] = {}
+    for pr in open_prs:
+        reasons[str(int(pr["number"]))] = _latest_gate_b_reasons(repo, int(pr["number"]))
+    from . import debt_escalation as _de
+    store = _de.open_debt_store()
+    open_debts = store.open_debt_for(family=fam_u, repo=repo)
+    open_debts, _debt_sel = _select_dispatch_debt(list(open_debts))
+    ledger = DurableFeedLedger(env_cfg["ledger_path"])
+    dispatched = set(ledger.seen_card_keys())
+    return plan_cap_rework_intake(
+        fam_u,
+        repo=repo,
+        open_prs=open_prs,
+        intake_dir=env_cfg["orders_dir"],
+        state_path=pathlib.Path(env_cfg["hold_dir"]) / "cap-rework-state.json",
+        dispatched_cards=dispatched,
+        gate_b_reasons=reasons,
+        family_has_open_debt=bool(open_debts),
+        debt_recorder=store.record_debt,
+        kaneo_project=str(fam_meta.get("kaneo_project") or fam_u.split("-", 1)[0]).strip().upper(),
+        budget_ledger=ledger,
+        outcome_reader=lambda fam, pending: read_cap_rework_outcome(fam, pending, env_cfg),
+        pending_timeout_s=float(env_cfg.get("cap_rework_pending_timeout_s", 7200)),
+    )

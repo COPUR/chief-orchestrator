@@ -352,12 +352,31 @@ def dispatch_vm_chief_order(
                 ledger=refusal_ledger,
             )
         elif runner_accepts_env or bool(vcfg.get("require_routed_tier")) or bool(vcfg.get("require_routing")):
+            # Re-score from explicit sources (order Band header, effort label such as xhigh) before refusing.
+            from . import missing_tier_recovery as _mtr
+            rescored = _mtr.rescore_unrouted_card(
+                {
+                    "family": fam,
+                    "card": {
+                        "card_key": card_key or fam,
+                        "order_path": str(order_path or ""),
+                        "attempt_key": attempt_key or "",
+                        "capability_tier": capability_tier or "",
+                    },
+                    "record_reauthor": False,
+                }
+            )
+            if rescored.get("action") == "scored" and isinstance(rescored.get("routing_decision"), dict):
+                routed = dict(rescored["routing_decision"])
             reason = (
                 f"missing or unknown routed capability_tier {capability_tier!r} and no routing_decision "
                 f"for {card_key or fam}; refusing default effort/model/thinking"
             )
-            _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=reason, ledger=refusal_ledger)
-            raise MissingCapabilityTierError(reason)
+            if routed is None and rescored.get("action") == "reauthor":
+                reason += "; sent for order re-authoring"
+            if routed is None:
+                _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=reason, ledger=refusal_ledger)
+                raise MissingCapabilityTierError(reason)
 
     if routed is not None:
         resolved_effort = str(routed["effort"])
@@ -374,7 +393,16 @@ def dispatch_vm_chief_order(
             )
             _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=str(err), ledger=refusal_ledger)
             raise err
-        routed = {**routed, "concrete_model": concrete_model}
+        from . import agent_economics_ledger as _ael_complete
+
+        try:
+            routed = _ael_complete.complete_live_routing(
+                {**routed, "concrete_model": concrete_model},
+                evidence=_ael_complete.order_debt_evidence(order_path),
+            )
+        except (_mr.InvalidRoutingAttributeError, _mr.MissingRoutingDecisionError) as exc:
+            _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=str(exc), ledger=refusal_ledger)
+            raise
         dispatch_env.update(
             {
                 "AGY_MODEL": concrete_model,
@@ -385,6 +413,37 @@ def dispatch_vm_chief_order(
                 "CHIEF_CAPABILITY_TIER": norm_tier,
             }
         )
+
+    if routed is not None:
+        # Golden rule: the routing record is persisted (append-only Postgres ledger) BEFORE agy starts.
+        # A failed write refuses the dispatch (fail closed); the chief workflow routes the refusal to
+        # debt/escalation instead of blocking the family.
+        from . import agent_economics_ledger as _ael
+
+        wf_id = run_id = None
+        try:
+            if activity.in_activity():
+                _info = activity.info()
+                wf_id, run_id = _info.workflow_id, _info.workflow_run_id
+        except Exception:
+            wf_id = run_id = None
+        try:
+            _ael.record_dispatch_routing(
+                routed,
+                ledger=refusal_ledger if isinstance(refusal_ledger, _ael.PgAgentEconomicsLedger) else None,
+                family=fam,
+                card_key=card_key or fam,
+                workflow_id=wf_id,
+                run_id=run_id,
+                attempt_key=attempt_key or card_key or fam,
+                capability_tier=norm_tier or None,
+                status="dispatched",
+            )
+        except _ael.RoutingLedgerWriteError as exc:
+            _mr.record_routing_refusal(
+                card_key=card_key or fam, family=fam, reason=f"routing_ledger_write_failed: {exc}", ledger=refusal_ledger
+            )
+            raise
 
     lcfg = cfg.get("locks") or {}
     try:
