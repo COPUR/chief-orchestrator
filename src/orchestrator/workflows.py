@@ -275,6 +275,9 @@ class CardWorkflow:
                 "kpi_status": getattr(self, "kpi_status", "n/a"), "kpis": getattr(self, "kpis", [])}
 
 
+_MISSING_TIER_REFUSAL = "missing or unknown routed capability_tier"
+
+
 @workflow.defn
 class ChiefWorkflow:
     """Long-lived per-chief loop: WIP-capped child CardWorkflows; continue-as-new keeps history small."""
@@ -392,6 +395,42 @@ class ChiefWorkflow:
                         )
                     except Exception:
                         pass
+                    if (
+                        _MISSING_TIER_REFUSAL in reason or "MissingCapabilityTierError" in reason
+                    ) and workflow.patched(f"chief-predispatch-missing-tier-v1-{getattr(self, '_card_sequence', 0)}"):
+                        # The pre-dispatch routing step refused an unscorable card: request order re-authoring once.
+                        try:
+                            rescored = await workflow.execute_activity(
+                                "rescore_unrouted_card",
+                                {"family": chief, "card": dict(c)},
+                                start_to_close_timeout=timedelta(seconds=60),
+                                retry_policy=RetryPolicy(maximum_attempts=2),
+                            )
+                        except Exception as exc:
+                            self.recoveries.append(
+                                {"action": "reauthor_request_failed", "family": chief,
+                                 "card_key": c.get("card_key", ""), "reason": type(exc).__name__}
+                            )
+                        else:
+                            if isinstance(rescored, dict) and rescored.get("action") == "reauthor":
+                                self.recoveries.append(
+                                    {"action": "sent_for_reauthoring", "family": chief, "card_key": c.get("card_key", ""),
+                                     "reason": "missing capability tier and no scored band; order re-authoring requested"}
+                                )
+                                self.vm_dispatches.append(
+                                    {"card_key": c.get("card_key", ""), "status": "sent_for_reauthoring",
+                                     "reason": "missing_capability_tier_unscorable"}
+                                )
+                            elif (
+                                isinstance(rescored, dict) and rescored.get("action") == "scored"
+                                and isinstance(rescored.get("routing_decision"), dict)
+                                and int(c.get("recovery_attempt") or 0) < 1
+                            ):
+                                self.queue.append(
+                                    {**c, "recovery_attempt": int(c.get("recovery_attempt") or 0) + 1,
+                                     "attempt_key": f"{c.get('attempt_key') or c.get('card_key')}:rescore-1",
+                                     "routing_decision": rescored["routing_decision"]}
+                                )
                 else:
                     decision = dict(rec.get("decision") or {})
                     self._routing = decision
@@ -466,7 +505,7 @@ class ChiefWorkflow:
                     missing_tier
                     and not is_bad_input
                     and workflow.in_workflow()
-                    and workflow.patched("chief-missing-tier-reauthor-v1")
+                    and workflow.patched(f"chief-missing-tier-reauthor-v2-{getattr(self, '_card_sequence', 0)}")
                 ):
                     # Dispatch already tried to re-score; an unscorable card goes to order re-authoring once.
                     rescored = await workflow.execute_activity(

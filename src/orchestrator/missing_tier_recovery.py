@@ -8,6 +8,7 @@ re-authoring exactly once, and the same refusal is never retried.
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import os
@@ -159,9 +160,97 @@ def refusals_from_history_events(events: Iterable[Mapping[str, Any]], *, family:
                     "card_key": str(args[3] or "").strip().upper(),
                     "attempt_key": str(args[4] or "") if len(args) > 4 else "",
                     "capability_tier": str(args[7] or "") if len(args) > 7 else "",
+                    **({"refused_at": str(e["time"])} if e.get("time") else {}),
                 }
             )
     return out
+
+
+def _canonical_order(order_path: Any) -> pathlib.Path:
+    p = pathlib.Path(os.path.expanduser(str(order_path or "")))
+    if p.parent.name == ".debt-dispatched":
+        m = re.fullmatch(r"(.+)-[0-9a-f]{10}\.md", p.name)
+        if m:
+            original = p.parent.parent / f"{m.group(1)}.md"
+            if original.is_file():
+                return original
+    return p
+
+
+def _order_targets(text: str) -> set[str]:
+    """PR and feature-branch identifiers named by an order's own instructions (excluding attached debt)."""
+    head = re.split(r"(?im)^#*\s*Debt to clear\b", text or "", maxsplit=1)[0]
+    targets = {f"pr:{n}" for n in re.findall(r"(?:\bPR\s*#|\b[\w.-]+/[\w.-]+#|\bpull/)(\d+)\b", head, flags=re.I)}
+    branches = re.findall(r"(?im)^Branch:\s*([^\s,;()]+)", head)
+    branches += re.findall(r"(?i)\bbranch\s*[:(]?\s*([\w.-]+/[\w./-]+)", head)
+    branches += re.findall(r"\b((?:feat|fix|feature|chore)/[\w./-]*[\w])", head)
+    for b in branches:
+        b = b.strip().rstrip(".,")
+        if b and b not in ("main", "master"):
+            targets.add(f"branch:{b}")
+    return targets
+
+
+def _repo(text: str) -> str:
+    m = re.search(r"(?im)(?:^|\|)\s*Repository:\s*([^\s|]+)", text or "")
+    return m.group(1).strip().lower() if m else ""
+
+
+def _parse_time(value: Any) -> datetime.datetime | None:
+    try:
+        t = datetime.datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)
+
+
+def find_superseding_dispatch(refusal: Mapping[str, Any], dispatch_records: Mapping[str, Any]) -> dict[str, str] | None:
+    """Find a completed dispatch of the same card and target that completed this order or a newer revision."""
+    ck = str(refusal.get("card_key") or "").strip().upper()
+    fam = str(refusal.get("family") or "").strip().upper()
+    if not ck or not refusal.get("order_path"):
+        return None
+    src = _canonical_order(refusal.get("order_path"))
+    text = _order_text(src)
+    if not text:
+        return None
+    targets = _order_targets(text)
+    repo = _repo(text)
+    refused_at = _parse_time(refusal.get("refused_at"))
+    matches: list[tuple[str, str]] = []
+    for key, rec in dispatch_records.items():
+        if not isinstance(rec, Mapping):
+            continue
+        if str(rec.get("card_key") or "").strip().upper() != ck:
+            continue
+        if fam and str(rec.get("family") or fam).strip().upper() != fam:
+            continue
+        if str(rec.get("status") or "").lower() not in ("ok", "done"):
+            continue
+        result = rec.get("result")
+        structured = result.get("structured_output") if isinstance(result, Mapping) else None
+        if not isinstance(structured, Mapping) or str(structured.get("status") or "").lower() != "done":
+            continue
+        other = _canonical_order(rec.get("order"))
+        if not rec.get("order") or not other.is_file():
+            continue
+        other_text = _order_text(other)
+        other_repo = _repo(other_text)
+        if repo and other_repo and repo != other_repo:
+            continue
+        same = src.resolve() == other.resolve()
+        if not same:
+            if not targets.intersection(_order_targets(other_text)):
+                continue
+            completed_at = _parse_time(rec.get("timestamp_tsi"))
+            newer_order = other.stat().st_mtime > src.stat().st_mtime
+            later_completion = bool(refused_at and completed_at and completed_at >= refused_at)
+            if not (newer_order or later_completion):
+                continue
+        matches.append((str(rec.get("timestamp_tsi") or ""), str(key)))
+    if not matches:
+        return None
+    return {"attempt_key": sorted(matches)[-1][1]}
 
 
 def reconcile_refused_cards(
@@ -169,6 +258,8 @@ def reconcile_refused_cards(
     *,
     state_path: pathlib.Path,
     reauthor_dir: pathlib.Path,
+    dispatch_records: Mapping[str, Any] | None = None,
+    redispatch: bool = False,
 ) -> dict[str, Any]:
     """Route each past refusal once: scored (decision recorded) or re-authoring request. Idempotent via state file."""
     state_path = pathlib.Path(state_path)
@@ -188,6 +279,18 @@ def reconcile_refused_cards(
         if key in attempts:
             already += 1
             continue
+        superseded = find_superseding_dispatch(r, dispatch_records) if dispatch_records else None
+        if superseded:
+            rec = {
+                "card_key": str(r.get("card_key") or "").strip().upper(),
+                "attempt_key": key,
+                "action": "closed_superseded",
+                "superseded_by": superseded["attempt_key"],
+                "reason": "completed by another dispatch of the same card and target",
+            }
+            attempts[key] = rec
+            results.append(rec)
+            continue
         card = {k: r.get(k) for k in ("card_key", "order_path", "attempt_key", "capability_tier", "band") if r.get(k)}
         res = rescore_unrouted_card({"family": r.get("family") or "PLT", "card": card, "reauthor_dir": str(reauthor_dir)})
         rec = {"card_key": res["card_key"], "attempt_key": key, "action": res["action"]}
@@ -195,6 +298,9 @@ def reconcile_refused_cards(
             rd = res["routing_decision"]
             rec.update({"band": rd.get("band"), "tier": rd.get("tier"), "effort": rd.get("effort"),
                         "model": rd.get("concrete_model") or rd.get("model"), "band_source": res.get("band_source")})
+            if redispatch:
+                rec.update({"redispatched": False, "family": str(r.get("family") or "PLT").upper(),
+                            "order_path": str(r.get("order_path") or ""), "routing_decision": dict(rd)})
         else:
             rec["reauthor_request"] = pathlib.Path(str(res["reauthor_request_path"])).name
         attempts[key] = rec
@@ -228,14 +334,86 @@ async def _history_refusals(client: Any, workflow_id: str, family: str) -> list[
             while cause is not None and _REFUSAL_MARK not in msg:
                 msg = cause.message or msg
                 cause = cause.cause if cause.HasField("cause") else None
-            events.append({"id": e.event_id, "kind": "failed", "scheduled_id": a.scheduled_event_id, "message": msg})
+            events.append({"id": e.event_id, "kind": "failed", "scheduled_id": a.scheduled_event_id, "message": msg,
+                           "time": e.event_time.ToJsonString()})
     del sched_ids
     return refusals_from_history_events(events, family=family)
 
 
+def _save_state(path: pathlib.Path, attempts: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"attempts": dict(attempts)}, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+async def _already_enqueued(client: Any, handle: Any, attempt_key: str) -> bool:
+    async for e in handle.fetch_history_events():
+        if e.HasField("workflow_execution_signaled_event_attributes"):
+            a = e.workflow_execution_signaled_event_attributes
+            if a.signal_name == "enqueue":
+                for payload in await client.data_converter.decode(a.input.payloads):
+                    if isinstance(payload, Mapping) and payload.get("attempt_key") == attempt_key:
+                        return True
+    return False
+
+
+async def _dispatch_pending(client: Any, fam: str, state_path: pathlib.Path) -> dict[str, Any]:
+    """Send each re-scored historical card to its chief once, through the normal chief workflow."""
+    from . import chief_feed as _cf
+    from . import config as _cfg
+
+    if not state_path.is_file():
+        return {}
+    attempts = dict(json.loads(state_path.read_text(encoding="utf-8")).get("attempts") or {})
+    env = _cfg.chief_feed_env()
+    handle = client.get_workflow_handle(f"chief-{fam}")
+    changed: dict[str, Any] = {}
+    for key, rec in attempts.items():
+        if rec.get("action") != "scored" or rec.get("redispatched") is not False:
+            continue
+        if str(rec.get("family") or "").upper() != fam:
+            continue
+        ck = str(rec.get("card_key") or "")
+        released = tuple(env.get("released_cards") or ())
+        if ck not in released:
+            hold = pathlib.Path(os.path.expanduser(str(env.get("hold_dir") or "~/grok-handover/locks")))
+            if _cf._is_family_held(hold, fam) or _cf._card_in_held_list(ck, tuple(env.get("held_cards") or ())):
+                continue
+            if _cf._order_text_is_held(_order_text(rec.get("order_path")), tuple(env.get("order_hold_prefixes") or ())):
+                continue
+        rd = _mr.validate_routing_decision(dict(rec.get("routing_decision") or {}))
+        attempt = f"{key}:rescored"
+        if not (rec.get("dispatch_sending") and await _already_enqueued(client, handle, attempt)):
+            rec["dispatch_sending"] = True
+            _save_state(state_path, attempts)
+            await handle.signal(
+                "enqueue",
+                {
+                    "card_key": ck,
+                    "family": fam,
+                    "order_path": str(rec.get("order_path") or ""),
+                    "attempt_key": attempt,
+                    "task_id": "",
+                    "band": str(rd["band"]),
+                    "capability_tier": str(rd["effort"]),
+                    "routing_decision": dict(rd),
+                },
+            )
+        rec["redispatched"] = True
+        rec.pop("dispatch_sending", None)
+        _save_state(state_path, attempts)
+        changed[key] = rec
+    return changed
+
+
 @activity.defn(name="reconcile_missing_tier_refusals")
 async def reconcile_missing_tier_refusals_activity(family: str) -> dict[str, Any]:
-    """Read-only scan of the family's chief history for past missing-tier refusals; route each once."""
+    """Scan chief history for past missing-tier refusals; close, redispatch or send each for re-authoring once."""
+    import fcntl
+
+    from . import config as _cfg
+    from . import vm_dispatch as _vmd
     from .client import connect
 
     fam = str(family or "").strip().upper()
@@ -246,5 +424,30 @@ async def reconcile_missing_tier_refusals_activity(family: str) -> dict[str, Any
         refusals = await _history_refusals(client, f"chief-{fam}", fam)
     except Exception as exc:  # history unreadable: report, never block the feed
         return {"family": fam, "status": "history_unreadable", "error": type(exc).__name__, "results": []}
-    out = reconcile_refused_cards(refusals, state_path=state_path, reauthor_dir=rdir)
-    return {"family": fam, "status": "ok", "refusals_seen": len(refusals), **out}
+
+    if not refusals and not state_path.is_file():
+        return {"family": fam, "status": "ok", "refusals_seen": 0, "results": [], "already_reconciled": 0}
+    vcfg = _cfg.cfg().get("vm_dispatch") or {}
+    dispatch_state = pathlib.Path(os.path.expanduser(str(vcfg.get("state_file") or "var/vm_dispatch/idempotency.json")))
+    try:
+        records = _vmd._load_idempotency_store(dispatch_state)
+    except (OSError, ValueError) as exc:
+        # Without completion evidence, do not redispatch old work; the next scheduled tick tries again.
+        return {"family": fam, "status": "dispatch_records_unreadable", "error": type(exc).__name__, "results": []}
+
+    rdir.mkdir(parents=True, exist_ok=True)
+    with open(rdir / ".reconcile.lock", "a", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"family": fam, "status": "busy", "results": []}
+        out = reconcile_refused_cards(
+            refusals, state_path=state_path, reauthor_dir=rdir, dispatch_records=records, redispatch=True
+        )
+        sent = await _dispatch_pending(client, fam, state_path)
+        for rec in out["results"]:
+            key = str(rec.get("attempt_key") or "")
+            if key in sent:
+                rec.update({"redispatched": True})
+    public = [{k: v for k, v in rec.items() if k not in ("order_path", "routing_decision")} for rec in out["results"]]
+    return {"family": fam, "status": "ok", "refusals_seen": len(refusals), **out, "results": public}
