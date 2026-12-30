@@ -10,6 +10,7 @@ from temporalio.exceptions import ApplicationError
 
 with workflow.unsafe.imports_passed_through():
     from . import activities as A
+    from . import chief_session_cap as CSC
     from . import config as _config
     from . import debt_escalation as DE
     from . import mergegates as MG
@@ -285,6 +286,21 @@ class ChiefWorkflow:
         self.queue, self.running, self.done, self.vm_dispatches, self.recoveries = [], 0, 0, [], []
         self._vm_cfg = None
         self._routing: dict = {}
+        self._granted_session_slots: dict[str, dict] = {}
+        self._rejected_session_slots: dict[str, dict] = {}
+        self._held_session_slots: dict[str, str] = {}
+
+    @workflow.signal
+    def session_slot_granted(self, grant: dict) -> None:
+        sid = str((grant or {}).get("session_id") or "").strip()
+        if sid:
+            self._granted_session_slots[sid] = dict(grant)
+
+    @workflow.signal
+    def session_slot_rejected(self, rejection: dict) -> None:
+        sid = str((rejection or {}).get("session_id") or "").strip()
+        if sid:
+            self._rejected_session_slots[sid] = dict(rejection)
 
     @workflow.query
     def current_routing(self) -> dict:
@@ -460,23 +476,97 @@ class ChiefWorkflow:
                 ]
                 if c.get("capability_tier"):
                     vmd_args.append(c["capability_tier"])
-                if use_recovery_v1:
-                    outcome = await act(
-                        VMD.dispatch_vm_chief_order,
-                        *vmd_args,
-                        minutes=50,
-                        retry_policy=RetryPolicy(maximum_attempts=1),
+
+                cap_cfg = vm_cfg.get("chief_session_cap") if isinstance(vm_cfg.get("chief_session_cap"), dict) else {}
+                use_session_cap = bool(
+                    cap_cfg.get("enabled")
+                    and workflow.in_workflow()
+                    and workflow.patched(f"chief-global-session-cap-v1-{getattr(self, '_card_sequence', 0)}")
+                )
+                session_id = ""
+                coord_id = ""
+                slot_requested = False
+                release_reason = "failure"
+                if use_session_cap:
+                    coord_id = str(cap_cfg.get("coordinator_workflow_id") or CSC.DEFAULT_COORDINATOR_WORKFLOW_ID).strip()
+                    lease_timeout_s = max(1, int(cap_cfg.get("slot_lease_timeout_s") or CSC.DEFAULT_SLOT_LEASE_TIMEOUT_S))
+                    acquire_timeout_s = max(1, int(cap_cfg.get("acquire_timeout_s") or CSC.DEFAULT_ACQUIRE_TIMEOUT_S))
+                    session_id = CSC.make_session_id(
+                        chief,
+                        c.get("card_key", ""),
+                        c.get("attempt_key", ""),
+                        getattr(self, "_card_sequence", 0),
                     )
-                    if isinstance(outcome, dict) and str(outcome.get("status") or "").lower() in ("failed", "timeout", "error"):
-                        raise RuntimeError(f"dispatch_failed:{outcome.get('status')}:{outcome.get('reason', '')}")
-                else:
-                    outcome = await act(
-                        VMD.dispatch_vm_chief_order,
-                        *vmd_args,
-                        minutes=50,
+                    self._granted_session_slots.pop(session_id, None)
+                    self._rejected_session_slots.pop(session_id, None)
+                    coord_handle = workflow.get_external_workflow_handle(coord_id)
+                    await coord_handle.signal(
+                        "request_slot",
+                        {
+                            "session_id": session_id,
+                            "family": chief,
+                            "card_key": str(c.get("card_key") or ""),
+                            "caller_workflow_id": workflow.info().workflow_id,
+                            "lease_timeout_s": lease_timeout_s,
+                        },
                     )
-                self.vm_dispatches.append(outcome)
-                completed_ok = True
+                    slot_requested = True
+                    self._held_session_slots[session_id] = coord_id
+                    try:
+                        await workflow.wait_condition(
+                            lambda: session_id in self._granted_session_slots
+                            or session_id in self._rejected_session_slots,
+                            timeout=timedelta(seconds=acquire_timeout_s),
+                        )
+                    except asyncio.TimeoutError:
+                        release_reason = "timeout"
+                        self._held_session_slots.pop(session_id, None)
+                        await coord_handle.signal("release_slot", {"session_id": session_id, "reason": "timeout"})
+                        slot_requested = False
+                        raise RuntimeError("session_cap_acquire_timeout")
+                    if session_id in self._rejected_session_slots:
+                        rej = self._rejected_session_slots.pop(session_id)
+                        self._held_session_slots.pop(session_id, None)
+                        slot_requested = False
+                        raise RuntimeError(f"session_cap_rejected:{rej.get('reason', 'unknown')}")
+
+                try:
+                    if use_recovery_v1:
+                        outcome = await act(
+                            VMD.dispatch_vm_chief_order,
+                            *vmd_args,
+                            minutes=50,
+                            retry_policy=RetryPolicy(maximum_attempts=1),
+                        )
+                        if isinstance(outcome, dict) and str(outcome.get("status") or "").lower() in ("failed", "timeout", "error"):
+                            release_reason = "timeout" if str(outcome.get("status") or "").lower() == "timeout" else "failure"
+                            raise RuntimeError(f"dispatch_failed:{outcome.get('status')}:{outcome.get('reason', '')}")
+                    else:
+                        outcome = await act(
+                            VMD.dispatch_vm_chief_order,
+                            *vmd_args,
+                            minutes=50,
+                        )
+                    release_reason = "success"
+                    self.vm_dispatches.append(outcome)
+                    completed_ok = True
+                except asyncio.CancelledError:
+                    release_reason = "cancelled"
+                    raise
+                except Exception as dispatch_exc:
+                    if "timeout" in str(dispatch_exc).lower():
+                        release_reason = "timeout"
+                    raise
+                finally:
+                    if slot_requested and session_id and coord_id:
+                        self._held_session_slots.pop(session_id, None)
+                        self._granted_session_slots.pop(session_id, None)
+                        try:
+                            await workflow.get_external_workflow_handle(coord_id).signal(
+                                "release_slot", {"session_id": session_id, "reason": release_reason}
+                            )
+                        except Exception:
+                            pass
             else:
                 await workflow.execute_child_workflow(CardWorkflow.run, {**c, "chief": chief}, id=f"card-{c['card_key']}-{workflow.uuid4().hex[:6]}")
                 completed_ok = True
@@ -638,13 +728,25 @@ class ChiefWorkflow:
         # signals can arrive before run() starts: keep them, behind the carried-over queue
         self.queue = list(a.get("queue", [])) + self.queue
         workflow.upsert_search_attributes([CHIEF.value_set(chief), PROGRAM.value_set("chief-loop")])
-        while not workflow.info().is_continue_as_new_suggested():
-            await workflow.wait_condition(lambda: bool(self.queue) and self.running < wip)
-            c = self.queue.pop(0)
-            self.running += 1
-            asyncio.ensure_future(self._run_card(c, chief))
-        await workflow.wait_condition(lambda: self.running == 0)
-        workflow.continue_as_new({"chief": chief, "wip": wip, "queue": self.queue})
+        try:
+            while not workflow.info().is_continue_as_new_suggested():
+                await workflow.wait_condition(lambda: bool(self.queue) and self.running < wip)
+                c = self.queue.pop(0)
+                self.running += 1
+                asyncio.ensure_future(self._run_card(c, chief))
+            await workflow.wait_condition(lambda: self.running == 0)
+            workflow.continue_as_new({"chief": chief, "wip": wip, "queue": self.queue})
+        except asyncio.CancelledError:
+            for sid, coord_id in list(getattr(self, "_held_session_slots", {}).items()):
+                try:
+                    await workflow.get_external_workflow_handle(coord_id).signal(
+                        "release_slot", {"session_id": sid, "reason": "cancelled"}
+                    )
+                except Exception:
+                    pass
+            if hasattr(self, "_held_session_slots"):
+                self._held_session_slots.clear()
+            raise
 
 
 @workflow.defn

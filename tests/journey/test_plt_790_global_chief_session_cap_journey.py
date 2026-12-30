@@ -355,3 +355,103 @@ def test_journey_chief_workflow_dispatch_path_enforces_global_cap_across_familie
                 assert started == fired + canceled
 
     asyncio.run(asyncio.wait_for(_run(), timeout=55))
+
+
+def test_journey_cancelled_chief_workflow_releases_held_slot_and_promotes_waiting_family():
+    """Cancelling an active ChiefWorkflow releases its global slot so a waiting family starts immediately."""
+    hold_evt = threading.Event()
+    started_cards: list[str] = []
+
+    @activity.defn(name="dispatch_vm_chief_order")
+    def blocking_dispatch(
+        cfg_, family, order_p, card_key="", attempt_key="", conversation_id=None, task_id="", capability_tier=""
+    ) -> dict:
+        started_cards.append(card_key)
+        if card_key == "PLT-CANCEL":
+            hold_evt.wait(timeout=15)
+        return {"card_key": card_key, "status": "ok"}
+
+    async def _run():
+        async with await WorkflowEnvironment.start_time_skipping() as env:
+            await _register_existing_search_attributes(env.client)
+            coord_id = "/plt/vm-memory/chief-session-cap/mvp-1/global-cap/v01/coordinator-cancel-test"
+            vm_cfg = {
+                "vm_dispatch": {"enabled": True, "max_recovery_attempts": 0},
+                "chief_session_cap": {
+                    "enabled": True,
+                    "max_concurrent_sessions": 1,
+                    "coordinator_workflow_id": coord_id,
+                    "slot_lease_timeout_s": 600,
+                    "acquire_timeout_s": 600,
+                },
+            }
+            ex = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+            async with Worker(
+                env.client,
+                task_queue="plt-790-cancel-q",
+                workflows=[CSC.GlobalChiefSessionCapWorkflow, WF.ChiefWorkflow],
+                activities=[blocking_dispatch],
+                activity_executor=ex,
+            ):
+                coord = await env.client.start_workflow(
+                    CSC.GlobalChiefSessionCapWorkflow.run,
+                    {"max_concurrent_sessions": 1, "default_lease_timeout_s": 600},
+                    id=coord_id,
+                    task_queue="plt-790-cancel-q",
+                )
+                plt_chief = await env.client.start_workflow(
+                    WF.ChiefWorkflow.run,
+                    {"chief": "PLT", "wip": 1, "vm_dispatch_cfg": vm_cfg},
+                    id="chief-PLT-cancel-test",
+                    task_queue="plt-790-cancel-q",
+                )
+                den_chief = await env.client.start_workflow(
+                    WF.ChiefWorkflow.run,
+                    {"chief": "DEN", "wip": 1, "vm_dispatch_cfg": vm_cfg},
+                    id="chief-DEN-cancel-test",
+                    task_queue="plt-790-cancel-q",
+                )
+
+                await plt_chief.signal(
+                    "enqueue",
+                    {"card_key": "PLT-CANCEL", "order_path": "orders/plt-c.md", "attempt_key": "PLT-CANCEL:1", "capability_tier": "high"},
+                )
+                for _ in range(100):
+                    st = await coord.query(CSC.GlobalChiefSessionCapWorkflow.status)
+                    if st["active_count"] == 1 and "PLT-CANCEL" in started_cards:
+                        break
+                    await asyncio.sleep(0.05)
+                assert st["active_count"] == 1
+
+                # Queue DEN-NEXT behind PLT-CANCEL (cap=1)
+                await den_chief.signal(
+                    "enqueue",
+                    {"card_key": "DEN-NEXT", "order_path": "orders/den-n.md", "attempt_key": "DEN-NEXT:1", "capability_tier": "high"},
+                )
+                for _ in range(100):
+                    st = await coord.query(CSC.GlobalChiefSessionCapWorkflow.status)
+                    if st["queued_count"] == 1:
+                        break
+                    await asyncio.sleep(0.05)
+                assert st["queued_count"] == 1 and "DEN-NEXT" not in started_cards
+
+                # Cancel PLT chief workflow -> releases slot immediately -> DEN-NEXT runs & completes!
+                await plt_chief.cancel()
+                hold_evt.set()
+                for _ in range(150):
+                    b_den = await den_chief.query("board")
+                    if b_den["done"] >= 1:
+                        break
+                    await asyncio.sleep(0.05)
+                assert b_den["vm_dispatches"] and b_den["vm_dispatches"][0]["card_key"] == "DEN-NEXT"
+                assert b_den["vm_dispatches"][0]["status"] == "ok"
+
+                await den_chief.cancel()
+                await coord.signal(CSC.GlobalChiefSessionCapWorkflow.shutdown, "cancel_test_done")
+                summary = await asyncio.wait_for(coord.result(), timeout=15)
+                assert summary["status"] == "stopped"
+                hist = await coord.fetch_history()
+                started, fired, canceled = _count_timer_events(hist)
+                assert started == fired + canceled
+
+    asyncio.run(asyncio.wait_for(_run(), timeout=55))

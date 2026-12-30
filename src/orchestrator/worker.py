@@ -1,7 +1,7 @@
 import asyncio, concurrent.futures, os, logging
 from temporalio.worker import Worker
 from .client import connect
-from . import health_monitor_wf as HM, quota_governor_wf as QG
+from . import chief_session_cap as CSC, health_monitor_wf as HM, quota_governor_wf as QG
 from . import missing_tier_recovery as MTR, activities as A, chief_feed as CF, debt_escalation as DE, gate_b_prod as GBP, model_routing as MR, release_wf as RW, telegram_colab_llm as TLLM, agent_economics_ledger as AEL, vm_dispatch as VMD, workerboot as WB, debt_reconcile as DRC
 from .workflows import CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, PolicyProgram, SweepWorkflow, PrGateWorkflow
 
@@ -15,7 +15,7 @@ ACTS = [A.mac_guard, A.kaneo_card, A.render_spec, A.dispatch, VMD.dispatch_vm_ch
         MTR.rescore_unrouted_card_activity, MTR.reconcile_missing_tier_refusals_activity, DRC.debt_reconcile_activity] + RW.ACTIVITIES + A.LIVE_ACTIVITIES + [HM.vm_health_monitor_activity, QG.quota_snapshot_activity]
 
 
-WORKFLOWS = [CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, PolicyProgram, SweepWorkflow, PrGateWorkflow, TLLM.ColabLLMSessionWorkflow, CF.ChiefFeedWorkflow, CF.BaMvpIterationWorkflow, GBP.GateBProductionMergeWorkflow, DE.FailureRecoveryWorkflow, DE.DebtEscalationChildWorkflow, MR.RoutingDecisionWorkflow, DRC.DebtReconcileWorkflow] + RW.WORKFLOWS + [HM.VmHealthMonitorWorkflow, QG.QuotaSnapshotWorkflow]
+WORKFLOWS = [CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, PolicyProgram, SweepWorkflow, PrGateWorkflow, TLLM.ColabLLMSessionWorkflow, CF.ChiefFeedWorkflow, CF.BaMvpIterationWorkflow, GBP.GateBProductionMergeWorkflow, DE.FailureRecoveryWorkflow, DE.DebtEscalationChildWorkflow, MR.RoutingDecisionWorkflow, DRC.DebtReconcileWorkflow, CSC.GlobalChiefSessionCapWorkflow] + RW.WORKFLOWS + [HM.VmHealthMonitorWorkflow, QG.QuotaSnapshotWorkflow]
 
 
 def build_workers(client, c, ex=None, *, serve_architecture_feeds=False):
@@ -102,6 +102,7 @@ async def main():
                 logging.getLogger("orchestrator.worker").warning("debt-reconcile schedule ensure failed: %s", exc)
         await HM.startup(c, c_)
         await QG.startup(c, c_)
+        await CSC.startup(c, c_)
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
             tasks = [w.run() for w in build_workers(c, c_, ex, serve_architecture_feeds=True)]
             if c_["intake"].get("colocate_on") == c_["worker"]["queue"]:

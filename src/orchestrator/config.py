@@ -18,6 +18,14 @@ DEFAULTS = {
               "pqc_probe": "~/grok-handover/security/pqc/pqc_probe.sh", "var_dir": "var"},
     "limiter": {"slots_max": 2, "slots_under_pressure": 1, "swap_pressure_mb": 12000, "stale_seconds": 900,
                 "lock_dir": "var/locks/heavy", "wait_s": 3600, "poll_s": 15},
+    "chief_session_cap": {
+        "enabled": True,
+        "max_concurrent_sessions": 3,
+        "coordinator_workflow_id": "/plt/vm-memory/chief-session-cap/mvp-1/global-cap/v01/coordinator",
+        "task_queue": "chief-plt",
+        "slot_lease_timeout_s": 3600,
+        "acquire_timeout_s": 3600,
+    },
     "release": {"store": "pg", "pg_container": "agent-squads-postgres-1", "pg_db": "temporal", "pg_user": "temporal_orch",
                 "schema": "chief_release", "file_dir": "var/events", "var_dir": "var/release", "backfill": {},
                 "export_file": ".release/events.jsonl", "export_dir": "var/export"},
@@ -505,6 +513,22 @@ def _apply_env(c, env):
                 c["decision_pipeline"]["stratified_eval"]["per_area_regression_threshold_pct"] = float(raw_thr)
             except ValueError:
                 raise ConfigError("CHIEF_EVAL_AREA_REGRESSION_PCT must be a float")
+    sc = c["chief_session_cap"]
+    if "CHIEF_SESSION_CAP_ENABLED" in env:
+        raw_en = str(env["CHIEF_SESSION_CAP_ENABLED"]).strip().lower()
+        if raw_en in ("1", "true", "yes", "on"):
+            sc["enabled"] = True
+        elif raw_en in ("0", "false", "no", "off"):
+            sc["enabled"] = False
+        else:
+            raise ConfigError("CHIEF_SESSION_CAP_ENABLED must be a boolean")
+    sc["max_concurrent_sessions"] = _int(env, "CHIEF_SESSION_CAP_MAX", sc["max_concurrent_sessions"])
+    if env.get("CHIEF_SESSION_CAP_WORKFLOW_ID"):
+        sc["coordinator_workflow_id"] = str(env["CHIEF_SESSION_CAP_WORKFLOW_ID"]).strip()
+    if env.get("CHIEF_SESSION_CAP_TASK_QUEUE"):
+        sc["task_queue"] = str(env["CHIEF_SESSION_CAP_TASK_QUEUE"]).strip()
+    sc["slot_lease_timeout_s"] = _int(env, "CHIEF_SESSION_CAP_LEASE_TIMEOUT_S", sc["slot_lease_timeout_s"])
+    sc["acquire_timeout_s"] = _int(env, "CHIEF_SESSION_CAP_ACQUIRE_TIMEOUT_S", sc["acquire_timeout_s"])
 
 
 def _validate(c):
@@ -550,6 +574,7 @@ def _validate(c):
     _validate_arena(c)
     _validate_anonymization(c)
     _validate_subagent_sweep(c)
+    _validate_chief_session_cap(c)
     seen = set()
     for r in c["repos"]:
         if not r.get("slug") or not re.match(r"^[a-z0-9-]+$", r["slug"]):
@@ -661,6 +686,18 @@ def _validate_gui_delivery(c):
     ib = gd["io_budget"]
     for k in ("max_reads", "max_writes", "max_network_calls", "max_latency_ms"):
         _req(type(ib.get(k)) is int and ib[k] >= 1, f"gui_delivery.io_budget.{k} must be an integer >= 1")
+
+
+def _validate_chief_session_cap(c):
+    sc = c.get("chief_session_cap")
+    _req(isinstance(sc, dict), "chief_session_cap must be a mapping")
+    _req(isinstance(sc.get("enabled"), bool), "chief_session_cap.enabled must be true or false")
+    for field in ("max_concurrent_sessions", "slot_lease_timeout_s", "acquire_timeout_s"):
+        val = sc.get(field)
+        _req(type(val) is int and val >= 1, f"chief_session_cap.{field} must be an integer >= 1")
+    for field in ("coordinator_workflow_id", "task_queue"):
+        val = sc.get(field)
+        _req(isinstance(val, str) and bool(val.strip()), f"chief_session_cap.{field} must be a non-empty string")
 
 
 def _validate_decision_and_training(c):
@@ -1393,4 +1430,20 @@ def quota_governor_env() -> dict[str, str]:
         "disabled": os.environ.get("QUOTA_GOVERNOR_DISABLED", "").strip().lower(),
         "enabled": os.environ.get("QUOTA_GOVERNOR_ENABLED", "").strip().lower(),
         "pg_db": os.environ.get("AGENT_ECONOMICS_PG_DB", "").strip(),
+    }
+
+
+def chief_session_cap_cfg(c: dict | None = None) -> dict[str, Any]:
+    """Return validated Twelve-Factor settings for the Temporal-native global chief session cap."""
+    src = cfg() if c is None else c
+    sc = dict((src.get("chief_session_cap") or DEFAULTS["chief_session_cap"]))
+    return {
+        "enabled": bool(sc.get("enabled", True)),
+        "max_concurrent_sessions": int(sc.get("max_concurrent_sessions", 3)),
+        "coordinator_workflow_id": str(
+            sc.get("coordinator_workflow_id") or DEFAULTS["chief_session_cap"]["coordinator_workflow_id"]
+        ).strip(),
+        "task_queue": str(sc.get("task_queue") or DEFAULTS["chief_session_cap"]["task_queue"]).strip(),
+        "slot_lease_timeout_s": int(sc.get("slot_lease_timeout_s", 3600)),
+        "acquire_timeout_s": int(sc.get("acquire_timeout_s", 3600)),
     }

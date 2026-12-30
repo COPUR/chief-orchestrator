@@ -8,6 +8,13 @@ paths:
   pqc_probe: ~/grok-handover/security/pqc/pqc_probe.sh
   var_dir: var
 limiter: {slots_max: 2, slots_under_pressure: 1, swap_pressure_mb: 12000, stale_seconds: 900, lock_dir: var/locks/heavy, wait_s: 3600, poll_s: 15}
+chief_session_cap:
+  enabled: true
+  max_concurrent_sessions: 3
+  coordinator_workflow_id: "/plt/vm-memory/chief-session-cap/mvp-1/global-cap/v01/coordinator"
+  task_queue: chief-plt
+  slot_lease_timeout_s: 3600
+  acquire_timeout_s: 3600
 release:
   store: pg                      # pg (canonical, proposed) | file
   pg_container: agent-squads-postgres-1
