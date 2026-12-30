@@ -257,8 +257,13 @@ def security_scan(chief: str, repo: str, snap: dict) -> dict:
         try:
             _run(["git", "-C", m, "worktree", "add", "-q", "--detach", wt, ref])
             activity.heartbeat(f"trivy {ref[:8]}")
-            rc, o, e = _run(["trivy", "fs", "--quiet", "--skip-db-update", "--scanners", "vuln", "--severity", sev,
-                             "--format", "json", wt], timeout=900)
+            cmd = ["trivy", "fs", "--quiet", "--skip-db-update", "--scanners", "vuln", "--severity", sev,
+                   "--format", "json", wt]
+            rc, o, e = _run(cmd, timeout=900)
+            if rc != 0 and "--skip-db-update cannot be specified on the first run" in e:
+                # Low-disk cleanup may remove the rebuildable scanner database. Download it and rescan.
+                activity.heartbeat(f"trivy download db {ref[:8]}")
+                rc, o, e = _run([a for a in cmd if a != "--skip-db-update"], timeout=900)
             if rc != 0:
                 raise RuntimeError(f"trivy failed: {e[-200:]}")
             ids = set()

@@ -212,6 +212,38 @@ def test_security_scan_trivy_failure_raises(monkeypatch):
         run(A.security_scan, "DEN", "o/r", {"head": "H"})
 
 
+@pytest.mark.parametrize("retry_rc", [0, 2])
+def test_security_scan_downloads_missing_trivy_db_once(monkeypatch, retry_rc):
+    monkeypatch.setattr(A, "_mirror", lambda repo, snap: ("/m", "b0"))
+    monkeypatch.setattr(A.gates, "secret_scan", lambda m, b, h: {"ok": True, "violations": [], "metrics": {}})
+    calls = []
+    missing = {"value": True}
+
+    def fake(cmd, **k):
+        if cmd[0] == "trivy":
+            calls.append(cmd)
+            if "--skip-db-update" not in cmd:
+                if retry_rc == 0:
+                    missing["value"] = False
+                return retry_rc, json.dumps({"Results": []}), "" if retry_rc == 0 else "download failed"
+            if missing["value"]:
+                return 1, "", "FATAL: DB error: --skip-db-update cannot be specified on the first run"
+            return 0, json.dumps({"Results": []}), ""
+        return 0, "", ""
+
+    monkeypatch.setattr(A, "_run", fake)
+    monkeypatch.setattr(A, "_gh", lambda c, a: ("0\n", "id"))
+    if retry_rc:
+        with pytest.raises(RuntimeError, match="download failed"):
+            run(A.security_scan, "DEN", "o/r", {"head": "H"})
+        assert len(calls) == 2
+    else:
+        r = run(A.security_scan, "DEN", "o/r", {"head": "H"})
+        assert r["ok"] is True
+        assert len(calls) == 3
+        assert "--skip-db-update" in calls[2]
+
+
 def test_security_scan_records_high_cves_without_blocking(monkeypatch):
     monkeypatch.setattr(A, "_mirror", lambda repo, snap: ("/m", "b0"))
     monkeypatch.setattr(A.gates, "secret_scan", lambda m, b, h: {"ok": True, "violations": [], "metrics": {}})
