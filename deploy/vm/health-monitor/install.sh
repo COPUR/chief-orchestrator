@@ -19,6 +19,12 @@ sed -e "s|SERVICE_USER|$SERVICE_USER|g" -e "s|SERVICE_HOME|$SERVICE_HOME|g" \
 chmod 644 /etc/systemd/system/vm-health-watchdog.service
 install -m 644 "$HERE/vm-health-watchdog.timer" /etc/systemd/system/vm-health-watchdog.timer
 
+sed -e "s|SERVICE_USER|$SERVICE_USER|g" -e "s|SERVICE_HOME|$SERVICE_HOME|g" \
+  "$HERE/vm-den-cache.service" > /etc/systemd/system/vm-den-cache.service
+chmod 644 /etc/systemd/system/vm-den-cache.service
+install -m 644 "$HERE/vm-den-cache.timer" /etc/systemd/system/vm-den-cache.timer
+install -m 755 "$HERE/restart-orchestrator.sh" "$DEST/restart-orchestrator.sh"
+
 SERVICE_STATE="$SERVICE_HOME/.local/state/vm-health-monitor"
 install -d -m 700 -o "$SERVICE_USER" -g "$SERVICE_GROUP" "$SERVICE_STATE"
 runuser -u "$SERVICE_USER" -- env HOME="$SERVICE_HOME" PYTHONDONTWRITEBYTECODE=1 \
@@ -36,4 +42,4 @@ with m.locked(d / "state.lock"):
         m.save_state(p, s)
 PY
 systemctl daemon-reload
-systemctl enable --now vm-health-watchdog.timer
+systemctl enable --now vm-health-watchdog.timer vm-den-cache.timer

@@ -24,3 +24,31 @@ Manual checks:
 State is stored under the service account's local state directory, in
 vm-health-monitor/state.json. Optional local settings, including additional words to redact,
 can be placed in /opt/agent-host/vm-health-watchdog/config.json.
+
+## Planned deployments
+
+Restart the orchestrator only through the recorded deployment command, after merging and
+updating the runtime:
+
+    /opt/agent-host/vm-health-watchdog/restart-orchestrator.sh
+
+Pass --lock-held if the caller already holds /run/chief-orch-deploy.lock.
+The command refuses to restart while an agent session is running, restarts only running
+chief-orch services, and records the start and end of the deployment in deploy-windows.json
+beside the monitoring state. Normal starts inside that window do not count as repeated
+restarts. Crashes and restarts outside the window still do.
+Unregistered-activity errors recorded before the latest successful deployment are ignored.
+
+## Disk maintenance
+
+vm-den-cache.timer checks the isolated DEN CI Docker daemon every two minutes.
+When its images and build cache exceed 3 GiB and the runner is idle, unused build cache
+and unused images inside that daemon are removed. Busy runners are left alone and checked
+again later. Containers and volumes are never removed. A running job can temporarily exceed
+the limit; cleanup happens after the job finishes.
+
+Before reporting less than 10 GiB free, the monitor attempts to free space from regenerable
+caches: the idle DEN CI cache, host Docker build cache and dangling images, package download
+caches, and temporary test files older than six hours. It does not delete source checkouts,
+backups, exports, databases or Docker volumes. It alerts only if free space remains low.
+Dry runs do not delete anything.

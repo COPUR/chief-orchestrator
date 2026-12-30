@@ -36,7 +36,8 @@ def cfg(tmp_path):
     env.write_text("TELEGRAM_BOT_TOKEN=fake-token\nTELEGRAM_ALLOWED_CHAT_ID=123456\n")
     c.update(state_dir=str(tmp_path / "state"), report=str(tmp_path / "report.md"),
              legacy_state=str(tmp_path / "legacy.json"), telegram_env=str(env),
-             home=str(tmp_path), runtime=str(tmp_path))
+             home=str(tmp_path), runtime=str(tmp_path),
+             disk_cleanup_enabled=False, temp_root=str(tmp_path / "tmp"))
     return c
 
 
