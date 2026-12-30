@@ -1,4 +1,4 @@
-# EL additions, 31 Dec 2026 (DEC-17, DEC-18, DEC-19)
+# EL additions and owner-directed principle, 31 Dec 2026 (DEC-17, DEC-18, DEC-19, DEC-20)
 Decided at the owner's request.
 
 ## DEC-17 EL addition for module 00-core-governance (31 Dec 2026, decided at the owner's request)
@@ -9,3 +9,6 @@ Decided at the owner's request.
 
 ## DEC-19 EL addition for module 00-core-governance (31 Dec 2026, decided at the owner's request)
 - `[BLOCKER][RULE-EPOCH-01]` (DEC-19) Epochs and Fencing Tokens: Every lease, ownership or leadership claim (card-to-feed ownership, worker leases, job leases, leader election, deploy locks) and every config or policy generation carries a monotonically increasing epoch. Every write or side effect guarded by that claim presents the epoch, and storage rejects stale epochs (a conditional update on epoch, or a fencing token check at the resource). Events carry the epoch of their producer. Restarts and deploys bump the epoch; wall-clock time is never used for ordering or ownership decisions. Rationale: the incidents on 30 Dec 2026 in which two feeds launched the same card, a stale T2 run overtook the correct T3 run, and a stale deploy watcher targeted an old revision. Verification: a stale-epoch write test verifying that a write carrying the current epoch succeeds and a write carrying a stale epoch is rejected without changing state.
+
+## DEC-20 owner-directed golden principle for module 00-core-governance (31 Dec 2026)
+- `[BLOCKER][RULE-OPEN-01]` (DEC-20) Engine Portability and Open System: Orchestration, workflow and AI-agent code must stay Temporal-compatible but never Temporal-dependent. Domain code talks only to engine-neutral ports: flow runtime, job and task queue, timers and schedules, execution history, visibility, event bus, lease with epoch, cache and rate limit, agent session, and LLM/tool calls. Each infrastructure product (Temporal, PostgreSQL, MongoDB, Kafka, Redis) sits behind an adapter module. The source of truth is our own execution history and event log in durable stores (PostgreSQL or MongoDB); Redis is never the source of truth for state, leases or ownership (RULE-EPOCH-01). Every runtime enforces RULE-IDEM-01, RULE-AUTHZ-RES-01 and RULE-EPOCH-01. Verification: import or ArchUnit checks forbid vendor SDK imports outside adapters, and a shared conformance test suite runs green against at least two runtimes in CI.
