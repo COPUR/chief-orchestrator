@@ -321,6 +321,7 @@ def test_plt_742_rebase_preserves_main_routing_debt_and_parses_feature():
     from orchestrator import config as cfg_mod
     from orchestrator import debt_reconcile as DRC
     from orchestrator import missing_tier_recovery as MTR
+    from orchestrator import temporal_intake_lifecycle as TIL
     from orchestrator import worker as W
 
     feat = ROOT / "features" / "temporal_intake_report_kaneo_lifecycle.feature"
