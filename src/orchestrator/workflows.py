@@ -14,6 +14,8 @@ with workflow.unsafe.imports_passed_through():
     from . import debt_escalation as DE
     from . import mergegates as MG
     from . import vm_dispatch as VMD
+    from . import model_routing as MR
+    from . import agent_economics_ledger as AEL
     from .sweep import select_prs, is_report_only, merge_report_only, findings_summary
 
 CHIEF = SearchAttributeKey.for_keyword("Chief")
@@ -279,6 +281,11 @@ class ChiefWorkflow:
     def __init__(self):
         self.queue, self.running, self.done, self.vm_dispatches, self.recoveries = [], 0, 0, [], []
         self._vm_cfg = None
+        self._routing: dict = {}
+
+    @workflow.query
+    def current_routing(self) -> dict:
+        return dict(getattr(self, "_routing", {}) or {})
 
     @workflow.signal
     def enqueue(self, card: dict) -> None:
@@ -302,8 +309,87 @@ class ChiefWorkflow:
         completed_ok = False
         vm_cfg = self._vm_cfg if self._vm_cfg is not None else _config.cfg()
         vm_enabled = bool((vm_cfg.get("vm_dispatch") or {}).get("enabled"))
+        record_routing_v1 = False
+        if workflow.in_workflow() and vm_enabled:
+            record_routing_v1 = workflow.patched("chief-dispatch-routing-ledger-v1")
+        routing_refused = False
         try:
-            if vm_enabled:
+            if vm_enabled and record_routing_v1:
+                try:
+                    rec = await workflow.execute_activity(
+                        "routing_record_dispatch",
+                        {
+                            "family": chief,
+                            "card_key": c.get("card_key", ""),
+                            "attempt_key": c.get("attempt_key", ""),
+                            "order_path": c.get("order_path", ""),
+                            "capability_tier": c.get("capability_tier", ""),
+                            "routing_decision": c.get("routing_decision"),
+                            "role": c.get("role") or "implementer",
+                            "repo": c.get("repo") or "",
+                        },
+                        start_to_close_timeout=timedelta(seconds=60),
+                        schedule_to_close_timeout=timedelta(seconds=90),
+                        retry_policy=RetryPolicy(maximum_attempts=2, initial_interval=timedelta(seconds=1)),
+                    )
+                except Exception as exc:
+                    rec = {"ok": False, "reason": "routing_record_failed"}
+                    cause_txt = str(exc)
+                    _c = getattr(exc, "cause", None) or exc.__cause__
+                    _depth = 0
+                    while _c is not None and _depth < 5:
+                        cause_txt += " | " + str(_c)
+                        _c = getattr(_c, "cause", None) or _c.__cause__
+                        _depth += 1
+                    if "not registered" in cause_txt or "NotFoundError" in cause_txt:
+                        # A worker that does not host the routing activity cannot record here; the dispatch
+                        # activity itself still persists the ledger row fail-closed before agy starts.
+                        rec = {"ok": False, "unrecorded_here": True, "reason": "routing_record_dispatch not registered"}
+                    else:
+                        rec = {"ok": False, "reason": f"routing_ledger_write_failed: {type(exc).__name__}: {cause_txt[:160]}"}
+                if isinstance(rec, dict) and rec.get("unrecorded_here"):
+                    pass
+                elif not isinstance(rec, dict) or not rec.get("ok"):
+                    routing_refused = True
+                    reason = str((rec or {}).get("reason") if isinstance(rec, dict) else "routing record missing")
+                    self.recoveries.append(
+                        {
+                            "action": "routing_record_refused",
+                            "family": chief,
+                            "card_key": c.get("card_key", ""),
+                            "reason": reason[:240],
+                            "family_idle": False,
+                        }
+                    )
+                    self.vm_dispatches.append(
+                        {"card_key": c.get("card_key", ""), "status": "refused", "reason": "routing_record_not_persisted"}
+                    )
+                    try:
+                        await workflow.execute_activity(
+                            "routing_record_refusal_debt",
+                            {
+                                "family": chief,
+                                "card_key": c.get("card_key", ""),
+                                "attempt_key": c.get("attempt_key", ""),
+                                "repo": c.get("repo") or "",
+                                "reason": reason[:240],
+                            },
+                            start_to_close_timeout=timedelta(seconds=30),
+                            retry_policy=RetryPolicy(maximum_attempts=2),
+                        )
+                    except Exception:
+                        pass
+                else:
+                    decision = dict(rec.get("decision") or {})
+                    self._routing = decision
+                    MR._upsert_routing_search_attributes(decision)
+                    workflow.upsert_memo({"routing_decision": dict(rec.get("memo") or decision)})
+                    c = {**c, "routing_decision": decision}
+            if vm_enabled and routing_refused:
+                # Fail closed: no agy start without a persisted routing record. The refusal is already
+                # recorded as gate debt for the family's next work item; the loop continues (never idle).
+                pass
+            elif vm_enabled:
                 call_cfg = vm_cfg
                 # Only activity input changes here; command order and types remain replay-compatible.
                 if c.get("routing_decision") is not None:
@@ -406,7 +492,7 @@ class ChiefWorkflow:
                 self.vm_dispatches.append({"card_key": c.get("card_key", ""), "status": "failed", "error": err_txt[:200]})
         finally:
             self.running -= 1
-            if completed_ok or not use_recovery_v1:
+            if completed_ok or not use_recovery_v1 or routing_refused:
                 self.done += 1
 
     @workflow.run

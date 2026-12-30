@@ -33,12 +33,14 @@ with workflow.unsafe.imports_passed_through():
     from . import config as _cfg_mod
     from .mask import mask as _mask_text
 
-ROUTING_TIER_SA = SearchAttributeKey.for_keyword("RoutingTier")
-ROUTING_MODEL_SA = SearchAttributeKey.for_keyword("RoutingModel")
-ROUTING_BAND_SA = SearchAttributeKey.for_keyword("RoutingBand")
+# Registered in namespace agentops on 30 Dec 2026. The SQL visibility store has 10 Keyword slots and 9 were
+# already taken, so only RoutingEffort is Keyword; the others use the free Text / KeywordList slots.
+ROUTING_TIER_SA = SearchAttributeKey.for_text("RoutingTier")
+ROUTING_MODEL_SA = SearchAttributeKey.for_text("RoutingModel")
+ROUTING_BAND_SA = SearchAttributeKey.for_text("RoutingBand")
 ROUTING_EFFORT_SA = SearchAttributeKey.for_keyword("RoutingEffort")
-ROUTING_THINKING_SA = SearchAttributeKey.for_keyword("RoutingThinking")
-ROUTING_DEBT_SA = SearchAttributeKey.for_keyword("RoutingDebtEscalation")
+ROUTING_THINKING_SA = SearchAttributeKey.for_keyword_list("RoutingThinking")
+ROUTING_DEBT_SA = SearchAttributeKey.for_keyword_list("RoutingDebtEscalation")
 
 TIER_ORDER: tuple[str, ...] = ("T1", "T2", "T3", "T4")
 REQUIRED_ROUTING_ATTRS: tuple[str, ...] = (
@@ -699,7 +701,7 @@ def _upsert_routing_search_attributes(decision: Mapping[str, Any]) -> None:
             ROUTING_MODEL_SA.value_set(str(valid["model"])),
             ROUTING_BAND_SA.value_set(str(valid["band"])),
             ROUTING_EFFORT_SA.value_set(str(valid["effort"])),
-            ROUTING_THINKING_SA.value_set(thinking_val),
+            ROUTING_THINKING_SA.value_set([thinking_val]),
         ]
     )
 
