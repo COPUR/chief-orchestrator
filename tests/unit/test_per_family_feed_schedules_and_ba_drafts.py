@@ -30,8 +30,8 @@ def test_feature_206_parses_all_eight_scenarios():
 
 def test_config_derived_families_and_idempotent_schedule_ensure_preserves_paused():
     fams = CF.resolve_active_feed_families()
-    assert fams == ("PLT", "DEN", "CON", "OPF", "MSF", "LEND", "CBDC")
-    assert "PLT-BA" not in fams and "BDAT-BA" not in fams
+    assert fams == ("PLT", "DEN", "CON", "OPF", "MSF", "LEND", "CBDC", "PLT-BA", "BDAT-BA")
+    assert "PLT-BA" in fams and "BDAT-BA" in fams
 
     existing = {
         "chief-feed-plt": {"paused": False, "note": "active"},

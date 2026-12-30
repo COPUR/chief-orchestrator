@@ -17,13 +17,19 @@ ACTS = [A.mac_guard, A.kaneo_card, A.render_spec, A.dispatch, VMD.dispatch_vm_ch
 WORKFLOWS = [CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, PolicyProgram, SweepWorkflow, PrGateWorkflow, TLLM.ColabLLMSessionWorkflow, CF.ChiefFeedWorkflow, CF.BaMvpIterationWorkflow, GBP.GateBProductionMergeWorkflow, DE.FailureRecoveryWorkflow, DE.DebtEscalationChildWorkflow, MR.RoutingDecisionWorkflow, DRC.DebtReconcileWorkflow] + RW.WORKFLOWS
 
 
-def build_workers(client, c, ex=None):
+def build_workers(client, c, ex=None, *, serve_architecture_feeds=False):
     """The queue's worker plus, when intake.colocate_on names this queue, the intake worker in the same process (an
     approved launchd worker; Ali 9 Dec 2026 15:31: no new launchd jobs)."""
     ex = ex or concurrent.futures.ThreadPoolExecutor(max_workers=4)
     q = c["worker"]["queue"]
     ws = [Worker(client, task_queue=q, workflows=WORKFLOWS, activities=ACTS, activity_executor=ex, max_concurrent_activities=3,
                  max_task_queue_activities_per_second=2.0, max_concurrent_workflow_tasks=10)]
+    if serve_architecture_feeds and q == "chief-plt":
+        # The existing BA schedules and their pending workflows already use these queues.
+        for family in CF.ARCHITECTURE_FEED_FAMILIES:
+            ws.append(Worker(client, task_queue=f"chief-{family.lower()}", workflows=WORKFLOWS, activities=ACTS,
+                             activity_executor=ex, max_concurrent_activities=3,
+                             max_task_queue_activities_per_second=2.0, max_concurrent_workflow_tasks=10))
     if c["intake"].get("colocate_on") and c["intake"]["colocate_on"] == q:
         from .intake import worker as IW
         ws.append(IW.build_worker(client, c)[0])
@@ -94,7 +100,7 @@ async def main():
             except Exception as exc:
                 logging.getLogger("orchestrator.worker").warning("debt-reconcile schedule ensure failed: %s", exc)
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
-            tasks = [w.run() for w in build_workers(c, c_, ex)]
+            tasks = [w.run() for w in build_workers(c, c_, ex, serve_architecture_feeds=True)]
             if c_["intake"].get("colocate_on") == c_["worker"]["queue"]:
                 tasks.append(_intake_bridge_poller(c, c_))
             await asyncio.gather(*tasks)

@@ -43,6 +43,8 @@ CHIEF_FEED_FAMILIES: tuple[str, ...] = (
     "BDAT-BA",
 )
 
+ARCHITECTURE_FEED_FAMILIES: tuple[str, ...] = ("PLT-BA", "BDAT-BA")
+
 FEED_IDLE_SA = SearchAttributeKey.for_bool("FeedIdle")
 FEED_NEXT_CARD_SA = SearchAttributeKey.for_keyword("FeedNextCard")
 FEED_BRANCH_SA = SearchAttributeKey.for_keyword("FeedBranch")
@@ -194,11 +196,15 @@ def build_chief_feed_schedule_specs(
 
 
 def resolve_active_feed_families(env_cfg: Mapping[str, Any] | None = None) -> tuple[str, ...]:
-    """Return config-derived active product-family feed list (excludes BA-only pseudo-families)."""
+    """Return config-derived active feed families, including the architecture chiefs by default."""
     cfg_data = dict(env_cfg) if env_cfg is not None else _cfg_mod.chief_feed_env()
     raw = cfg_data.get("active_families") or ("PLT", "DEN", "CON", "OPF", "MSF", "LEND", "CBDC")
-    excluded = {"PLT-BA", "BDAT-BA"}
-    return tuple(str(f).strip().upper() for f in raw if str(f).strip() and str(f).strip().upper() not in excluded)
+    active = [str(f).strip().upper() for f in raw if str(f).strip()]
+    # An explicit family list remains authoritative; defaults also serve the two architecture chiefs.
+    services_architecture = not cfg_data.get("active_families_explicit", False) and bool(cfg_data.get("include_architecture_feeds", not cfg_data.get("active_families")))
+    if services_architecture:
+        active.extend(f for f in ARCHITECTURE_FEED_FAMILIES if f not in active)
+    return tuple(active)
 
 
 async def ensure_chief_feed_schedules(
@@ -654,6 +660,8 @@ _FAMILY_ID_SCHEMES: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str,
     "OPF": (("UC-OPF-",), ("OPF-FS-",), ("OPF-F",)),
     "MSF": (("UC-MSF-", "UC-LN-"), ("MSF-FS-",), ("MSF-F",)),
     "LEND": (("UC-LN-", "UC-ELMS-"), ("LEND-FS-", "ELMS-FS-"), ("LEND-F", "ELMS-F")),
+    "PLT-BA": (("UC-BA-",), ("BA-FS-",), ("BA-F",)),
+    "BDAT-BA": (("UC-BDAT-",), ("BDAT-FS-",), ("BDAT-F",)),
     "CBDC": (("UC-CB-", "UC-ELMS-"), ("CBDC-FS-", "ELMS-FS-"), ("CBDC-F", "ELMS-F")),
 }
 
@@ -797,6 +805,35 @@ def _catalog_spec_exists(repo_root: pathlib.Path, family: str, repo: str, uc: st
     return False
 
 
+def _architecture_spec_root(family: str, meta: Mapping[str, Any]) -> tuple[pathlib.Path | None, dict[str, set[str]] | None]:
+    """Read the dedicated committed architecture specification for a business-architecture feed."""
+    if family not in ARCHITECTURE_FEED_FAMILIES or not meta.get("spec_source"):
+        return None, None
+    empty: dict[str, set[str]] = {"uc": set(), "fs": set(), "f": set()}
+    base = pathlib.Path(_cfg_mod.ROOT).resolve()
+    rel = str(meta.get("spec_source_path") or "")
+    source = (base / rel).resolve()
+    allowed = (base / "docs" / "architecture" / "ba-backlog").resolve()
+    if meta.get("spec_source") != "orchestrator" or allowed not in source.parents or source.suffix != ".feature":
+        return base, empty
+    try:
+        rel_source = source.relative_to(base).as_posix()
+    except ValueError:
+        return base, empty
+    if (base / ".git").exists():
+        shown = _family_git(base, "show", f"HEAD:{rel_source}")
+        if shown is None or shown.returncode != 0:
+            return base, empty
+        txt = shown.stdout
+    else:
+        return base, empty
+    return base, {
+        "uc": set(re.findall(r"\bUC-[A-Z]+-\d+\b", txt)),
+        "fs": set(re.findall(r"\b[A-Z]+-FS-\d+\b", txt)),
+        "f": set(re.findall(r"\b[A-Z]+-F\d+\b", txt)),
+    }
+
+
 def verify_ba_refs_ids(
     ba_refs_path: str | pathlib.Path,
     *,
@@ -826,11 +863,12 @@ def verify_ba_refs_ids(
             errors.append(f"{fam_u}: no increments")
             continue
         repo_spec_ids: dict[str, set[str]] | None = None
+        architecture_root, architecture_ids = _architecture_spec_root(fam_u, meta or {})
         if fam_u in roots:
             if not roots[fam_u].is_dir():
                 errors.append(f"{fam_u}: family repo checkout missing")
                 continue
-            repo_spec_ids = _scan_repo_spec_ids(roots[fam_u])
+            repo_spec_ids = architecture_ids if architecture_root is not None else _scan_repo_spec_ids(roots[fam_u])
         fallback_cache: dict[tuple[str, str, str], bool] = {}
         for inc in incs:
             uc = str(inc.get("use_case_id") or "").strip()
@@ -849,7 +887,9 @@ def verify_ba_refs_ids(
                     inc_errors.append(f"{fam_u}: feature_set_id {fs} not found in family specs")
                 if repo_spec_ids["f"] and fi not in repo_spec_ids["f"]:
                     inc_errors.append(f"{fam_u}: feature_id {fi} not found in family specs")
-                if inc_errors:
+                if inc_errors and architecture_root is not None:
+                    errors.extend(inc_errors)
+                elif inc_errors:
                     repo_root = roots[fam_u]
                     cache_key = (uc, fs, fi)
                     if cache_key not in fallback_cache:
@@ -993,10 +1033,14 @@ def _approved_sha_map(approvals_path: pathlib.Path | None) -> set[str]:
     }
 
 
+def _other_architecture_draft(path: pathlib.Path, family: str) -> bool:
+    return family.lower() == "plt" and path.name.startswith("ba-mvp-plt-ba-")
+
+
 def _find_pending_ba_draft(intake_dir: pathlib.Path, fam_l: str, approvals_path: pathlib.Path | None) -> tuple[pathlib.Path, str] | None:
     approved_shas = _approved_sha_map(approvals_path)
     for p in sorted(intake_dir.glob(f"ba-mvp-{fam_l}-*.md")):
-        if p.name.endswith(".card.md") or p.name.startswith("._"):
+        if p.name.endswith(".card.md") or p.name.startswith("._") or _other_architecture_draft(p, fam_l):
             continue
         sha = hashlib.sha256(p.read_bytes()).hexdigest().lower()
         if sha in approved_shas:
@@ -1112,7 +1156,7 @@ def _collect_in_flight_ba_keys(
     if not intake_dir.is_dir():
         return slugs, keys
     for p in sorted(intake_dir.glob(f"ba-mvp-{fam_l}-*.md")):
-        if p.name.endswith(".card.md") or p.name.startswith("._"):
+        if p.name.endswith(".card.md") or p.name.startswith("._") or _other_architecture_draft(p, fam_l):
             continue
         if exclude_path is not None and p.resolve() == exclude_path.resolve():
             continue
@@ -1261,7 +1305,9 @@ def generate_ba_mvp_iteration(
             "route_via_gate_a": False,
         }
     feature_root = resolved_fam_root
-    if resolved_fam_root is not None and _cfg_mod.is_orchestrator_runtime_path(resolved_fam_root):
+    if resolved_fam_root is not None and fam_u in ARCHITECTURE_FEED_FAMILIES and fam_meta.get("stage_generated_specs") is True:
+        feature_root = _cfg_mod.isolated_ba_spec_root(fam_u)
+    elif resolved_fam_root is not None and _cfg_mod.is_orchestrator_runtime_path(resolved_fam_root):
         # Read mapping specifications from the orchestrator, but never write generated features into it.
         feature_root = _cfg_mod.isolated_ba_spec_root(fam_u)
 
@@ -1372,7 +1418,7 @@ def generate_ba_mvp_iteration(
         family=fam_u,
         existing_dedupe_keys=open_pr_keys | intake_keys,
     )
-    if inc == {} and inc_status == "ba_no_novel_increment" and exhausted_fallback:
+    if inc == {} and inc_status == "ba_no_novel_increment" and (exhausted_fallback or fam_meta.get("continuous_backlog") is True):
         followup = _cap_fallback_increment(
             fam_meta, fam_u, existing_feats | open_pr_slugs | intake_slugs, open_pr_keys | intake_keys
         )
@@ -2336,7 +2382,7 @@ def _family_mapping_fields(intake_dir: pathlib.Path, family: str) -> dict[str, s
     if intake_dir.is_dir():
         files = sorted(intake_dir.glob("ba-mvp-" + fam_l + "-*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
         for p in files:
-            if p.name.endswith(".card.md"):
+            if p.name.endswith(".card.md") or _other_architecture_draft(p, fam_l):
                 continue
             text = p.read_text(encoding="utf-8", errors="replace")
             for field in ("UseCaseId", "FeatureSetId", "FeatureId", "Gherkin", "ChoreographyRef"):
