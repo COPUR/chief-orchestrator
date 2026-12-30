@@ -258,6 +258,14 @@ def test_all_direct_agy_launches_specify_working_directory():
                         ):
                             launches.append(n)
                 if launches:
+                    subprocess_calls = [
+                        n for n in ast.walk(fn)
+                        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                        and n.func.attr in ("run", "Popen", "check_output", "check_call", "call")
+                    ]
+                    # A command builder that never launches agy is not a dispatch.
+                    if not subprocess_calls:
+                        continue
                     calls = [
                         n for n in ast.walk(fn)
                         if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
