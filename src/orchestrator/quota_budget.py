@@ -161,6 +161,28 @@ class PgBudgetStore:
             "reason": reason[:300],
         })
 
+    def waiting_cards(self, *, family: str = "", window_minutes: int = 90) -> set[str]:
+        fam = str(family or "").strip().upper()
+        sql = (
+            f"SELECT DISTINCT upper(card_key) FROM {self.inner.schema}.quota_floor_waits w "
+            f"WHERE ts >= now() - (:'mins' || ' minutes')::interval "
+            f"AND (:'fam' = '' OR upper(family) = :'fam') "
+            f"AND NOT EXISTS ("
+            f"  SELECT 1 FROM {self.inner.schema}.routing_ledger l "
+            f"  WHERE upper(l.card_key) = upper(w.card_key) "
+            f"  AND l.recorded_at > w.ts "
+            f"  AND COALESCE(l.event, '') <> 'routing_refused'"
+            f");"
+        )
+        out = self.inner._psql(sql, variables={"mins": str(int(window_minutes)), "fam": fam})
+        cards: set[str] = set()
+        import re
+        for line in out.splitlines():
+            token = line.strip().upper()
+            if re.fullmatch(r"[A-Z][A-Z0-9]*-[0-9]+", token):
+                cards.add(token)
+        return cards
+
     def count_waiting(self, *, window_minutes: int = 60) -> int:
         sql = (
             f"SELECT count(DISTINCT card_key) FROM {self.inner.schema}.quota_floor_waits "

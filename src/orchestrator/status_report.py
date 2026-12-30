@@ -526,6 +526,14 @@ def _is_quiet(p: Mapping[str, Any]) -> bool:
     return not p["runs"] and not p["running_now"] and not p["prs_merged"] and not p["errors"] and not p["timeouts"]
 
 
+def _quota_waiting_family(family: str) -> bool:
+    try:
+        from . import quota_budget as _qb
+        return bool(_qb.PgBudgetStore().waiting_cards(family=str(family or ""), window_minutes=90))
+    except Exception:
+        return False
+
+
 def _idle(p: Mapping[str, Any]) -> str:
     if p["running_now"]:
         return "hayır"
@@ -535,7 +543,9 @@ def _idle(p: Mapping[str, Any]) -> str:
         return "hayır"
     if p["queue_depth"] is None and p["board_state"] != "yok":
         return MISSING
-    return "evet"
+    if _quota_waiting_family(str(p.get("family") or "")):
+        return "evet (kota bekliyor)"
+    return "evet (kuyruk boş)"
 
 
 def render_family(p: Mapping[str, Any], now: dt.datetime) -> list[str]:

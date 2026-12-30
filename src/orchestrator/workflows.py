@@ -487,8 +487,8 @@ class ChiefWorkflow:
                         "reason": outcome.get("reason", ""),
                         "bucket": outcome.get("bucket"),
                     })
-                    await workflow.sleep(timedelta(minutes=5))
-                    self.queue.append({**c, "quota_waited_seconds": int(c.get("quota_waited_seconds") or 0) + 300})
+                    # Do not keep the floored card on the chief queue. The feed retries it
+                    # later and, meanwhile, can feed non-floored T1/T2 work.
                     return
                 self.vm_dispatches.append(outcome)
                 completed_ok = True
