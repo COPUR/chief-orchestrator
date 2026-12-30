@@ -666,14 +666,22 @@ def _is_placeholder_id(val: str) -> bool:
     return (not low) or low == "none" or any(tok in low for tok in _PLACEHOLDER_ID_TOKENS)
 
 
+_GENERATED_SPEC_DIRS = frozenset({
+    ".git", "node_modules", "build", "target", "dist", "out", "coverage",
+    ".gradle", ".venv", "venv", "__pycache__", ".next", ".tox",
+})
+
+
 def _scan_repo_spec_ids(repo_root: pathlib.Path) -> dict[str, set[str]]:
     uc_re = re.compile(r"\bUC-[A-Z]+-\d+\b")
     fs_re = re.compile(r"\b[A-Z]+-FS-\d+\b")
     f_re = re.compile(r"\b[A-Z]+-F\d+\b")
     found: dict[str, set[str]] = {"uc": set(), "fs": set(), "f": set()}
-    for pattern in ("*.feature", "*.md"):
-        for fp in repo_root.rglob(pattern):
-            if ".git" in fp.parts or "node_modules" in fp.parts:
+    for top, dirs, files in os.walk(repo_root):
+        dirs[:] = [d for d in dirs if d not in _GENERATED_SPEC_DIRS]
+        for name in files:
+            fp = pathlib.Path(top) / name
+            if fp.suffix not in (".feature", ".md") or fp.is_symlink():
                 continue
             try:
                 txt = fp.read_text(encoding="utf-8", errors="ignore")
@@ -741,7 +749,7 @@ def _committed_feature_spec_exists(repo_root: pathlib.Path, uc: str, fs: str, fi
             commit, path = entry.split(":", 1)
             if commit not in commits:
                 continue
-            if any(part in ("node_modules", ".git", "build", "target") for part in pathlib.PurePosixPath(path).parts):
+            if any(part in _GENERATED_SPEC_DIRS for part in pathlib.PurePosixPath(path).parts):
                 continue
             key = (commit, path)
             if key in seen_files:
@@ -813,6 +821,7 @@ def verify_ba_refs_ids(
         return {"ok": False, "errors": ["missing families section"], "families": []}
     roots = {str(k).upper(): pathlib.Path(v) for k, v in (family_repo_roots or {}).items() if v}
     errors: list[str] = []
+    missing_specs: list[str] = []
     verified_fams: list[str] = []
     for fam, meta in fams.items():
         fam_u = str(fam).upper()
@@ -836,6 +845,16 @@ def verify_ba_refs_ids(
             uc = str(inc.get("use_case_id") or "").strip()
             fs = str(inc.get("feature_set_id") or "").strip()
             fi = str(inc.get("feature_id") or "").strip()
+            if str(inc.get("spec_status") or "").strip():
+                reason = " ".join(str(inc.get("spec_missing_reason") or "").split())
+                state = str(inc.get("spec_status")).strip()
+                if state != "available":
+                    message = f"{fam_u}: spec missing for use_case_id {uc}"
+                    if reason:
+                        message += f": {reason}"
+                    errors.append(message)
+                    missing_specs.append(message)
+                    continue
             if any(_is_placeholder_id(x) for x in (uc, fs, fi)):
                 errors.append(f"{fam_u}: placeholder ID forbidden ({uc}, {fs}, {fi})")
                 continue
@@ -860,7 +879,10 @@ def verify_ba_refs_ids(
                     if not fallback_cache[cache_key]:
                         errors.extend(inc_errors)
         verified_fams.append(fam_u)
-    return {"ok": len(errors) == 0, "errors": errors, "families": verified_fams}
+    result: dict[str, Any] = {"ok": len(errors) == 0, "errors": errors, "families": verified_fams}
+    if missing_specs:
+        result["missing_specs"] = missing_specs
+    return result
 
 
 def _http_call_with_503_retry(
@@ -1250,6 +1272,22 @@ def generate_ba_mvp_iteration(
     choreography_ref = str(fam_meta.get("choreography_ref") or "docs/architecture/README.md").strip()
     mandate_ref = str(fam_meta.get("mandate_ref") or f"{fam_u} MVP backlog iteration").strip()
     mvp_track = str(fam_meta.get("mvp_track") or f"{fam_u} MVP domain increment").strip()
+
+    missing = [
+        inc for inc in (fam_meta.get("increments") or [])
+        if isinstance(inc, dict) and str(inc.get("spec_status") or "").strip() not in ("", "available")
+    ]
+    if missing:
+        return {
+            "status": "spec_missing",
+            "family": fam_u,
+            "error": "; ".join(
+                f"{fam_u}: spec missing for use_case_id {inc.get('use_case_id') or ''}: "
+                + " ".join(str(inc.get("spec_missing_reason") or "").split())
+                for inc in missing
+            ),
+            "route_via_gate_a": False,
+        }
 
     existing_feats: set[str] = set()
     resolved_fam_root: pathlib.Path | None = pathlib.Path(family_repo_root) if family_repo_root is not None else None
