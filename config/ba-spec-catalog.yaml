@@ -1,0 +1,46 @@
+# Reviewed snapshot of committed family feature specifications corresponding to ba-choreography-refs.yaml.
+# Used only when the shared family checkout is on another branch. Unknown mappings still fail verification.
+version: 1
+specs:
+- family: PLT
+  repo: COPUR/chief-orchestrator
+  use_case_id: UC-PLT-139
+  feature_set_id: PLT-FS-90
+  feature_id: PLT-F189
+  source_commit: 5d4f6db20e3cc6bdf39e9244f67f73bb1e5de304
+  source_path: tests/acceptance/features/plt/199_runtime_deployable_boot_smoke.feature
+- family: DEN
+  repo: COPUR/daily-ev-news-agent
+  use_case_id: UC-NEWS-02
+  feature_set_id: DEN-FS-02
+  feature_id: DEN-F02
+  source_commit: cec64b8c82109c9fc5fccaa5bbe1e554ef2c28d0
+  source_path: nodejs/tests/features/den/ci_runner_by_repository_visibility.feature
+- family: CON
+  repo: COPUR/EV_PnC_Consent_decision
+  use_case_id: UC-EV-04
+  feature_set_id: CON-FS-04
+  feature_id: CON-F12
+  source_commit: bfd03e0d85bc105ec1388ec3d02d4874a345f812
+  source_path: e2e/pnc_consent_revocation_audit.feature
+- family: OPF
+  repo: COPUR/OPF_Agentive_Platform_V4
+  use_case_id: UC-OPF-03
+  feature_set_id: OPF-FS-03
+  feature_id: OPF-F11
+  source_commit: a54f2880dca0fe770ff21a6f0b4e450dc54f5123
+  source_path: opf/opf_consent_scope_enforcement.feature
+- family: MSF
+  repo: COPUR/MasruFi_Framework
+  use_case_id: UC-MSF-07
+  feature_set_id: MSF-FS-07
+  feature_id: MSF-F08
+  source_commit: 624a4879bb667214937eb3bfe9b728ee1393019b
+  source_path: src/test/resources/features/msf/murabaha_asset_ownership_verification_gate.feature
+- family: LEND
+  repo: COPUR/enhanced-loan-management
+  use_case_id: UC-LN-01
+  feature_set_id: LEND-FS-01
+  feature_id: LEND-F08
+  source_commit: e91bde4d710781d5ef4c95d92e615672668309ff
+  source_path: src/test/resources/features/lend/ci_runner_by_repository_visibility.feature
