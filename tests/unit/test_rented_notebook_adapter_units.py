@@ -192,3 +192,11 @@ def test_rented_notebook_shadow_comparison_with_controller_and_provider_isolatio
     port_src = (SRC / "orchestrator/decision_llm/training_port.py").read_text(encoding="utf-8")
     for token in ("colab_cli", "/content", "compute_units", "--high-mem"):
         assert token not in port_src
+
+
+def test_rented_notebook_adapter_feature_parses_scenarios():
+    feature = pathlib.Path(__file__).resolve().parents[2] / "tests" / "acceptance" / "features" / "plt" / "36_rented_notebook_gpu_adapter.feature"
+    text = feature.read_text(encoding="utf-8")
+    assert "@PLT-317" in text and "@ORCH-55" in text
+    scenarios = [line.strip() for line in text.splitlines() if line.strip().startswith("Scenario:")]
+    assert len(scenarios) == 3
