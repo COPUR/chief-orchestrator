@@ -666,6 +666,8 @@ try:
             if _cf._RUNTIME_HOOKS.get("recheck_dispatch_debt"):
                 from . import debt_reconcile as _dr
                 decision = complete_live_routing(_dr.recheck_routing_debt(payload, decision))
+            from .order_debt_floor import preserve_order_debt_floor
+            decision = preserve_order_debt_floor(decision, payload.get("order_path"))
         except Exception as exc:
             return refuse(exc)
         saved = record_dispatch_routing(decision, status="routed", **meta)
