@@ -75,6 +75,30 @@ def header(text: str, name: str) -> str:
     return m.group(1).strip().strip(chr(96)) if m else ""
 
 
+def parse_branch(value: str) -> str:
+    """Extract a branch name while allowing the annotations used in existing orders."""
+    v = value.strip().strip(chr(96))
+    if not v or v.lower() in ("none", "n/a", "-"):
+        return ""
+    m = re.match(r"^(?:PR\s*)?#\d+\s+branch\s+\(?([A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+)", v, re.I)
+    if m:
+        return m.group(1)
+    m = re.match(r"^PR\s+#\d+\s+branch\s+([A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+)", v, re.I)
+    if m:
+        return m.group(1)
+    first = v.split()[0].rstrip(",;)")
+    rest = v[len(v.split()[0]):].strip()
+    if first.lower() in ("branch", "new", "create", "from", "default", "detached"):
+        # Prose-only instructions: use an explicitly named feature branch if present.
+        m = re.search(r"\b(?:feat|feature|fix|chore|docs|test|refactor|dependabot)/[A-Za-z0-9_./-]+", v)
+        return m.group(0).rstrip(".,;)") if m else ""
+    if not rest or rest.startswith(("(", ";", "|", ",", "branch ", "from ", "after ", "->")):
+        if re.fullmatch(r"[A-Za-z0-9_./-]+", first):
+            return first
+    m = re.search(r"\b(?:feat|feature|fix|chore|docs|test|refactor|dependabot)/[A-Za-z0-9_./-]+", v)
+    return m.group(0).rstrip(".,;)") if m else ""
+
+
 def repo_id(value: str) -> str:
     v = value.strip().rstrip("/")
     if v.endswith(".git"):
@@ -155,11 +179,11 @@ def prepare(fam: str, order: str) -> P:
     home = P.home()
     text = P(order).read_text(encoding="utf-8", errors="replace")
     repository = header(text, "Repository")
-    branch = header(text, "Branch")
+    branch = parse_branch(header(text, "Branch"))
     card = header(text, "Card")
     work_dir = os.environ.get("CHIEF_WORK_DIR") or str(home / "agent-work" / fam)
     if repository:
-        m = re.match(r"(?:https://github\.com/|git@github\.com:)?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?(?:\s|$)", repository)
+        m = re.match(r"(?:https://github\.com/|git@github\.com:)?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?(?:[\s;,|]|$)", repository)
         if not m:
             raise RuntimeError("invalid Repository in order; refusing shared dispatch")
         repository = m.group(1)

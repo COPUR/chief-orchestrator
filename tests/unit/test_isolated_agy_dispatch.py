@@ -288,3 +288,18 @@ def test_orchestrator_bypasses_or_refuses_legacy_installed_dispatcher(monkeypatc
     monkeypatch.setattr(v.os, "access", lambda *a: False)
     with pytest.raises(v.VmDispatchError, match="isolated agy dispatcher"):
         v.ensure_isolated_dispatch_command([host, "OPF", "order.md"])
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("feat/task (main)", "feat/task"),
+        ("feat/task (master)", "feat/task"),
+        ("branch from default branch main, PR only, no merge.", ""),
+        ("PR #110 branch feat/plt-226-intake; add commits", "feat/plt-226-intake"),
+        ("#28 branch (fix/elms-112), follow-up commit", "fix/elms-112"),
+        ("main", "main"),
+    ],
+)
+def test_parse_existing_order_branch_formats(value, expected):
+    assert load_helper().parse_branch(value) == expected
