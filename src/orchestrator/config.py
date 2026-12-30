@@ -1605,3 +1605,95 @@ def io_budget_harness_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "justification_token": just_key,
         "min_justification_chars": min_just_chars,
     }
+
+
+def synthetic_data_gen_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Single-loader settings for seeded production-scale synthetic data generators (ORCH-13)."""
+    source = os.environ if env is None else env
+
+    def _parse_bool(key: str, default: bool) -> bool:
+        raw = source.get(key, "").strip().lower()
+        if not raw:
+            return default
+        if raw in ("1", "true", "yes", "on"):
+            return True
+        if raw in ("0", "false", "no", "off"):
+            return False
+        raise ConfigError(f"invalid {key} (expected boolean): {raw!r}")
+
+    enabled = _parse_bool("SYNTH_GEN_ENABLED", True)
+    require_container = _parse_bool("SYNTH_GEN_REQUIRE_BOUNDED_CONTAINER", True)
+
+    raw_total = source.get("SYNTH_GEN_TOTAL_RECORDS", "").strip() or "2000000"
+    try:
+        total_records = int(raw_total)
+    except ValueError as exc:
+        raise ConfigError(f"invalid SYNTH_GEN_TOTAL_RECORDS: {raw_total!r}") from exc
+    if total_records < 100 or total_records > 50_000_000:
+        raise ConfigError(f"SYNTH_GEN_TOTAL_RECORDS out of bounds (100..50000000): {total_records}")
+
+    raw_hot = source.get("SYNTH_GEN_HOT_KEY_SHARE", "").strip() or "0.45"
+    try:
+        hot_share = float(raw_hot)
+    except ValueError as exc:
+        raise ConfigError(f"invalid SYNTH_GEN_HOT_KEY_SHARE: {raw_hot!r}") from exc
+    if hot_share < 0.10 or hot_share > 0.95:
+        raise ConfigError(f"SYNTH_GEN_HOT_KEY_SHARE out of bounds (0.10..0.95): {hot_share}")
+
+    raw_fanout = source.get("SYNTH_GEN_MAX_CHILD_FANOUT", "").strip() or "6"
+    try:
+        max_fanout = int(raw_fanout)
+    except ValueError as exc:
+        raise ConfigError(f"invalid SYNTH_GEN_MAX_CHILD_FANOUT: {raw_fanout!r}") from exc
+    if max_fanout < 2 or max_fanout > 50:
+        raise ConfigError(f"SYNTH_GEN_MAX_CHILD_FANOUT out of bounds (2..50): {max_fanout}")
+
+    raw_disk_gb = source.get("SYNTH_GEN_MIN_FREE_DISK_GB", "").strip() or "5.0"
+    try:
+        min_disk_gb = float(raw_disk_gb)
+    except ValueError as exc:
+        raise ConfigError(f"invalid SYNTH_GEN_MIN_FREE_DISK_GB: {raw_disk_gb!r}") from exc
+    if min_disk_gb < 0.5 or min_disk_gb > 500.0:
+        raise ConfigError(f"SYNTH_GEN_MIN_FREE_DISK_GB out of bounds (0.5..500.0): {min_disk_gb}")
+
+    raw_cpus = source.get("SYNTH_GEN_CONTAINER_CPUS", "").strip() or "1.0"
+    try:
+        cpus = float(raw_cpus)
+    except ValueError as exc:
+        raise ConfigError(f"invalid SYNTH_GEN_CONTAINER_CPUS: {raw_cpus!r}") from exc
+    if cpus < 0.25 or cpus > 4.0:
+        raise ConfigError(f"SYNTH_GEN_CONTAINER_CPUS out of bounds (0.25..4.0): {cpus}")
+
+    raw_mem = source.get("SYNTH_GEN_CONTAINER_MEM_MB", "").strip() or "1024"
+    try:
+        mem_mb = int(raw_mem)
+    except ValueError as exc:
+        raise ConfigError(f"invalid SYNTH_GEN_CONTAINER_MEM_MB: {raw_mem!r}") from exc
+    if mem_mb < 128 or mem_mb > 4096:
+        raise ConfigError(f"SYNTH_GEN_CONTAINER_MEM_MB out of bounds (128..4096): {mem_mb}")
+
+    raw_cdisk = source.get("SYNTH_GEN_CONTAINER_DISK_MB", "").strip() or "2048"
+    try:
+        disk_mb = int(raw_cdisk)
+    except ValueError as exc:
+        raise ConfigError(f"invalid SYNTH_GEN_CONTAINER_DISK_MB: {raw_cdisk!r}") from exc
+    if disk_mb < 128 or disk_mb > 16384:
+        raise ConfigError(f"SYNTH_GEN_CONTAINER_DISK_MB out of bounds (128..16384): {disk_mb}")
+
+    raw_ws = source.get("SYNTH_GEN_WORKSPACE_DIR", "").strip()
+    if "\x00" in raw_ws:
+        raise ConfigError("invalid SYNTH_GEN_WORKSPACE_DIR: NUL byte forbidden")
+    workspace_dir = _abs(raw_ws or "var/synthetic-datasets")
+
+    return {
+        "enabled": enabled,
+        "default_total_records": total_records,
+        "hot_key_share": hot_share,
+        "max_child_fanout": max_fanout,
+        "min_free_disk_gb": min_disk_gb,
+        "require_bounded_container": require_container,
+        "container_cpu_limit": cpus,
+        "container_mem_limit_mb": mem_mb,
+        "container_disk_limit_mb": disk_mb,
+        "workspace_dir": workspace_dir,
+    }
