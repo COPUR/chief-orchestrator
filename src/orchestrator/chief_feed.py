@@ -79,6 +79,66 @@ def _resolve_debt_store(debt_store: Any = None) -> tuple[Any, bool]:
     return _de.open_debt_store(), False
 
 
+_PR_STATE_CACHE: dict[str, tuple[float, dict[int, str]]] = {}
+_PR_STATE_TTL_S = 600.0
+
+
+def _repo_pr_states(repo: str) -> dict[int, str]:
+    """One cached 'gh pr list --state all' per repository (open/closed/merged by number)."""
+    now = time.monotonic()
+    hit = _PR_STATE_CACHE.get(repo)
+    if hit is not None and now - hit[0] < _PR_STATE_TTL_S:
+        return hit[1]
+    env = dict(os.environ)
+    if not env.get("GH_TOKEN"):
+        tok_script = pathlib.Path("/opt/agent-host/bin/gh-app-token.sh")
+        if tok_script.is_file():
+            tok_proc = subprocess.run([str(tok_script)], capture_output=True, text=True, timeout=15, shell=False, check=False)
+            if tok_proc.returncode == 0 and tok_proc.stdout.strip():
+                env["GH_TOKEN"] = tok_proc.stdout.strip()
+    states: dict[int, str] = {}
+    proc = subprocess.run(
+        ["gh", "pr", "list", "-R", str(repo), "--state", "all", "--limit", "1000", "--json", "number,state"],
+        capture_output=True, text=True, timeout=30, shell=False, check=False, env=env,
+    )
+    if proc.returncode == 0:
+        for item in json.loads(proc.stdout or "[]"):
+            if isinstance(item, dict) and item.get("number") is not None:
+                states[int(item["number"])] = str(item.get("state") or "").strip().lower()
+    _PR_STATE_CACHE[repo] = (now, states)
+    return states
+
+
+def _pr_state_lookup(repo: str, number: int) -> str | None:
+    """Return 'open' | 'closed' | 'merged' for a PR, or None when unknown (unknown is never stale)."""
+    hook = _RUNTIME_HOOKS.get("pr_state_lookup")
+    if hook is not None:
+        return hook(repo, number)
+    try:
+        return _repo_pr_states(str(repo)).get(int(number))
+    except Exception:
+        return None
+
+
+def _select_dispatch_debt(
+    open_debts: list[dict[str, Any]],
+    *,
+    pr_state: Any = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Cap open debt for one dispatch to the highest-severity real, non-stale items."""
+    from . import debt_escalation as _de
+
+    if not open_debts:
+        return [], {"attached": [], "escalating_ids": [], "deferred_count": 0, "stale_count": 0}
+    lookup = pr_state if pr_state is not None else _pr_state_lookup
+    try:
+        limit = _de.debt_attach_limit()
+    except Exception:
+        limit = _de.DEFAULT_DEBT_ATTACH_LIMIT
+    sel = _de.select_debt_for_dispatch(open_debts, limit=limit, pr_state=lookup)
+    return list(sel["attached"]), sel
+
+
 def _read_open_debts(family: str, repo: str | None = None, *, debt_store: Any = None) -> list[dict[str, Any]]:
     store, explicit = _resolve_debt_store(debt_store)
     fam_u = str(family or "").strip().upper()
@@ -1347,6 +1407,7 @@ def generate_ba_mvp_iteration(
     gaps_note = f"RefinedGaps: {','.join(redraft_gaps)}\n" if redraft_gaps else ""
 
     open_debts: list[dict[str, Any]] = _read_open_debts(fam_u, repo, debt_store=debt_store)
+    open_debts, _debt_sel = _select_dispatch_debt(open_debts)
     debt_ids: list[str] = [str(d["debt_id"]) for d in open_debts if d.get("debt_id")]
     routed_decision: dict[str, Any] | None = None
     scored_band: str | None = None
@@ -1666,11 +1727,17 @@ def attach_open_debt_to_approved_order(
     order: dict[str, Any],
     *,
     debt_store: Any = None,
+    pr_state: Any = None,
 ) -> dict[str, Any]:
-    """Attach open family/repo DEBT ('Debt to clear', <=1500c) and debt-escalated routing to an approved order."""
+    """Attach open family/repo DEBT ('Debt to clear', <=1500c) and debt-escalated routing to an approved order.
+
+    Only open, real, non-trivial, non-stale debt is attached, capped to debt.attach_limit highest-severity items.
+    A dispatch whose debt is only voided, stale or trivial is returned unchanged and scored normally.
+    """
     fam_u = str(family or "").strip().upper()
     repo = str(order.get("repo") or "").strip() or None
     open_debts = _read_open_debts(fam_u, repo, debt_store=debt_store)
+    open_debts, _debt_sel = _select_dispatch_debt(open_debts, pr_state=pr_state)
     debt_ids = [str(d["debt_id"]) for d in open_debts if d.get("debt_id")]
     if not debt_ids:
         return order
@@ -2693,6 +2760,7 @@ def chief_feed_cap_rework_intake(payload: dict[str, Any]) -> dict[str, Any]:
     from . import debt_escalation as _de
     store = _de.open_debt_store()
     open_debts = store.open_debt_for(family=fam_u, repo=repo)
+    open_debts, _debt_sel = _select_dispatch_debt(list(open_debts))
     ledger = DurableFeedLedger(env_cfg["ledger_path"])
     dispatched = set(ledger.seen_card_keys())
     return plan_cap_rework_intake(
