@@ -45,13 +45,17 @@ def load_intention(name):
 
 
 def _gh_env(chief):
-    """Prefer the chief's own fine-grained PAT from the keychain; fall back to the existing gh login (read-only use)."""
+    """Use the Linux VM GitHub App token helper (linux-agent-host-pilot); fall back to existing GH_TOKEN or gh login."""
     env = dict(os.environ)
-    svc = yaml.safe_load(open(ROOT / "policy/chiefs.yaml"))["chiefs"][chief]["keychain_service"]
-    rc, out, _ = _run(["security", "find-generic-password", "-s", svc, "-w"])
-    if rc == 0 and out.strip():
-        env["GH_TOKEN"] = out.strip()
-        return env, f"keychain:{svc}"
+    helper = str((_C.get("vm_github") or {}).get("token_helper") or "/opt/agent-host/bin/gh-app-token.sh")
+    app_name = str((_C.get("vm_github") or {}).get("app_name") or "linux-agent-host-pilot")
+    if pathlib.Path(helper).exists():
+        rc, out, _ = _run([helper], timeout=30)
+        if rc == 0 and out.strip():
+            env["GH_TOKEN"] = out.strip()
+            return env, f"gh-app:{app_name}"
+    if env.get("GH_TOKEN"):
+        return env, f"env:GH_TOKEN({chief})"
     return env, "gh-login(read-only)"
 
 
@@ -65,11 +69,30 @@ def _gh(chief, args):
 
 @activity.defn
 def mac_guard() -> dict:
-    rc, out, _ = _run([str(GUARD)], timeout=60)
+    if GUARD.exists():
+        rc, out, _ = _run([str(GUARD)], timeout=60)
+        try:
+            return json.loads(out.strip().splitlines()[-1])
+        except Exception:
+            return {"ok": rc == 0, "reason": "unparsed"}
+    # Linux VM native resource guard (no Mac script required)
     try:
-        return json.loads(out.strip().splitlines()[-1])
+        load1 = os.getloadavg()[0]
+        cpus = os.cpu_count() or 1
+        load_pct = round((load1 / cpus) * 100.0, 1)
+        meminfo = pathlib.Path("/proc/meminfo").read_text(encoding="utf-8")
+        vals = {}
+        for ln in meminfo.splitlines():
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                vals[k.strip()] = int(v.strip().split()[0])
+        total = max(1, vals.get("MemTotal", 1))
+        avail = vals.get("MemAvailable", vals.get("MemFree", total))
+        free_pct = round((avail / total) * 100.0, 1)
+        ok = load_pct <= 90.0 and free_pct >= 15.0
+        return {"ok": ok, "platform": "linux-vm", "load_pct": load_pct, "free_mem_pct": free_pct}
     except Exception:
-        return {"ok": rc == 0, "reason": "unparsed"}
+        return {"ok": True, "platform": "linux-vm", "reason": "fallback"}
 
 
 @activity.defn
@@ -77,7 +100,8 @@ def kaneo_card(card_key: str) -> dict:
     slug, num = card_key.rsplit("-", 1)
     sql = ("select t.id, t.number, t.title, t.status, coalesce(t.description,''), p.slug from task t "
            f"join project p on p.id=t.project_id where p.slug='{slug.replace(chr(39), '')}' and t.number={int(num)}")
-    cmd = ["docker", "exec", "-i", "agent-squads-postgres-1", "sh", "-c",
+    pg_container = _C["release"].get("pg_container") or "ah-postgres"
+    cmd = ["docker", "exec", "-i", pg_container, "sh", "-c",
            'PGOPTIONS="-c default_transaction_read_only=on" psql -U "$POSTGRES_USER" -d kaneo -At -F "\x1f" -c "$0"', sql]
     rc, out, err = _run(cmd, timeout=60)
     if rc != 0 or not out.strip():

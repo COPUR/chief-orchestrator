@@ -9,6 +9,9 @@ case "${1:-status}" in
     PYTHONPATH=src nohup .venv/bin/python -u -m orchestrator.web </dev/null >>"$LOG" 2>&1 &
     echo $! > "$PID"; sleep 2
     alive && tail -1 "$LOG" || { echo "web failed"; tail -5 "$LOG"; exit 1; } ;;
+  foreground|fg)
+    echo $$ > "$PID"
+    PYTHONPATH=src exec .venv/bin/python -u -m orchestrator.web ;;
   stop) alive && kill "$(cat $PID)"; rm -f "$PID"; echo stopped ;;
   status) alive && echo "running pid $(cat $PID)" || echo "not running" ;;
 esac

@@ -50,7 +50,8 @@ def test_binds_loopback_and_serves_app_without_secrets(app):
     assert "default-src 'self'" in hdr.get("Content-Security-Policy", "")
 
 
-@pytest.mark.parametrize("path", ["/api/me", "/api/repos", "/api/lanes", "/api/timeline?repo=fx", "/api/packages?repo=fx",
+@pytest.mark.parametrize("path", ["/api/me", "/api/repos", "/api/lanes", "/api/chiefs", "/api/bosses",
+                                  "/api/timeline?repo=fx", "/api/packages?repo=fx",
                                   "/api/matrix?repo=fx", "/api/leaderboard", "/api/events?repo=fx"])
 def test_every_api_needs_login(app, path):
     assert Client(app[0]).req("GET", path)[0] == 401
@@ -105,3 +106,40 @@ def test_manager_needs_csrf_and_confirmation_then_audit(app):
 def test_oidc_login_route_reports_not_configured_in_local_mode(app):
     code, raw, _ = Client(app[0]).req("GET", "/auth/oidc/login")
     assert code == 503 and "local" in raw
+
+
+def test_arena_journey_serves_7_chiefs_bosses_reconciled_lanes_and_live_leaderboard(fxrepo):
+    c = C.load(path=fxrepo.cfg_path, env={})
+    s = E.store(c)
+    users = A.Users({"vic": {"hash": A.hash_password("pw-viewer", iterations=1000), "role": "viewer"}})
+    snap = {
+        "live_only": True,
+        "as_of": "2026-12-17T10:00:00Z",
+        "chiefs": {ch: {"chief": ch, "repo": f"COPUR/{ch.lower()}", "enabled": True, "live": ch == "DEN",
+                        "current_work": f"{ch}-1", "last_activity_ts": "2026-12-17T09:50:00Z",
+                        "last_activity_summary": "merged_pr #1", "merged_prs": 1, "green_runs": 1, "closed_cards": 1}
+                   for ch in ("PLT", "CON", "MSF", "CBDC", "DEN", "OPF", "LEND")},
+        "bosses": [{"id": "pr:COPUR/chief-orchestrator#22", "kind": "blocked_pr", "severity": "high",
+                    "chief": "PLT", "title": "COPUR/chief-orchestrator#22 DIRTY", "detail": "ORCH-26", "hp": 75}],
+        "events": [{"chief": "PLT", "kind": "merged_pr", "ts": "2026-12-17T09:50:00Z", "ref": "#21", "cve_clean": True}],
+        "io_usage": {"reads": 1, "writes": 0, "network_calls": 0, "latency_ms": 1.0},
+    }
+    lanes = lambda cfg: {"fx": [{"id": "fx/pkg/1.0.0", "status": "RUNNING", "start": "2026-12-09T10:00:00+00:00"}]}
+    srv = W.make_server(c, users=users, store=s, lanes=lanes, port=0, arena_snapshot=lambda cfg: snap)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        cl = Client(srv)
+        assert cl.req("GET", "/api/chiefs")[0] == 401
+        assert cl.req("GET", "/api/bosses")[0] == 401
+        assert cl.login("vic", "pw-viewer") == 200
+        _, html, _ = cl.req("GET", "/")
+        assert "Boss cards" in html and "current work" in html
+        chiefs_res = json.loads(cl.req("GET", "/api/chiefs")[1])
+        assert set(chiefs_res["chiefs"]) == {"PLT", "CON", "MSF", "CBDC", "DEN", "OPF", "LEND"}
+        bosses_res = json.loads(cl.req("GET", "/api/bosses")[1])
+        assert bosses_res["total"] == 1 and bosses_res["bosses"][0]["kind"] == "blocked_pr"
+        ln = json.loads(cl.req("GET", "/api/lanes")[1])
+        assert ln["fx"][0]["reconciled_status"] == "STALE_CLEARED" and ln["fx"][0]["history_preserved"] is True
+    finally:
+        srv.shutdown()
