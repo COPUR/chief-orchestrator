@@ -6,12 +6,16 @@ hold/stop-aware, bounded timeout, and secret-safe.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import fcntl
 import json
 import logging
 import os
 import pathlib
+import re
 import subprocess
+import tempfile
 import urllib.request
 from typing import Any, Callable
 
@@ -57,6 +61,10 @@ class DispatchTimeoutError(VmDispatchError):
 
 class VmDispatchFailure(VmDispatchError):
     """Raised when agy_dispatch.sh exits non-zero or reports status != ok."""
+
+
+class QuotaExceededError(VmDispatchError):
+    """Raised when agy fails with a quota or HTTP 429 rate-limit error (backoff, not rework)."""
 
 
 class MissingCapabilityTierError(VmDispatchError, MissingRoutingDecisionError):
@@ -155,23 +163,71 @@ def build_dispatch_command(
     return cmd
 
 
+def ensure_isolated_dispatch_command(cmd: list[str]) -> list[str]:
+    """Use a dispatcher that isolates every agent run; refuse the legacy shared-checkout launcher."""
+    result = list(cmd)
+    if not result or result[0] != "/opt/agent-host/bin/agy_dispatch.sh":
+        return result
+    marker = "# ISOLATED_AGY_DISPATCH_V1"
+
+    def supported(path: pathlib.Path) -> bool:
+        try:
+            return marker in path.read_text(encoding="utf-8") and (path.resolve().parent / "agy_isolated_workspace.py").is_file()
+        except OSError:
+            return False
+
+    installed = pathlib.Path(result[0])
+    if supported(installed):
+        return result
+    bundled = pathlib.Path(__file__).resolve().parents[2] / "deploy" / "vm" / "agy_dispatch.sh"
+    if supported(bundled) and os.access(bundled, os.X_OK):
+        result[0] = str(bundled)
+        return result
+    raise VmDispatchError("refusing dispatch: isolated agy dispatcher is not installed")
+
+
 def _default_runner(cmd: list[str], *, timeout: int, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, shell=False, text=True, capture_output=True, timeout=timeout, env=dict(env) if env is not None else None)
 
 
+def _resolve_state_file(state_file: str | pathlib.Path) -> pathlib.Path:
+    """Absolute path for the idempotency store; relative paths resolve against the runtime root, never cwd."""
+    p = pathlib.Path(os.path.expanduser(str(state_file)))
+    if not p.is_absolute():
+        p = pathlib.Path(__file__).resolve().parents[2] / p
+    return p
+
+
 def _load_idempotency_store(state_file: pathlib.Path) -> dict:
+    state_file = _resolve_state_file(state_file)
     if not state_file.exists():
         return {}
     return json.loads(state_file.read_text(encoding="utf-8"))
 
 
 def _save_idempotency_record(state_file: pathlib.Path, key: str, outcome: dict) -> None:
+    """Atomically record one outcome: exclusive lock file, unique temp file, fsync, os.replace."""
+    state_file = _resolve_state_file(state_file)
     state_file.parent.mkdir(parents=True, exist_ok=True)
-    data = _load_idempotency_store(state_file)
-    data[key] = outcome
-    tmp = state_file.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=1, sort_keys=True), encoding="utf-8")
-    os.replace(tmp, state_file)
+    lock_path = state_file.with_name(state_file.name + ".lock")
+    with open(lock_path, "a", encoding="utf-8") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            data = _load_idempotency_store(state_file)
+            data[key] = outcome
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{state_file.name}.", suffix=".tmp", dir=state_file.parent)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(data, indent=1, sort_keys=True))
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_name, state_file)
+            except BaseException:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(tmp_name)
+                raise
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
 def _extract_result_path(stdout: str) -> pathlib.Path | None:
@@ -299,10 +355,31 @@ def dispatch_vm_chief_order(
     )
 
     idem_key = attempt_key or f"{card_key}:{order_path}:1"
-    state_file = pathlib.Path(os.path.expanduser(vcfg.get("state_file", "var/vm_dispatch/idempotency.json")))
+    state_file = _resolve_state_file(vcfg.get("state_file", "var/vm_dispatch/idempotency.json"))
     existing = _load_idempotency_store(state_file).get(idem_key)
     if existing is not None:
         return {**existing, "idempotent_replay": True}
+
+    context_dispatch_text = None
+    if fam == "CON" and order_path:
+        from . import ev_pnc_registry as _ev
+
+        _op = pathlib.Path(os.path.expanduser(str(order_path)))
+        if _op.is_file():
+            _text = _op.read_text(encoding="utf-8", errors="replace")
+            try:
+                _resolved = _ev.resolve_text(_text, cfg, companion=_ev.companion_text(_op))
+            except _ev.ContextResolutionError as exc:
+                raise VmDispatchError(str(exc), {"action": "refused", "reason": "ev_pnc_context_routing"}) from exc
+            if _resolved:
+                _declared = re.findall(r"(?im)^Repository:[ \t]*(\S+)", _text)
+                if any(v != _resolved for v in _declared):
+                    raise VmDispatchError(
+                        "ev_pnc_context_mismatch: order repository differs from resolved context repository",
+                        {"action": "refused", "reason": "ev_pnc_context_routing"},
+                    )
+                if not _declared:
+                    context_dispatch_text = _text.rstrip() + f"\nRepository: {_resolved}\n"
 
     cmd = build_dispatch_command(cfg, fam, order_path, conversation_id=conversation_id)
     timeout_s = int(vcfg.get("timeout_s", 2700))
@@ -352,12 +429,31 @@ def dispatch_vm_chief_order(
                 ledger=refusal_ledger,
             )
         elif runner_accepts_env or bool(vcfg.get("require_routed_tier")) or bool(vcfg.get("require_routing")):
+            # Re-score from explicit sources (order Band header, effort label such as xhigh) before refusing.
+            from . import missing_tier_recovery as _mtr
+            rescored = _mtr.rescore_unrouted_card(
+                {
+                    "family": fam,
+                    "card": {
+                        "card_key": card_key or fam,
+                        "order_path": str(order_path or ""),
+                        "attempt_key": attempt_key or "",
+                        "capability_tier": capability_tier or "",
+                    },
+                    "record_reauthor": False,
+                }
+            )
+            if rescored.get("action") == "scored" and isinstance(rescored.get("routing_decision"), dict):
+                routed = dict(rescored["routing_decision"])
             reason = (
                 f"missing or unknown routed capability_tier {capability_tier!r} and no routing_decision "
                 f"for {card_key or fam}; refusing default effort/model/thinking"
             )
-            _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=reason, ledger=refusal_ledger)
-            raise MissingCapabilityTierError(reason)
+            if routed is None and rescored.get("action") == "reauthor":
+                reason += "; sent for order re-authoring"
+            if routed is None:
+                _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=reason, ledger=refusal_ledger)
+                raise MissingCapabilityTierError(reason)
 
     if routed is not None:
         resolved_effort = str(routed["effort"])
@@ -374,7 +470,16 @@ def dispatch_vm_chief_order(
             )
             _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=str(err), ledger=refusal_ledger)
             raise err
-        routed = {**routed, "concrete_model": concrete_model}
+        from . import agent_economics_ledger as _ael_complete
+
+        try:
+            routed = _ael_complete.complete_live_routing(
+                {**routed, "concrete_model": concrete_model},
+                evidence=_ael_complete.order_debt_evidence(order_path),
+            )
+        except (_mr.InvalidRoutingAttributeError, _mr.MissingRoutingDecisionError) as exc:
+            _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=str(exc), ledger=refusal_ledger)
+            raise
         dispatch_env.update(
             {
                 "AGY_MODEL": concrete_model,
@@ -382,9 +487,42 @@ def dispatch_vm_chief_order(
                 "AGY_EFFORT": resolved_effort,
                 "AGY_THINKING_MODE": str(routed["thinking_mode"]),
                 "AGY_THINKING_BUDGET": str(routed["thinking_budget"]),
+                "AGY_MAX_OUTPUT_TOKENS": str(routed.get("max_output_tokens") or 4096),
+                "AGY_QUOTA_BAND": str(routed.get("quota_band") or "GREEN"),
                 "CHIEF_CAPABILITY_TIER": norm_tier,
             }
         )
+
+    if routed is not None:
+        # Golden rule: the routing record is persisted (append-only Postgres ledger) BEFORE agy starts.
+        # A failed write refuses the dispatch (fail closed); the chief workflow routes the refusal to
+        # debt/escalation instead of blocking the family.
+        from . import agent_economics_ledger as _ael
+
+        wf_id = run_id = None
+        try:
+            if activity.in_activity():
+                _info = activity.info()
+                wf_id, run_id = _info.workflow_id, _info.workflow_run_id
+        except Exception:
+            wf_id = run_id = None
+        try:
+            _ael.record_dispatch_routing(
+                routed,
+                ledger=refusal_ledger if isinstance(refusal_ledger, _ael.PgAgentEconomicsLedger) else None,
+                family=fam,
+                card_key=card_key or fam,
+                workflow_id=wf_id,
+                run_id=run_id,
+                attempt_key=attempt_key or card_key or fam,
+                capability_tier=norm_tier or None,
+                status="dispatched",
+            )
+        except _ael.RoutingLedgerWriteError as exc:
+            _mr.record_routing_refusal(
+                card_key=card_key or fam, family=fam, reason=f"routing_ledger_write_failed: {exc}", ledger=refusal_ledger
+            )
+            raise
 
     lcfg = cfg.get("locks") or {}
     try:
@@ -395,6 +533,18 @@ def dispatch_vm_chief_order(
                 stack.enter_context(lm.hold(_locks.resources.family_slot(fam), owner))
                 if card_key:
                     stack.enter_context(lm.hold(_locks.resources.worktree(card_key), owner))
+            if context_dispatch_text is not None:
+                import tempfile
+
+                _source = pathlib.Path(os.path.expanduser(str(order_path)))
+                _fd, _derived = tempfile.mkstemp(prefix=".ev-context-", suffix=".md", dir=str(_source.parent))
+                stack.callback(lambda name=_derived: pathlib.Path(name).unlink(missing_ok=True))
+                with os.fdopen(_fd, "w", encoding="utf-8") as _fh:
+                    _fh.write(context_dispatch_text)
+                cmd = list(cmd)
+                cmd[2] = _derived
+            if runner is None:
+                cmd = ensure_isolated_dispatch_command(cmd)
             if runner_accepts_env:
                 proc = exec_fn(cmd, timeout=timeout_s, env=dispatch_env)
             else:
@@ -426,7 +576,10 @@ def dispatch_vm_chief_order(
     exit_code = int(parsed["exit_code"])
     status = str(parsed["status"])
     ok = proc.returncode == 0 and exit_code == 0 and status == "ok"
-    final_status = "ok" if ok else "failed"
+    from . import quota_governor as _qg
+    err_blob = f"{proc.stderr or ''}\n{proc.stdout or ''}\n{parsed.get('result') or ''}"
+    quota_hit = (not ok) and _qg.is_quota_error_text(err_blob)
+    final_status = "ok" if ok else ("quota_backoff" if quota_hit else "failed")
 
     outcome = _redact(
         {
@@ -456,6 +609,11 @@ def dispatch_vm_chief_order(
     LOG.info("vm_dispatch completed: family=%s card=%s status=%s", fam, card_key, final_status)
 
     if not ok:
+        if quota_hit:
+            raise QuotaExceededError(
+                f"VM dispatch quota/429 backoff: family={fam} rc={proc.returncode} exit_code={exit_code} status={status}",
+                outcome=outcome,
+            )
         raise VmDispatchFailure(
             f"VM dispatch failed: family={fam} rc={proc.returncode} exit_code={exit_code} status={status}",
             outcome=outcome,

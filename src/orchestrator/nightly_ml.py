@@ -370,7 +370,50 @@ def build_upload_bundle(
         if src.exists():
             shutil.copy2(src, nightly_dir / fname)
     shutil.copy2(eval_path, nightly_dir / eval_path.name)
-    shutil.copy2(rule_v2_path, nightly_dir / rule_v2_path.name)
+    rule_dest = nightly_dir / rule_v2_path.name
+    if masker_dir is not None and name_rules_path is not None and repos_list_path is not None:
+        spec = importlib.util.spec_from_file_location("nightly_prep_rule_mod", scripts_dir / "nightly_prep.py")
+        if not (spec and spec.loader):
+            return {"ok": False, "code": "rule_masker_load_failed"}
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        repo_names = {l.strip() for l in repos_list_path.read_text(encoding="utf-8").splitlines() if l.strip()}
+        repo_names |= set(getattr(mod, "REMOTE_NAMES", set()))
+        masker = mod.Masker(str(masker_dir), str(name_rules_path), repo_names - {"mock"})
+        masker.selftest()
+        rule_text = rule_v2_path.read_bytes().decode("utf-8")
+        rule_obj = json.loads(rule_text)
+        if isinstance(rule_obj, dict) and isinstance(rule_obj.get("approved_by"), str):
+            masked_approval = masker.name_pass(rule_obj["approved_by"])
+            if masked_approval != rule_obj["approved_by"]:
+                rule_obj["approved_by"] = masked_approval
+                new_rule = rule_text
+                decoder = json.JSONDecoder()
+                pos = rule_text.index("{") + 1
+                replaced = False
+                while pos < len(rule_text):
+                    while pos < len(rule_text) and rule_text[pos] in " \t\r\n,":
+                        pos += 1
+                    if pos >= len(rule_text) or rule_text[pos] == "}":
+                        break
+                    key, pos = decoder.raw_decode(rule_text, pos)
+                    while rule_text[pos] in " \t\r\n:":
+                        pos += 1
+                    _value, end = decoder.raw_decode(rule_text, pos)
+                    if key == "approved_by":
+                        new_rule = rule_text[:pos] + json.dumps(masked_approval, ensure_ascii=False) + rule_text[end:]
+                        replaced = True
+                        break
+                    pos = end
+                if not replaced or json.loads(new_rule) != rule_obj:
+                    return {"ok": False, "code": "rule_mask_failed"}
+                rule_text = new_rule
+        if rule_dest.exists():
+            rule_dest.unlink()
+        rule_dest.write_bytes(rule_text.encode("utf-8"))
+        rule_dest.chmod(0o444)
+    else:
+        shutil.copy2(rule_v2_path, rule_dest)
     if (nightly_dir / "data").exists():
         shutil.rmtree(nightly_dir / "data")
     shutil.copytree(data_dir, nightly_dir / "data")
@@ -413,6 +456,19 @@ def build_upload_bundle(
     return {"ok": True, "parts": parts, "sha_file": sha_file}
 
 
+def _record_session_state(marker: str | pathlib.Path | None, state: str | None) -> None:
+    """Tell the nightly.sh EXIT trap whether this run has a Colab session to stop."""
+    if not marker:
+        return
+    p = pathlib.Path(marker)
+    if state is None:
+        p.unlink(missing_ok=True)
+    else:
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(state, encoding="utf-8")
+        tmp.replace(p)
+
+
 def run_interface_nightly(
     *,
     prep_runner: Callable[[], int],
@@ -438,6 +494,7 @@ def run_interface_nightly(
     gitleaks_bin: str = "gitleaks",
     telegram_sender: Callable[[str], Any] | None = None,
     clock: Callable[[], float] | None = None,
+    session_state_path: str | pathlib.Path | None = None,
 ) -> dict[str, Any]:
     """Execute INTERFACE 1-3 end-to-end with zero stubs and fail-closed gates."""
     now = clock or time.monotonic
@@ -486,7 +543,10 @@ def run_interface_nightly(
     sft_ckpt_saved = False
 
     try:
+        # Record the attempt first so an interrupted or timed-out creation can still be checked.
+        _record_session_state(session_state_path, "attempting")
         runtime_id = adapter.create_runtime(preferred_gpu="L4", session_name=session_name)
+        _record_session_state(session_state_path, "opened")
         for p in [*bundle["parts"], bundle["sha_file"]]:
             adapter.upload(runtime_id, str(p), f"/content/{p.name}")
         adapter.run_stage(runtime_id, str(launch_script), timeout=300)
@@ -552,6 +612,7 @@ def run_interface_nightly(
     finally:
         if runtime_id is not None:
             adapter.delete_runtime(runtime_id)
+            _record_session_state(session_state_path, None)
         remaining = len(adapter.list_runtimes())
         units_after = float(adapter.get_units())
 
@@ -582,6 +643,7 @@ def run_nightly_cli_entrypoint(
     session_name: str,
     unit_budget: float = DEFAULT_UNIT_BUDGET,
     dry_run_drive: bool = True,
+    session_state_path: str | pathlib.Path | None = None,
 ) -> dict[str, Any]:
     """Live CLI entrypoint invoked by nightly.sh following INTERFACE.md steps 1-3."""
     home = pathlib.Path.home()
@@ -639,4 +701,5 @@ def run_nightly_cli_entrypoint(
         name_rules_path=name_rules_p,
         repos_list_path=repos_list_p,
         telegram_sender=_send_telegram_via_bridge,
+        session_state_path=session_state_path,
     )

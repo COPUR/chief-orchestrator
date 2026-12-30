@@ -126,6 +126,27 @@ class CostRecord:
     raw_evidence_ref: str = ""
 
 
+def to_neutral_units(accelerator_seconds: float | None, *, reference_multiplier: float = 1.0) -> float | None:
+    """Convert raw accelerator seconds into reference-class accelerator-hours, keeping None when missing."""
+    if accelerator_seconds is None:
+        return None
+    return round((float(accelerator_seconds) / 3600.0) * float(reference_multiplier), 6)
+
+
+def cost_record_with_missing(rec: CostRecord) -> dict:
+    """Serialize a CostRecord without fabricating missing readings and explicitly list missing fields."""
+    data = dataclasses.asdict(rec)
+    missing: list[str] = []
+    for key in ("provider_amount", "neutral_units", "wall_seconds", "accelerator_seconds"):
+        if data.get(key) is None:
+            missing.append(key)
+    for key in ("provider_unit", "raw_evidence_ref"):
+        if not data.get(key):
+            missing.append(key)
+    data["missing_fields"] = missing
+    return data
+
+
 class RuntimeTrainingPort(abc.ABC):
     """Provider-neutral training runtime abstraction; gates stay strictly above the port."""
 
@@ -188,14 +209,18 @@ class LocalArtifactStoreAdapter(ArtifactStorePort):
         self._root.mkdir(parents=True, exist_ok=True)
 
     def _safe_target(self, run_id: str, name: str | None = None) -> pathlib.Path:
-        if not _is_safe_rel_path(run_id) or "/" in run_id:
+        if not _is_safe_rel_path(run_id) or "/" in run_id or run_id in (".", "manifest.json"):
             raise ValueError("unsafe run_id")
         base = self._root / run_id
         if name is None:
             return base
-        if not _is_safe_rel_path(name) or "/" in name:
+        if not _is_safe_rel_path(name) or "/" in name or name in (".", "manifest.json"):
             raise ValueError("unsafe artifact name")
-        return base / name
+        dst = base / name
+        resolved_root = self._root.resolve()
+        if not dst.resolve().is_relative_to(resolved_root):
+            raise ValueError("path escapes store root")
+        return dst
 
     def put(self, run_id: str, name: str, data: bytes) -> dict:
         dst = self._safe_target(run_id, name)
@@ -448,14 +473,9 @@ class TrainingController:
             }
 
         tr_cfg = self._cfg["training"]
-        attempt_cfg = tr_cfg["runtime"]["attempts"][0]
-        adapter_id = attempt_cfg["adapter"]
-        adapter = self._adapters[adapter_id]
         bg = tr_cfg["budget"]
-        adapter_meta = tr_cfg["runtime"]["adapters"].get(adapter_id, {})
-        billing = adapter_meta.get("billing_class", "included")
-        if billing == "paid" and not (bg.get("allow_paid") and bg.get("owner_paid_approval")):
-            raise BudgetRefused("paid compute refused without owner approval")
+        remaining_budget = float(bg["neutral_units"])
+        paid_allowed = bool(bg.get("allow_paid") and bg.get("owner_paid_approval"))
 
         bundle = GatedBundle(
             bundle_id=f"bnd-{run_id}",
@@ -470,59 +490,156 @@ class TrainingController:
                 "gated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             },
         )
-        handle: RuntimeHandle | None = None
+
+        attempts_log: list[dict] = []
         cost_records: list[dict] = []
         stage_results: list[dict] = []
         status = "completed"
-        release_verified = False
-        try:
-            spec = RuntimeSpec(
-                run_id=run_id,
-                capability_class=adapter_meta.get("accelerator", "gpu"),
-                tier_preference=(attempt_cfg.get("tier", "gpu_24g"),),
-                budget_ref=f"neutral:{bg['neutral_units']}",
-                billing_class=billing,
-            )
-            handle = adapter.provision(spec)
-            cost_records.append(dataclasses.asdict(adapter.cost_snapshot(handle, "before")))
-            adapter.stage_data(handle, bundle)
-            cost_records.append(dataclasses.asdict(adapter.cost_snapshot(handle, "session_start")))
+        release_verified = True
+        selected_adapter = ""
+        selected_tier = ""
+        writes = 0
+        max_writes = int(ib.get("max_writes", 20))
+        all_budget_skipped = True
 
-            for st in stages:
-                sh = adapter.run_stage(handle, StageSpec(stage=st, run_spec={"train": "train.jsonl", "eval": "eval_locked.jsonl"}))
-                if st == "eval" and sh.locked_eval_sha256 != actual_pre_eval:
-                    status = "aborted_locked_eval_mismatch"
-                    break
-                stage_results.append({"stage": sh.stage, "status": sh.status, "metrics": sh.metrics})
+        for attempt_cfg in tr_cfg["runtime"]["attempts"]:
+            adapter_id = attempt_cfg["adapter"]
+            tier_name = attempt_cfg["tier"]
+            adapter = self._adapters[adapter_id]
+            adapter_meta = tr_cfg["runtime"]["adapters"].get(adapter_id, {})
+            caps = adapter.capabilities()
+            cap_match = next((c for c in caps if c.tier_class == tier_name), caps[0] if caps else None)
+            meta_billing = str(adapter_meta.get("billing_class") or "")
+            cap_billing = str(cap_match.billing_class if cap_match else "")
+            billing = "paid" if ("paid" in (meta_billing, cap_billing)) else (cap_billing or meta_billing or "included")
+            est_units = float(cap_match.estimated_neutral_units) if cap_match else 0.0
 
-            cost_records.append(dataclasses.asdict(adapter.cost_snapshot(handle, "after")))
-            if status == "completed":
-                fetched = adapter.fetch_artifacts(handle, ("metrics.json",))
-                for name, raw in fetched["files"].items():
-                    findings = masking.scan_text(raw.decode("utf-8", errors="replace"))
-                    if findings:
-                        status = "refused_output_leak"
+            if billing == "paid" and not paid_allowed:
+                attempts_log.append({
+                    "adapter": adapter_id,
+                    "tier": tier_name,
+                    "billing_class": billing,
+                    "estimated_neutral_units": est_units,
+                    "remaining_budget": round(remaining_budget, 6),
+                    "status": "skipped_paid_not_approved",
+                    "release_verified": True,
+                })
+                continue
+
+            if est_units > remaining_budget + 1e-9:
+                attempts_log.append({
+                    "adapter": adapter_id,
+                    "tier": tier_name,
+                    "billing_class": billing,
+                    "estimated_neutral_units": est_units,
+                    "remaining_budget": round(remaining_budget, 6),
+                    "status": "skipped_over_budget",
+                    "release_verified": True,
+                })
+                continue
+
+            all_budget_skipped = False
+            handle: RuntimeHandle | None = None
+            attempt_costs: list[dict] = []
+            stage_results = []
+            attempt_status = "completed"
+            attempt_release_verified = True
+            selected_adapter = adapter_id
+            selected_tier = tier_name
+
+            try:
+                spec = RuntimeSpec(
+                    run_id=run_id,
+                    capability_class=adapter_meta.get("accelerator", "gpu"),
+                    tier_preference=(tier_name,),
+                    budget_ref=f"neutral:{round(remaining_budget, 6)}",
+                    billing_class=billing,
+                )
+                handle = adapter.provision(spec)
+                attempt_costs.append(cost_record_with_missing(adapter.cost_snapshot(handle, "before")))
+                adapter.stage_data(handle, bundle)
+                attempt_costs.append(cost_record_with_missing(adapter.cost_snapshot(handle, "session_start")))
+
+                for st in stages:
+                    sh = adapter.run_stage(handle, StageSpec(stage=st, run_spec={"train": "train.jsonl", "eval": "eval_locked.jsonl"}))
+                    if st == "eval" and sh.locked_eval_sha256 != actual_pre_eval:
+                        attempt_status = "aborted_locked_eval_mismatch"
                         break
-                    self._store.put(run_id, name, raw)
-        finally:
-            if handle is not None:
-                adapter.release(handle)
-                vr = adapter.verify_released(handle)
-                release_verified = bool(vr.get("released"))
-                if not release_verified and status == "completed":
-                    status = "failed_release_verification"
-            else:
-                release_verified = True
+                    stage_results.append({"stage": sh.stage, "status": sh.status, "metrics": sh.metrics})
+
+                attempt_costs.append(cost_record_with_missing(adapter.cost_snapshot(handle, "after")))
+                if attempt_status == "completed":
+                    fetched = adapter.fetch_artifacts(handle, ("metrics.json",))
+                    for name, raw in fetched["files"].items():
+                        findings = masking.scan_text(raw.decode("utf-8", errors="replace"))
+                        if findings:
+                            attempt_status = "refused_output_leak"
+                            break
+                        writes += 1
+                        if writes > max_writes:
+                            raise RuntimeError(f"writes {writes} exceeded max_writes {max_writes}")
+                        self._store.put(run_id, name, raw)
+            except CapacityUnavailable as exc:
+                attempt_status = "capacity_unavailable"
+                if handle is not None:
+                    attempt_costs.append(cost_record_with_missing(adapter.cost_snapshot(handle, "after")))
+                attempt_error = _scrub(str(exc))
+            finally:
+                if handle is not None:
+                    adapter.release(handle)
+                    vr = adapter.verify_released(handle)
+                    attempt_release_verified = bool(vr.get("released"))
+                    if not attempt_release_verified and attempt_status in ("completed", "capacity_unavailable"):
+                        attempt_status = "failed_release_verification"
+
+            cost_records.extend(attempt_costs)
+            spent = 0.0
+            measured_units = [c["neutral_units"] for c in attempt_costs if c.get("neutral_units") is not None]
+            if measured_units:
+                spent = max(0.0, float(measured_units[-1]))
+            remaining_budget = max(0.0, remaining_budget - spent)
+
+            att_entry = {
+                "adapter": adapter_id,
+                "tier": tier_name,
+                "billing_class": billing,
+                "estimated_neutral_units": est_units,
+                "spent_neutral_units": round(spent, 6),
+                "remaining_budget": round(remaining_budget, 6),
+                "status": attempt_status,
+                "release_verified": attempt_release_verified,
+            }
+            if attempt_status == "capacity_unavailable":
+                att_entry["error"] = attempt_error
+            attempts_log.append(att_entry)
+
+            status = attempt_status
+            release_verified = attempt_release_verified
+            if attempt_status == "failed_release_verification":
+                break
+            if attempt_status != "capacity_unavailable":
+                break
+        else:
+            if all_budget_skipped:
+                raise BudgetRefused("no permitted/within-budget runtime attempt remained")
+            raise CapacityUnavailable("all permitted runtime attempts hit CapacityUnavailable")
+
+        latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        if latency_ms > float(ib.get("max_latency_ms", 2000)):
+            raise RuntimeError(f"latency_ms {latency_ms} exceeded max_latency_ms {ib['max_latency_ms']}")
 
         return {
             "status": status,
             "run_id": run_id,
-            "adapter_id": adapter_id,
+            "adapter_id": selected_adapter,
+            "tier_class": selected_tier,
             "locked_eval_sha256": actual_pre_eval,
             "stage_results": stage_results,
             "cost_records": cost_records,
+            "attempts": attempts_log,
+            "remaining_budget": round(remaining_budget, 6),
             "release_verified": release_verified,
-            "io_usage": {"reads": reads, "latency_ms": round((time.monotonic() - t0) * 1000.0, 2)},
+            "io_usage": {"reads": reads, "writes": writes, "latency_ms": latency_ms},
         }
 
 
