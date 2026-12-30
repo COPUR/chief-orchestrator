@@ -455,6 +455,10 @@ def _apply_env(c, env):
     r["schema"] = env.get("CHIEF_RELEASE_SCHEMA", r["schema"]); r["var_dir"] = env.get("CHIEF_RELEASE_VAR_DIR", r["var_dir"])
     if env.get("CHIEF_PG_CONTAINER"):
         r["pg_container"] = env["CHIEF_PG_CONTAINER"]
+    if env.get("CHIEF_PG_DB"):
+        r["pg_db"] = env["CHIEF_PG_DB"]
+    if env.get("CHIEF_PG_USER"):
+        r["pg_user"] = env["CHIEF_PG_USER"]
     if env.get("CHIEF_QUEUE"):
         c["worker"]["queue"] = env["CHIEF_QUEUE"]
     if env.get("CHIEF_LOG_FILE"):
@@ -966,6 +970,34 @@ def _profile(doc, env):
     return name
 
 
+def _resolve_vm_pg_container(doc, c, env) -> None:
+    """Resolve the VM Postgres container for non-DEN workers when base release.pg_container still carries the legacy default."""
+    if env.get("CHIEF_PG_CONTAINER"):
+        return
+    r = c.get("release")
+    if not isinstance(r, dict) or str(r.get("store") or "").lower() != "pg":
+        return
+    default_pg = DEFAULTS["release"]["pg_container"]
+    if r.get("pg_container") != default_pg:
+        return
+    profile_pgs: set[str] = set()
+    for prof in (doc.get("profiles") or {}).values():
+        if isinstance(prof, dict):
+            prel = prof.get("release")
+            if isinstance(prel, dict):
+                cand = str(prel.get("pg_container") or "").strip()
+                if cand and cand != default_pg:
+                    profile_pgs.add(cand)
+    if len(profile_pgs) == 1:
+        r["pg_container"] = next(iter(profile_pgs))
+
+
+def has_explicit_config(env=None) -> bool:
+    """Return True when CHIEF_CONFIG or CHIEF_PG_CONTAINER is explicitly configured in the environment."""
+    source = os.environ if env is None else env
+    return bool(source.get("CHIEF_CONFIG", "").strip() or source.get("CHIEF_PG_CONTAINER", "").strip())
+
+
 def load(path=None, env=None) -> dict:
     env = dict(os.environ) if env is None else env
     path = path or env.get("CHIEF_CONFIG") or DEFAULT_FILE
@@ -975,6 +1007,7 @@ def load(path=None, env=None) -> dict:
     if c["profile"]:
         c = _merge(c, doc["profiles"][c["profile"]])
     _apply_env(c, env)
+    _resolve_vm_pg_container(doc, c, env)
     c["repos"] = [_merge(REPO_DEFAULTS, r) for r in c["repos"]]
     _validate(c)
     for k in ("mac_guard", "gui_lock", "pqc_probe", "var_dir"):
@@ -1136,6 +1169,23 @@ def _default_family_repo_roots(ba_refs_path: str, workspace_root: str, *, worksp
     return out
 
 
+def is_orchestrator_runtime_path(path: str | pathlib.Path) -> bool:
+    """True when path is the orchestrator's own checkout or lies inside it."""
+    root = pathlib.Path(ROOT).resolve()
+    p = pathlib.Path(path).expanduser().resolve()
+    return p == root or root in p.parents
+
+
+def isolated_ba_spec_root(family: str) -> pathlib.Path:
+    """Writable spec staging root outside the orchestrator checkout."""
+    ws = pathlib.Path(chief_feed_env()["workspace_root"])
+    fam = str(family).strip().upper()
+    target = ws / fam / "ba-specs"
+    if is_orchestrator_runtime_path(target):
+        raise ConfigError("BA spec workspace must be outside the orchestrator runtime")
+    return target
+
+
 def _parse_family_repo_roots(env: dict[str, str]) -> dict[str, str]:
     """Parse optional FAMILY=path mapping from CHIEF_FEED_FAMILY_REPO_ROOTS."""
     out: dict[str, str] = {}
@@ -1225,6 +1275,8 @@ def chief_feed_env(env: dict[str, str] | None = None) -> dict[str, Any]:
             ("CON",),
         ),
         "max_ba_redrafts": int(source.get("CHIEF_FEED_MAX_BA_REDRAFTS", "").strip() or "2"),
+        "max_open_prs_per_family": int(source.get("CHIEF_FEED_MAX_OPEN_PRS", "").strip() or "3"),
+        "ba_generation_paused": source.get("CHIEF_FEED_BA_PAUSED", "").strip().lower() in ("1", "true", "yes"),
         "gate_a_verdicts_path": _abs(
             source.get("GATE_A_VERDICTS_PATH", "").strip() or "var/gate-a/gate-a-verdicts.json"
         ),
@@ -1236,7 +1288,7 @@ def chief_feed_env(env: dict[str, str] | None = None) -> dict[str, Any]:
             "medium": "medium",
             "elevated": "medium",
             "high": "high",
-            "max": "high",
+            "max": "xhigh",
         },
     }
 
@@ -1253,6 +1305,44 @@ def model_routing_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "namespace": source.get("ROUTING_TEMPORAL_NAMESPACE", "").strip() or "agentops",
         "min_recal_samples": int(source.get("ROUTING_RECAL_MIN_SAMPLES", "").strip() or "20"),
         "drift_threshold_pct": float(source.get("ROUTING_DRIFT_THRESHOLD_PCT", "").strip() or "15.0"),
+    }
+
+
+def gate_b_prod_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor Gate B production merge settings (production default, never dry-run)."""
+    source = os.environ if env is None else env
+    raw_iv = int(source.get("GATE_B_MERGE_INTERVAL_S", "").strip() or "900")
+    interval_s = min(900, max(600, raw_iv))
+    default_holds = (
+        "COPUR/chief-orchestrator#146",
+        "COPUR/chief-orchestrator#147",
+        "COPUR/chief-orchestrator#148",
+        "COPUR/chief-orchestrator#149",
+        "COPUR/chief-orchestrator#152",
+        "COPUR/chief-orchestrator#153",
+    )
+    held_prs = set(_parse_csv_tokens(source.get("GATE_B_HELD_PRS", ""), default_holds))
+    raw_act_to = int(source.get("GATE_B_ACTIVITY_TIMEOUT_S", "").strip() or "300")
+    activity_timeout_s = max(180, raw_act_to)
+    trusted_auditors = set(
+        _parse_csv_tokens(
+            source.get("GATE_B_TRUSTED_AUDITORS", ""),
+            ("independent-auditor", "engineering-lead", "gate-b-auditor"),
+        )
+    )
+    return {
+        "mode": "production",
+        "paused": source.get("GATE_B_MERGE_PAUSED", "").strip().lower() in ("1", "true", "yes"),
+        "schedule_id": source.get("GATE_B_MERGE_SCHEDULE_ID", "").strip() or "gate-b-merge",
+        "interval_s": interval_s,
+        "overlap_policy": (source.get("GATE_B_MERGE_OVERLAP_POLICY", "").strip() or "SKIP").upper(),
+        "namespace": source.get("TEMPORAL_NAMESPACE", "").strip() or "agentops",
+        "activity_timeout_s": activity_timeout_s,
+        "gh_app_bin": source.get("GATE_B_GH_APP_BIN", "").strip() or "/opt/agent-host/bin/gh-app",
+        "trusted_auditors": trusted_auditors,
+        "ledger_path": _abs(source.get("GATE_B_LEDGER_PATH", "").strip() or "var/gate-b/gate-b-decisions.jsonl"),
+        "decision_store_path": _abs(source.get("GATE_B_DECISION_STORE_PATH", "").strip() or "var/gate-b/decisions.json"),
+        "held_prs": held_prs,
     }
 
 

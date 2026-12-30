@@ -38,6 +38,7 @@ ROUTING_MODEL_SA = SearchAttributeKey.for_keyword("RoutingModel")
 ROUTING_BAND_SA = SearchAttributeKey.for_keyword("RoutingBand")
 ROUTING_EFFORT_SA = SearchAttributeKey.for_keyword("RoutingEffort")
 ROUTING_THINKING_SA = SearchAttributeKey.for_keyword("RoutingThinking")
+ROUTING_DEBT_SA = SearchAttributeKey.for_keyword("RoutingDebtEscalation")
 
 TIER_ORDER: tuple[str, ...] = ("T1", "T2", "T3", "T4")
 REQUIRED_ROUTING_ATTRS: tuple[str, ...] = (
@@ -70,6 +71,7 @@ _CAPABILITY_TIER_TO_BAND: dict[str, str] = {
     "medium": "S2",
     "elevated": "S2",
     "high": "S3",
+    "xhigh": "S4",
     "max": "S4",
 }
 
@@ -134,6 +136,11 @@ def resolve_adapter_model(
             concrete = str(prof.get("concrete_model") or "").strip()
             if not concrete:
                 raise InvalidRoutingAttributeError(f"missing concrete_model for profile: {logical}")
+            if not concrete.startswith(("gemini-4-neon-", "gemini-4-carbon-")):
+                raise InvalidRoutingAttributeError(
+                    f"disallowed concrete_model {concrete!r} for profile {logical!r}: "
+                    "only gemini-4-neon-* and gemini-4-carbon-* models are permitted"
+                )
             supported = prof.get("supported_efforts")
             if not isinstance(supported, list) or not supported:
                 raise InvalidRoutingAttributeError(f"missing supported_efforts for profile: {logical}")
@@ -188,6 +195,59 @@ def validate_routing_decision(decision: Mapping[str, Any]) -> dict[str, Any]:
     return dict(decision)
 
 
+def verify_t4_gemini_xhigh_routing(
+    decision: Mapping[str, Any],
+    *,
+    table: Mapping[str, Any] | None = None,
+    attempt: int = 1,
+    max_retries: int = 2,
+) -> dict[str, Any]:
+    """Verify a T4 rework routing decision targets gemini-4-neon-xhigh with xhigh effort and thinking enabled."""
+    failures: list[str] = []
+    try:
+        valid = validate_routing_decision(decision)
+    except InvalidRoutingAttributeError as exc:
+        valid = dict(decision) if isinstance(decision, Mapping) else {}
+        failures.append(str(exc))
+
+    tier = str(valid.get("tier") or "").strip().upper()
+    effort = str(valid.get("effort") or "").strip().lower()
+    concrete = str(valid.get("concrete_model") or "").strip()
+    logical = str(valid.get("model") or "").strip()
+    thinking_mode = str(valid.get("thinking_mode") or "").strip().lower()
+    thinking_budget = int(valid.get("thinking_budget") or 0)
+
+    if tier != "T4":
+        failures.append(f"expected tier T4, got {tier!r}")
+    if concrete != "gemini-4-neon-xhigh":
+        failures.append(f"expected concrete_model 'gemini-4-neon-xhigh', got {concrete!r}")
+    if effort != "xhigh":
+        failures.append(f"expected effort 'xhigh', got {effort!r}")
+    if thinking_mode != "on" or thinking_budget <= 0:
+        failures.append(f"expected thinking_mode='on' with budget>0, got {thinking_mode!r}/{thinking_budget}")
+    if logical and effort:
+        try:
+            resolved = resolve_adapter_model(logical, effort, table=table)
+            if resolved != "gemini-4-neon-xhigh":
+                failures.append(f"adapter resolved {resolved!r} instead of 'gemini-4-neon-xhigh'")
+        except InvalidRoutingAttributeError as exc:
+            failures.append(str(exc))
+
+    att = max(1, int(attempt))
+    mx = max(1, int(max_retries))
+    ok = len(failures) == 0
+    return {
+        "verified": ok,
+        "quarantined": (not ok) and (att >= mx),
+        "attempt": att,
+        "max_retries": mx,
+        "tier": tier,
+        "concrete_model": concrete,
+        "effort": effort,
+        "reason": "ok" if ok else "; ".join(failures),
+    }
+
+
 def build_routing_memo(decision: Mapping[str, Any]) -> dict[str, Any]:
     """Build a validated Temporal workflow memo payload for child workflows and continue-as-new."""
     valid = validate_routing_decision(decision)
@@ -204,10 +264,18 @@ def build_routing_memo(decision: Mapping[str, Any]) -> dict[str, Any]:
         "temperature": valid["temperature"],
         "max_output_tokens": valid["max_output_tokens"],
         "context_window": valid["context_window"],
+        "latency_ms": int(valid["latency_ms"]),
+        "rate_limit_remaining": int(valid["rate_limit_remaining"]),
+        "tool_use": bool(valid["tool_use"]),
+        "provider_available": bool(valid["provider_available"]),
         "Q": valid["Q"],
         "floor": valid["floor"],
         "estimated_cost_per_step": valid["estimated_cost_per_step"],
         "rationale": valid["rationale"],
+        "escalated": bool(valid.get("escalated", False)),
+        "debt_escalation": bool(valid.get("debt_escalation", False)),
+        "debt_ids": list(valid.get("debt_ids") or []),
+        "tier_uplift": int(valid.get("tier_uplift") or 0),
     }
 
 
@@ -267,6 +335,7 @@ def compute_routing_decision(
     grader_hash_mismatch: bool = False,
     request_changes: int = 0,
     input_spec_sound: bool = True,
+    debt_ids: list[str] | None = None,
     routing_table_path: str | pathlib.Path | None = None,
     visibility_store: Any = None,
     ledger: AgentEconomicsLedger | None = None,
@@ -306,7 +375,10 @@ def compute_routing_decision(
         candidates.sort(key=lambda x: x[0], reverse=True)
         _, chosen, chosen_q = candidates[0]
 
-    escalate = input_spec_sound and (failed_rounds >= 2 or grader_hash_mismatch or request_changes >= 2)
+    clean_debt_ids = [str(d).strip() for d in (debt_ids or []) if str(d).strip()]
+    debt_escalation = len(clean_debt_ids) > 0
+    base_rank = tier_rank(chosen["tier"])
+    escalate = (input_spec_sound and (failed_rounds >= 2 or grader_hash_mismatch or request_changes >= 2)) or debt_escalation
     rework_round = max(failed_rounds, request_changes)
     if escalate:
         idx = tier_rank(chosen["tier"])
@@ -317,10 +389,23 @@ def compute_routing_decision(
                     chosen = prof
                     chosen_q = _compute_quality_score(prof)
                     break
+    if debt_escalation and (str(chosen.get("thinking_mode")) != "on" or str(chosen.get("effort")) == "low"):
+        for prof in table["profiles"]:
+            if prof.get("provider_available", False) and str(prof.get("thinking_mode")) == "on" and str(prof.get("effort")) != "low":
+                if tier_rank(prof["tier"]) >= min(len(TIER_ORDER) - 1, base_rank + 1):
+                    chosen = prof
+                    chosen_q = _compute_quality_score(prof)
+                    break
+    tier_uplift = max(0, tier_rank(chosen["tier"]) - base_rank)
 
     concrete_model = resolve_adapter_model(str(chosen["model"]), str(chosen["effort"]), table=table)
     now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
     prompt_sha = hashlib.sha256(str(prompt_text or card_key).encode("utf-8")).hexdigest()
+    debt_note = (
+        f" debt_escalation=true debt_ids={','.join(clean_debt_ids)} uplift=+{tier_uplift}"
+        if debt_escalation
+        else ""
+    )
     decision: dict[str, Any] = {
         "card_key": str(card_key).strip().upper(),
         "family": str(family or "PLT").strip().upper(),
@@ -346,7 +431,10 @@ def compute_routing_decision(
         "estimated_cost_per_step": float(chosen["estimated_cost_per_step"]),
         "rework_round": rework_round,
         "escalated": escalate,
-        "rationale": f"band={band_u} role={role_l} floor={quality_floor} Q={chosen_q} tier={chosen['tier']} escalate={escalate}",
+        "debt_escalation": debt_escalation,
+        "debt_ids": clean_debt_ids,
+        "tier_uplift": tier_uplift,
+        "rationale": f"band={band_u} role={role_l} floor={quality_floor} Q={chosen_q} tier={chosen['tier']} escalate={escalate}{debt_note}",
         "prompt_sha256": prompt_sha,
         "status": "running",
         "updated_at": now_iso,
@@ -527,6 +615,8 @@ def render_turkish_routing_telemetry(
     ledger: AgentEconomicsLedger,
     refused_count: int = 0,
     slot: str = "15m",
+    open_debt_count: int = 0,
+    open_debt_max_age_h: int = 0,
 ) -> str:
     """Render top summary + per-run detail lines strictly from Temporal visibility records and agent_economics ledger."""
     runs: list[dict[str, Any]] = []
@@ -556,17 +646,23 @@ def render_turkish_routing_telemetry(
 
     eff_txt = ", ".join(f"{k}:{v}" for k, v in sorted(by_effort.items())) or "yok"
     mod_txt = ", ".join(f"{k}:{v}" for k, v in sorted(by_model.items())) or "yok"
+    debt_hdr = f" | borç:{int(open_debt_count)}({int(open_debt_max_age_h)}s)" if open_debt_count or open_debt_max_age_h else ""
     header = (
         f"Yönlendirme Özeti ({slot}) — çalışan: {running_n}, tamamlanan: {finished_n}, "
-        f"reddedilen: {int(refused_count)} | efor({eff_txt}) | model({mod_txt})"
+        f"reddedilen: {int(refused_count)}{debt_hdr} | efor({eff_txt}) | model({mod_txt})"
     )
     lines = [header]
     for r in runs:
+        debt_tag = (
+            f" | debt_escalation=true debt_ids={','.join(r.get('debt_ids') or [])} uplift=+{int(r.get('tier_uplift') or 0)}"
+            if r.get("debt_escalation")
+            else ""
+        )
         lines.append(
             f"- {r.get('role')} | {r.get('family')} | {r.get('card_key')} | {r.get('model')}({r.get('provider')}) | "
             f"effort={r.get('effort')} | think={r.get('thinking_mode')}:{r.get('thinking_budget')} | "
             f"temp={r.get('temperature')} | max_out={r.get('max_output_tokens')} | ctx={r.get('context_window')} | "
-            f"tier={r.get('tier')} | r={r.get('rework_round', 0)} | cost={r.get('estimated_cost_per_step')} | {r.get('status')}"
+            f"tier={r.get('tier')} | r={r.get('rework_round', 0)} | cost={r.get('estimated_cost_per_step')} | {r.get('status')}{debt_tag}"
         )
     return _mask_text("\n".join(lines))
 

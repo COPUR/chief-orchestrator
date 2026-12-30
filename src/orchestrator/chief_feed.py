@@ -11,6 +11,7 @@ import hashlib
 import json
 import pathlib
 import re
+import subprocess
 from typing import Any, Callable, Mapping
 
 from temporalio import activity, workflow
@@ -54,15 +55,44 @@ def set_chief_feed_runtime_hooks(
     board_querier: Callable[[str], Any] | None = None,
     signaller: Callable[[str, str, dict[str, Any]], Any] | None = None,
     kaneo_creator: Callable[..., dict[str, Any]] | None = None,
+    debt_store: Any = None,
 ) -> dict[str, Any]:
-    """Install optional runtime hooks (used by tests to inject fakes without contacting live services)."""
+    """Install optional runtime hooks (used by worker boot and tests)."""
     if board_querier is not None:
         _RUNTIME_HOOKS["board_querier"] = board_querier
     if signaller is not None:
         _RUNTIME_HOOKS["signaller"] = signaller
     if kaneo_creator is not None:
         _RUNTIME_HOOKS["kaneo_creator"] = kaneo_creator
+    if debt_store is not None:
+        _RUNTIME_HOOKS["debt_store"] = debt_store
     return dict(_RUNTIME_HOOKS)
+
+
+def _resolve_debt_store(debt_store: Any = None) -> tuple[Any, bool]:
+    """Return (debt_store, explicit_flag) from argument, worker-installed hook, or loaded CHIEF_CONFIG."""
+    if debt_store is not None:
+        return debt_store, True
+    if _RUNTIME_HOOKS.get("debt_store") is not None:
+        return _RUNTIME_HOOKS["debt_store"], True
+    from . import debt_escalation as _de
+    return _de.open_debt_store(), False
+
+
+def _read_open_debts(family: str, repo: str | None = None, *, debt_store: Any = None) -> list[dict[str, Any]]:
+    store, explicit = _resolve_debt_store(debt_store)
+    fam_u = str(family or "").strip().upper()
+    repo_s = str(repo or "").strip() or None
+    try:
+        return list(store.open_debt_for(family=fam_u, repo=repo_s))
+    except Exception as exc:
+        if explicit or _cfg_mod.has_explicit_config():
+            raise
+        import logging
+        logging.getLogger("orchestrator.chief_feed").warning(
+            "debt_store read skipped for family=%s: %s", fam_u, _mask_text(str(exc))
+        )
+        return []
 
 
 def get_chief_feed_runtime_hooks() -> dict[str, Any]:
@@ -199,6 +229,7 @@ class DurableFeedLedger:
         self.path = pathlib.Path(path)
         self._attempt_keys: set[str] = set()
         self._card_keys: set[str] = set()
+        self._skipped_unscored: dict[str, dict[str, str]] = {}
         self._load()
 
     def _load(self) -> None:
@@ -211,15 +242,22 @@ class DurableFeedLedger:
         if isinstance(data, dict):
             self._attempt_keys = {str(k) for k in (data.get("attempt_keys") or []) if k}
             self._card_keys = {str(k).upper() for k in (data.get("card_keys") or []) if k}
+            raw_skip = data.get("skipped_unscored")
+            if isinstance(raw_skip, dict):
+                self._skipped_unscored = {
+                    str(k): dict(v) for k, v in raw_skip.items() if k and isinstance(v, dict)
+                }
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-        payload = json.dumps(
-            {"attempt_keys": sorted(self._attempt_keys), "card_keys": sorted(self._card_keys)},
-            indent=1,
-            sort_keys=True,
-        )
+        payload_obj: dict[str, Any] = {
+            "attempt_keys": sorted(self._attempt_keys),
+            "card_keys": sorted(self._card_keys),
+        }
+        if self._skipped_unscored:
+            payload_obj["skipped_unscored"] = dict(sorted(self._skipped_unscored.items()))
+        payload = json.dumps(payload_obj, indent=1, sort_keys=True)
         tmp.write_text(payload, encoding="utf-8")
         os.replace(tmp, self.path)
 
@@ -229,6 +267,24 @@ class DurableFeedLedger:
         if attempt_key:
             self._attempt_keys.add(str(attempt_key).strip())
         self._save()
+
+    def record_skipped_unscored(self, *, card_key: str, attempt_key: str, reason: str) -> bool:
+        """Idempotently record an unscored legacy order skip keyed by attempt_key; returns True iff newly recorded."""
+        key = str(attempt_key or card_key).strip()
+        if not key or key in self._skipped_unscored:
+            return False
+        self._skipped_unscored[key] = {
+            "card_key": str(card_key or "").strip().upper(),
+            "reason": _mask_text(str(reason or "missing_scored_band").strip()),
+        }
+        self._save()
+        return True
+
+    def skipped_unscored_cards(self) -> dict[str, dict[str, str]]:
+        return {k: dict(v) for k, v in self._skipped_unscored.items()}
+
+    def skipped_unscored_attempt_keys(self) -> set[str]:
+        return set(self._skipped_unscored.keys())
 
     def is_seen(self, *, card_key: str = "", attempt_key: str = "") -> bool:
         if attempt_key and str(attempt_key).strip() in self._attempt_keys:
@@ -405,6 +461,12 @@ def _build_enqueue_payload(order: dict[str, Any]) -> dict[str, Any]:
     }
     if order.get("capability_tier"):
         payload["capability_tier"] = str(order["capability_tier"])
+    if order.get("band"):
+        payload["band"] = str(order["band"])
+    if order.get("debt_ids"):
+        payload["debt_ids"] = list(order["debt_ids"])
+    if isinstance(order.get("routing_decision"), dict):
+        payload["routing_decision"] = dict(order["routing_decision"])
     return payload
 
 
@@ -747,10 +809,115 @@ def _pending_draft_has_defects(text: str, *, has_increments: bool) -> list[str]:
     return defects
 
 
+
+def _normalize_ba_title(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(text or "").lower()).strip()
+
+
+def ba_increment_dedupe_key(family: str, feature_id: str, title: str) -> tuple[str, str, str]:
+    """Canonical dedupe key for BA increments: (FAMILY, FEATURE_ID, normalized_title)."""
+    return (
+        str(family or "").strip().upper(),
+        str(feature_id or "").strip().upper(),
+        _normalize_ba_title(title),
+    )
+
+
+def _fetch_open_prs_for_repo(repo: str) -> list[dict[str, Any]]:
+    """Fetch open PRs for a family repository via gh CLI using the GitHub App token helper."""
+    env = dict(os.environ)
+    if not env.get("GH_TOKEN"):
+        tok_script = pathlib.Path("/opt/agent-host/bin/gh-app-token.sh")
+        if tok_script.is_file():
+            tok_proc = subprocess.run([str(tok_script)], capture_output=True, text=True, timeout=15, shell=False, check=False)
+            if tok_proc.returncode == 0 and tok_proc.stdout.strip():
+                env["GH_TOKEN"] = tok_proc.stdout.strip()
+    proc = subprocess.run(
+        ["gh", "pr", "list", "-R", str(repo), "--state", "open", "--limit", "100", "--json", "number,title,headRefName"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        shell=False,
+        check=False,
+        env=env,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"gh pr list failed for {repo}: rc={proc.returncode}")
+    data = json.loads(proc.stdout or "[]")
+    return [dict(x) for x in data if isinstance(x, dict)]
+
+
+def _collect_in_flight_ba_keys(
+    intake_dir: pathlib.Path,
+    family: str,
+    *,
+    exclude_path: pathlib.Path | None = None,
+) -> tuple[set[str], set[tuple[str, str, str]]]:
+    """Collect feature slugs and dedupe keys for BA orders already issued in intake (in-flight or approved)."""
+    fam_u = str(family or "").strip().upper()
+    fam_l = fam_u.lower()
+    slugs: set[str] = set()
+    keys: set[tuple[str, str, str]] = set()
+    if not intake_dir.is_dir():
+        return slugs, keys
+    for p in sorted(intake_dir.glob(f"ba-mvp-{fam_l}-*.md")):
+        if p.name.endswith(".card.md") or p.name.startswith("._"):
+            continue
+        if exclude_path is not None and p.resolve() == exclude_path.resolve():
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        gh_m = re.search(r"(?im)^(?:Gherkin|Feature file):\s*(\S+)", text)
+        if gh_m:
+            slugs.add(pathlib.Path(gh_m.group(1).strip()).name)
+        fi_m = re.search(r"(?im)^FeatureId:\s*(\S+)", text)
+        sc_m = re.search(r"(?im)^Scope:\s*(.+)$", text)
+        if fi_m and sc_m:
+            keys.add(ba_increment_dedupe_key(fam_u, fi_m.group(1), sc_m.group(1)))
+    return slugs, keys
+
+
+def _match_open_prs_for_increments(
+    family: str,
+    open_prs: list[Mapping[str, Any]],
+    fam_meta: Mapping[str, Any],
+) -> tuple[set[str], set[tuple[str, str, str]]]:
+    """Match open PR branches and titles against configured BA increments."""
+    fam_u = str(family or "").strip().upper()
+    slugs: set[str] = set()
+    keys: set[tuple[str, str, str]] = set()
+    incs = [x for x in (fam_meta.get("increments") or []) if isinstance(x, dict)]
+    for pr in open_prs or []:
+        head_l = str(pr.get("headRefName") or "").lower()
+        title_raw = str(pr.get("title") or "")
+        title_l = title_raw.lower()
+        title_norm = _normalize_ba_title(title_raw)
+        for inc in incs:
+            slug = str(inc.get("slug") or "").strip()
+            fi = str(inc.get("feature_id") or "").strip()
+            inc_title = str(inc.get("title") or "").strip()
+            inc_norm = _normalize_ba_title(inc_title)
+            matched = (
+                (bool(slug) and (slug.lower() in head_l or slug.lower() in title_l))
+                or (bool(fi) and fi.lower() in title_l)
+                or (bool(inc_norm) and inc_norm in title_norm)
+            )
+            if matched:
+                if slug:
+                    slugs.add(f"{slug}.feature")
+                if fi or inc_title:
+                    keys.add(ba_increment_dedupe_key(fam_u, fi, inc_title))
+    return slugs, keys
+
+
 def _select_concrete_increment(
     fam_meta: Mapping[str, Any],
     *,
     existing_feature_slugs: set[str] | None = None,
+    family: str = "",
+    existing_dedupe_keys: set[tuple[str, str, str]] | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     if "increments" not in fam_meta:
         return None, "legacy"
@@ -769,6 +936,9 @@ def _select_concrete_increment(
         slug = str(inc.get("slug") or "").strip()
         if slug and f"{slug}.feature" in existing:
             continue
+        title = str(inc.get("title") or "").strip()
+        if existing_dedupe_keys and ba_increment_dedupe_key(family, fi, title) in existing_dedupe_keys:
+            continue
         return inc, "ok"
     return {}, ("ba_no_novel_increment" if had_valid else "ba_mapping_unresolved")
 
@@ -786,6 +956,12 @@ def generate_ba_mvp_iteration(
     require_kaneo: bool = False,
     family_repo_root: str | pathlib.Path | None = None,
     require_family_checkout: bool = False,
+    debt_store: Any = None,
+    band: str | None = None,
+    capability_tier: str | None = None,
+    routing_decision: Mapping[str, Any] | None = None,
+    open_prs_fetcher: Callable[[str], list[dict[str, Any]]] | None = None,
+    max_open_prs: int | None = None,
 ) -> dict[str, Any]:
     """Generate a full BA MVP-iteration chain (UC->FS->feature->Gherkin->Kaneo card->card.md+order.md) for Gate A."""
     refs_p = _resolve_ba_refs_path(ba_refs_path)
@@ -805,6 +981,12 @@ def generate_ba_mvp_iteration(
     out_dir.mkdir(parents=True, exist_ok=True)
     app_p = pathlib.Path(approvals_path) if approvals_path is not None else None
     env_cfg = _cfg_mod.chief_feed_env()
+    if env_cfg.get("ba_generation_paused"):
+        return {
+            "status": "ba_generation_paused",
+            "family": fam_u,
+            "route_via_gate_a": False,
+        }
     max_redrafts = int(env_cfg.get("max_ba_redrafts", 2))
 
     repo = str(fam_meta.get("repo") or "").strip()
@@ -826,6 +1008,11 @@ def generate_ba_mvp_iteration(
             "error": f"family checkout unresolved for {fam_u}",
             "route_via_gate_a": False,
         }
+    feature_root = resolved_fam_root
+    if resolved_fam_root is not None and _cfg_mod.is_orchestrator_runtime_path(resolved_fam_root):
+        # Read mapping specifications from the orchestrator, but never write generated features into it.
+        feature_root = _cfg_mod.isolated_ba_spec_root(fam_u)
+
     if resolved_fam_root is not None and resolved_fam_root.is_dir():
         spec_check = verify_ba_refs_ids(refs_p, family_repo_roots={fam_u: resolved_fam_root}, family=fam_u)
         if not spec_check["ok"]:
@@ -838,6 +1025,10 @@ def generate_ba_mvp_iteration(
         feat_dir_in_repo = resolved_fam_root / feature_subdir
         if feat_dir_in_repo.is_dir():
             existing_feats = {fp.name for fp in feat_dir_in_repo.glob("*.feature")}
+        if feature_root is not None and feature_root != resolved_fam_root:
+            staged = feature_root / feature_subdir
+            if staged.is_dir():
+                existing_feats.update(fp.name for fp in staged.glob("*.feature"))
 
     reuse_card_key = ""
     reuse_task_id = ""
@@ -876,7 +1067,47 @@ def generate_ba_mvp_iteration(
         redraft_attempt = cur_att + 1
         redraft_gaps = list((rejection or {}).get("gaps") or inline_defects)
 
-    inc, inc_status = _select_concrete_increment(fam_meta, existing_feature_slugs=existing_feats)
+    open_pr_slugs: set[str] = set()
+    open_pr_keys: set[tuple[str, str, str]] = set()
+    fetcher = open_prs_fetcher or _RUNTIME_HOOKS.get("open_prs_fetcher")
+    if (
+        fetcher is None
+        and kaneo_creator is None
+        and _RUNTIME_HOOKS.get("kaneo_creator") is None
+        and require_family_checkout
+    ):
+        fetcher = _fetch_open_prs_for_repo
+    if fetcher is not None:
+        try:
+            open_prs = list(fetcher(repo) or [])
+        except Exception as exc:
+            return {
+                "status": "ba_open_pr_check_failed",
+                "family": fam_u,
+                "error": _redact_error(f"{type(exc).__name__}: {exc}"),
+                "route_via_gate_a": False,
+            }
+        cap = int(max_open_prs) if max_open_prs is not None else int(env_cfg.get("max_open_prs_per_family", 3))
+        if cap > 0 and len(open_prs) >= cap and not reuse_card_key:
+            return {
+                "status": "ba_open_pr_cap_reached",
+                "family": fam_u,
+                "open_pr_count": len(open_prs),
+                "max_open_prs": cap,
+                "error": f"open PR cap reached ({len(open_prs)} >= {cap}) for {fam_u}",
+                "route_via_gate_a": False,
+            }
+        open_pr_slugs, open_pr_keys = _match_open_prs_for_increments(fam_u, open_prs, fam_meta)
+
+    intake_slugs, intake_keys = _collect_in_flight_ba_keys(
+        out_dir, fam_u, exclude_path=(pending_path if reuse_card_key else None)
+    )
+    inc, inc_status = _select_concrete_increment(
+        fam_meta,
+        existing_feature_slugs=existing_feats | open_pr_slugs | intake_slugs,
+        family=fam_u,
+        existing_dedupe_keys=open_pr_keys | intake_keys,
+    )
     if inc == {} or (inc is None and (require_kaneo or require_family_checkout)):
         fail_st = inc_status if inc == {} else "ba_mapping_unresolved"
         return {
@@ -1028,6 +1259,45 @@ def generate_ba_mvp_iteration(
     lang_rule = "Java 25 LTS, BIAN/Spring single-domain transaction rules; " if repo_lang == "java" else ""
     redraft_line = f"RedraftAttempt: {redraft_attempt}\n" if redraft_attempt else ""
     gaps_note = f"RefinedGaps: {','.join(redraft_gaps)}\n" if redraft_gaps else ""
+
+    open_debts: list[dict[str, Any]] = _read_open_debts(fam_u, repo, debt_store=debt_store)
+    debt_ids: list[str] = [str(d["debt_id"]) for d in open_debts if d.get("debt_id")]
+    routed_decision: dict[str, Any] | None = None
+    scored_band: str | None = None
+    if debt_ids:
+        from . import debt_escalation as _de
+        from . import model_routing as _mr
+
+        band_source: dict[str, Any] = {
+            "band": (inc or {}).get("band") or band,
+            "capability_tier": (inc or {}).get("capability_tier") or capability_tier,
+            "routing_decision": (inc or {}).get("routing_decision") or routing_decision,
+        }
+        base_band = _de.resolve_recovery_band(band_source)
+        if not base_band:
+            raise _mr.MissingRoutingDecisionError(
+                f"refusing BA debt routing for {card_key}: increment has no scored band, capability_tier, or routing_decision"
+            )
+        scored_band = base_band
+        routed_decision = _mr.compute_routing_decision(
+            card_key=card_key,
+            family=fam_u,
+            role="implementer",
+            band=base_band,
+            debt_ids=debt_ids,
+        )
+        routed_effort = str(routed_decision["effort"])
+        routed_tier = routed_effort
+        debt_header_lines = (
+            f"Band: {base_band}\n"
+            f"Model: {routed_decision['concrete_model']}\n"
+            f"RoutingTier: {routed_decision['tier']}\n"
+            f"DebtEscalation: true\n"
+        )
+    else:
+        inc_band = str((inc or {}).get("band") or band or "").strip().upper()
+        debt_header_lines = f"Band: {inc_band}\n" if inc_band in ("S1", "S2", "S3", "S4") else ""
+
     order_md_text = (
         f"ORDERS v2\n"
         f"Card: {card_key}\n"
@@ -1042,6 +1312,7 @@ def generate_ba_mvp_iteration(
         f"TaskId: {task_id}\n"
         f"CapabilityTier: {routed_tier}\n"
         f"Effort: {routed_effort}\n"
+        f"{debt_header_lines}"
         f"ChoreographyRef: {choreography_ref}\n"
         f"{redraft_line}{gaps_note}"
         f"Scope: {title}.\n"
@@ -1049,11 +1320,15 @@ def generate_ba_mvp_iteration(
         f"coverage >= 85% bundle+per-module; dependency feature-adoption gate; {lang_rule}Golden Principles v4.0; "
         f"Twelve-Factor config; free self-hosted CI; strict anonymity (owner/roles only); PR to main only, 0 merge/approve/deploy/restart.\n"
     )
+    if open_debts:
+        from . import debt_escalation as _de
+
+        order_md_text = _de.attach_debt_to_order(order_md_text, open_debts, max_chars=1500)
 
     written: list[pathlib.Path] = []
     # Idempotently write Gherkin into target family repo checkout when provided (never doubling feature_dir or writing non-PLT to orchestrator)
     if resolved_fam_root is not None:
-        feature_path = resolved_fam_root / target_rel_feature
+        feature_path = (feature_root or resolved_fam_root) / target_rel_feature
         if not feature_path.is_file() or feature_path.read_text(encoding="utf-8") != gherkin_text:
             _atomic_write_text(feature_path, gherkin_text)
             written.append(feature_path)
@@ -1124,6 +1399,8 @@ def generate_ba_mvp_iteration(
         "UseCaseId_label": uc_label,
         "FeatureSetId_label": fs_label,
         "FeatureId_label": f_label,
+        "debt_ids": debt_ids,
+        "routing_decision": routed_decision,
     }
 
 
@@ -1274,6 +1551,8 @@ def find_next_approved_order_for_family(
 
         tier_m = re.search(r"(?im)^(?:CapabilityTier|Tier):\s*(\S+)", text)
         effort_m = re.search(r"(?im)^Effort:\s*(\S+)", text)
+        band_m = re.search(r"(?im)^Band:\s*(\S+)", text)
+        repo_m = re.search(r"(?im)^Repository:\s*(\S+)", text)
         task_m = re.search(r"(?im)^(?:TaskId|KaneoTaskId):\s*(\S+)", text)
         out: dict[str, Any] = {
             "card_key": card_key,
@@ -1282,6 +1561,10 @@ def find_next_approved_order_for_family(
             "attempt_key": attempt_key,
             "task_id": task_m.group(1).strip() if task_m else "",
         }
+        if repo_m:
+            out["repo"] = repo_m.group(1).strip()
+        if band_m:
+            out["band"] = band_m.group(1).strip().upper()
         if tier_m:
             out["capability_tier"] = tier_m.group(1).strip().lower()
         if effort_m:
@@ -1290,6 +1573,69 @@ def find_next_approved_order_for_family(
             out.setdefault("capability_tier", eff_val)
         return out
     return None
+
+
+def attach_open_debt_to_approved_order(
+    family: str,
+    order: dict[str, Any],
+    *,
+    debt_store: Any = None,
+) -> dict[str, Any]:
+    """Attach open family/repo DEBT ('Debt to clear', <=1500c) and debt-escalated routing to an approved order."""
+    fam_u = str(family or "").strip().upper()
+    repo = str(order.get("repo") or "").strip() or None
+    open_debts = _read_open_debts(fam_u, repo, debt_store=debt_store)
+    debt_ids = [str(d["debt_id"]) for d in open_debts if d.get("debt_id")]
+    if not debt_ids:
+        return order
+
+    from . import debt_escalation as _de
+    from . import model_routing as _mr
+
+    orig_path = pathlib.Path(str(order["order_path"]))
+    orig_text = orig_path.read_text(encoding="utf-8", errors="replace")
+    section = _de.format_debt_to_clear_section(open_debts, max_chars=1500)
+    enriched_text = _de.attach_debt_to_order(orig_text, open_debts, max_chars=1500)
+
+    base_band = _de.resolve_recovery_band(order)
+    if not base_band:
+        raise _mr.MissingRoutingDecisionError(
+            f"refusing debt routing for {order.get('card_key') or fam_u}: "
+            "order has no scored band, capability_tier, or routing_decision"
+        )
+    routed = _mr.compute_routing_decision(
+        card_key=str(order.get("card_key") or fam_u),
+        family=fam_u,
+        role="implementer",
+        band=base_band,
+        debt_ids=debt_ids,
+    )
+    t4_verification: dict[str, Any] | None = None
+    if str(routed.get("tier") or "").upper() == "T4":
+        t4_verification = _mr.verify_t4_gemini_xhigh_routing(routed)
+        if not t4_verification["verified"]:
+            raise _mr.InvalidRoutingAttributeError(
+                f"T4 Gemini xhigh verification failed for {order.get('card_key') or fam_u}: {t4_verification['reason']}"
+            )
+
+    debt_hash = hashlib.sha256(",".join(debt_ids).encode("utf-8")).hexdigest()[:10]
+    dispatched_path = orig_path.parent / ".debt-dispatched" / f"{orig_path.stem}-{debt_hash}.md"
+    _atomic_write_text(dispatched_path, enriched_text)
+
+    out_order: dict[str, Any] = {
+        **order,
+        "source_order_path": str(orig_path),
+        "order_path": str(dispatched_path),
+        "debt_ids": debt_ids,
+        "debt_to_clear": section,
+        "routing_decision": routed,
+        "capability_tier": str(routed["effort"]),
+        "effort": str(routed["effort"]),
+        "band": str(routed["band"]),
+    }
+    if t4_verification is not None:
+        out_order["t4_verification"] = t4_verification
+    return out_order
 
 
 @activity.defn(name="chief_feed_inspect_board")
@@ -1318,18 +1664,44 @@ async def chief_feed_next_approved_order(
         board_cards = {str(c).strip().upper() for c in (board_seen_card_keys or []) if c}
         board_attempts = {str(a).strip() for a in (board_seen_attempt_keys or []) if a}
 
-    return find_next_approved_order_for_family(
-        family,
-        orders_dir=env_cfg["orders_dir"],
-        approvals_path=env_cfg["approvals_path"],
-        hold_dir=env_cfg["hold_dir"],
-        seen_attempt_keys=ledger.seen_attempt_keys() | board_attempts,
-        seen_card_keys=ledger.seen_card_keys() | board_cards,
-        order_hold_prefixes=tuple(env_cfg["order_hold_prefixes"]),
-        approval_hold_phrases=tuple(env_cfg["approval_hold_phrases"]),
-        held_cards=tuple(env_cfg["held_cards"]),
-        released_cards=tuple(env_cfg["released_cards"]),
-    )
+    from . import model_routing as _mr
+
+    skipped_attempts: set[str] = set()
+    skipped_cards: set[str] = set()
+    # Do not consume a feed tick on an attempt the dispatcher would only replay idempotently.
+    vm_cfg = _cfg_mod.cfg().get("vm_dispatch") or {}
+    if vm_cfg.get("enabled"):
+        state_file = pathlib.Path(os.path.expanduser(str(vm_cfg.get("state_file") or "var/vm_dispatch/idempotency.json")))
+        skipped_attempts.update(str(k) for k in _vmd_mod._load_idempotency_store(state_file))
+    for _ in range(50):
+        nxt = find_next_approved_order_for_family(
+            family,
+            orders_dir=env_cfg["orders_dir"],
+            approvals_path=env_cfg["approvals_path"],
+            hold_dir=env_cfg["hold_dir"],
+            seen_attempt_keys=ledger.seen_attempt_keys() | ledger.skipped_unscored_attempt_keys() | board_attempts | skipped_attempts,
+            seen_card_keys=ledger.seen_card_keys() | board_cards | skipped_cards,
+            order_hold_prefixes=tuple(env_cfg["order_hold_prefixes"]),
+            approval_hold_phrases=tuple(env_cfg["approval_hold_phrases"]),
+            held_cards=tuple(env_cfg["held_cards"]),
+            released_cards=tuple(env_cfg["released_cards"]),
+        )
+        if nxt is None:
+            return None
+        try:
+            return attach_open_debt_to_approved_order(family, nxt)
+        except _mr.MissingRoutingDecisionError as exc:
+            ck = str(nxt.get("card_key") or "").strip().upper()
+            ak = str(nxt.get("attempt_key") or "")
+            newly_skipped = ledger.record_skipped_unscored(card_key=ck, attempt_key=ak, reason="missing_scored_band")
+            if newly_skipped:
+                import logging as _logging
+                _logging.getLogger(__name__).warning("skipping unroutable legacy order for %s (%s): %s", family, ck, exc)
+            if ak:
+                skipped_attempts.add(ak)
+            if ck:
+                skipped_cards.add(ck)
+    return None
 
 
 @activity.defn(name="chief_feed_enqueue_order")

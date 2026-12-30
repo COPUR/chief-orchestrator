@@ -28,12 +28,18 @@ if [[ -z "$EFFORT" ]]; then
   exit 2
 fi
 case "$EFFORT" in
-  low|medium|high) ;;
-  *) echo "invalid AGY_EFFORT: $EFFORT (must be low|medium|high)" >&2; exit 2 ;;
+  low|medium|high|xhigh) ;;
+  *) echo "invalid AGY_EFFORT: $EFFORT (must be low|medium|high|xhigh)" >&2; exit 2 ;;
 esac
 
 if [[ -z "$MODEL" ]]; then
   MODEL="$(grep -im1 -E '^Model:' "$ORDER" | sed -E 's/^Model:[[:space:]]*//i' | tr -d '\r' | xargs || true)"
+fi
+if [[ -n "$MODEL" ]]; then
+  case "$MODEL" in
+    gemini-4-neon-*|gemini-4-carbon-*) ;;
+    *) echo "disallowed AGY_MODEL: $MODEL (only gemini-4-neon-* and gemini-4-carbon-* are permitted)" >&2; exit 2 ;;
+  esac
 fi
 
 CHARS=$(wc -c < "$ORDER")

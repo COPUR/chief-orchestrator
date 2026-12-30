@@ -49,6 +49,7 @@ class UnknownProjectError(RuntimeError):
 GATE_A_TASK_QUEUE = "gate-a"
 GATE_A_MAX_CONCURRENCY = 2
 GATE_A_SWEEP_INTERVAL_S = 1800  # 30 minutes
+GATE_A_RECONCILE_INTERVAL_S = 15
 DEFAULT_PRIVILEGED_WRITER_CMD = ["sudo", "-n", "/opt/agent-host/bin/gate-a-approve"]
 
 
@@ -451,6 +452,113 @@ def _save_quarantine(qpath: pathlib.Path | None, data: dict[str, str]) -> None:
         _LOGGER.warning("quarantine write failed: %s", redact_log_text(f"{type(exc).__name__}: {exc}"))
 
 
+def _can_reconsider_as_debt(verdict: Any) -> bool:
+    if not isinstance(verdict, dict) or str(verdict.get("status") or "").upper() != "BLOCKED":
+        return False
+    gaps = verdict.get("gaps") or []
+    return not (isinstance(gaps, list) and "invalid_target_repo" in gaps)
+
+
+async def _existing_gate_a_decision(
+    client: Any, draft: CardDraft, sha: str, *, nonblocking: bool = False
+) -> str | None:
+    """Reconcile the latest Temporal review; return a skip status, or None when a review should start."""
+    from temporalio.service import RPCError, RPCStatusCode
+    from .gate_a_automation import (
+        GATE_A_NEGATIVE_STATUSES,
+        _update_gate_a_verdict,
+        load_gate_a_verdicts,
+        record_gate_a_rejection,
+    )
+
+    recorded = load_gate_a_verdicts().get(sha)
+    if isinstance(recorded, dict) and str(recorded.get("status") or "").upper() in GATE_A_NEGATIVE_STATUSES:
+        if not (nonblocking and _can_reconsider_as_debt(recorded)):
+            return "recorded_rejection"
+
+    handle = client.get_workflow_handle(sha)
+    try:
+        desc = await handle.describe()
+    except RPCError as exc:
+        if exc.status == RPCStatusCode.NOT_FOUND:
+            return None
+        raise
+    status = desc.status.name if desc.status is not None else ""
+    if status in ("RUNNING", "CONTINUED_AS_NEW"):
+        return "already_started"
+    if status == "COMPLETED":
+        result = await client.get_workflow_handle(sha, run_id=desc.run_id).result()
+        if not isinstance(result, dict):
+            result = {"status": "needs_refinement", "reason": "Gate A returned no verdict"}
+        verdict = str(result.get("status") or "").upper()
+        if verdict == "APPROVED":
+            return "already_reviewed"
+        if verdict not in GATE_A_NEGATIVE_STATUSES:
+            result = {"status": "needs_refinement", "reason": f"unexpected Gate A status {verdict}"}
+        if nonblocking:
+            retrying = isinstance(recorded, dict) and recorded.get("status") == "REVIEW_RETRY_NONBLOCKING"
+            if retrying:
+                return None
+            if _can_reconsider_as_debt(result):
+                _update_gate_a_verdict(
+                    sha,
+                    lambda old: {
+                        "card_key": draft.card_key,
+                        "status": "REVIEW_RETRY_NONBLOCKING",
+                        "previous_status": verdict,
+                    },
+                )
+                return None
+            await asyncio.to_thread(record_gate_a_rejection, draft, result)
+            return "recorded_rejection"
+        gaps = result.get("gaps") or []
+        legacy_provider_failure = (
+            verdict == "BLOCKED"
+            and bool(gaps)
+            and all(str(g).startswith("provider_") for g in gaps)
+            and not isinstance(recorded, dict)
+        )
+        if legacy_provider_failure:
+            # One re-review for drafts rejected by the previous provider-envelope parser.
+            _update_gate_a_verdict(sha, lambda old: old or {"card_key": draft.card_key, "status": "REVIEW_RETRY"})
+            return None
+        await asyncio.to_thread(record_gate_a_rejection, draft, result)
+        return "recorded_rejection"
+    if status in ("FAILED", "TIMED_OUT", "CANCELED", "TERMINATED"):
+        if nonblocking and status in ("FAILED", "TIMED_OUT"):
+            _update_gate_a_verdict(
+                sha,
+                lambda old: {
+                    "card_key": draft.card_key,
+                    "status": "REVIEW_RETRY_NONBLOCKING",
+                    "previous_status": status,
+                    "classification": "infra",
+                },
+            )
+            return None
+        await asyncio.to_thread(
+            record_gate_a_rejection,
+            draft,
+            {"status": "needs_refinement", "reason": f"gate_a_workflow_{status.lower()}"},
+        )
+        return "recorded_rejection"
+    return None
+
+
+def _intake_snapshot(orders_dir: pathlib.Path) -> dict[str, tuple[int, int]]:
+    snapshot: dict[str, tuple[int, int]] = {}
+    if orders_dir.is_dir():
+        for path in orders_dir.glob("*.md"):
+            if path.name.startswith("._"):
+                continue
+            try:
+                st = path.stat()
+            except FileNotFoundError:
+                continue
+            snapshot[path.name] = (st.st_mtime_ns, st.st_size)
+    return snapshot
+
+
 async def process_intake_once(
     client: Any,
     *,
@@ -461,6 +569,7 @@ async def process_intake_once(
     kaneo_comment: Callable[[str, str], None] | None = None,
     writer_cmd: list[str] | None = None,
     wait: bool = True,
+    reconcile: bool = False,
 ) -> dict[str, Any]:
     """Start GateAAutomationWorkflow on 'gate-a' for every unapproved draft, isolating & quarantining per-order failures."""
     cfg_p = pathlib.Path(config_path) if config_path else None
@@ -483,7 +592,38 @@ async def process_intake_once(
     if not orders_dir.is_dir():
         return {"results": results, "quarantined": 0}
 
-    for path in sorted(orders_dir.glob("*.md")):
+    paths = sorted(orders_dir.glob("*.md"))
+    if reconcile:
+        # Current work goes before older unapproved drafts.
+        def _mtime(path: pathlib.Path) -> float:
+            try:
+                return path.stat().st_mtime
+            except FileNotFoundError:
+                return 0.0
+        # Files written together are newest; among those, preserve name order within each minute.
+        paths.sort(key=lambda path: (-int(_mtime(path) // 60), path.name))
+    latest_drafts: dict[str, str] = {}
+    if reconcile:
+        # Approvals are keyed by card; an older revision must never overwrite a newer one.
+        latest_meta: dict[str, tuple[float, str]] = {}
+        for candidate in paths:
+            if candidate.name.endswith(".card.md") or candidate.name.startswith("._"):
+                continue
+            try:
+                csha = compute_draft_sha256(candidate)
+                cdraft = _parse_draft_file(candidate, csha)
+                if cdraft is None or isinstance(cdraft, dict):
+                    continue
+                ckey = str(cdraft.card_key).upper()
+                ctime = candidate.stat().st_mtime
+            except (OSError, UnparseableCardIdError, UnicodeError):
+                continue
+            previous = latest_meta.get(ckey)
+            if previous is None or ctime > previous[0]:
+                latest_meta[ckey] = (ctime, csha)
+        latest_drafts = {k: v[1] for k, v in latest_meta.items()}
+
+    for path in paths:
         if path.name.endswith(".card.md") or path.name.startswith("._"):
             continue
         sha = compute_draft_sha256(path)
@@ -516,11 +656,30 @@ async def process_intake_once(
             results.append({"workflow_id": sha, "card_key": ck, "status": "quarantined", "reason": reason})
             continue
 
+        if reconcile:
+            latest = latest_drafts.get(str(ck).upper())
+            if latest is not None and latest != sha:
+                results.append({"workflow_id": sha, "card_key": ck, "status": "superseded"})
+                continue
+            try:
+                existing = await _existing_gate_a_decision(client, draft, sha, nonblocking=True)
+            except Exception as exc:
+                # Never quarantine a draft because Temporal or the debt store was temporarily unavailable.
+                logging.getLogger("gate_a_worker").warning(
+                    "Gate A reconciliation failed card=%s detail=%s", ck, _mask_secret(f"{type(exc).__name__}: {exc}")
+                )
+                results.append({"workflow_id": sha, "card_key": ck, "status": "reconcile_error"})
+                continue
+            if existing is not None:
+                results.append({"workflow_id": sha, "card_key": ck, "status": existing})
+                continue
+
         inp = GateAChecklistInput(
             draft=draft,
             roles=roles,
             approvals_path=str(app_path),
             activity_timeout_s=activity_timeout_s,
+            nonblocking=reconcile,
         )
         try:
             if wait:
@@ -557,27 +716,32 @@ async def watch_intake(
     poll_interval_s: float = 1.0,
     stop_event: asyncio.Event | None = None,
 ) -> None:
-    """Event watcher reacting to new drafts in intake_dir plus a sweep every GATE_A_SWEEP_INTERVAL_S seconds."""
-    seen: set[str] = set()
+    """Start independent Gate A workflows for new or changed drafts and reconcile their Temporal results."""
+    seen: dict[str, tuple[int, int]] = {}
     elapsed = 0.0
+    reconcile_interval = min(GATE_A_RECONCILE_INTERVAL_S, GATE_A_SWEEP_INTERVAL_S)
     q_path = quarantine_path or default_quarantine_path(approvals_path)
     while stop_event is None or not stop_event.is_set():
         orders_dir = pathlib.Path(intake_dir)
-        current = (
-            {p.name for p in orders_dir.glob("*.md") if not p.name.endswith(".card.md") and not p.name.startswith("._")}
-            if orders_dir.is_dir()
-            else set()
-        )
-        if (current - seen) or elapsed >= GATE_A_SWEEP_INTERVAL_S:
-            await process_intake_once(
-                client,
-                intake_dir=intake_dir,
-                approvals_path=approvals_path,
-                config_path=config_path,
-                quarantine_path=q_path,
-                kaneo_comment=kaneo_comment,
-                writer_cmd=writer_cmd,
-            )
+        current = _intake_snapshot(orders_dir)
+        changed = any(seen.get(name) != sig for name, sig in current.items())
+        if changed or elapsed >= reconcile_interval:
+            try:
+                await process_intake_once(
+                    client,
+                    intake_dir=intake_dir,
+                    approvals_path=approvals_path,
+                    config_path=config_path,
+                    quarantine_path=q_path,
+                    kaneo_comment=kaneo_comment,
+                    writer_cmd=writer_cmd,
+                    wait=False,
+                    reconcile=True,
+                )
+            except Exception as exc:
+                logging.getLogger("gate_a_worker").error(
+                    "Gate A intake scan failed: %s", _mask_secret(f"{type(exc).__name__}: {exc}")
+                )
             seen = current
             elapsed = 0.0
         await asyncio.sleep(poll_interval_s)
@@ -601,6 +765,7 @@ async def _run_main() -> None:  # pragma: no cover
         approvals_path=approvals_path,
         config_path=str(cfg_path),
     )
+    set_gate_a_runtime_hooks(persist_verdicts=True)
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):

@@ -396,7 +396,11 @@ def test_r1_2_3_4_5_6_ba_order_effort_gates_repo_gherkin_and_novelty_check(tmp_p
     sel = CF.find_next_approved_order_for_family("DEN", orders_dir=orders_dir, approvals_path=approvals_path, hold_dir=hold_dir)
     assert sel is not None and sel["effort"] == "high" and sel["capability_tier"] == "high"
 
-    # Novelty check skips already-existing family feature and returns ba_no_novel_increment when exhausted
+    # Novelty check skips already-existing family features and returns ba_no_novel_increment when all increments are exhausted
+    import yaml as _yaml
+    _den_incs = _yaml.safe_load(pathlib.Path(CFG.chief_feed_env()["ba_refs_path"]).read_text(encoding="utf-8"))["families"]["DEN"]["increments"]
+    for _inc in _den_incs:
+        (family_repo / "nodejs" / "tests" / "features" / "den" / f"{_inc['slug']}.feature").write_text("Feature: existing\n", encoding="utf-8")
     orders_dir2 = tmp_path / "orders2"
     orders_dir2.mkdir()
     r_dup = CF.generate_ba_mvp_iteration(
@@ -539,7 +543,11 @@ def test_r2_1_and_2_prod_activity_resolves_family_repo_root_writes_gherkin_no_do
         assert not (ROOT / "tests/acceptance/features/den").exists()
         assert "nodejs/tests/features/den/nodejs/tests/features/den" not in r1["feature_path"]
 
-        # Second prod-path call with fresh intake dir detects existing feature via resolved family_repo_root
+        # When all configured DEN increments already exist in family_repo_root, prod-path call returns ba_no_novel_increment
+        import yaml as _yaml
+        _den_incs = _yaml.safe_load(pathlib.Path(CFG.chief_feed_env()["ba_refs_path"]).read_text(encoding="utf-8"))["families"]["DEN"]["increments"]
+        for _inc in _den_incs:
+            (den_repo / "nodejs/tests/features/den" / f"{_inc['slug']}.feature").write_text("Feature: existing\n", encoding="utf-8")
         orders_dir2 = tmp_path / "orders2"
         orders_dir2.mkdir()
         monkeypatch.setenv("CHIEF_FEED_ORDERS_DIR", str(orders_dir2))
