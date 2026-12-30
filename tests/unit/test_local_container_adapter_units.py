@@ -136,3 +136,71 @@ def test_local_container_runs_with_controller_and_free_zero_cost(tmp_path):
     assert res["release_verified"] is True
     assert res["cost_records"][-1]["billing_class"] == "free"
     assert res["cost_records"][-1]["neutral_units"] == 0.0
+
+
+def test_local_container_adapter_error_paths_and_default_probe(tmp_path):
+    from orchestrator.decision_llm.training_port import GatedBundle, REQUIRED_STAGES, RuntimeLost, StageSpec, TransferChecksumMismatch
+
+    cfg = cfg_mod.load(None, env={})
+    probe = LocalContainerRuntimeAdapter._default_resource_probe()
+    assert "load1" in probe and probe["freeable_gib"] >= 10.0
+
+    # Launch failure masks error text and raises CapacityUnavailable
+    bad_launch = LocalContainerRuntimeAdapter(
+        cfg,
+        run=lambda cmd, timeout=120: (1, "", "docker daemon refused"),
+        resource_probe=lambda: {"load1": 1.0, "swap_used_gb": 0.0, "freeable_gib": 16.0},
+        work_root=tmp_path / "lc-err",
+    )
+    with pytest.raises(CapacityUnavailable):
+        bad_launch.provision(RuntimeSpec(run_id="r-fail", capability_class="cpu", tier_preference=("cpu_16g",), budget_ref="neutral:0", billing_class="free"))
+
+    # Active container edge cases: missing bundle file, stage exec failure, non-JSON health, and released health
+    def _flaky_runner(cmd: list[str], timeout: int = 120) -> tuple[int, str, str]:
+        sub = cmd[1] if len(cmd) > 1 else ""
+        if sub == "run":
+            return 0, "cid\n", ""
+        if sub == "exec":
+            return 1, "", "stage exploded"
+        if sub == "inspect":
+            return 0, "not-json", ""
+        if sub == "rm":
+            return 0, "", ""
+        return 1, "", ""
+
+    ad = LocalContainerRuntimeAdapter(
+        cfg,
+        run=_flaky_runner,
+        resource_probe=lambda: {"load1": 1.0, "swap_used_gb": 0.0, "freeable_gib": 16.0},
+        work_root=tmp_path / "lc-err2",
+    )
+    h = ad.provision(RuntimeSpec(run_id="r-err2", capability_class="cpu", tier_preference=("cpu_16g",), budget_ref="neutral:0", billing_class="free"))
+    assert ad.health(h)["alive"] is True
+    missing_bundle = GatedBundle(
+        bundle_id="b-missing",
+        bundle_dir=str(tmp_path),
+        files=("does-not-exist.jsonl",),
+        sha256_manifest={"does-not-exist.jsonl": "0" * 64},
+        attestation={"masker": 0, "secrets": 0, "extended": 0},
+    )
+    with pytest.raises(TransferChecksumMismatch):
+        ad.stage_data(h, missing_bundle)
+    with pytest.raises(RuntimeLost):
+        ad.run_stage(h, StageSpec(stage=REQUIRED_STAGES[0], run_spec={}, seed=1))
+    ad.release(h)
+    assert ad.health(h) == {"alive": False, "stage": "released"}
+
+
+def test_local_container_adapter_feature_parses_scenarios():
+    feature = (
+        pathlib.Path(__file__).resolve().parents[2]
+        / "tests"
+        / "acceptance"
+        / "features"
+        / "plt"
+        / "37_local_container_runtime_adapter.feature"
+    )
+    text = feature.read_text(encoding="utf-8")
+    assert "@PLT-778" in text and "@ORCH-56" in text
+    scenarios = [line.strip() for line in text.splitlines() if line.strip().startswith("Scenario:")]
+    assert len(scenarios) == 3
