@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import pathlib
+import time
 from datetime import timedelta
 
 from temporalio import activity, workflow
@@ -39,6 +40,7 @@ def pick_card_activity(cfg: dict, card: dict, actor: dict | None = None) -> dict
         "chief": chief,
         "title": title,
         "ready": bool((card or {}).get("ready", True)),
+        "deferred_first": bool((card or {}).get("deferred_first", False)),
         "order_id": f"ORD-{card_key}-{digest}",
     }
 
@@ -166,6 +168,7 @@ def build_order_activity(cfg: dict, picked: dict, advice: dict, attempt: int = 1
         "chat_title": f"{chief} Chief",
         "app_bundle_id": str(picked.get("app_bundle_id") or default_app),
         "order_text": f"[{picked['card_key']}] {picked['title']}",
+        "deferred_first": bool(picked.get("deferred_first", False)),
     }
 
 
@@ -191,6 +194,8 @@ def deliver_order_idempotent_activity(cfg: dict, order: dict, actor: dict | None
         }
 
     sim_status = (cfg.get("gui_orchestrator") or {}).get("simulate_deliver_status")
+    if not sim_status and order.get("deferred_first") and int(order.get("attempt", 1)) == 1:
+        sim_status = "deferred_resources"
     if sim_status in ("deferred_resources", "slot_busy"):
         return {
             "status": sim_status,
@@ -492,6 +497,9 @@ class GuiOrchestratorWorkflow:
             if attempt < max_attempts:
                 delay_s = min(max_interval_s, initial_s * (backoff ** (attempt - 1)))
                 await workflow.sleep(timedelta(seconds=delay_s))
+                if self._halted:
+                    self._state = "halted"
+                    return {"status": "halted", "reason": self._last_reason or "Dur", "steps_completed": list(self._steps)}
         else:
             self._state = "escalated"
             return {
@@ -568,3 +576,50 @@ class GuiOrchestratorWorkflow:
             "steps_completed": list(self._steps),
             "verdict": verdict,
         }
+
+
+def run_simulator_volume_suite(cfg: dict, *, cards_count: int = 100, actor: dict | None = None) -> dict:
+    """Layer 2 production-scale simulated loop latency & duplicate check in bounded memory."""
+    _require_rbac(actor, "gui.deliver", "gui.read")
+    latencies_ms: list[float] = []
+    errors = 0
+    order_ids: set[str] = set()
+    duplicates = 0
+
+    for i in range(cards_count):
+        t0 = time.perf_counter()
+        card = {"key": f"VOL-{i:04d}", "chief": "PLT", "title": f"Simulated card {i}", "ready": True}
+        picked = pick_card_activity(cfg, card, actor)
+        advice = decision_advice_rules_activity(cfg, picked, actor)
+        order = build_order_activity(cfg, picked, advice, 1, actor)
+        res = deliver_order_idempotent_activity(cfg, order, actor)
+        if order["order_id"] in order_ids:
+            duplicates += 1
+        order_ids.add(order["order_id"])
+        if res.get("status") != "acknowledged":
+            errors += 1
+        reply = read_reply_activity(cfg, order["order_id"], order["chief"], actor)
+        if not verify_delivery_activity(cfg, reply, actor)["verified"]:
+            errors += 1
+        latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+
+    latencies_ms.sort()
+    p95_idx = min(len(latencies_ms) - 1, int(0.95 * len(latencies_ms)))
+    return {
+        "cards_processed": cards_count,
+        "duplicate_deliveries": duplicates,
+        "error_rate": round(errors / max(1, cards_count), 4),
+        "p95_ms": round(latencies_ms[p95_idx], 3) if latencies_ms else 0.0,
+    }
+
+
+def compare_volume_baseline(measured: dict, baseline: dict, *, max_p95_regression_pct: float = 10.0) -> dict:
+    """Reject nightly volume run if p95 regresses > 10%, duplicate deliveries > 0, or errors occur."""
+    base_p95 = float(baseline["p95_ms"])
+    max_allowed = base_p95 * (1.0 + max_p95_regression_pct / 100.0)
+    ok = (
+        float(measured["p95_ms"]) <= max_allowed
+        and int(measured.get("duplicate_deliveries", 0)) == 0
+        and float(measured.get("error_rate", 0.0)) <= float(baseline.get("error_rate", 0.0))
+    )
+    return {"ok": ok, "measured_p95_ms": measured["p95_ms"], "max_allowed_p95_ms": round(max_allowed, 3)}

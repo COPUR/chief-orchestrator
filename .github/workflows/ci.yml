@@ -66,6 +66,7 @@ jobs:
             --ignore=tests/unit/test_ai_inventory_volume_units.py \
             tests/functional/test_decision_llm_journey.py \
             tests/functional/test_gui_delivery_journey.py \
+            tests/functional/test_gui_orchestrator_journey.py \
             tests/functional/test_intake_*.py \
             tests/functional/test_ai_inventory_functional.py \
             tests/functional/test_acceptance_temporal_functional.py \

@@ -1,0 +1,4 @@
+{"scenario":"happy","key":"ORCH-J1","chief":"DEN","title":"Happy E2E journey","ready":true,"verify_evidence":{"head_sha":"sha-j1","ci_green":true,"gates_green":true,"coverage_pct":92.0,"deleted_tests":0,"gitleaks_clean":true}}
+{"scenario":"failure_escalate","key":"ORCH-J2","chief":"CON","title":"Failing rework journey","ready":true,"verify_evidence":{"head_sha":"sha-j2","ci_green":false,"gates_green":false,"coverage_pct":70.0,"failure_summary":"lint failed","gitleaks_clean":true}}
+{"scenario":"deferred_then_ok","key":"ORCH-J3","chief":"OPF","title":"Deferred then recover journey","ready":true,"deferred_first":true,"verify_evidence":{"head_sha":"sha-j3","ci_green":true,"gates_green":true,"coverage_pct":90.0,"deleted_tests":0,"gitleaks_clean":true}}
+{"scenario":"hermes_refused","key":"ORCH-J4","chief":"PLT","title":"Hermes bundle guard","ready":true,"app_bundle_id":"ai.nous.hermes.desktop"}
