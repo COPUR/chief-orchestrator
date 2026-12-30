@@ -149,6 +149,7 @@ def test_reconciliation_closes_superseded_redispatches_scored_and_reauthors_unsc
     holds = tmp_path / "locks"
     holds.mkdir()
     monkeypatch.setenv("CHIEF_FEED_ORDERS_DIR", str(intake))
+    monkeypatch.setenv("CHIEF_FEED_HOLD_DIR", str(holds))
     real_cfg = cfg_mod.cfg()
     monkeypatch.setattr(cfg_mod, "cfg", lambda *a, **kw: {**real_cfg, "vm_dispatch": {**(real_cfg.get("vm_dispatch") or {}), "enabled": True, "state_file": str(state_file), "hold_dir": str(holds)}})
 
