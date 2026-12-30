@@ -287,7 +287,7 @@ def security_scan(chief: str, repo: str, snap: dict) -> dict:
 
     hb, hh = trivy(base), trivy(snap["head"])
     fresh = sorted(hh - hb)
-    new = [i for i in fresh if i.rsplit("|", 1)[1] in block]          # only these block (Ali, 9 Dec 2026: critical)
+    new = [i for i in fresh if i.rsplit("|", 1)[1] in block]          # only these block (the owner, 9 Dec 2026: critical)
     rec = [i for i in fresh if i.rsplit("|", 1)[1] in review]          # recorded and shown, never blocking
     out["cve"] = {"base": len(hb), "head": len(hh), "new": new[:50], "new_count": len(new),
                   "new_review": rec[:50], "new_review_count": len(rec)}
@@ -378,7 +378,7 @@ def escalate(chief: str, card_key: str, reason: str) -> dict:
 
 
 # ====================================================================================================================
-# Live dispatch (Ali, 9 Dec 2026 15:31 / 15:34 / 15:35 Dubai): DEN only, decided per family by the config loader.
+# Live dispatch (the owner, 9 Dec 2026 15:31 / 15:34 / 15:35): DEN only, decided per family by the config loader.
 # A card goes only to a registered, healthy chief (chief registry); the chief pulls it with next_work. Kaneo writes go
 # through the widened, allowlisted client and are dry while intake.dry_run is true or kaneo.writes_enabled is false.
 # ====================================================================================================================

@@ -1,4 +1,4 @@
-"""Unit: the ONE config loader (Ali's standing rule): defaults, file, env overrides and validation in one place."""
+"""Unit: the ONE config loader (the owner's standing rule): defaults, file, env overrides and validation in one place."""
 import pathlib, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "src"))
 import pytest, yaml
@@ -10,7 +10,7 @@ def write(tmp_path, doc):
 
 
 def test_repo_default_file_loads_and_den_is_the_only_enabled_repo():
-    # Superseded by Ali's 17 Dec 2026 ORCH-50 approval: all 7 chiefs are enabled in config; only DEN is live.
+    # Superseded by the owner's 17 Dec 2026 ORCH-50 approval: all 7 chiefs are enabled in config; only DEN is live.
     c = C.load()
     additional = {
         "loanpayment-poc": "chief-lend",
@@ -150,7 +150,7 @@ def test_live_queues_cover_repo_queues_and_known_launchd_queues():
     assert {"chief-den", "security-cve", "release"} <= live and {r["queue"] for r in c["repos"]} <= live
 
 
-# ---- acceptance Temporal: its own container on its own port; never the live endpoint (Ali, 9 Dec 2026 11:16 Dubai) ----
+# ---- acceptance Temporal: its own container on its own port; never the live endpoint (the owner, 9 Dec 2026 11:16) ----
 def _live_port(c):
     return int(c["temporal"]["target"].rsplit(":", 1)[1])
 

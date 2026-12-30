@@ -13,7 +13,7 @@ from orchestrator import telegram_digest as TD
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
-def test_scenario1_schedule_dubai_timezone_and_paused_default():
+def test_scenario1_schedule_timezone_and_paused_default():
     client = MagicMock()
     client.create_schedule = AsyncMock(return_value=None)
     res = asyncio.run(TD.ensure_telegram_digest_schedule(client))

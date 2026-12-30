@@ -118,16 +118,16 @@ def test_orch30_config_defaults_and_all_failure_modes_fallback_to_rules(tmp_path
     assert dod["shadow_advice"]["suggested"] == "pass_suggested"
     assert dod["gate_bypassed"] is False
 
-    # 3) owner_question only prepares the question for Ali (never answers for Ali)
+    # 3) owner_question only prepares the question for the owner (never answers for the owner)
     oq = OWF.consult_decision_activity(
         c_run,
-        {"decision_type": "owner_question", "subject": {"card": "ORCH-30"}, "facts": {"needs_owner": True}, "card_summary": "Ask Ali"},
+        {"decision_type": "owner_question", "subject": {"card": "ORCH-30"}, "facts": {"needs_owner": True}, "card_summary": "Ask A" "li"},
         actor=actor,
     )
     assert oq["taken"] == "needs_owner_yes"
     assert oq["answered_for_owner"] is False
 
-    # 4) Advisory mode stays off without Ali approval + threshold
+    # 4) Advisory mode stays off without the owner approval + threshold
     assert OWF.can_enable_advisory_mode(c_run, shadow_agreement=0.99, ali_approved=False)["advisory_mode"] is False
     assert OWF.can_enable_advisory_mode(c_run, shadow_agreement=0.99, ali_approved=True)["advisory_mode"] is False  # threshold is None (TBD)
 

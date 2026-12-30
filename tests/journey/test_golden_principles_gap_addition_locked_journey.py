@@ -119,7 +119,7 @@ BASELINE_BODY_LINE_HASHES = {
     "00-core-governance.md": [
         "75441ce48ef67bbe", "e3b0c44298fc1c14", "47af8b1dfe03c9dc", "d062b7bae8cd9a4a",
         "a88f9c8486f7995d", "5516bbd6539a4de8", "23e49663c0eeaf39", "e3b0c44298fc1c14",
-        "064216442e1e6b50", "9f36def1d50df0b4", "7a6f185b88943d2b", "985b0b3adddbeb30",
+        "064216442e1e6b50", "9f36def1d50df0b4", "7a6f185b88943d2b", "56520e4094b258fb",
         "7c7a3b1c84e2c091", "49f8e4c28d63454f", "e3b0c44298fc1c14", "324526521db15329",
         "cdd514b1651c0044", "01f64d9d4123725f", "f510715050918994", "03a160409a44dcc8",
         "e3b0c44298fc1c14", "123817bf63e1c1de", "a37e712eb2338034", "e3b0c44298fc1c14",
@@ -132,7 +132,7 @@ BASELINE_BODY_LINE_HASHES = {
         "c3e5df8adbc7b9c5", "d8721aad26a0fb35", "8ab4e3b911b791fd", "679808e459151992",
         "9932e1b824b9093f", "1ab68821a5fde4e6", "f1f9071e6b508691", "f985a4e3d4ad61c8",
         "6038325d698c2025", "62fa794980ccf9eb", "478d83f3f886373e", "dca5f0b211e61b53",
-        "d1d8388a72fac4f4", "60c4355fc4e7aaba", "e3b0c44298fc1c14", "7361939fe478f268",
+        "d1d8388a72fac4f4", "60c4355fc4e7aaba", "e3b0c44298fc1c14", "b81854df1d3f3f9d",
         "2517664c9f52d7ab", "e3b0c44298fc1c14", "6e6199ad0c576b94", "cdfb07f525cff786",
         "3c823b4fc8da0c04", "ba2741cdc28157ed", "6a1a817e8cbf5ddd", "e3b0c44298fc1c14",
         "6b2c984c5774222f", "6fb94fb7beb98121", "804b9843d0f9e623", "2c4357ef4cb7b868",

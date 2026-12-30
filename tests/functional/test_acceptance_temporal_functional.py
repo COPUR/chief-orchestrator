@@ -1,4 +1,4 @@
-"""Functional (Ali approved 9 Dec 2026 11:16 Dubai): the acceptance tests own a Temporal container; no test may restart,
+"""Functional (the owner approved 9 Dec 2026 11:16): the acceptance tests own a Temporal container; no test may restart,
 stop or target the live chief-orch-temporal (127.0.0.1:7233). Guards the repo's tests/ tree and the compose project."""
 import ast, json, pathlib, re, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "src"))

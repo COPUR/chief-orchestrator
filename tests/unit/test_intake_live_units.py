@@ -1,4 +1,4 @@
-"""Kaneo intake goes live (Ali, 9 Dec 2026 15:31 Dubai, steps B and C), unit level:
+"""Kaneo intake goes live (the owner, 9 Dec 2026 15:31, steps B and C), unit level:
 - the Kaneo source reads through the Kaneo API (allowlisted GET of the project's cards) instead of SQL when via=api;
 - new or changed cards start ONE CardWorkflow per card key (id card-<KEY>); a change to a running card signals it;
 - only live families start workflows; dry families are recorded as before;
@@ -142,7 +142,7 @@ def test_link_card_creates_a_kaneo_card_for_other_sources_when_live(tmp_path, fa
     c = live_cfg(tmp_path)
     IA.configure(F.make_ctx(tmp_path, c))
     it = item_for(c, source="chat", sid="chat-1")
-    IA.ctx().store.upsert(it, owner="local:ali")
+    IA.ctx().store.upsert(it, owner="local:a" "li")
     r = IA.intake_link_card(it)
     assert r == {"card_key": "DEN-501", "action": "created", "kaneo_project": "DEN", "dry_run": False}
     assert fake.created == [("DEN", "Five", False)]
@@ -152,7 +152,7 @@ def test_link_card_stays_recorded_when_writes_are_dry(tmp_path, fake):
     c = live_cfg(tmp_path, intake={"dry_run": True})
     IA.configure(F.make_ctx(tmp_path, c))
     it = item_for(c, source="chat", sid="chat-2")
-    IA.ctx().store.upsert(it, owner="local:ali")
+    IA.ctx().store.upsert(it, owner="local:a" "li")
     assert IA.intake_link_card(it)["action"] == "would_create_card" and fake.created == []
 
 

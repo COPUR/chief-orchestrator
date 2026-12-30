@@ -1,6 +1,6 @@
 # chief-orchestrator
 
-Temporal-based orchestrator for Ali's engineering chiefs. It drives a chief's Kaneo card through spec, dispatch, PR, CI and
+Temporal-based orchestrator for the owner's engineering chiefs. It drives a chief's Kaneo card through spec, dispatch, PR, CI and
 architect watch, runs the TDD, security and policy gates, reaches a merge decision, and manages release packages.
 
 > **Phase 0 is a dry run.** On `main` the orchestrator reads Kaneo and GitHub and records what it *would* do under `var/`. It
@@ -69,7 +69,7 @@ the whole history in CI and before every push.
 
 ## Testing and TDD gates
 
-Non-negotiable rules (Ali):
+Non-negotiable rules (the owner):
 
 * Tests first. Unit, functional, integration and acceptance suites; **no test is ever deleted, skipped or weakened.**
 * Real coverage: branch coverage of `src/orchestrator` at or above **85 %** with no omit and no pragma.
@@ -96,7 +96,7 @@ the exact commit before each push.
 
 ## Branch status
 
-Feature branches are local on Ali's Mac unless the last column says otherwise. "Reported" numbers are the builders' own
+Feature branches are local on the owner's Mac unless the last column says otherwise. "Reported" numbers are the builders' own
 reports from 9 Dec 2026, not re-measured for this document.
 
 | Branch | What it adds | Reported state | On `main` | Pushed |

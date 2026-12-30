@@ -65,7 +65,7 @@ def test_kpi_paths_default_and_safe_tag(tmp_path):
     s = kpi.paths(tmp_path, ["kpi", "safe"]); assert s[3] == tmp_path / "var/kpi.safe.json" and s[1] == tmp_path / "var/coverage.safe.json"
 
 
-# --- Ali's decision (9 Dec 2026 10:50 Dubai): canonicalize '/' -> '.' ONLY inside parametrize brackets, in the KPI comparison.
+# --- the owner's decision (9 Dec 2026 10:50): canonicalize '/' -> '.' ONLY inside parametrize brackets, in the KPI comparison.
 def test_canon_id_maps_slash_to_dot_only_inside_brackets():
     assert kpi.canon_id("tests.unit.test_x::test_y[/api/me]") == "tests.unit.test_x::test_y[.api.me]"
     assert kpi.canon_id("tests.unit.test_x::test_y[.api.me]") == "tests.unit.test_x::test_y[.api.me]"

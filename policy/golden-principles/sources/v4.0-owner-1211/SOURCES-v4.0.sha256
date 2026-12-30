@@ -8,7 +8,7 @@ d339f5df3fcdd2bdea2d1442005efcf95cf12d70f0d0313fd617c66793ca714c  ./20-go-rust-a
 e3a574a7919d570cde8b79297598d1f7f575e36400a8ece1e6008e869f028385  ./30-kafka-rabbitmq-redis.v4.txt
 a44f5ef73754e56270914281971f8ac87daf41bedf0efa04404e625ba52fca47  ./40-security-oidc-k8s.docx
 50ca7a5b046a007053d9dcee7f088b504027ef96f5e07175936144c27874c994  ./40-security-oidc-k8s.v4.txt
-87b6fcdd788967dc0677d2f9580eefcbf7645e8dc6fa9deb719089b5599b77d7  ./REEXTRACTION-NOTE.md
+a02a0daddcb269891b3a5c9e4a1eb6f1b5ee1bb2db19299aca455b53676ad29e  ./REEXTRACTION-NOTE.md
 35b9278a0ba89e51e25abecc0d41aade12e1e33a1d6aa1514d330ba87bf4d722  ./SOURCES-v4.0.sha256
 3e423c09553f8c5c67a26f31de2988588be39fb160663edd5c663e777ab602b8  ./reextracted/00-core-governance.reextracted.md
 14a3a8c50a0d8465a15b1b8361d2631f636b5a4fa1bb856ef1fa2d66bf7914cc  ./reextracted/10-db-jpa.reextracted.md

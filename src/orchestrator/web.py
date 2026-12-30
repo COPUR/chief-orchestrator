@@ -165,7 +165,7 @@ class App:
         return {"evidence": ev, "evidence_label": reg.get("label") or ("Regression not run yet" if ev is None else "")}
 
     def v_findings(self, q):
-        """Security findings from the latest sweep per PR. CRITICAL blocks; HIGH is recorded and shown (Ali, 9 Dec 2026)."""
+        """Security findings from the latest sweep per PR. CRITICAL blocks; HIGH is recorded and shown (the owner, 9 Dec 2026)."""
         f = pathlib.Path(self.c["paths"]["var_dir"]) / "sweep.dryrun.jsonl"
         prs = {}
         if f.exists():

@@ -1,6 +1,6 @@
 # 5. Deployment
 
-## 5.1 Today (what runs on Ali's Mac)
+## 5.1 Today (what runs on the owner's Mac)
 
 ```mermaid
 flowchart TB
@@ -34,7 +34,7 @@ flowchart TB
 
 ## 5.2 Target: services plus choreography (feature/platform-services, not switched over)
 
-Ali's rule (9 Dec 2026 10:23 Dubai): the orchestration is platform-independent. Every part is a container service; services
+Owner's rule (9 Dec 2026 10:23): the orchestration is platform-independent. Every part is a container service; services
 never call each other. They interact only through Temporal workflows, signals and schedules and the append-only event store.
 OS-specific code lives only behind the platform adapter.
 
@@ -74,7 +74,7 @@ flowchart TB
 * The core never imports an OS-specific module; a subprocess test enforces it. `launchd.py` and `bin/launchd.sh` are kept as an
   optional adapter, and no new launchd job is ever added.
 * **Switch-over has not happened.** It needs: container `den` and `security-cve` healthy and polling the real queues, then
-  `bin/launchd.sh uninstall` (plist backups kept). It is pending Ali's answers on the running-image scan source and the
+  `bin/launchd.sh uninstall` (plist backups kept). It is pending the owner's answers on the running-image scan source and the
   Kaneo read path (tracked as EL-45).
 
 ## 5.3 Environments at a glance

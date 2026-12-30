@@ -31,7 +31,7 @@ severity:
 ## Governance
 - `[BLOCKER][RULE-GOV-01]` Do not bypass framework security (Spring Security filter chain, ORM parameterization, CSRF/session). Run autonomous agent workloads sandboxed (gVisor/microVM), mTLS, short-lived setup tokens.
 - `[STANDARD][RULE-GOV-02]` Spec-driven work: Spec -> Plan -> Build -> PR. Leave structural style checks to linters.
-- `[BLOCKER][RULE-GOV-03]` (DEC-01) Spec -> Plan -> PR. Every change goes through a PR on an isolated branch; all automated gates must be green; approval is given by the orchestrator's Gate A and Gate B tasks (Ali delegated both on 25 Dec 2026 and receives reports only). Never commit directly to protected main or deploy directly to production.
+- `[BLOCKER][RULE-GOV-03]` (DEC-01) Spec -> Plan -> PR. Every change goes through a PR on an isolated branch; all automated gates must be green; approval is given by the orchestrator's Gate A and Gate B tasks (the owner delegated both on 25 Dec 2026 and receives reports only). Never commit directly to protected main or deploy directly to production.
 - `[BLOCKER][RULE-GOV-04]` Exceptions only through the ADR template (Ek A). No exception for BLOCKER rules or for RULE-GATE-01..03.
 - `[BLOCKER][RULE-SEC-01]` No hardcoded secrets in code, config or images. Never log PAN/CVV, passwords, reset URLs/tokens, Authorization headers or raw request bodies.
 

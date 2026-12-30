@@ -31,7 +31,7 @@ VALID_STATUSES = {
     "deliberately-excluded",
     "non-normative",
 }
-LOCKED_JOURNEY_SHA256 = "c1fafebfa29a15c8f3887af1564c2512312b372a942570420ef99346d08b0cdf"
+LOCKED_JOURNEY_SHA256 = "64c5df3bff12991273b22b914c381ee4247bce9f19e99f1bf31dee6b8479925f"
 DEFAULT_POLICY_DIR = pathlib.Path(__file__).resolve().parents[2] / "policy" / "golden-principles"
 
 _SECRET_RE = re.compile(r'(?:AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{12,}|API_KEY\s*=\s*"[^"]+")')

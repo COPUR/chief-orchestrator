@@ -157,7 +157,7 @@ tests.integration.test_sweep_workflow::test_report_only_pr_that_vanished_or_merg
 tests.integration.test_sweep_workflow::test_one_pr_failing_to_read_does_not_fail_the_sweep_and_is_recorded
 tests.unit.test_sweep_units::test_policy_lists_report_only_prs_and_activity_returns_them
 tests.unit.test_sweep_units::test_split_modes
-# Added 2026-12-09 09:30 Dubai: release management, decisions seam, Chief Arena GUI
+# Added 2026-12-09 09:30: release management, decisions seam, Chief Arena GUI
 tests.acceptance.test_release_demo::test_den_release_demo_two_packages_regression_verification_and_rollback
 tests.acceptance.test_web_smoke::test_gui_smoke_viewer
 tests.functional.test_decisions_functional::test_decide_allows_and_denies_and_records
@@ -683,7 +683,7 @@ tests.unit.test_intake_vault_units::test_file_then_env_then_keychain
 tests.unit.test_intake_vault_units::test_mask_new_token_formats
 tests.unit.test_intake_vault_units::test_require_and_unsafe_names
 tests.unit.test_intake_vault_units::test_unreadable_file_is_skipped
-# 2026-12-09 live DEN dispatch + chief registry/gateway + Kaneo intake live (Ali 15:31/15:34/15:35 Dubai): appended
+# 2026-12-09 live DEN dispatch + chief registry/gateway + Kaneo intake live (the owner 15:31/15:34/15:35): appended
 tests.functional.test_chief_gateway_functional::test_gateway_main_in_process_serves_stdio
 tests.functional.test_chief_gateway_functional::test_hook_heartbeats_and_pulls_next_work
 tests.functional.test_chief_gateway_functional::test_hook_in_process_unauthenticated_and_forbidden

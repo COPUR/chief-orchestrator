@@ -1,4 +1,4 @@
-"""One canonical Report, built ONLY from source records (Ali, 9 Dec 2026 13:45 Dubai): the release event log, Kaneo
+"""One canonical Report, built ONLY from source records (the owner, 9 Dec 2026 13:45): the release event log, Kaneo
 (read-only SQL), CI/coverage KPIs (var/kpi.json), CVE findings (sweep record), the Artifact Steward audit, Gherkin journey
 results (junit) and the intake store. Every number carries its source. A number whose source is missing is None with the
 reason "no data"; nothing is estimated, interpolated or carried over. DORA keys are computed only where the records hold

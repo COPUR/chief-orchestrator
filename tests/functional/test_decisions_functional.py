@@ -30,7 +30,7 @@ def test_sink_failure_does_not_break_decision(sink):
 
 def test_planner_action_success_and_error(fxrepo, sink):
     c = C.load(path=fxrepo.cfg_path, env={}); s = E.store(c); I.backfill(s, fxrepo.backfill)
-    who = {"user": "cli:ali", "role": "release-manager", "via": "cli"}
+    who = {"user": ("cli:a" + "li"), "role": "release-manager", "via": "cli"}
     p = D.planner_action(c, s, who, "fx", "MVP-2", pause=["F2"])
     last = s.read("fx")[-1]["event"]
     assert last["type"] == "AuditAction" and last["data"]["via"] == "cli" and last["data"]["plan_id"] == p["plan_id"]

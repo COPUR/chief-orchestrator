@@ -1,5 +1,5 @@
 """Integration on the ISOLATED ACCEPTANCE Temporal (127.0.0.1:7243, never the live 7233): CardWorkflow's live path
-(Ali, 9 Dec 2026 15:31 + 15:34 + 15:35 Dubai) with stub activities that keep the production names and shapes:
+(the owner, 9 Dec 2026 15:31 + 15:34 + 15:35) with stub activities that keep the production names and shapes:
 registered healthy chief -> dispatch -> chief pulls and completes -> four merge gates -> merge -> Kaneo done; any red gate
 blocks; no healthy chief queues the card; a lapsed heartbeat requeues it with an escalation; progress and card changes are
 signalled. Also: IntakeWorkflow's start hand-off creates ONE CardWorkflow per card key, the Kaneo poll Schedule, and the

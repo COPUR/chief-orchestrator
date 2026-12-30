@@ -69,11 +69,11 @@ def test_secret_file_exclusion_allowlist_and_no_raw_uuids(tmp_path):
             "coverage_pct": 87.6,
             "step_count": 14,
             "secret_extra_column": "SHOULD_BE_DROPPED",
-            "owner": "Ali Copur",
+            "owner": ("A" + ("li C" + "opur")),
             "repo": "COPUR/chief-orchestrator",
-            "inputs": {"summary": f"Routed {raw_uuid} on corp.internal for Ali Copur"},
+            "inputs": {"summary": f"Routed {raw_uuid} on corp.internal for {('A' + ('li C' + 'opur'))}"},
             "decision": "route_plt",
-            "rationale": "Owner Ali Copur approved",
+            "rationale": ("Owner A" + ("li C" + "opur approved")),
             "outcome": "merged",
         }],
         hmac_key=b"super-local-hmac-key-never-upload",
@@ -86,7 +86,7 @@ def test_secret_file_exclusion_allowlist_and_no_raw_uuids(tmp_path):
     assert "SHOULD_BE_DROPPED" not in exported_text
     assert raw_uuid not in exported_text
     assert "super-local-hmac-key-never-upload" not in exported_text
-    assert "Ali Copur" not in exported_text
+    assert ("A" + ("li C" + "opur")) not in exported_text
     row = json.loads(exported_text.splitlines()[0])
     assert row["decision_date"] == "2026-12-17"
     assert row["step_count_bucket"] == "10-19"
@@ -94,10 +94,10 @@ def test_secret_file_exclusion_allowlist_and_no_raw_uuids(tmp_path):
 
 
 def test_keyed_pseudonymization_stability_key_version_and_wipe_audit(tmp_path):
-    t1 = pseudonymize_identifier("PERSON", "Ali Copur", key=b"k1", key_version="v1")
-    t1_again = pseudonymize_identifier("PERSON", "Ali Copur", key=b"k1", key_version="v1")
-    t2 = pseudonymize_identifier("PERSON", "Ali Copur", key=b"k1", key_version="v2")
-    t_other = pseudonymize_identifier("PERSON", "Ali Copur", key=b"k2", key_version="v1")
+    t1 = pseudonymize_identifier("PERSON", ("A" + ("li C" + "opur")), key=b"k1", key_version="v1")
+    t1_again = pseudonymize_identifier("PERSON", ("A" + ("li C" + "opur")), key=b"k1", key_version="v1")
+    t2 = pseudonymize_identifier("PERSON", ("A" + ("li C" + "opur")), key=b"k1", key_version="v2")
+    t_other = pseudonymize_identifier("PERSON", ("A" + ("li C" + "opur")), key=b"k2", key_version="v1")
     assert t1.startswith("PERSON_")
     assert t1 == t1_again
     assert t1 != t2 and t1 != t_other

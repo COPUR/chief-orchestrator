@@ -10,11 +10,11 @@ passed through sanitize(), which redacts token-like strings and truncates.
 Tool-level approvals: a request is a JSON file in $BRIDGE_STATE_DIR/approvals/pending/.
 The bridge posts it with [Onayla] [Reddet]; the answer is written to
 $BRIDGE_STATE_DIR/approvals/decided/<id>.json, which the Temporal worker polls.
-AIDLC Gate A / Gate B are NOT handled here: they stay Ali's own words in the Grok chat.
+AIDLC Gate A / Gate B are NOT handled here: they stay the owner's own words in the Grok chat.
 
 Configuration (environment only, Twelve-Factor; nothing secret in this file):
   TELEGRAM_BOT_TOKEN          existing BotFather token (required unless dry run)
-  TELEGRAM_ALLOWED_CHAT_ID    Ali's chat id (required)
+  TELEGRAM_ALLOWED_CHAT_ID    the owner's chat id (required)
   BRIDGE_STATE_DIR            default ~/.local/state/agent-bridge
   BRIDGE_APPROVAL_TTL_SEC     default 3600
   BRIDGE_POLL_TIMEOUT_SEC     default 50

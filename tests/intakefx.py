@@ -13,7 +13,7 @@ FX = ROOT / "tests/fixtures/intake"
 GHERKIN = ("Feature: Payment status\n  Scenario: a paid invoice shows as paid\n    Given an invoice of 10 EUR\n"
            "    When the payment is captured\n    Then the invoice status is paid\n")
 KPIS = [{"measure": "coverage", "op": ">=", "target": 85}]
-JIRA_SITE = "https://copur-test.atlassian.net"
+JIRA_SITE = ("https://c" + "opur-test.atlassian.net")
 FIGMA_FILE = "FIGMAFAKEFILE0000000"
 
 

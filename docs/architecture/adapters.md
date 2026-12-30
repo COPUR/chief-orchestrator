@@ -1,6 +1,6 @@
 # Adding a source or a sink adapter
 
-Ali, 9 Dec 2026 13:45 Dubai: "Farklı adaptörler ile expand edebilirim input ve output (raporlar)". Inputs and outputs are
+Owner, 9 Dec 2026 13:45: "Farklı adaptörler ile expand edebilirim input ve output (raporlar)". Inputs and outputs are
 ports; adding an adapter needs **no change to the core** (`intake/core.py`, `intake/workflows.py`, `intake/activities.py`).
 
 ## Ports (version 1.0, `src/orchestrator/intake/ports.py`)

@@ -74,7 +74,7 @@ description: v4.0 Database transactions, Spring JPA open-in-view, Boundary DTO v
 - [BLOCKER][RULE-DB-07] Go Cursor Kapatma, SQL LIMIT ve PgBouncer: Go'da 0 satır dönse bile çift taraflı port/RAM sızıntısını önlemek için defer rows.Close() ve rows.Err() zorunludur; bellekte kesmek yerine SQL LIMIT kullan. Çoklu pod/consumer autoscaling ve serverless önünde PgBouncer konumlandır (Kafka eklemek consumer sayısını artırdığı için tek başına DB bağlantı limitini çözmez).
 - [CRITICAL][RULE-DB-08] Güvenli CSV Export, Timezone, Sayfalama ve Multi-Tenant Kısıtları: CSV/rapor exportlarında StringBuilder ile virgül birleştirme; güvenli CSV yazıcı + streaming/cursor okuma ve UTC/Instant sınırları kullan. Koleksiyon JOIN FETCH ile Pageable birleştirip tüm tabloyu RAM'e çekme (HHH90003004). Tek DB'li multi-tenant tablolarda UNIQUE(email) yerine UNIQUE(tenant_id, email) kompozit kısıtı kullan.
 
-# Additions to module 10-db-jpa (DEC-07, Ali's banking rules, 22-23 Dec 2026)
+# Additions to module 10-db-jpa (DEC-07, the owner's banking rules, 22-23 Dec 2026)
 Append to the neutral module 10-db-jpa.md. Canonical ids; module-local ids stay as aliases (DEC-05). Banking rules apply to banking repos and to any ledger/balance write.
 
 ## Banking transactions (Spring)

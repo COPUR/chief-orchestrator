@@ -1,4 +1,4 @@
-"""Assign-only Kaneo client for the orchestrator (Ali approved 9 Dec 2026 10:31 Dubai, relayed by Kai).
+"""Assign-only Kaneo client for the orchestrator (the owner approved 9 Dec 2026 10:31, relayed by Kai).
 
 Kaneo's role model cannot express "assign-only" for us without an instance-admin session, so the scope is enforced
 here, in the orchestrator's own Kaneo client:
@@ -180,7 +180,7 @@ class ProjectRefused(PermissionError):
 
 
 class KaneoClient(AssignOnlyKaneoClient):
-    """The orchestrator's Kaneo client, widened by Ali on 9 Dec 2026 15:31 Dubai (step C): besides the assign-only
+    """The orchestrator's Kaneo client, widened by the owner on 9 Dec 2026 15:31 (step C): besides the assign-only
     operations it may list a configured project's cards, create a card, post a comment and move a card's status.
     The extra operations are allowlisted only while kaneo.writes_enabled is true; every write targets a project in
     kaneo.expected_owners (checked by reading the card first), honours dry_run and is appended to the hash-chained audit."""

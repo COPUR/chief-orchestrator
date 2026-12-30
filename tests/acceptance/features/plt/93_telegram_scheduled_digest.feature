@@ -1,6 +1,6 @@
 @UC-PLT-60 @PLT-FS-11 @PLT-F93 @PLT-164
 Feature: Scheduled Turkish Telegram Digest (Asia/Dubai 09:00, 14:00, 22:00)
-  As Ali Çopur
+  As the owner
   I want a scheduled Turkish Telegram executive digest firing at 09:00, 14:00, and 22:00 Asia/Dubai (UTC+4) using a low-cost model
   So that I stay informed of all platform activity without secret leaks, duplicate messages, or silent model cost escalation
 

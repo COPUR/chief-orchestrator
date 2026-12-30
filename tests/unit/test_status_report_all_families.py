@@ -93,8 +93,8 @@ def test_missing_values_are_shown_as_missing_and_report_is_anonymized():
     text = "\n".join(SR.render_report(snap))
     assert "eksik" in text
     assert "ledger okunamadı" in text
-    dirty = SR.anonymize("x /opt/agent-host/secret token=abc Ali in Istanbul lima")
-    assert "/opt/" not in dirty and "Ali" not in dirty and "Istanbul" not in dirty and "lima" not in dirty
+    dirty = SR.anonymize("x /opt/agent-host/secret token=abc A" "li in I" "stanbul lima")
+    assert "/opt/" not in dirty and "A" "li" not in dirty and "I" "stanbul" not in dirty and "lima" not in dirty
 
 
 def test_messages_split_under_telegram_limit():

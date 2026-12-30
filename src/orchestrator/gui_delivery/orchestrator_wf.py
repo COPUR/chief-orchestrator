@@ -106,7 +106,7 @@ def consult_decision_activity(cfg: dict, spec: dict, actor: dict | None = None, 
 
 
 def can_enable_advisory_mode(cfg: dict, *, shadow_agreement: float, ali_approved: bool) -> dict:
-    """Gate advisory mode promotion behind Ali approval AND configured agreement threshold."""
+    """Gate advisory mode promotion behind the owner approval AND configured agreement threshold."""
     go = cfg["gui_orchestrator"]
     thr = go.get("advisory_agreement_threshold")
     if not ali_approved:
