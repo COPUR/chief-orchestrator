@@ -1662,6 +1662,12 @@ def generate_ba_mvp_iteration(
 
     open_debts: list[dict[str, Any]] = _read_open_debts(fam_u, repo, debt_store=debt_store)
     open_debts, _debt_sel = _select_dispatch_debt(open_debts)
+    if family_floored_slot_busy(fam_u, str(card_key or "")):
+        open_debts = [
+            d for d in open_debts
+            if str(d.get("severity") or "").strip().lower() in ("minor", "info", "low")
+            and "block" not in str(d.get("finding") or "").lower()
+        ]
     debt_ids: list[str] = [str(d["debt_id"]) for d in open_debts if d.get("debt_id")]
     routed_decision: dict[str, Any] | None = None
     scored_band: str | None = None
@@ -2002,6 +2008,36 @@ def find_next_approved_order_for_family(
     return None
 
 
+
+def family_floored_slot_busy(family: str, card_key: str = "") -> bool:
+    """True when this family already has another floored job waiting or running."""
+    fam = str(family or "").strip().upper()
+    ck = str(card_key or "").strip().upper()
+    try:
+        from . import quota_budget as _qb
+        waiting = _qb.PgBudgetStore().waiting_cards(family=fam, window_minutes=90)
+    except Exception:
+        waiting = set()
+    if ck and ck in waiting:
+        return False
+    if waiting:
+        return True
+    try:
+        import subprocess
+        ps = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        ps = ""
+    for line in ps.splitlines():
+        if "agy -p" not in line or "DebtEscalation: true" not in line:
+            continue
+        if f"Family: {fam}" not in line:
+            continue
+        if ck and f"Card: {ck}" in line:
+            return False
+        return True
+    return False
+
+
 def attach_open_debt_to_approved_order(
     family: str,
     order: dict[str, Any],
@@ -2024,6 +2060,18 @@ def attach_open_debt_to_approved_order(
     debt_ids = [str(d["debt_id"]) for d in open_debts if d.get("debt_id")]
     if not debt_ids:
         return order
+    # Major/critical debt is attached to at most one job per family at a time.
+    # Other candidates stay unfloored and are routed by their own score.
+    if family_floored_slot_busy(fam_u, str(order.get("card_key") or "")):
+        minor = [
+            d for d in open_debts
+            if str(d.get("severity") or "").strip().lower() in ("minor", "info", "low")
+            and "block" not in str(d.get("finding") or "").lower()
+        ]
+        if not minor:
+            return order
+        open_debts = minor
+        debt_ids = [str(d["debt_id"]) for d in minor if d.get("debt_id")]
 
     from . import debt_escalation as _de
     from . import model_routing as _mr
@@ -2110,6 +2158,13 @@ async def chief_feed_next_approved_order(
 
     skipped_attempts: set[str] = set()
     skipped_cards: set[str] = set()
+    deferred_floored: dict[str, Any] | None = None
+    quota_waiting_cards: set[str] = set()
+    try:
+        from . import quota_budget as _qb_wait
+        quota_waiting_cards = _qb_wait.PgBudgetStore().waiting_cards(family=str(family).strip().upper(), window_minutes=180)
+    except Exception:
+        quota_waiting_cards = set()
     # Outage requeue: cards marked pending are eligible again even though the ledger, the chief board
     # history and the idempotency store still remember their failed outage attempts. They are fed with a
     # fresh attempt key so the dispatcher does not replay the stored failure, and normal routing
@@ -2136,6 +2191,12 @@ async def chief_feed_next_approved_order(
     for _ in range(50):
         seen_attempts_all = ledger.seen_attempt_keys() | ledger.skipped_unscored_attempt_keys() | board_attempts | skipped_attempts
         seen_cards_all = ledger.seen_card_keys() | board_cards | skipped_cards
+        if quota_waiting_cards:
+            seen_cards_all = (seen_cards_all - quota_waiting_cards) | skipped_cards
+            seen_attempts_all = {
+                a for a in seen_attempts_all
+                if str(a).split(":", 1)[0].strip().upper() not in quota_waiting_cards
+            } | skipped_attempts
         if requeue_cards:
             # Keep cards skipped during this tick (quota cap, budget wait, missing routing) unseen only
             # for the historical markers; otherwise the same skipped card is selected until the loop ends.
@@ -2156,6 +2217,8 @@ async def chief_feed_next_approved_order(
             released_cards=tuple(env_cfg["released_cards"]),
         )
         if nxt is None:
+            if deferred_floored is not None:
+                return deferred_floored
             return None
         nxt_card = str(nxt.get("card_key") or "").strip().upper()
         if nxt_card in requeue_cards:
@@ -2186,6 +2249,8 @@ async def chief_feed_next_approved_order(
                         )
                     except Exception:
                         pass
+                    if deferred_floored is None:
+                        deferred_floored = enriched
                     ak = str(nxt.get("attempt_key") or "")
                     ck = str(nxt.get("card_key") or "").strip().upper()
                     if ak:
@@ -2193,24 +2258,43 @@ async def chief_feed_next_approved_order(
                     if ck:
                         skipped_cards.add(ck)
                     continue
-            if in_red:
-                # RED band: feed priority queues (stalled backlog first, then gate debt) and T1/T2 work;
-                # pause brand-new non-priority feature sets so quota is preserved without idling chiefs.
-                ck_l = str(enriched.get("card_key") or "").lower()
-                op_l = str(enriched.get("order_path") or "").lower()
-                has_debt = bool(enriched.get("debt_ids"))
-                is_priority = ("stalled" in op_l) or ("priority" in op_l) or bool(enriched.get("stalled"))
-                rd = enriched.get("routing_decision") if isinstance(enriched.get("routing_decision"), dict) else {}
-                tier_u = str(rd.get("tier") or "").upper()
-                is_new_feature_set = ("ba-mvp-" in op_l) and not has_debt and not is_priority
-                if is_new_feature_set and tier_u not in ("T1", "T2"):
-                    ak = str(nxt.get("attempt_key") or "")
-                    ck = str(nxt.get("card_key") or "").strip().upper()
-                    if ak:
-                        skipped_attempts.add(ak)
-                    if ck:
-                        skipped_cards.add(ck)
-                    continue
+            if in_red and not enriched.get("debt_ids"):
+                # Owner 19:08: in RED, keep families busy on T1/T2. Do not pause unfloored work.
+                rd = enriched.get("routing_decision") if isinstance(enriched.get("routing_decision"), dict) else None
+                if rd is None:
+                    from . import debt_escalation as _de
+                    base_band = _de.resolve_recovery_band(enriched)
+                    if base_band:
+                        rd = _mr.compute_routing_decision(
+                            card_key=str(enriched.get("card_key") or family),
+                            family=str(family),
+                            role=str(enriched.get("role") or "implementer"),
+                            band=base_band,
+                            quota_band="RED",
+                        )
+                        enriched = {
+                            **enriched,
+                            "routing_decision": rd,
+                            "capability_tier": str(rd["effort"]),
+                            "effort": str(rd["effort"]),
+                        }
+                elif str(rd.get("quota_band") or "").upper() != "RED" or str(rd.get("tier") or "").upper() not in ("T1", "T2"):
+                    # Re-score through the quota cap without debt so the tier is T1/T2.
+                    base_band = str(rd.get("band") or enriched.get("band") or "").strip().upper()
+                    if base_band in ("S1", "S2", "S3", "S4"):
+                        rd = _mr.compute_routing_decision(
+                            card_key=str(enriched.get("card_key") or family),
+                            family=str(family),
+                            role=str(rd.get("role") or "implementer"),
+                            band=base_band,
+                            quota_band="RED",
+                        )
+                        enriched = {
+                            **enriched,
+                            "routing_decision": rd,
+                            "capability_tier": str(rd["effort"]),
+                            "effort": str(rd["effort"]),
+                        }
             return enriched
         except _mr.MissingRoutingDecisionError as exc:
             ck = str(nxt.get("card_key") or "").strip().upper()
