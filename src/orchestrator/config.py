@@ -1502,3 +1502,60 @@ def reliability_controls_env(env: dict[str, str] | None = None) -> dict[str, Any
         "recovery_log": _abs(source.get("RELIABILITY_RECOVERY_LOG", "").strip() or "var/reliability/lock-recovery.jsonl"),
         "quarantine_dir": _abs(source.get("RELIABILITY_QUARANTINE_DIR", "").strip() or "var/quarantine"),
     }
+
+
+_DEFAULT_HOT_PATH_PATTERNS = (
+    "web.py",
+    "*web*.py",
+    "*handler*.py",
+    "*routes*.py",
+    "*server*.py",
+    "*Controller.java",
+    "*Resource.java",
+    "*Handler.ts",
+    "*Controller.ts",
+    "*handler.go",
+)
+
+
+def static_io_rules_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Single-loader settings for static I/O rules and per-stack architecture checks (ORCH-11)."""
+    source = os.environ if env is None else env
+
+    en_raw = source.get("STATIC_IO_RULES_ENABLED", "").strip().lower()
+    if not en_raw or en_raw in ("1", "true", "yes", "on"):
+        enabled = True
+    elif en_raw in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid STATIC_IO_RULES_ENABLED (expected boolean): {en_raw!r}")
+
+    java_raw = source.get("STATIC_IO_JAVA_MAJOR", "").strip() or "25"
+    try:
+        java_major = int(java_raw)
+    except ValueError as exc:
+        raise ConfigError(f"invalid STATIC_IO_JAVA_MAJOR: {java_raw!r}") from exc
+    if java_major != 25:
+        raise ConfigError(f"Java architecture tests require Java 25 LTS only (got {java_major})")
+
+    arch_raw = source.get("STATIC_IO_REQUIRE_ARCHUNIT", "").strip().lower()
+    if not arch_raw or arch_raw in ("1", "true", "yes", "on"):
+        require_archunit = True
+    elif arch_raw in ("0", "false", "no", "off"):
+        require_archunit = False
+    else:
+        raise ConfigError(f"invalid STATIC_IO_REQUIRE_ARCHUNIT: {arch_raw!r}")
+
+    raw_base = source.get("STATIC_IO_BASELINE_PATH", "").strip()
+    if "\x00" in raw_base:
+        raise ConfigError("invalid STATIC_IO_BASELINE_PATH: NUL byte forbidden")
+    baseline_path = _abs(raw_base or "policy/static-io-baseline.json")
+
+    patterns = _parse_csv_tokens(source.get("STATIC_IO_HOT_PATH_PATTERNS", ""), _DEFAULT_HOT_PATH_PATTERNS)
+    return {
+        "enabled": enabled,
+        "required_java_major": java_major,
+        "require_archunit": require_archunit,
+        "hot_path_patterns": patterns,
+        "baseline_path": baseline_path,
+    }
