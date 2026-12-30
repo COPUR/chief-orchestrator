@@ -1,12 +1,13 @@
 """Temporal decision and training activities (advisory only, never bypasses gates)."""
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import uuid
 
 from temporalio import activity
 
-from . import masking, port, rbac, store, training
+from . import masking, mistake_memory, port, rbac, store, training
 
 
 def _now_iso() -> str:
@@ -28,27 +29,42 @@ def run_decision_activity(
     rbac.require_role(actor, "decision.record")
 
     dl_cfg = cfg["decision_llm"]
-    rule_advice = port.rules_advise(request)
+    mm_reads = 0
+    eff_req = request
+    mm_cfg = (cfg.get("decision_pipeline") or {}).get("mistake_memory") or {}
+    req_area = (request.facts or {}).get("area")
+    if mm_cfg.get("enabled") and req_area and not request.retrieved_precedents:
+        ret = mistake_memory.retrieve_lessons(
+            cfg,
+            area=str(req_area),
+            query_text=request.card_summary,
+            actor=actor,
+        )
+        mm_reads = ret["io_metrics"]["reads"]
+        formatted = [f"[{req_area}] {ls['summary']}" for ls in ret["lessons"]]
+        eff_req = dataclasses.replace(request, retrieved_precedents=formatted)
+
+    rule_advice = port.rules_advise(eff_req)
     # Deterministic rules pre-check short-circuits when disabled or already decided by deterministic rule
-    if not dl_cfg.get("enabled", True) or (request.facts or {}).get("deterministic_decided"):
+    if not dl_cfg.get("enabled", True) or (eff_req.facts or {}).get("deterministic_decided"):
         advice = rule_advice
         net_calls = 0
     else:
         adapter = port.build_adapter(dl_cfg["adapter"], dl_cfg, host_probe=host_probe)
-        advice = adapter.advise(request)
+        advice = adapter.advise(eff_req)
         net_calls = getattr(adapter, "last_network_calls", 0)
 
     decision_taken = taken or rule_advice.suggested
 
     rec = store.make_record(
         record_id=f"dec-{dt.datetime.now().strftime('%Y-%m-%d')}-{uuid.uuid4().hex[:8]}",
-        decision_type=request.decision_type,
-        subject=request.subject,
+        decision_type=eff_req.decision_type,
+        subject=eff_req.subject,
         inputs={
-            "facts": request.facts,
-            "card_summary": request.card_summary,
-            "rules_in_force": request.rules_in_force,
-            "retrieved_precedents": request.retrieved_precedents,
+            "facts": eff_req.facts,
+            "card_summary": eff_req.card_summary,
+            "rules_in_force": eff_req.rules_in_force,
+            "retrieved_precedents": eff_req.retrieved_precedents,
         },
         advice=advice.to_dict(),
         decision={
@@ -63,7 +79,7 @@ def run_decision_activity(
     saved = rec_store.append(masked_rec)
 
     io_metrics = {
-        "reads": rec_store.last_io["reads"],
+        "reads": rec_store.last_io["reads"] + mm_reads,
         "writes": rec_store.last_io["writes"],
         "network_calls": net_calls,
     }
