@@ -1622,6 +1622,14 @@ def low_disk_cleanup(cfg: dict, now: float | None = None) -> dict:
         step("cache-" + path.name,
              lambda path=path: remove_cache_dir(path, path.parent, opened))
 
+
+    # Rebuildable scanner database. The low-disk steps above only touch small caches,
+    # so a large Trivy DB can keep free space under the threshold.
+    trivy_db = home / ".cache" / "trivy" / "db"
+    if (procs is not None and "trivy" not in procs and not trivy_db.parent.is_symlink()
+            and trivy_db.is_dir() and not trivy_db.is_symlink()):
+        step("cache-trivy-db", lambda: remove_cache_dir(trivy_db, trivy_db.parent, opened))
+
     temp = Path(cfg["temp_root"])
     user = pwd.getpwuid(os.getuid()).pw_name
     pytest_dir = temp / ("pytest-of-" + user)
