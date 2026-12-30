@@ -345,6 +345,17 @@ def _record_kaneo(
     if kaneo_poster is not None:
         kaneo_poster(vcfg.get("kaneo_base_url", "http://127.0.0.1:5173"), secret, task_id or card_key, comment_text)
         return True, "commented"
+    if not task_id and card_key:
+        # Orders without a TaskId header (e.g. LP-21) still belong to a Kaneo card: resolve it by card key.
+        try:
+            import os
+            from . import gate_a_worker as _gaw
+            cfg_path = os.environ.get("CHIEF_CONFIG", "")
+            task_id = _gaw._resolve_kaneo_task_id(
+                vcfg.get("kaneo_base_url", "http://127.0.0.1:5173"), secret or "", card_key, cfg_path=cfg_path
+            ) or ""
+        except Exception:
+            task_id = ""
     if not task_id:
         return False, "blocked-no-task-id"
     transport = kaneo_transport or _vm_kaneo_transport(vcfg.get("kaneo_base_url", "http://127.0.0.1:5173"), secret or "")

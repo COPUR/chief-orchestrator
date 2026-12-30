@@ -61,7 +61,51 @@ def decide(
     return {"admit": True, "wait": False, "reason": "pace_admitted"}
 
 
+REQUEST_STALE_MINUTES = 7  # a requester not seen for one 5-minute feed tick plus slack yields its turn
+
+
+def choose_turn(
+    rows: list[Mapping[str, Any]],
+    *,
+    tokens: float,
+    refill_per_hr: float,
+) -> str | None:
+    """Round-robin turn among live requesters that can launch now.
+
+    rows: pending families (requested, not admitted since) with keys
+    family, admitted_rank (seconds; None if never admitted), requested_rank (seconds),
+    seen_age_s, cost (last requested tier cost), budget_refused (last decision was a budget refusal).
+
+    A holder that cannot launch yields at once: its request went stale (it never came back),
+    it was refused by the tier budget, or it cannot afford its tier. The next family in
+    round-robin order that can afford its own job takes the turn. A skipped family keeps its
+    admitted_at and requested_at, so it keeps its priority for the next turn.
+    """
+    live = [r for r in rows if float(r.get("seen_age_s") or 0.0) <= REQUEST_STALE_MINUTES * 60]
+    live.sort(key=lambda r: (
+        r.get("admitted_rank") is not None,
+        float(r.get("admitted_rank") or 0.0),
+        float(r.get("requested_rank") or 0.0),
+        str(r.get("family") or ""),
+    ))
+    for r in live:
+        if r.get("budget_refused"):
+            continue
+        cost = float(r.get("cost") or 0.0)
+        if tokens + 1e-9 >= cost:
+            return str(r.get("family") or "").upper()
+        # Cannot afford its tier now. It keeps the turn only if it will be able to afford it
+        # before any cheaper waiting family could launch; otherwise it yields to that family.
+        cheaper = [float(o.get("cost") or 0.0) for o in live if o is not r and not o.get("budget_refused")]
+        affordable_cheaper = [c for c in cheaper if tokens + 1e-9 >= c]
+        if affordable_cheaper:
+            continue
+        return str(r.get("family") or "").upper()
+    return None
+
+
 class PgPaceStore:
+
     """Pace bucket and family turns in Postgres (agent_economics)."""
 
     def __init__(self) -> None:
@@ -98,24 +142,39 @@ class PgPaceStore:
             f"tokens = LEAST({capacity}, {s}.quota_pace_bucket.tokens + "
             f"GREATEST(0, EXTRACT(EPOCH FROM (now() - {s}.quota_pace_bucket.updated_at)) / 3600.0 * {rate})), "
             "updated_at = now();"
-            f"INSERT INTO {s}.quota_pace_turns (family, requested_at) VALUES ('{fam}', now()) "
+            f"INSERT INTO {s}.quota_pace_turns (family, requested_at, last_seen_at, request_cost) "
+            f"VALUES ('{fam}', now(), now(), {float(cost)}) "
             "ON CONFLICT (family) DO UPDATE SET requested_at = CASE "
             f"WHEN {s}.quota_pace_turns.requested_at < now() - interval '{ttl} minutes' THEN now() "
             f"WHEN {s}.quota_pace_turns.admitted_at IS NOT NULL "
             f"AND {s}.quota_pace_turns.admitted_at >= {s}.quota_pace_turns.requested_at THEN now() "
-            f"ELSE {s}.quota_pace_turns.requested_at END;"
-            f"SELECT COALESCE((SELECT family FROM {s}.quota_pace_turns "
+            f"ELSE {s}.quota_pace_turns.requested_at END, "
+            f"last_seen_at = now(), request_cost = {float(cost)}, "
+            f"budget_refused = CASE WHEN {s}.quota_pace_turns.budget_refused AND "
+            f"(SELECT tokens FROM {s}.quota_pace_bucket WHERE id = 1) + 1e-9 < {float(cost)} THEN true ELSE false END;"
+            f"SELECT COALESCE(json_agg(json_build_object("
+            "'family', family, "
+            "'admitted_rank', EXTRACT(EPOCH FROM admitted_at), "
+            "'requested_rank', EXTRACT(EPOCH FROM requested_at), "
+            "'seen_age_s', EXTRACT(EPOCH FROM (now() - COALESCE(last_seen_at, requested_at))), "
+            "'cost', COALESCE(request_cost, 0), "
+            "'budget_refused', budget_refused"
+            f")), '[]'::json) FROM {s}.quota_pace_turns "
             f"WHERE requested_at >= now() - interval '{ttl} minutes' "
-            "AND (admitted_at IS NULL OR admitted_at < requested_at) "
-            "ORDER BY admitted_at NULLS FIRST, requested_at, family LIMIT 1), '-');"
+            "AND (admitted_at IS NULL OR admitted_at < requested_at);"
             f"SELECT tokens FROM {s}.quota_pace_bucket WHERE id = 1;"
             "COMMIT;"
         )
         out = self.inner._psql(sql)
         lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
         tokens = float(lines[-1])
-        turn_raw = lines[-2] if len(lines) >= 2 else "-"
-        turn_family = None if turn_raw == "-" else turn_raw
+        rows_raw = next((ln for ln in reversed(lines[:-1]) if ln.startswith("[")), "[]")
+        import json as _json
+        rows = _json.loads(rows_raw)
+        for r in rows:
+            if r.get("admitted_rank") is not None:
+                r["admitted_rank"] = float(r["admitted_rank"])
+        turn_family = choose_turn(rows, tokens=tokens, refill_per_hr=rate)
         verdict = decide(tokens=tokens, capacity=capacity, cost=cost, family=fam, turn_family=turn_family)
         if consume and verdict["admit"]:
             self.inner._psql(
@@ -125,6 +184,15 @@ class PgPaceStore:
                 f"UPDATE {s}.quota_pace_turns SET admitted_at = now() WHERE family = '{fam}';"
                 "COMMIT;"
             )
+        if consume and not verdict["admit"] and str(verdict["reason"]).startswith(("pace_bucket:", "hourly_")):
+            try:
+                self.inner._psql(
+                    f"UPDATE {s}.quota_pace_turns SET budget_refused = true WHERE family = '{fam}';"
+                )
+            except Exception:
+                pass
+        if consume and verdict["admit"]:
+            pass
         if consume:
             reason = str(verdict["reason"]).replace("'", "")
             card = str(card_key or "").replace("'", "")
