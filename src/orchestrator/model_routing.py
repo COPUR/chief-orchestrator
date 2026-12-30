@@ -753,14 +753,15 @@ def _upsert_routing_search_attributes(decision: Mapping[str, Any]) -> None:
         raise InvalidRoutingAttributeError("missing required routing attribute: band")
     thinking_vals = [f"{valid['thinking_mode']}:{valid['thinking_budget']}"]
     qband = str(valid.get("quota_band") or "").strip().upper()
-    if qband:
+    quota_capped = bool(valid.get("quota_capped", False))
+    if qband and (qband != "GREEN" or quota_capped):
         thinking_vals.append(f"quota_band:{qband}")
-    orig_tier = str(valid.get("original_tier") or "").strip().upper()
-    capped_tier = str(valid.get("capped_tier") or valid["tier"]).strip().upper()
-    if orig_tier:
-        thinking_vals.append(f"orig_tier:{orig_tier}")
-    if capped_tier:
-        thinking_vals.append(f"capped_tier:{capped_tier}")
+        orig_tier = str(valid.get("original_tier") or "").strip().upper()
+        capped_tier = str(valid.get("capped_tier") or valid["tier"]).strip().upper()
+        if orig_tier:
+            thinking_vals.append(f"orig_tier:{orig_tier}")
+        if capped_tier:
+            thinking_vals.append(f"capped_tier:{capped_tier}")
     workflow.upsert_search_attributes(
         [
             ROUTING_TIER_SA.value_set(str(valid["tier"])),
