@@ -2231,6 +2231,13 @@ def attach_open_debt_to_approved_order(
     A dispatch whose debt is only voided, stale or trivial is returned unchanged and scored normally.
     """
     fam_u = str(family or "").strip().upper()
+    if fam_u in CARD_PREFIX_FEED_FAMILIES:
+        # A card-prefix feed may select an order owned by its host chief.
+        # Debt and the family debt slot belong to the family declared in that order.
+        from .order_debt_floor import read_order
+        declared = re.search(r"(?im)^Family:\s*(\S+)", read_order(order.get("order_path")))
+        if declared:
+            fam_u = declared.group(1).strip().upper()
     repo = str(order.get("repo") or "").strip() or None
     open_debts = _read_open_debts(fam_u, repo, debt_store=debt_store)
     if _RUNTIME_HOOKS.get("recheck_dispatch_debt"):
@@ -2449,6 +2456,34 @@ async def chief_feed_next_approved_order(
             nxt = {**nxt, "attempt_key": requeue_attempt, "outage_requeue": True}
         try:
             enriched = attach_open_debt_to_approved_order(family, nxt)
+            from .order_debt_floor import declared_floor, preserve_order_debt_floor, read_order
+            order_file = enriched.get("order_path")
+            if declared_floor(order_file):
+                current_rd = enriched.get("routing_decision")
+                if not isinstance(current_rd, dict) or not current_rd:
+                    from . import debt_escalation as _de_floor
+                    floor_band = _de_floor.resolve_recovery_band(enriched)
+                    if not floor_band:
+                        raise _mr.MissingRoutingDecisionError(
+                            f"refusing declared debt routing for {nxt_card}: order has no scored band"
+                        )
+                    owner = re.search(r"(?im)^Family:\s*(\S+)", read_order(order_file))
+                    current_rd = _mr.compute_routing_decision(
+                        card_key=str(enriched.get("card_key") or family),
+                        family=owner.group(1).strip().upper() if owner else str(family),
+                        role=str(enriched.get("role") or "implementer"),
+                        band=floor_band,
+                        quota_band="RED" if in_red else None,
+                    )
+                preserved = preserve_order_debt_floor(current_rd, order_file)
+                enriched = {
+                    **enriched,
+                    "routing_decision": preserved,
+                    "capability_tier": str(preserved["effort"]),
+                    "effort": str(preserved["effort"]),
+                }
+                if preserved.get("debt_ids"):
+                    enriched["debt_ids"] = list(preserved["debt_ids"])
             rd_budget = enriched.get("routing_decision") if isinstance(enriched.get("routing_decision"), dict) else {}
             if rd_budget:
                 from . import quota_budget as _qb
@@ -2476,7 +2511,8 @@ async def chief_feed_next_approved_order(
                     if ck:
                         skipped_cards.add(ck)
                     continue
-            if in_red and not enriched.get("debt_ids"):
+            from .order_debt_floor import declared_floor as _declared_order_floor
+            if in_red and not enriched.get("debt_ids") and not _declared_order_floor(enriched.get("order_path")):
                 # Owner 19:08: in RED, keep families busy on T1/T2. Do not pause unfloored work.
                 rd = enriched.get("routing_decision") if isinstance(enriched.get("routing_decision"), dict) else None
                 if rd is None:

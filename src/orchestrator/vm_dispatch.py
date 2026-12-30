@@ -498,6 +498,15 @@ def dispatch_vm_chief_order(
                 raise MissingCapabilityTierError(reason)
 
     if routed is not None:
+        from .order_debt_floor import preserve_order_debt_floor
+        try:
+            preserved_routing = preserve_order_debt_floor(routed, order_path)
+        except _mr.InvalidRoutingAttributeError as exc:
+            _mr.record_routing_refusal(card_key=card_key or fam, family=fam, reason=str(exc), ledger=refusal_ledger)
+            raise
+        if preserved_routing != routed:
+            routed = preserved_routing
+            norm_tier = str(routed["effort"]).lower()
         resolved_effort = str(routed["effort"])
         norm_tier = norm_tier or str(routed["tier"]).lower()
         try:
