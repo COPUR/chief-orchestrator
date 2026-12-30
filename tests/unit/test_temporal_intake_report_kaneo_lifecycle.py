@@ -314,3 +314,46 @@ def test_part_c_kaneo_lifecycle_transitions_stale_sweep_escalated_debt_and_archi
     # Fail closed on missing/unknown current_tier (zero silent default effort)
     with pytest.raises(ValueError):
         TIL.compute_escalated_debt_routing(card_key="MSF-21", current_tier="")
+
+
+def test_plt_742_rebase_preserves_main_routing_debt_and_parses_feature():
+    from orchestrator import agent_economics_ledger as AEL
+    from orchestrator import config as cfg_mod
+    from orchestrator import debt_reconcile as DRC
+    from orchestrator import missing_tier_recovery as MTR
+    from orchestrator import worker as W
+
+    feat = ROOT / "features" / "temporal_intake_report_kaneo_lifecycle.feature"
+    assert feat.is_file()
+    txt = feat.read_text(encoding="utf-8")
+    for tag in ("@PLT-742", "@UC-PLT-742", "@PLT-FS-742", "@PLT-F-742"):
+        assert tag in txt
+    scenarios = [ln.strip() for ln in txt.splitlines() if ln.strip().startswith("Scenario:")]
+    assert scenarios == [
+        "Scenario: Clean rebase onto current main",
+        "Scenario: All tests and coverage pass",
+        "Scenario: No duplicate PR created",
+    ]
+
+    # Recent main routing/debt/Temporal fixes and PLT-276 registrations both stay intact
+    assert hasattr(cfg_mod, "agent_economics_pg_env")
+    assert hasattr(cfg_mod, "plt276_env")
+    for act in (
+        AEL.routing_record_dispatch,
+        AEL.routing_record_refusal_debt,
+        MTR.rescore_unrouted_card_activity,
+        MTR.reconcile_missing_tier_refusals_activity,
+        DRC.debt_reconcile_activity,
+        TIL.classify_and_route_owner_message,
+        TIL.collect_and_render_truthful_report,
+        TIL.sweep_kaneo_lifecycle_activity,
+    ):
+        assert act in W.ACTS
+    for wf in (
+        DRC.DebtReconcileWorkflow,
+        TIL.OwnerMessageIntakeWorkflow,
+        TIL.TruthfulStatusReportWorkflow,
+        TIL.KaneoLifecycleWorkflow,
+    ):
+        assert wf in W.WORKFLOWS
+
