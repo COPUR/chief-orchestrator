@@ -62,14 +62,36 @@ ARGS=(-p "$PROMPT" --output-format json --print-timeout "$TIMEOUT" --effort "$EF
 TS="$(date +%Y%m%d-%H%M%S)"
 OUT="$RESULT_DIR/$FAM-$TS.json"
 RAW="$RESULT_DIR/$FAM-$TS.raw.json"
+REX_META="$RESULT_DIR/$FAM-$TS.rex.json"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+
+AGY_RUNNER=""
+if [[ "${AGY_IN_REX:-1}" != "0" ]]; then
+  for cand in \
+    "${AGY_IN_REX_BIN:-}" \
+    "$SCRIPT_DIR/agy-in-rex" \
+    "$SCRIPT_DIR/../chiefs/agy-in-rex" \
+    "/opt/agent-host/bin/agy-in-rex" \
+    "$(command -v agy-in-rex 2>/dev/null || true)"; do
+    if [[ -n "$cand" && -x "$cand" ]]; then
+      AGY_RUNNER="$cand"
+      break
+    fi
+  done
+fi
+
 set +e
-( cd "$WORK_DIR" 2>/dev/null || cd "$HOME"; CHIEF_FAMILY="$FAM" agy "${ARGS[@]}" ) > "$RAW" 2> "$RESULT_DIR/$FAM-$TS.err"
+if [[ -n "$AGY_RUNNER" ]]; then
+  ( cd "$WORK_DIR" 2>/dev/null || cd "$HOME"; CHIEF_FAMILY="$FAM" AGY_REX_META_FILE="$REX_META" "$AGY_RUNNER" "${ARGS[@]}" ) > "$RAW" 2> "$RESULT_DIR/$FAM-$TS.err"
+else
+  ( cd "$WORK_DIR" 2>/dev/null || cd "$HOME"; CHIEF_FAMILY="$FAM" agy "${ARGS[@]}" ) > "$RAW" 2> "$RESULT_DIR/$FAM-$TS.err"
+fi
 RC=$?
 set -e
 
-python3 - "$RAW" "$OUT" "$FAM" "$ORDER" "$RC" "$STATE_DIR/$FAM.conversation" <<'PY'
-import json, sys
-raw, out, fam, order, rc, convfile = sys.argv[1:7]
+python3 - "$RAW" "$OUT" "$FAM" "$ORDER" "$RC" "$STATE_DIR/$FAM.conversation" "$REX_META" <<'PY'
+import json, os, sys
+raw, out, fam, order, rc, convfile, rex_meta_path = sys.argv[1:8]
 rc = int(rc)
 try:
     data = json.load(open(raw))
@@ -82,8 +104,24 @@ if isinstance(data, dict):
             conv = data[k]; break
 if conv:
     open(convfile, "w").write(conv)
-json.dump({"family": fam, "order": order, "exit_code": rc, "conversation_id": conv,
-           "status": "ok" if rc == 0 else "failed", "result": data}, open(out, "w"), ensure_ascii=False, indent=1)
+payload = {
+    "family": fam,
+    "order": order,
+    "exit_code": rc,
+    "conversation_id": conv,
+    "status": "ok" if rc == 0 else "failed",
+    "result": data,
+}
+if os.path.isfile(rex_meta_path):
+    try:
+        rex_meta = json.load(open(rex_meta_path))
+        if isinstance(rex_meta, dict):
+            for k in ("rex_mode", "rex_session", "rex_session_id", "rex_block_id", "rex_fallback_reason"):
+                if k in rex_meta:
+                    payload[k] = rex_meta[k]
+    except Exception:
+        pass
+json.dump(payload, open(out, "w"), ensure_ascii=False, indent=1)
 print(out)
 PY
 exit $RC

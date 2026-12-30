@@ -40,7 +40,7 @@ print(json.dumps({
 }))
 """
 
-FAKE_REX_SCRIPT = """#!/usr/bin/env python3
+FAKE_REX_SCRIPT = r"""#!/usr/bin/env python3
 import json, os, pathlib, subprocess, sys
 state = pathlib.Path(os.environ["FAKE_REX_STATE"])
 state.mkdir(parents=True, exist_ok=True)
@@ -49,7 +49,7 @@ while args and args[0].startswith("--"):
     a = args.pop(0)
     if a == "--timeout" and args:
         args.pop(0)
-(state / "calls.log").open("a").write(" ".join(args) + "\\n")
+(state / "calls.log").open("a").write(" ".join(args) + "\n")
 cmd = args[0] if args else ""
 if os.environ.get("FAKE_REX_DOWN") == "1":
     sys.exit(1)
@@ -61,7 +61,7 @@ def load_sessions():
         return {}
     out = {}
     for line in sfile.read_text().splitlines():
-        lbl, sid = line.split("\\t")
+        lbl, sid = line.split("\t")
         out[lbl] = sid
     return out
 if cmd == "ls":
@@ -72,7 +72,7 @@ if cmd == "new":
     d = load_sessions()
     if lbl not in d:
         d[lbl] = f"sid-{len(d)+1}"
-        sfile.write_text("\\n".join(f"{k}\\t{v}" for k, v in d.items()) + "\\n")
+        sfile.write_text("\n".join(f"{k}\t{v}" for k, v in d.items()) + "\n")
     print(json.dumps({"session_id": d[lbl], "label": lbl}))
     sys.exit(0)
 if cmd == "run":
@@ -93,7 +93,7 @@ if cmd == "run":
     bfile.write_text(str(n))
     bid = f"blk-{n}"
     env["SHELL"] = "/bin/true"
-    wrapped = [sub[0], "-c", "sed 's/^exec bash -i$/exit 0/' \"$1\" > \"$1.ni\" && bash \"$1.ni\" \"$2\"", "--", sub[1], sub[2]]
+    wrapped = [sub[0], "-c", 'sed "s/^exec bash -i$/exit 0/" "$1" > "$1.ni" && bash "$1.ni" "$2"', "--", sub[1], sub[2]]
     subprocess.Popen(wrapped, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     print(json.dumps({"block_ids": [bid]}))
     sys.exit(0)
@@ -162,6 +162,8 @@ def test_config_rex_dispatch_env_defaults_and_overrides():
 
 def test_scenario_1_dispatch_inside_named_rex_session_with_scored_routing_and_workflow_metadata(tmp_path, monkeypatch):
     from temporalio import activity
+    from temporalio.api.enums.v1 import IndexedValueType as T
+    from temporalio.api.operatorservice.v1 import AddSearchAttributesRequest
     from temporalio.testing import WorkflowEnvironment
     from temporalio.worker import Worker
     from orchestrator import agent_economics_ledger as AEL
@@ -173,13 +175,13 @@ def test_scenario_1_dispatch_inside_named_rex_session_with_scored_routing_and_wo
     fake_agy = _make_exe(tmp_path / "fake-agy", FAKE_AGY_SCRIPT)
     fake_rex = _make_exe(tmp_path / "fake-rex", FAKE_REX_SCRIPT)
     rex_state = tmp_path / "rex-state"
+    monkeypatch.setenv("FAKE_REX_STATE", str(rex_state))
     order = tmp_path / "plt-740.md"
     order.write_text("ORDERS v2\nCard: PLT-740\nFamily: PLT\nBand: S2\n", encoding="utf-8")
 
     # Isolated JSONL ledger double so test never hits production Postgres
     ledger = MR.AgentEconomicsLedger(tmp_path / "ae.jsonl")
     monkeypatch.setattr(AEL, "production_ledger", lambda: ledger)
-    monkeypatch.setattr(WF.workflow, "upsert_search_attributes", lambda *a, **kw: None)
 
     routed = MR.compute_routing_decision(card_key="PLT-740", family="PLT", role="implementer", band="S2")
     assert routed["concrete_model"].startswith(("gemini-4-neon-", "gemini-4-carbon-"))
@@ -217,7 +219,22 @@ def test_scenario_1_dispatch_inside_named_rex_session_with_scored_routing_and_wo
     cfg = _vm_cfg(tmp_path, script_path=str(DISPATCH_SCRIPT))
 
     async def _run():
-        async with await WorkflowEnvironment.start_time_skipping() as env:
+        async with await WorkflowEnvironment.start_local() as env:
+            await env.client.operator_service.add_search_attributes(
+                AddSearchAttributesRequest(
+                    namespace=env.client.namespace,
+                    search_attributes={
+                        "RoutingEffort": T.INDEXED_VALUE_TYPE_KEYWORD,
+                        "RoutingTier": T.INDEXED_VALUE_TYPE_TEXT,
+                        "RoutingModel": T.INDEXED_VALUE_TYPE_TEXT,
+                        "RoutingBand": T.INDEXED_VALUE_TYPE_TEXT,
+                        "RoutingThinking": T.INDEXED_VALUE_TYPE_KEYWORD_LIST,
+                        "Chief": T.INDEXED_VALUE_TYPE_KEYWORD,
+                        "CardKey": T.INDEXED_VALUE_TYPE_KEYWORD,
+                        "Program": T.INDEXED_VALUE_TYPE_KEYWORD,
+                    },
+                )
+            )
             ex = concurrent.futures.ThreadPoolExecutor(max_workers=4)
             async with Worker(
                 env.client,
@@ -416,3 +433,98 @@ def test_regression_guard_agy_dispatch_routes_through_agy_in_rex_and_enforces_ge
     assert "${EFFORT:-low}" not in txt and "${AGY_EFFORT:-low}" not in txt
     subprocess.run(["bash", "-n", str(DISPATCH_SCRIPT)], check=True)
     subprocess.run(["bash", "-n", str(REX_WRAPPER)], check=True)
+
+
+def test_rex_dispatch_health_session_naming_disabled_and_error_edges(tmp_path, monkeypatch):
+    from orchestrator import model_routing as MR
+    from orchestrator import rex_dispatch as RD
+
+    assert RD.resolve_rex_session_name("PLT") == "chief-plt"
+    assert RD.resolve_rex_session_name("DEN", "DEN-99", prefix="ops") == "ops-den-den-99"
+
+    # Missing binary
+    h_missing = RD.check_rex_server_health(rex_bin=str(tmp_path / "no-such-rex"), timeout_s=2)
+    assert h_missing["healthy"] is False and h_missing["reason"] == "rex_binary_missing"
+
+    # Health timeout & OSError & non-zero exit
+    fake_bin = _make_exe(tmp_path / "bin-rex", "#!/usr/bin/env bash\nexit 0\n")
+    h_to = RD.check_rex_server_health(
+        rex_bin=str(fake_bin),
+        timeout_s=2,
+        runner=lambda cmd, timeout=5: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd, timeout)),
+    )
+    assert h_to["healthy"] is False and h_to["reason"] == "rex_health_timeout"
+
+    h_os = RD.check_rex_server_health(
+        rex_bin=str(fake_bin),
+        timeout_s=2,
+        runner=lambda cmd, timeout=5: (_ for _ in ()).throw(OSError("exec fail")),
+    )
+    assert h_os["healthy"] is False and h_os["reason"] == "rex_server_unreachable"
+
+    h_rc = RD.check_rex_server_health(
+        rex_bin=str(fake_bin),
+        timeout_s=2,
+        runner=lambda cmd, timeout=5: subprocess.CompletedProcess(cmd, 1, stdout="", stderr="server down"),
+    )
+    assert h_rc["healthy"] is False and h_rc["reason"] == "rex_server_unreachable"
+
+    # Disabled by config skips Rex health check
+    routed = MR.compute_routing_decision(card_key="PLT-743", family="PLT", role="implementer", band="S2")
+    plan_dis = RD.prepare_rex_dispatch(
+        family="PLT",
+        card_key="PLT-743",
+        routing_decision=routed,
+        rex_enabled=False,
+    )
+    assert plan_dis["mode"] == "direct_disabled" and plan_dis["env_updates"]["AGY_IN_REX"] == "0"
+
+    # Broken debt store never stalls fallback
+    class _BrokenDebt:
+        def record_debt(self, **_kw):
+            raise RuntimeError("pg down")
+
+    rec = RD.record_rex_unavailable_debt(
+        family="PLT",
+        card_key="PLT-743",
+        reason="rex_server_unreachable",
+        debt_store=_BrokenDebt(),
+    )
+    assert rec is None
+
+    # Wrapper bin env forwarded when healthy
+    monkeypatch.setenv("AGY_IN_REX_BIN", str(REX_WRAPPER))
+    plan_ok = RD.prepare_rex_dispatch(
+        family="PLT",
+        card_key="PLT-743",
+        routing_decision=routed,
+        rex_enabled=True,
+        rex_health_checker=lambda: {"healthy": True, "reason": "ok", "rex_bin": str(fake_bin)},
+    )
+    assert plan_ok["mode"] == "rex_named_session"
+    assert plan_ok["env_updates"]["AGY_IN_REX_BIN"] == str(REX_WRAPPER)
+    assert plan_ok["env_updates"]["REX_BIN"] == str(fake_bin)
+
+    # _resolve_rex_binary resolves via PATH and returns "" when absent
+    monkeypatch.delenv("REX_BIN", raising=False)
+    monkeypatch.setattr(RD.shutil, "which", lambda _n: str(fake_bin))
+    assert RD._resolve_rex_binary() == str(fake_bin)
+    monkeypatch.setattr(RD.shutil, "which", lambda _n: None)
+    monkeypatch.setattr(RD.pathlib.Path, "expanduser", lambda self: tmp_path / "nonexistent-rex")
+    assert RD._resolve_rex_binary() == ""
+
+    # record_rex_unavailable_debt falls back to configured debt store and handles missing/broken config cleanly
+    from orchestrator import config as cfg_mod
+    from orchestrator import debt_escalation as DE
+
+    cfg_debt = DE.DebtLedgerStore(tmp_path / "cfg-debt.jsonl")
+    monkeypatch.setattr(cfg_mod, "load", lambda *_a, **_kw: {"release": {"store": "file"}})
+    monkeypatch.setattr(DE, "open_debt_store", lambda *_a, **_kw: cfg_debt)
+    rec2 = RD.record_rex_unavailable_debt(family="PLT", card_key="PLT-744", reason="rex_server_unreachable")
+    assert rec2 is not None and rec2["debt_id"].startswith("DEBT-PLT-")
+    monkeypatch.setattr(cfg_mod, "load", lambda *_a, **_kw: {})
+    assert RD.record_rex_unavailable_debt(family="PLT", card_key="PLT-744", reason="rex_server_unreachable") is None
+    monkeypatch.setattr(cfg_mod, "load", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("cfg err")))
+    assert RD.record_rex_unavailable_debt(family="PLT", card_key="PLT-744", reason="rex_server_unreachable") is None
+
+

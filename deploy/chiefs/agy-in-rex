@@ -24,18 +24,55 @@ if [ -z "$REAL_AGY" ]; then
 fi
 [ -n "$REAL_AGY" ] || { echo "agy-in-rex: agy not found" >&2; exit 127; }
 
-direct() { exec "$REAL_AGY" "$@" < "$RUN/stdin"; }
+write_rex_meta() {
+  local meta_file="${AGY_REX_META_FILE:-}"
+  [ -n "$meta_file" ] || return 0
+  python3 - "$meta_file" "$1" "${2:-}" "${3:-}" "${4:-}" "${5:-}" <<'PY' 2>/dev/null || true
+import json, sys
+path, mode, sess, sid, blk, reason = sys.argv[1:7]
+payload = {
+    "rex_mode": mode,
+    "rex_session": sess or None,
+    "rex_session_id": sid or None,
+    "rex_block_id": blk or None,
+    "rex_fallback_reason": reason or "",
+}
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump(payload, fh)
+PY
+}
 
-[ "${AGY_IN_REX:-1}" = 0 ] && exec "$REAL_AGY" "$@"
+direct() {
+  local reason="${1:-rex_fallback}"
+  shift || true
+  write_rex_meta "direct_fallback" "" "" "" "$reason"
+  exec "$REAL_AGY" "$@" < "$RUN/stdin"
+}
+
+if [ "${AGY_IN_REX:-1}" = 0 ]; then
+  write_rex_meta "direct_disabled" "" "" "" "rex_disabled_by_config"
+  exec "$REAL_AGY" "$@"
+fi
 REX="${REX_BIN:-$(command -v rex 2>/dev/null || echo "$HOME/.local/bin/rex")}"
-[ -x "$REX" ] || exec "$REAL_AGY" "$@"
-timeout 10 "$REX" --timeout 5s server status >/dev/null 2>&1 || exec "$REAL_AGY" "$@"
+if [ ! -x "$REX" ]; then
+  write_rex_meta "direct_fallback" "" "" "" "rex_binary_missing"
+  exec "$REAL_AGY" "$@"
+fi
+if ! timeout 10 "$REX" --timeout 5s server status >/dev/null 2>&1; then
+  write_rex_meta "direct_fallback" "" "" "" "rex_server_unreachable"
+  exec "$REAL_AGY" "$@"
+fi
 
 fam="${CHIEF_FAMILY:-}"
 [ -z "$fam" ] && fam="${CHIEF_QUEUE:-}" && fam="${fam#chief-}"
 [ -z "$fam" ] && fam="adhoc"
 fam="$(printf '%s' "$fam" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_-' '-')"
-SESSION="chief-$fam"
+if [ -n "${REX_SESSION_NAME:-}" ]; then
+  SESSION="$(printf '%s' "$REX_SESSION_NAME" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_-' '-' | sed -E 's/^-+|-+$//g')"
+  [ -z "$SESSION" ] && SESSION="chief-$fam"
+else
+  SESSION="chief-$fam"
+fi
 
 RUNROOT="${AGY_IN_REX_RUNDIR:-${XDG_RUNTIME_DIR:-/tmp}/agy-in-rex-$(id -u)}"
 mkdir -p "$RUNROOT" && chmod 700 "$RUNROOT" || exec "$REAL_AGY" "$@"
@@ -54,7 +91,7 @@ ENVARGS=()
 while IFS= read -r name; do
   case "$name" in
     *KEY*|*TOKEN*|*SECRET*|*PASSWORD*|*PASSWD*|*CREDENTIAL*) continue ;;
-    SSH_*|CHIEF_*|AGY_*|GROK_HANDOVER|LANG|LC_*) ENVARGS+=(--env "$name=${!name}") ;;
+    SSH_*|CHIEF_*|AGY_*|REX_SESSION_NAME|GROK_HANDOVER|LANG|LC_*) ENVARGS+=(--env "$name=${!name}") ;;
   esac
 done < <(compgen -e)
 ENVARGS+=(--env "PATH=$PATH")
@@ -81,7 +118,7 @@ if [ -z "$SID" ]; then
   SID="$(find_session)"
 fi
 flock -u 8 || true
-[ -n "$SID" ] || { echo "agy-in-rex: Rex session $SESSION unavailable, running agy directly" >&2; direct "$@"; }
+[ -n "$SID" ] || { echo "agy-in-rex: Rex session $SESSION unavailable, running agy directly" >&2; direct "rex_session_unavailable" "$@"; }
 
 cat > "$RUN/inner.sh" <<'INNER'
 #!/usr/bin/env bash
@@ -100,7 +137,7 @@ exec bash -i
 INNER
 chmod 700 "$RUN/inner.sh"
 
-LABEL="agy $(date '+%H%M%S')"
+LABEL="agy ${CHIEF_CARD_ID:-$fam} $(date '+%H%M%S')"
 CREATED="$(timeout 20 "$REX" --timeout 10s run -s "$SID" --keep-open --focus=false --label "$LABEL" \
   --env "SESSION_LABEL=$SESSION" "${ENVARGS[@]}" --json -- bash "$RUN/inner.sh" "$RUN" 2>"$RUN/rex.err")"
 BLOCK="$(printf '%s' "$CREATED" | python3 -c 'import json,sys
@@ -109,8 +146,9 @@ except Exception: pass' 2>/dev/null)"
 
 if [ -z "$BLOCK" ] && [ ! -e "$RUN/started" ]; then
   echo "agy-in-rex: Rex could not start the run, running agy directly: $(head -c 300 "$RUN/rex.err")" >&2
-  direct "$@"
+  direct "rex_run_failed" "$@"
 fi
+write_rex_meta "rex_named_session" "$SESSION" "$SID" "$BLOCK" ""
 
 # Wait for agy to finish inside Rex; give up if the Rex block disappears without an exit code.
 gone=0

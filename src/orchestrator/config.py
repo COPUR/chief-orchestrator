@@ -1359,3 +1359,18 @@ def agent_economics_pg_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "backend": source.get("AGENT_ECONOMICS_LEDGER_BACKEND", "").strip().lower(),
         "under_pytest": bool(source.get("PYTEST_CURRENT_TEST")),
     }
+
+
+def rex_dispatch_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Twelve-Factor settings for Rex named-session agy dispatch (PLT-740) via the single config loader."""
+    source = os.environ if env is None else env
+    raw_enabled = source.get("AGY_IN_REX", "").strip().lower()
+    enabled = raw_enabled not in ("0", "false", "no", "off")
+    raw_to = int(source.get("REX_HEALTH_TIMEOUT_S", "").strip() or "5")
+    return {
+        "enabled": enabled,
+        "rex_bin": source.get("REX_BIN", "").strip(),
+        "health_timeout_s": max(1, raw_to),
+        "session_prefix": source.get("REX_SESSION_PREFIX", "").strip() or "chief",
+        "wrapper_bin": source.get("AGY_IN_REX_BIN", "").strip(),
+    }

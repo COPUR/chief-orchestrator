@@ -279,6 +279,8 @@ def dispatch_vm_chief_order(
     routing_decision: dict[str, Any] | None = None,
     visibility_store: Any = None,
     refusal_ledger: Any = None,
+    rex_health_checker: Callable[[], dict[str, Any]] | None = None,
+    debt_store: Any = None,
 ) -> dict:
     """Dispatch a family chief order inside the Linux VM and record outcome in Kaneo + Temporal."""
     vcfg = cfg["vm_dispatch"]
@@ -445,6 +447,23 @@ def dispatch_vm_chief_order(
             )
             raise
 
+    rex_plan: dict[str, Any] | None = None
+    if routed is not None:
+        from . import rex_dispatch as _rex_disp
+
+        rex_enabled_opt = vcfg.get("rex_enabled") if "rex_enabled" in vcfg else None
+        rex_plan = _rex_disp.prepare_rex_dispatch(
+            family=fam,
+            card_key=card_key or "",
+            routing_decision=routed,
+            rex_enabled=rex_enabled_opt,
+            rex_health_checker=rex_health_checker,
+            debt_store=debt_store,
+            repo=str(vcfg.get("repo") or ""),
+            attempt_key=idem_key,
+        )
+        dispatch_env.update(rex_plan["env_updates"])
+
     lcfg = cfg.get("locks") or {}
     try:
         with contextlib.ExitStack() as stack:
@@ -487,6 +506,19 @@ def dispatch_vm_chief_order(
     ok = proc.returncode == 0 and exit_code == 0 and status == "ok"
     final_status = "ok" if ok else "failed"
 
+    rex_session = parsed.get("rex_session") if isinstance(parsed, dict) and "rex_session" in parsed else (
+        rex_plan.get("rex_session") if rex_plan else None
+    )
+    rex_mode = parsed.get("rex_mode") if isinstance(parsed, dict) and parsed.get("rex_mode") else (
+        rex_plan.get("mode") if rex_plan else None
+    )
+    rex_fallback_reason = (
+        parsed.get("rex_fallback_reason")
+        if isinstance(parsed, dict) and parsed.get("rex_fallback_reason")
+        else (rex_plan.get("rex_fallback_reason") if rex_plan else "")
+    )
+    rex_debt_id = rex_plan.get("rex_debt_id", "") if rex_plan else ""
+
     outcome = _redact(
         {
             "mode": "vm_dispatch",
@@ -504,6 +536,12 @@ def dispatch_vm_chief_order(
             "capability_tier": norm_tier,
             "effort": resolved_effort,
             "routing_decision": _mr.build_routing_memo(routed) if routed is not None else None,
+            "rex_mode": rex_mode,
+            "rex_session": rex_session,
+            "rex_session_id": parsed.get("rex_session_id") if isinstance(parsed, dict) else None,
+            "rex_block_id": parsed.get("rex_block_id") if isinstance(parsed, dict) else None,
+            "rex_fallback_reason": rex_fallback_reason,
+            "rex_debt_id": rex_debt_id,
         },
         secret,
     )
