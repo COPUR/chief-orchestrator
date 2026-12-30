@@ -160,16 +160,19 @@ def run_agy_usage(
     now_utc: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """Execute `agy usage` with required SSH_CONNECTION/HOME env and parse rows."""
-    home = str(agy_home or os.environ.get("AGY_HOME") or pathlib.Path.home())
+    from . import config as _cfg
+
+    qenv = _cfg.quota_governor_env()
+    home = str(agy_home or qenv["agy_home"] or pathlib.Path.home())
     binary = str(
         agy_bin
-        or os.environ.get("AGY_BIN")
+        or qenv["agy_bin"]
         or shutil.which("agy")
         or pathlib.Path(home) / ".local" / "bin" / "agy"
     )
     env = dict(os.environ)
     env["HOME"] = home
-    env["SSH_CONNECTION"] = env.get("SSH_CONNECTION") or "127.0.0.1 0 127.0.0.1 0"
+    env["SSH_CONNECTION"] = qenv["ssh_connection"] or "127.0.0.1 0 127.0.0.1 0"
     exec_fn = runner or subprocess.run
     proc = exec_fn([binary, "usage"], capture_output=True, text=True, timeout=timeout, env=env)
     if getattr(proc, "returncode", 1) != 0:
@@ -613,12 +616,12 @@ class PgQuotaStore:
 def _governor_runtime_active() -> bool:
     if _RUNTIME_HOOKS.get("state_override") is not None or _RUNTIME_HOOKS.get("store") is not None:
         return True
-    if os.environ.get("QUOTA_GOVERNOR_DISABLED", "").strip().lower() in ("1", "true", "yes"):
+    from . import config as _cfg
+
+    qenv = _cfg.quota_governor_env()
+    if qenv["disabled"] in ("1", "true", "yes"):
         return False
-    return bool(
-        os.environ.get("AGENT_ECONOMICS_PG_DB", "").strip()
-        or os.environ.get("QUOTA_GOVERNOR_ENABLED", "").strip().lower() in ("1", "true", "yes")
-    )
+    return bool(qenv["pg_db"] or qenv["enabled"] in ("1", "true", "yes"))
 
 
 def get_current_quota_state(*, now_utc: datetime | None = None, use_cache: bool = True) -> dict[str, Any] | None:
