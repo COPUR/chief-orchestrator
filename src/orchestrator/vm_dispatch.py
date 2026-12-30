@@ -701,3 +701,10 @@ def dispatch_vm_chief_order(
             outcome=outcome,
         )
     return outcome
+
+
+def guard_kaneo_io(source: str, op_name: str, fn):
+    """Block any Kaneo I/O when repository source is github."""
+    from .intake.github_writeback import guard_zero_kaneo
+
+    return guard_zero_kaneo(source, op_name, fn)

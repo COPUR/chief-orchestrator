@@ -53,3 +53,23 @@ def gate_b_automerge_gates(ci: dict, tdd: dict, sec: dict, pol: dict, *, mergeab
 
 def blocking(gates: dict) -> list:
     return [k for k in ORDER if k in gates and not gates[k]] + sorted(k for k, v in gates.items() if k not in ORDER and not v)
+
+
+def evaluate_repo_coverage_gate(
+    *,
+    card_key: str,
+    bundle_pct: float,
+    module_pcts: dict[str, float],
+    added_exclusions: int = 0,
+    ratchet: dict | None = None,
+) -> dict:
+    """Evaluate per-repo coverage floor and optional time-boxed baseline ratchet."""
+    from .intake.github_handoff import evaluate_coverage_with_ratchet
+
+    return evaluate_coverage_with_ratchet(
+        card_key=card_key,
+        bundle_pct=bundle_pct,
+        module_pcts=module_pcts,
+        added_exclusions=added_exclusions,
+        ratchet=ratchet,
+    )

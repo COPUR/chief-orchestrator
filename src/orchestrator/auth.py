@@ -5,10 +5,12 @@ import base64, hashlib, hmac, json, secrets, subprocess, threading, time, urllib
 
 # intake.read: see intake work items; intake.submit: chat intake (draft + confirm). Reports by audience are gated separately.
 ROLES = {
-    "viewer": {"read", "intake.read"},
-    "release-manager": {"read", "plan", "intake.read", "intake.submit"},
+    "viewer": {"read", "intake.read", "intake.config.read"},
+    "release-manager": {"read", "plan", "intake.read", "intake.submit", "intake.config.read"},
+    "owner": {"read", "plan", "intake.read", "intake.submit", "intake.config.read", "intake.config.write"},
     "orchestrator": {
         "read",
+        "intake.config.read",
         "decision.advise",
         "decision.record",
         "gui.deliver",
