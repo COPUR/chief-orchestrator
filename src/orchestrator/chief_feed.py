@@ -2137,9 +2137,14 @@ async def chief_feed_next_approved_order(
         seen_attempts_all = ledger.seen_attempt_keys() | ledger.skipped_unscored_attempt_keys() | board_attempts | skipped_attempts
         seen_cards_all = ledger.seen_card_keys() | board_cards | skipped_cards
         if requeue_cards:
-            seen_cards_all = seen_cards_all - requeue_cards
+            # A requeued card skipped earlier in this scan (quota budget wait, RED pause, missing score)
+            # must stay skipped for the rest of the scan. Otherwise the requeue exemption re-offers it on
+            # every iteration, the scan burns its iteration budget on that one card and returns None,
+            # starving every later approved order (including idea orders waiting for v_draft).
+            exempt = requeue_cards - skipped_cards
+            seen_cards_all = seen_cards_all - exempt
             seen_attempts_all = {a for a in seen_attempts_all
-                                 if str(a).split(":", 1)[0].strip().upper() not in requeue_cards}
+                                 if str(a).split(":", 1)[0].strip().upper() not in exempt}
         nxt = find_next_approved_order_for_family(
             family,
             orders_dir=env_cfg["orders_dir"],

@@ -155,3 +155,37 @@ def test_blocked_agent_result_is_recorded_as_agent_blocked(tmp_path):
     assert "no such directory" in rec["agent_blocked_reason"]
     assert comments and "agent_blocked" in comments[0]
     assert err.value
+
+
+def test_budget_waiting_requeued_card_does_not_starve_later_orders(tmp_path, monkeypatch):
+    """A pending outage-requeue card that the quota budget makes wait is skipped once per scan,
+    so a later approved order (for example an idea order heading to v_draft) is still offered."""
+    from orchestrator import quota_budget as qb
+
+    ledger_path, idem, shas = _setup(tmp_path, monkeypatch, [("PLT-710", "PLT"), ("PLT-793", "PLT")])
+    base = f"PLT-710:{shas['PLT-710'][:12]}"
+    ledger = cf.DurableFeedLedger(ledger_path)
+    ledger.record(card_key="PLT-710", attempt_key=base)
+    idem.write_text(json.dumps({base: {"card_key": "PLT-710", "status": "failed", "attempt_key": base}}))
+    ledger.mark_outage_requeue("PLT-710", {"status": "pending", "generation": 1})
+
+    def attach(family, order, **_k):
+        if str(order.get("card_key")) == "PLT-710":
+            return {**order, "routing_decision": {"tier": "T3", "quota_band": "RED", "floored": True}, "debt_ids": ["DEBT-X"]}
+        return order
+
+    waits = []
+
+    def admission(decision):
+        return {"wait": bool(decision.get("floored")), "admit": False, "tier": "T3", "band": "RED", "reason": "hourly_units"}
+
+    monkeypatch.setattr(cf, "attach_open_debt_to_approved_order", attach)
+    monkeypatch.setattr(qb, "evaluate_admission", admission)
+    monkeypatch.setattr(qb.PgBudgetStore, "record_wait", lambda self, **k: waits.append(k.get("card_key")))
+
+    nxt = asyncio.run(cf.chief_feed_next_approved_order("PLT", [], []))
+    assert nxt is not None and nxt["card_key"] == "PLT-793"
+    # The waiting requeue card is skipped once, not re-offered on every scan iteration.
+    assert waits.count("PLT-710") == 1
+    # Its pending requeue marker is kept for a later tick when the budget admits it.
+    assert "PLT-710" in cf.DurableFeedLedger(ledger_path).outage_requeue_pending()
