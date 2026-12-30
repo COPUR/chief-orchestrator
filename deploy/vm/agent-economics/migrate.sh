@@ -94,6 +94,9 @@ create table if not exists agent_economics.quota_snapshots (
 create index if not exists quota_snapshots_pool_win_ts_idx
   on agent_economics.quota_snapshots (pool, "window", ts desc);
 
+alter table agent_economics.quota_snapshots
+  add column if not exists source text not null default 'live';
+
 drop trigger if exists quota_snapshots_append_only on agent_economics.quota_snapshots;
 create trigger quota_snapshots_append_only
   before update or delete on agent_economics.quota_snapshots
