@@ -343,6 +343,7 @@ def compute_routing_decision(
     request_changes: int = 0,
     input_spec_sound: bool = True,
     debt_ids: list[str] | None = None,
+    debt_severities: Mapping[str, Any] | None = None,
     routing_table_path: str | pathlib.Path | None = None,
     visibility_store: Any = None,
     ledger: AgentEconomicsLedger | None = None,
@@ -385,7 +386,39 @@ def compute_routing_decision(
         _, chosen, chosen_q = candidates[0]
 
     clean_debt_ids = [str(d).strip() for d in (debt_ids or []) if str(d).strip()]
-    debt_escalation = len(clean_debt_ids) > 0
+    from . import quota_budget as _qb
+
+    severity_notes: list[str] = []
+    escalating_ids: list[str] = []
+    looked_up: dict[str, dict[str, str]] = {}
+    if clean_debt_ids and debt_severities is None:
+        try:
+            looked_up = _qb.lookup_debt_severities(clean_debt_ids)
+        except Exception:
+            looked_up = {}
+    for did in clean_debt_ids:
+        info: Any = None
+        if isinstance(debt_severities, Mapping) and did in debt_severities:
+            info = debt_severities[did]
+        elif did in looked_up:
+            info = looked_up[did]
+        if isinstance(info, Mapping):
+            sev = str(info.get("severity") or "")
+            finding = str(info.get("finding") or "")
+        elif info is None:
+            sev = "unknown"
+            finding = ""
+        else:
+            sev = str(info)
+            finding = ""
+        severity_notes.append(f"{did}:{sev or 'unknown'}")
+        if sev == "unknown" and info is None:
+            # Lookup unavailable: keep the floor rather than silently dropping escalation.
+            escalating_ids.append(did)
+        elif _qb.debt_severity_escalates(sev, finding):
+            escalating_ids.append(did)
+    debt_escalation = len(escalating_ids) > 0
+    debt_attached = len(clean_debt_ids) > 0
     base_rank = tier_rank(chosen["tier"])
     escalate = (input_spec_sound and (failed_rounds >= 2 or grader_hash_mismatch or request_changes >= 2)) or debt_escalation
     rework_round = max(failed_rounds, request_changes)
@@ -461,6 +494,10 @@ def compute_routing_decision(
         if debt_escalation
         else ""
     )
+    if debt_attached:
+        debt_note += f" debt_severities={','.join(severity_notes)}"
+        if not debt_escalation:
+            debt_note += " debt_escalation=false severity_below_major"
     decision: dict[str, Any] = {
         "card_key": str(card_key).strip().upper(),
         "family": str(family or "PLT").strip().upper(),

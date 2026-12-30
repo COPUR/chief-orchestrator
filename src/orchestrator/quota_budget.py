@@ -1,0 +1,234 @@
+"""Per-tier quota rate budget for floored dispatches.
+
+The effort floor still decides the tier. When the quota band is AMBER or RED,
+a floored T3/T4 job that does not fit the concurrency or hourly unit budget
+waits; it is not downgraded.
+"""
+
+from __future__ import annotations
+
+import subprocess
+from typing import Any, Mapping
+
+from . import quota_governor as QG
+
+TIER_COST = {"T1": 0.002, "T2": 0.008, "T3": 0.020, "T4": 0.045}
+MODEL_TIER = {
+    "gemini-4-carbon-low": "T1",
+    "gemini-4-neon-medium": "T2",
+    "gemini-4-neon-high": "T3",
+    "gemini-4-neon-xhigh": "T4",
+}
+
+RED_CONCURRENCY = {"T4": 1, "T3": 2}
+AMBER_CONCURRENCY = {"T4": 2, "T3": 4}
+ESCALATING_SEVERITIES = frozenset({"major", "critical", "blocker", "blocking"})
+
+
+def debt_severity_escalates(severity: str, finding: str = "") -> bool:
+    sev = str(severity or "").strip().lower()
+    text = str(finding or "").strip().lower()
+    if sev in ESCALATING_SEVERITIES:
+        return True
+    if "block" in sev or "block" in text:
+        return True
+    return False
+
+
+def concurrency_limit(band: str, tier: str) -> int | None:
+    band_u = str(band or "").upper()
+    tier_u = str(tier or "").upper()
+    if band_u == QG.BAND_GREEN or tier_u not in ("T3", "T4"):
+        return None
+    table = RED_CONCURRENCY if band_u == QG.BAND_RED else AMBER_CONCURRENCY
+    return int(table[tier_u])
+
+
+def hourly_unit_budget(
+    *,
+    band: str,
+    burn_rate: float,
+    pace: float,
+    units_last_hour: float,
+    tier_units_last_hour: float,
+    tier_cost: float,
+) -> float | None:
+    """Hourly unit budget for one tier. None means unlimited (GREEN)."""
+    band_u = str(band or "").upper()
+    if band_u == QG.BAND_GREEN:
+        return None
+    burn = float(burn_rate or 0.0)
+    pace_v = float(pace or 0.0)
+    tier_obs = float(tier_units_last_hour or 0.0)
+    cost = float(tier_cost or 0.0)
+    if burn <= 0.0 or pace_v <= 0.0:
+        base = max(cost, tier_obs)
+    else:
+        scale = min(1.0, pace_v / burn) if burn > pace_v else 1.0
+        share = tier_obs if tier_obs > 0.0 else cost
+        base = share * scale
+        base = max(base, cost)
+    if band_u == QG.BAND_AMBER:
+        base *= 2.0
+    return round(base, 6)
+
+
+def admit_floored(
+    *,
+    band: str,
+    tier: str,
+    floored: bool,
+    running_same_tier: int,
+    units_used_hour: float,
+    hourly_budget: float | None,
+) -> dict[str, Any]:
+    tier_u = str(tier or "").upper()
+    band_u = str(band or "").upper()
+    if not floored or band_u == QG.BAND_GREEN or tier_u not in ("T3", "T4"):
+        return {"admit": True, "reason": "not_budgeted", "wait": False}
+    limit = concurrency_limit(band_u, tier_u)
+    if limit is not None and int(running_same_tier) >= limit:
+        return {"admit": False, "wait": True, "reason": f"concurrency:{running_same_tier}>={limit}"}
+    cost = TIER_COST.get(tier_u, 0.0)
+    if hourly_budget is not None and float(units_used_hour) + cost > float(hourly_budget) + 1e-9:
+        return {
+            "admit": False,
+            "wait": True,
+            "reason": f"hourly_units:{float(units_used_hour):.4f}+{cost:.4f}>{float(hourly_budget):.4f}",
+        }
+    return {"admit": True, "wait": False, "reason": "within_budget"}
+
+
+def count_running_agy_by_tier() -> dict[str, int]:
+    counts = {"T1": 0, "T2": 0, "T3": 0, "T4": 0}
+    try:
+        p = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return counts
+    for line in p.stdout.splitlines():
+        if "agy -p" not in line:
+            continue
+        for model, tier in MODEL_TIER.items():
+            if f"--model {model}" in line:
+                counts[tier] += 1
+                break
+    return counts
+
+
+def lookup_debt_severities(debt_ids: list[str]) -> dict[str, dict[str, str]]:
+    ids = [str(d).strip() for d in debt_ids if str(d).strip()]
+    if not ids:
+        return {}
+    quoted = ",".join("'" + i.replace("'", "''") + "'" for i in ids)
+    sql = (
+        "SELECT debt_id, severity, finding FROM chief_release.debt_ledger "
+        f"WHERE debt_id IN ({quoted});"
+    )
+    try:
+        p = subprocess.run(
+            ["docker", "exec", "-i", "ah-postgres", "psql", "-X", "-q", "-U", "kaneo", "-d", "temporal", "-At", "-F", "\x1f"],
+            input=sql,
+            text=True,
+            capture_output=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    if p.returncode != 0:
+        return {}
+    out: dict[str, dict[str, str]] = {}
+    for line in p.stdout.splitlines():
+        parts = line.split("\x1f")
+        if len(parts) >= 2:
+            out[parts[0]] = {"severity": parts[1], "finding": parts[2] if len(parts) > 2 else ""}
+    return out
+
+
+class PgBudgetStore:
+    def __init__(self) -> None:
+        self.inner = QG.PgQuotaStore()
+
+    def record_wait(self, *, family: str, card_key: str, tier: str, band: str, reason: str) -> None:
+        sql = (
+            f"INSERT INTO {self.inner.schema}.quota_floor_waits (family, card_key, tier, band, reason) "
+            f"VALUES (:'family', :'card', :'tier', :'band', :'reason');"
+        )
+        self.inner._psql(sql, variables={
+            "family": family,
+            "card": card_key,
+            "tier": tier,
+            "band": band,
+            "reason": reason[:300],
+        })
+
+    def count_waiting(self, *, window_minutes: int = 60) -> int:
+        sql = (
+            f"SELECT count(DISTINCT card_key) FROM {self.inner.schema}.quota_floor_waits "
+            f"WHERE ts >= now() - (:'mins' || ' minutes')::interval;"
+        )
+        out = self.inner._psql(sql, variables={"mins": str(int(window_minutes))}).strip()
+        try:
+            return int(out.splitlines()[0])
+        except (ValueError, IndexError):
+            return 0
+
+    def units_last_hour(self) -> dict[str, float]:
+        sql = (
+            f"SELECT COALESCE(tier, ''), COALESCE(sum(estimated_cost), 0) "
+            f"FROM {self.inner.schema}.routing_ledger "
+            f"WHERE recorded_at >= now() - interval '60 minutes' "
+            f"AND COALESCE(event, '') <> 'routing_refused' "
+            f"GROUP BY 1;"
+        )
+        out = self.inner._psql(sql)
+        units = {"T1": 0.0, "T2": 0.0, "T3": 0.0, "T4": 0.0}
+        for line in out.splitlines():
+            parts = line.split("\x1f")
+            if len(parts) >= 2 and parts[0].strip().upper() in units:
+                units[parts[0].strip().upper()] = float(parts[1] or 0.0)
+        return units
+
+
+def evaluate_admission(decision: Mapping[str, Any]) -> dict[str, Any]:
+    band = str(decision.get("quota_band") or "GREEN").upper()
+    tier = str(decision.get("tier") or "").upper()
+    floored = bool(
+        decision.get("debt_escalation")
+        or decision.get("escalated")
+        or int(decision.get("rework_round") or 0) > 0
+    )
+    running = count_running_agy_by_tier()
+    try:
+        units = PgBudgetStore().units_last_hour()
+    except Exception:
+        units = {"T1": 0.0, "T2": 0.0, "T3": 0.0, "T4": 0.0}
+    state = QG.get_current_quota_state() or {}
+    burn = float(state.get("burn_rate_pct_per_hr") or 0.0)
+    pace = float(state.get("pace_target_pct_per_hr") or 0.0)
+    budget = hourly_unit_budget(
+        band=band,
+        burn_rate=burn,
+        pace=pace,
+        units_last_hour=sum(units.values()),
+        tier_units_last_hour=units.get(tier, 0.0),
+        tier_cost=TIER_COST.get(tier, 0.02),
+    )
+    verdict = admit_floored(
+        band=band,
+        tier=tier,
+        floored=floored,
+        running_same_tier=int(running.get(tier, 0)),
+        units_used_hour=float(units.get(tier, 0.0)),
+        hourly_budget=budget,
+    )
+    verdict.update({
+        "band": band,
+        "tier": tier,
+        "floored": floored,
+        "running": running,
+        "units_used_hour": units.get(tier, 0.0),
+        "hourly_budget": budget,
+        "burn": burn,
+        "pace": pace,
+    })
+    return verdict

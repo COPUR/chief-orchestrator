@@ -97,6 +97,18 @@ create index if not exists quota_snapshots_pool_win_ts_idx
 alter table agent_economics.quota_snapshots
   add column if not exists source text not null default 'live';
 
+create table if not exists agent_economics.quota_floor_waits (
+  id bigserial primary key,
+  ts timestamptz not null default now(),
+  family text not null,
+  card_key text not null,
+  tier text,
+  band text,
+  reason text
+);
+grant select, insert on agent_economics.quota_floor_waits to agent_economics_writer;
+grant usage, select on sequence agent_economics.quota_floor_waits_id_seq to agent_economics_writer;
+
 drop trigger if exists quota_snapshots_append_only on agent_economics.quota_snapshots;
 create trigger quota_snapshots_append_only
   before update or delete on agent_economics.quota_snapshots
