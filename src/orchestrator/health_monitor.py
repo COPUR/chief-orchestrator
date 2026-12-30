@@ -18,6 +18,8 @@ import json
 import os
 import pwd
 import re
+import shutil
+import uuid
 import subprocess
 import sys
 import time
@@ -61,6 +63,10 @@ def defaults() -> dict[str, Any]:
         "runtime": "/opt/agent-host/chief-orch-runtime",
         "root": "/",
         "disk_min": 10 * 1024 ** 3,
+        "disk_cleanup_enabled": True,
+        "den_runner": "copur-runner-den",
+        "den_cache_max": 3 * 1024 ** 3,
+        "temp_root": "/tmp",
     }
 
 
@@ -149,27 +155,39 @@ def sanitize(text: str, cfg: dict | None = None) -> str:
     return text
 
 
+def _telegram_send_module():
+    """Shared sender (DNS fallback + failure accounting), as package or sibling file."""
+    try:
+        from . import telegram_send as ts  # package import
+        return ts
+    except ImportError:
+        import importlib.util
+
+        path = Path(__file__).resolve().with_name("telegram_send.py")
+        spec = importlib.util.spec_from_file_location("telegram_send", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)  # type: ignore[union-attr]
+        return mod
+
+
 def send_telegram(cfg: dict, text: str) -> dict:
-    """Use the orchestrator's existing Telegram credentials and owner chat."""
+    """Use the orchestrator's existing Telegram credentials and owner chat.
+
+    Delivery goes through the shared sender: system DNS first, public-DNS fallback
+    (1.1.1.1/8.8.8.8, pinned IP, correct SNI and Host) with backoff. Consecutive
+    failures are counted in the monitor state dir; after 2 an alert goes out
+    through the fallback path.
+    """
     e = read_env_file(cfg["telegram_env"])
     token = e.get("TELEGRAM_BOT_TOKEN", "")
     chat = e.get("TELEGRAM_ALLOWED_CHAT_ID") or e.get("TELEGRAM_CHAT_ID", "")
     if not token or not chat:
         raise RuntimeError("telegram configuration missing")
-    payload = json.dumps({"chat_id": chat, "text": sanitize(text, cfg),
-                          "disable_web_page_preview": True}).encode("utf-8")
-    req = urllib.request.Request(
-        f"{cfg['telegram_api']}/bot{token}/sendMessage", data=payload,
-        headers={"Content-Type": "application/json"}, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            result = json.loads(resp.read().decode("utf-8"))
-    except Exception as exc:
-        # Exception strings can contain the request URL; never propagate them.
-        raise RuntimeError(f"telegram delivery failed ({type(exc).__name__})") from None
-    if not result.get("ok"):
-        raise RuntimeError("telegram delivery rejected")
-    return {"message_id": (result.get("result") or {}).get("message_id"),
+    ts = _telegram_send_module()
+    res = ts.deliver(token, chat, sanitize(text, cfg), state_dir=cfg["state_dir"], source="health-monitor")
+    if not res.get("ok"):
+        raise RuntimeError(f"telegram delivery failed ({res.get('error')})")
+    return {"message_id": res.get("message_id"),
             "sent_at": dt.datetime.now().astimezone().isoformat(timespec="seconds")}
 
 
@@ -178,6 +196,7 @@ class Report:
         self.issues: dict[str, dict[str, str]] = {}
         self.checked: set[str] = set()
         self.hold: set[str] = set()
+        self.superseded: set[str] = set()
 
     def add(self, group: str, key: str, text: str, repeat: bool = False,
             recovery: str = "") -> None:
@@ -249,6 +268,9 @@ def notify(state: dict, report: Report, send: Callable[[str], dict],
     """Send only transitions. Keep failed deliveries for the next run."""
     active = state.setdefault("active", {})
     pending = state.setdefault("pending", {})
+    for key in report.superseded:
+        if key not in report.issues:
+            pending.pop(key, None)
     new: dict[str, dict] = {}
     for key, issue in report.issues.items():
         if key not in active or issue.get("repeat") or key in pending:
@@ -498,11 +520,86 @@ def log_categories(message: str, unit: str = "") -> set[str]:
     return out
 
 
-def analyze_journal(entries: list[dict]) -> dict[str, int]:
+# --------------------------------------------------------------------------- planned deploys
+DEPLOY_MAX_SECONDS = 15 * 60
+
+
+def deploy_windows(cfg: dict) -> list[dict]:
+    p = Path(cfg["state_dir"]) / "deploy-windows.json"
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        windows = data.get("windows", [])
+        return [w for w in windows if isinstance(w, dict) and isinstance(w.get("start"), (int, float))]
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, AttributeError):
+        # An unreadable marker must not hide failures.
+        return []
+
+
+def begin_deploy(cfg: dict, units: list[str], revision: str = "", now: float | None = None) -> str:
+    validate_deploy_units(units)
+    now = time.time() if now is None else now
+    d = Path(cfg["state_dir"])
+    with locked(d / "deploy-windows.lock"):
+        windows = deploy_windows(cfg)
+        ident = uuid.uuid4().hex
+        windows.append({"id": ident, "start": now, "end": None, "units": sorted(units),
+                        "revision": revision, "success": False})
+        save_state(d / "deploy-windows.json", {"windows": windows[-100:]})
+    return ident
+
+
+def end_deploy(cfg: dict, ident: str, success: bool, now: float | None = None) -> None:
+    now = time.time() if now is None else now
+    d = Path(cfg["state_dir"])
+    with locked(d / "deploy-windows.lock"):
+        windows = deploy_windows(cfg)
+        for w in windows:
+            if w.get("id") == ident:
+                w["end"] = now
+                w["success"] = bool(success)
+                save_state(d / "deploy-windows.json", {"windows": windows})
+                return
+    raise RuntimeError("deployment marker not found")
+
+
+def validate_deploy_units(units: list[str]) -> None:
+    if not units:
+        raise ValueError("no deployment units")
+    for u in units:
+        if not re.fullmatch(r"chief-orch[A-Za-z0-9_.@-]*\.service", u) or "telegram-bridge" in u:
+            raise ValueError("deployment may restart only chief-orch services")
+
+
+def in_deploy(windows: list[dict], unit: str, ts: float) -> bool:
+    for w in windows:
+        start = float(w["start"])
+        end = w.get("end")
+        stop = min(float(end) if end is not None else start + DEPLOY_MAX_SECONDS,
+                   start + DEPLOY_MAX_SECONDS)
+        if unit in w.get("units", []) and start <= ts <= stop:
+            return True
+    return False
+
+
+def last_deploy(windows: list[dict]) -> dict[str, float]:
+    """Latest successful deployment completion for each deployed unit."""
+    result: dict[str, float] = {}
+    for w in windows:
+        if w.get("success") and w.get("end") is not None:
+            for u in w.get("units", []):
+                result[u] = max(result.get(u, 0.0), float(w["end"]))
+    return result
+
+
+def analyze_journal(entries: list[dict], windows: list[dict] | None = None) -> dict[str, int]:
     counts: dict[str, int] = {}
     starts: dict[str, int] = {}
     crashes: dict[str, int] = {}
     scheduled: dict[str, int] = {}
+    windows = windows or []
+    deployed = last_deploy(windows)
 
     def inc(d: dict, k: str) -> None:
         d[k] = d.get(k, 0) + 1
@@ -517,14 +614,22 @@ def analyze_journal(entries: list[dict]) -> dict[str, int]:
                 msg = bytes(msg).decode("utf-8", "replace")
         if not isinstance(msg, str):
             continue
+        ts = int(d.get("__REALTIME_TIMESTAMP") or 0) / 1_000_000
         for c in log_categories(msg, unit):
+            if c == "unregistered" and ts and ts < deployed.get(unit, 0.0):
+                continue
             inc(counts, c)
         if unit.startswith(("chief-orch", "docker-mcp-gateway")):
+            planned = in_deploy(windows, unit, ts)
             if msg.startswith("Started "):
-                inc(starts, unit)
+                if not planned:
+                    inc(starts, unit)
             elif "Main process exited" in msg and (
                     "FAILURE" in msg or "code=killed" in msg or "code=dumped" in msg):
-                inc(crashes, unit)
+                graceful = planned and "FAILURE" not in msg and "code=killed" in msg and (
+                    "status=15/TERM" in msg or "status=2/INT" in msg)
+                if not graceful:
+                    inc(crashes, unit)
             elif "Scheduled restart job" in msg:
                 inc(scheduled, unit)
     for u in set(starts) | set(crashes) | set(scheduled):
@@ -565,7 +670,10 @@ def check_journal(cfg: dict, state: dict, r: Report, now: float) -> None:
         entries.append(d)
         if ts == upper:
             boundary.append(cursor)
-    counts = analyze_journal(entries)
+    windows = deploy_windows(cfg)
+    counts = analyze_journal(entries, windows)
+    if last_deploy(windows) and "unregistered" not in counts:
+        r.superseded.add("journal:unregistered")
 
     containers = state.get("_containers_current")
     if containers is not None:
@@ -1263,6 +1371,322 @@ async def temporal_checks(cfg: dict, state: dict, r: Report, now: float) -> None
               recovery="Ailelerin çalışma durumu yeniden kontrol edilebiliyor")
 
 
+# --------------------------------------------------------------------------- disk maintenance
+def free_bytes(cfg: dict) -> int:
+    s = os.statvfs(cfg["root"])
+    return s.f_bavail * s.f_frsize
+
+
+def docker_size(value: str) -> int:
+    m = re.fullmatch(r"\s*([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]*)\s*", str(value))
+    if not m:
+        raise ValueError("unknown docker size")
+    units = {"": 1, "b": 1, "kb": 1000, "mb": 1000 ** 2, "gb": 1000 ** 3, "tb": 1000 ** 4,
+             "kib": 1024, "mib": 1024 ** 2, "gib": 1024 ** 3, "tib": 1024 ** 4}
+    unit = m.group(2).lower()
+    if unit not in units:
+        raise ValueError("unknown docker size unit")
+    return int(float(m.group(1)) * units[unit])
+
+
+@contextlib.contextmanager
+def cleanup_lock(cfg: dict):
+    d = Path(cfg["state_dir"])
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with open(d / "disk-cleanup.lock", "a") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def den_idle(cfg: dict) -> str:
+    name = cfg["den_runner"]
+    p = subprocess.run(["docker", "inspect", "-f", "{{.State.Status}}", name],
+                       capture_output=True, text=True, timeout=10)
+    if p.returncode:
+        if "no such" in (p.stderr or "").lower():
+            return "absent"
+        return "unknown"
+    status = p.stdout.strip()
+    if status in ("exited", "created", "dead"):
+        return "stopped"
+    if status != "running":
+        return "unknown"
+    top = cmd(["docker", "top", name, "-eo", "pid,comm,args"], timeout=10)
+    if not top.strip():
+        return "unknown"
+    if "Runner.Worker" in top or "Runner.Worker" in top.replace(" ", ""):
+        return "busy"
+    if "Runner.Listener" not in top:
+        return "unknown"
+    # Do not prune while inner containers or builds are using the daemon.
+    inner = ["docker", "exec", name, "docker"]
+    if cmd(inner + ["ps", "-q"], timeout=10).strip():
+        return "busy"
+    if re.search(r"\b(docker(?:-buildx)?\s+(?:build|buildx|compose|pull)|buildkitd?\s+build)\b", top):
+        return "busy"
+    return "idle"
+
+
+def den_cache_bytes(cfg: dict) -> int:
+    out = cmd(["docker", "exec", cfg["den_runner"], "docker", "system", "df",
+               "--format", "{{json .}}"], timeout=30)
+    total = 0
+    seen = set()
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        kind = row.get("Type")
+        seen.add(kind)
+        if kind in ("Images", "Build Cache", "Containers"):
+            total += docker_size(row.get("Size", ""))
+    if not {"Images", "Build Cache"}.issubset(seen):
+        raise RuntimeError("incomplete docker cache report")
+    return total
+
+
+def maintain_den_cache(cfg: dict, force: bool = False) -> dict:
+    """Prune only unused images and build cache inside the isolated DEN CI daemon.
+    Never remove containers, volumes, or host images with a tag."""
+    status = den_idle(cfg)
+    if status != "idle":
+        result: dict[str, Any] = {"status": status}
+        return result
+    before = den_cache_bytes(cfg)
+    limit = int(cfg["den_cache_max"])
+    if before <= limit and not force:
+        return {"status": "within-limit", "before": before, "after": before}
+    inner = ["docker", "exec", cfg["den_runner"], "docker"]
+    # Recheck immediately before pruning; a job may have started during measurement.
+    if den_idle(cfg) != "idle":
+        return {"status": "busy", "before": before}
+    errors = []
+    commands = [
+        inner + ["builder", "prune", "--all", "--force"],
+        inner + ["image", "prune", "--all", "--force"],
+    ]
+    for c in commands:
+        if den_idle(cfg) != "idle":
+            errors.append("runner became busy")
+            break
+        try:
+            cmd(c, timeout=60)
+        except Exception as exc:
+            errors.append(type(exc).__name__)
+    after = den_cache_bytes(cfg)
+    return {"status": "over-limit" if after > limit else ("error" if errors else "pruned"),
+            "before": before, "after": after, "errors": errors}
+
+
+def process_names() -> set[str] | None:
+    try:
+        names: set[str] = set()
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            with contextlib.suppress(OSError):
+                name = Path("/proc", entry, "comm").read_text().strip()
+                names.add(name)
+                raw = Path("/proc", entry, "cmdline").read_bytes().split(b"\0")[:4]
+                args = [x.decode("utf-8", "replace") for x in raw if x]
+                for i, arg in enumerate(args):
+                    base = Path(arg).name
+                    if re.fullmatch(r"pip[0-9.]*", base) or (base == "pip" ):
+                        names.add("pip")
+                    if arg == "-m" and i + 1 < len(args) and args[i + 1] == "pip":
+                        names.add("pip")
+                    if base in ("npm", "npx", "npm-cli.js", "npx-cli.js"):
+                        names.add("npm")
+                    if base in ("uv", "uvx"):
+                        names.add("uv")
+        return names
+    except OSError:
+        return None
+
+
+def open_paths() -> list[str] | None:
+    """Return current directories and open files; fail closed if the scan fails."""
+    result: list[str] = []
+    try:
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            for base in (f"/proc/{pid}/cwd",):
+                with contextlib.suppress(OSError):
+                    result.append(os.readlink(base))
+            with contextlib.suppress(OSError):
+                for fd in os.listdir(f"/proc/{pid}/fd"):
+                    with contextlib.suppress(OSError):
+                        result.append(os.readlink(f"/proc/{pid}/fd/{fd}"))
+    except OSError:
+        return None
+    return result
+
+
+PROTECTED_NAME = re.compile(r"backup|export|restore|temporal|kaneo", re.I)
+
+
+def remove_cache_dir(path: Path, parent: Path, opened: list[str] | None) -> bool:
+    if opened is None:
+        return False
+    try:
+        if path.parent != parent or path.is_symlink() or not path.is_dir():
+            return False
+        resolved = path.resolve()
+        if resolved != parent.resolve() / path.name or path.stat().st_uid != os.getuid():
+            return False
+        if PROTECTED_NAME.search(str(resolved)):
+            return False
+        st = path.stat()
+        if os.path.ismount(path):
+            return False
+        for item in opened:
+            if item == str(resolved) or item.startswith(str(resolved) + "/"):
+                return False
+        # Refuse trees containing protected data or another filesystem.
+        for root, dirs, files in os.walk(path, followlinks=False):
+            for name in dirs + files:
+                child = Path(root) / name
+                if PROTECTED_NAME.search(name):
+                    return False
+                if child.is_symlink():
+                    continue
+                if child.lstat().st_dev != st.st_dev:
+                    return False
+        shutil.rmtree(path)
+        return True
+    except OSError:
+        return False
+
+
+def old_tree(path: Path, cutoff: float) -> bool:
+    try:
+        if path.lstat().st_mtime >= cutoff:
+            return False
+        for root, dirs, files in os.walk(path, followlinks=False):
+            for name in dirs + files:
+                if (Path(root) / name).lstat().st_mtime >= cutoff:
+                    return False
+        return True
+    except OSError:
+        return False
+
+
+def low_disk_cleanup(cfg: dict, now: float | None = None) -> dict:
+    now = time.time() if now is None else now
+    before = free_bytes(cfg)
+    minimum = int(cfg["disk_min"])
+    result: dict[str, Any] = {"before": before, "after": before, "actions": [], "errors": []}
+    if before >= minimum:
+        return result
+
+    def step(name: str, fn: Callable[[], Any]) -> None:
+        if free_bytes(cfg) >= minimum:
+            return
+        try:
+            fn()
+            result["actions"].append(name)
+        except Exception as exc:
+            result["errors"].append(name + ":" + type(exc).__name__)
+
+    def den() -> None:
+        result["den"] = maintain_den_cache(cfg, force=True)
+
+    step("den-ci-cache", den)
+    step("host-build-cache", lambda: cmd(["docker", "builder", "prune", "--force",
+                                           "--max-used-space", "500MB"], timeout=60))
+    step("host-dangling-images", lambda: cmd(["docker", "image", "prune", "--force"], timeout=60))
+
+    home = Path(cfg["home"])
+    procs = process_names()
+    opened = open_paths()
+    caches = [
+        (home / ".cache" / "pip", {"pip", "pip3"}),
+        (home / ".cache" / "uv", {"uv", "uvx"}),
+        (home / ".cache" / "go-build", {"go", "compile", "link"}),
+        (home / ".npm" / "_cacache", {"npm"}),
+    ]
+    for path, users in caches:
+        if procs is None or (procs & users):
+            continue
+        # A symlinked parent must not redirect cleanup outside the home directory.
+        if path.parent.is_symlink():
+            continue
+        step("cache-" + path.name,
+             lambda path=path: remove_cache_dir(path, path.parent, opened))
+
+    temp = Path(cfg["temp_root"])
+    user = pwd.getpwuid(os.getuid()).pw_name
+    pytest_dir = temp / ("pytest-of-" + user)
+    candidates: list[tuple[Path, Path]] = []
+    with contextlib.suppress(OSError):
+        for p in temp.iterdir():
+            if re.fullmatch(r"trivy-[0-9]+", p.name):
+                candidates.append((p, temp))
+        if pytest_dir.is_dir() and not pytest_dir.is_symlink():
+            for p in pytest_dir.iterdir():
+                if re.fullmatch(r"pytest-[0-9]+", p.name):
+                    candidates.append((p, pytest_dir))
+    for p, parent in candidates:
+        if free_bytes(cfg) >= minimum:
+            break
+        if p.name.startswith("trivy-") and (procs is None or "trivy" in procs):
+            continue
+        if old_tree(p, now - 6 * 3600):
+            step("old-temporary-data", lambda p=p, parent=parent: remove_cache_dir(p, parent, opened))
+    result["after"] = free_bytes(cfg)
+    return result
+
+
+def maintain_disk(cfg: dict, now: float, mode: str) -> dict:
+    if not cfg.get("disk_cleanup_enabled", False):
+        return {}
+    result: dict[str, Any] = {}
+    with cleanup_lock(cfg) as acquired:
+        if not acquired:
+            return {"status": "cleanup already running"}
+        try:
+            if free_bytes(cfg) < int(cfg["disk_min"]):
+                result["low_disk"] = low_disk_cleanup(cfg, now)
+                if "den" in result["low_disk"]:
+                    result["den"] = result["low_disk"]["den"]
+            if mode in ("watchdog", "den-cache") and "den" not in result:
+                result["den"] = maintain_den_cache(cfg)
+        except Exception as exc:
+            result["error"] = type(exc).__name__
+        d = Path(cfg["state_dir"])
+        with locked(d / "deploy-windows.lock"):
+            previous = load_state(d / "disk-maintenance.json")
+            previous.update(result)
+            previous["time"] = now
+            if "error" not in result:
+                previous.pop("error", None)
+            save_state(d / "disk-maintenance.json", previous)
+    return result
+
+
+def report_den_cache(cfg: dict, r: Report) -> None:
+    d = Path(cfg["state_dir"])
+    try:
+        data = load_state(d / "disk-maintenance.json").get("den", {})
+    except Exception:
+        return
+    status = data.get("status")
+    if status in ("over-limit", "error"):
+        r.add("den-cache", "den-cache", "DEN CI çalıştırıcısının Docker önbelleği sınırın altına indirilemedi",
+              recovery="DEN CI çalıştırıcısının Docker önbelleği yeniden sınırın altında")
+        r.checked.add("den-cache")
+    elif status in ("within-limit", "pruned", "absent"):
+        r.checked.add("den-cache")
+
+
 # --------------------------------------------------------------------------- runners
 def collect_full(cfg: dict, state: dict, now: float) -> Report:
     r = Report()
@@ -1303,6 +1727,42 @@ def collect_full(cfg: dict, state: dict, now: float) -> Report:
     return r
 
 
+DISPATCH_DONE_RE = re.compile(r"vm_dispatch completed: family=(\S+) card=(\S+) status=(\S+)")
+DISPATCH_WINDOW_S = 15 * 60
+DISPATCH_MIN_ATTEMPTS = 5
+DISPATCH_FAILURE_RATIO = 0.5
+
+
+def dispatch_outcomes(lines: list[str]) -> tuple[int, int]:
+    """(attempts, failures) from vm_dispatch completion log lines."""
+    attempts = failures = 0
+    for line in lines:
+        m = DISPATCH_DONE_RE.search(line)
+        if not m:
+            continue
+        attempts += 1
+        if m.group(3).strip().lower() not in ("ok", "done", "completed"):
+            failures += 1
+    return attempts, failures
+
+
+def check_dispatch_failure_rate(cfg: dict, r: Report, now: float,
+                               reader: Callable[[float, float], list[str]] | None = None) -> None:
+    """Alert when more than half of the dispatch attempts in the last 15 minutes failed (at least 5 attempts)."""
+    if reader is None:
+        def reader(since: float, until: float) -> list[str]:
+            return cmd(["journalctl", "--no-pager", "-o", "cat", "-u", "chief-orch*",
+                        f"--since=@{since:.0f}", f"--until=@{until:.0f}"], timeout=60, check=False).splitlines()
+    attempts, failures = dispatch_outcomes(reader(now - DISPATCH_WINDOW_S, now))
+    r.checked.add("dispatch")
+    if attempts >= DISPATCH_MIN_ATTEMPTS and failures / attempts > DISPATCH_FAILURE_RATIO:
+        pct = round(100 * failures / attempts)
+        r.add("dispatch", "dispatch:failure-rate",
+              f"Son 15 dakikada {attempts} dispatch denemesinin {failures} tanesi başarısız (%{pct}); "
+              "dispatch altyapısını (DNS, agy parametreleri, konuşma kimlikleri) kontrol edin",
+              recovery="Dispatch başarısızlık oranı yeniden %50 veya altında")
+
+
 def collect_watchdog(cfg: dict, state: dict, now: float) -> Report:
     r = Report()
     r.checked.add("watchdog-check")
@@ -1321,6 +1781,11 @@ def collect_watchdog(cfg: dict, state: dict, now: float) -> Report:
         r.add("core-containers", "container:ah-postgres", "ah-postgres konteyneri kontrol edilemedi",
               recovery="ah-postgres konteyneri yeniden çalışıyor")
     check_postgres(r)
+    try:
+        check_dispatch_failure_rate(cfg, r, now)
+    except Exception:
+        r.add("dispatch", "check:dispatch", "Dispatch başarısızlık oranı kontrol edilemedi",
+              recovery="Dispatch başarısızlık oranı yeniden kontrol edilebiliyor")
     if watchdog_temporal_health(cfg):
         r.checked.add("temporal")
     else:
@@ -1367,6 +1832,7 @@ def execute(cfg: dict, mode: str = "full", dry_run: bool = False,
         with locked(directory / "state.lock"):
             snapshot = load_state(path)
         work = copy.deepcopy(snapshot)
+        maintenance = maintain_disk(cfg, now, mode)
         if mode == "watchdog":
             # Watchdog notification is short; serialize it completely with other deliveries.
             report = collect_watchdog(cfg, work, now)
@@ -1379,9 +1845,20 @@ def execute(cfg: dict, mode: str = "full", dry_run: bool = False,
                     if field in work:
                         latest[field] = work[field]
                 latest["last_main_run"] = now
+            if maintenance:
+                report_den_cache(cfg, report)
+                if mode == "watchdog" and ("low_disk" in maintenance or
+                                           "disk" in latest.get("active", {})):
+                    try:
+                        check_disk(cfg, report)
+                    except Exception:
+                        report.checked.discard("disk")
             result = notify(latest, report, send)
             save_state(path, latest)
-    return {"mode": mode, **result}
+    output = {"mode": mode, **result}
+    if maintenance:
+        output["disk_maintenance"] = maintenance
+    return output
 
 
 def run_test(cfg: dict, phase: str, sender: Callable[[str], dict] | None = None) -> dict:
@@ -1401,12 +1878,57 @@ def run_test(cfg: dict, phase: str, sender: Callable[[str], dict] | None = None)
     return {"mode": "test-" + phase, **result}
 
 
+def running_agy() -> bool:
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            comm = Path("/proc", pid, "comm").read_text().strip()
+            args = [a.decode("utf-8", "replace") for a in
+                    Path("/proc", pid, "cmdline").read_bytes().split(b"\0") if a]
+        except OSError:
+            continue
+        if comm.startswith("agy"):
+            return True
+        if len(args) >= 2 and Path(args[0]).name in ("bash", "sh") and Path(args[1]).name == "agy_dispatch.sh":
+            return True
+    return False
+
+
+def restart_deploy(cfg: dict, units: list[str], dry_run: bool = False) -> dict:
+    """Called by the deployment process while it holds the shared deployment lock."""
+    validate_deploy_units(units)
+    if dry_run:
+        return {"mode": "restart-deploy", "dry_run": True, "units": units}
+    if running_agy():
+        raise RuntimeError("deployment refused: an agent session is running")
+    revision = cmd(["git", "-C", cfg["runtime"], "rev-parse", "HEAD"], check=False).strip()
+    ident = begin_deploy(cfg, units, revision)
+    success = False
+    try:
+        p = subprocess.run(["sudo", "-n", "systemctl", "restart", *units],
+                           capture_output=True, text=True, timeout=120)
+        success = p.returncode == 0
+        if success:
+            for u in units:
+                if cmd(["systemctl", "is-active", u], check=False).strip() != "active":
+                    success = False
+    finally:
+        end_deploy(cfg, ident, success)
+    if not success:
+        raise RuntimeError("deployment restart failed")
+    return {"mode": "restart-deploy", "deployment": ident, "revision": revision, "success": True}
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Independent VM health monitoring")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--watchdog", action="store_true")
     g.add_argument("--test-alert", action="store_true")
     g.add_argument("--test-recovery", action="store_true")
+    g.add_argument("--den-cache", action="store_true", help="enforce the DEN CI Docker cache limit")
+    g.add_argument("--restart-deploy", nargs="+", metavar="UNIT",
+                   help="restart orchestrator services and record a planned deployment")
     p.add_argument("--dry-run", action="store_true", help="print findings without sending or saving")
     p.add_argument("--config", help="optional JSON settings file")
     args = p.parse_args(argv)
@@ -1420,7 +1942,12 @@ def main(argv: list[str] | None = None) -> int:
         cfg.update(json.loads(Path(config_path).read_text(encoding="utf-8")))
     if (args.test_alert or args.test_recovery) and args.dry_run:
         p.error("test notifications cannot be combined with --dry-run")
-    if args.test_alert or args.test_recovery:
+    if args.restart_deploy:
+        result = restart_deploy(cfg, args.restart_deploy, args.dry_run)
+    elif args.den_cache:
+        result = {"mode": "den-cache"} if args.dry_run else {
+            "mode": "den-cache", "disk_maintenance": maintain_disk(cfg, time.time(), "den-cache")}
+    elif args.test_alert or args.test_recovery:
         result = run_test(cfg, "alert" if args.test_alert else "recovery")
     else:
         result = execute(cfg, "watchdog" if args.watchdog else "full", args.dry_run)

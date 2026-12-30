@@ -1,0 +1,11 @@
+[Unit]
+Description=Check the DEN CI runner Docker cache every two minutes
+
+[Timer]
+OnBootSec=1min
+OnCalendar=*:0/2
+AccuracySec=10s
+Unit=vm-den-cache.service
+
+[Install]
+WantedBy=timers.target

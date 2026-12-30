@@ -9,6 +9,7 @@ import os
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -36,7 +37,8 @@ def cfg(tmp_path):
     env.write_text("TELEGRAM_BOT_TOKEN=fake-token\nTELEGRAM_ALLOWED_CHAT_ID=123456\n")
     c.update(state_dir=str(tmp_path / "state"), report=str(tmp_path / "report.md"),
              legacy_state=str(tmp_path / "legacy.json"), telegram_env=str(env),
-             home=str(tmp_path), runtime=str(tmp_path))
+             home=str(tmp_path), runtime=str(tmp_path),
+             disk_cleanup_enabled=False, temp_root=str(tmp_path / "tmp"))
     return c
 
 
@@ -142,15 +144,19 @@ def test_telegram_uses_existing_owner_chat_and_hides_errors(cfg, monkeypatch):
         seen.append(req)
         return Response()
 
+    from orchestrator import telegram_send as ts
+    monkeypatch.setattr(ts, "BACKOFF_SECONDS", ())
     monkeypatch.setattr(h.urllib.request, "urlopen", open_)
     assert h.send_telegram(cfg, "merhaba")["message_id"] == 7
-    body = json.loads(seen[0].data)
+    body = urllib.parse.parse_qs(seen[0].data.decode())
+    body = {k: v[0] for k, v in body.items()}
     assert body["chat_id"] == "123456"
     assert seen[0].full_url.endswith("/botfake-token/sendMessage")
 
     def bad(req, timeout):
         raise urllib.error.URLError(req.full_url)
     monkeypatch.setattr(h.urllib.request, "urlopen", bad)
+    monkeypatch.setattr(ts, "resolve_public", lambda *a, **k: [])
     with pytest.raises(RuntimeError) as e:
         h.send_telegram(cfg, "merhaba")
     assert "fake-token" not in str(e.value)

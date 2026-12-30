@@ -54,7 +54,13 @@ if [[ -z "$CONV" && -s "$STATE_DIR/$FAM.conversation" ]]; then
   CONV="$(cat "$STATE_DIR/$FAM.conversation")"
 fi
 
-ARGS=(-p "$PROMPT" --output-format json --print-timeout "$TIMEOUT" --effort "$EFFORT" --mode "$MODE" --sandbox)
+ARGS=(-p "$PROMPT" --output-format json --print-timeout "$TIMEOUT" --mode "$MODE" --sandbox)
+# agy 1.6.6 rejects --effort for models whose name already encodes the effort tier (e.g. gemini-4-neon-xhigh).
+# Effort stays mandatory and validated above (fail closed); only the CLI flag is omitted in that case.
+case "$MODEL" in
+  *-"$EFFORT") ;;
+  *) ARGS+=(--effort "$EFFORT") ;;
+esac
 [[ -n "$MODEL" ]] && ARGS+=(--model "$MODEL")
 [[ -n "$CONV" ]] && ARGS+=(--conversation "$CONV")
 [[ -f "$SCHEMA" ]] && ARGS+=(--json-schema "$SCHEMA")
@@ -86,18 +92,40 @@ if [[ -n "$RECOVERED" ]]; then
 fi
 ARGS[1]="$PROMPT"$'\n\n'"$ISOLATION_NOTE"
 
-set +e
-(
-  cd "$WORK_DIR" || exit 2
-  export PATH="$RUN_DIR/bin:$PATH"
-  export CHIEF_WORK_DIR="$WORK_DIR" CHIEF_DISPATCH_WORKSPACE="$WORK_DIR"
-  CHIEF_FAMILY="$FAM" agy "${ARGS[@]}"
-) > "$RAW" 2> "$RESULT_DIR/$FAM-$TS.err"
-RC=$?
-set -e
+run_agy() {
+  set +e
+  (
+    cd "$WORK_DIR" || exit 2
+    export PATH="$RUN_DIR/bin:$PATH"
+    export CHIEF_WORK_DIR="$WORK_DIR" CHIEF_DISPATCH_WORKSPACE="$WORK_DIR"
+    CHIEF_FAMILY="$FAM" agy "${ARGS[@]}"
+  ) > "$RAW" 2> "$RESULT_DIR/$FAM-$TS.err"
+  RC=$?
+  set -e
+}
+run_agy
+# A stored family conversation that agy no longer knows fails every later dispatch of that family
+# ("conversation ... not found"). Drop the stale pointer and start one fresh conversation instead.
+STALE_CONV=""
+if (( RC != 0 )) && [[ -n "$CONV" ]] && grep -q "conversation .* not found" "$RAW" "$RESULT_DIR/$FAM-$TS.err" 2>/dev/null; then
+  STALE_CONV="$CONV"
+  FRESH=()
+  skip=0
+  for (( i=0; i<${#ARGS[@]}; i++ )); do
+    if (( skip )); then skip=0; continue; fi
+    if [[ "${ARGS[$i]}" == "--conversation" ]]; then skip=1; continue; fi
+    FRESH+=("${ARGS[$i]}")
+  done
+  ARGS=("${FRESH[@]}")
+  CONV=""
+  if [[ -f "$STATE_DIR/$FAM.conversation" && "$(cat "$STATE_DIR/$FAM.conversation")" == "$STALE_CONV" ]]; then
+    rm -f "$STATE_DIR/$FAM.conversation"
+  fi
+  run_agy
+fi
 if [[ ! -e "$RAW" ]]; then : > "$RAW"; fi
 
-python3 - "$RAW" "$OUT" "$FAM" "$ORDER" "$RC" "$STATE_DIR/$FAM.conversation" "$WORK_DIR" <<'PY'
+python3 - "$RAW" "$OUT" "$FAM" "$ORDER" "$RC" "$STATE_DIR/$FAM.conversation" "$WORK_DIR" "$STALE_CONV" <<'PY'
 import json, sys
 raw, out, fam, order, rc, convfile, workspace = sys.argv[1:8]
 rc = int(rc)
@@ -110,7 +138,8 @@ if isinstance(data, dict):
     for k in ("conversation_id", "conversationId", "session_id"):
         if data.get(k):
             conv = data[k]; break
-if conv:
+stale = sys.argv[8] if len(sys.argv) > 8 else ""
+if conv and not (stale and conv == stale and rc != 0):
     open(convfile, "w").write(conv)
 json.dump({"family": fam, "order": order, "exit_code": rc, "conversation_id": conv,
            "workspace": workspace,

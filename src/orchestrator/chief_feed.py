@@ -2055,6 +2055,10 @@ async def chief_feed_next_approved_order(
         board_attempts = {str(a).strip() for a in (board_seen_attempt_keys or []) if a}
 
     from . import model_routing as _mr
+    from . import quota_governor as _qg
+
+    qstate = _qg.get_current_quota_state()
+    in_red = isinstance(qstate, dict) and str(qstate.get("band") or "").upper() == _qg.BAND_RED
 
     skipped_attempts: set[str] = set()
     skipped_cards: set[str] = set()
@@ -2079,7 +2083,26 @@ async def chief_feed_next_approved_order(
         if nxt is None:
             return None
         try:
-            return attach_open_debt_to_approved_order(family, nxt)
+            enriched = attach_open_debt_to_approved_order(family, nxt)
+            if in_red:
+                # RED band: feed priority queues (stalled backlog first, then gate debt) and T1/T2 work;
+                # pause brand-new non-priority feature sets so quota is preserved without idling chiefs.
+                ck_l = str(enriched.get("card_key") or "").lower()
+                op_l = str(enriched.get("order_path") or "").lower()
+                has_debt = bool(enriched.get("debt_ids"))
+                is_priority = ("stalled" in op_l) or ("priority" in op_l) or bool(enriched.get("stalled"))
+                rd = enriched.get("routing_decision") if isinstance(enriched.get("routing_decision"), dict) else {}
+                tier_u = str(rd.get("tier") or "").upper()
+                is_new_feature_set = ("ba-mvp-" in op_l) and not has_debt and not is_priority
+                if is_new_feature_set and tier_u not in ("T1", "T2"):
+                    ak = str(nxt.get("attempt_key") or "")
+                    ck = str(nxt.get("card_key") or "").strip().upper()
+                    if ak:
+                        skipped_attempts.add(ak)
+                    if ck:
+                        skipped_cards.add(ck)
+                    continue
+            return enriched
         except _mr.MissingRoutingDecisionError as exc:
             ck = str(nxt.get("card_key") or "").strip().upper()
             ak = str(nxt.get("attempt_key") or "")
@@ -2105,6 +2128,17 @@ async def chief_feed_enqueue_order(family: str, order: dict[str, Any]) -> dict[s
 def ba_mvp_iteration_generate(payload: dict[str, Any]) -> dict[str, Any]:
     env_cfg = _cfg_mod.chief_feed_env()
     fam_u = str(payload.get("family") or "").strip().upper()
+    from . import quota_governor as _qg
+    qstate = _qg.get_current_quota_state()
+    if isinstance(qstate, dict) and str(qstate.get("band") or "").upper() == _qg.BAND_RED:
+        open_debts = _read_open_debts(fam_u)
+        if not open_debts:
+            return {
+                "status": "paused_quota_red",
+                "family": fam_u,
+                "reason": "new feature sets paused during RED quota band",
+                "route_via_gate_a": False,
+            }
     refs_path = str(payload.get("ba_refs_path") or "").strip() or env_cfg["ba_refs_path"]
     explicit_roots = env_cfg.get("explicit_family_repo_roots") or {}
     sandbox_features_mode = bool(env_cfg.get("ba_features_dir_overridden")) and not payload.get("family_repo_root") and fam_u not in explicit_roots
