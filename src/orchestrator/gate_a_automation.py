@@ -241,6 +241,8 @@ CANONICAL_REPO_MAP: dict[str, set[str]] = {
         "COPUR/EV_PNC_infra-modules",
     },
     "SMD": {"COPUR/SmartDock"},
+    "ORCH": {"COPUR/chief-orchestrator"},
+    "AOUI": {"COPUR/agentive-orchestrator-ui"},
     "XBF": {"COPUR/AgentiveArchitectureFW_v3"},
 }
 

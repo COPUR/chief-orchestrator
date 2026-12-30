@@ -45,6 +45,9 @@ CHIEF_FEED_FAMILIES: tuple[str, ...] = (
 
 ARCHITECTURE_FEED_FAMILIES: tuple[str, ...] = ("PLT-BA", "BDAT-BA")
 
+# Card families whose orders carry the host chief in "Family:" (e.g. AOUI orders say Family: PLT).
+CARD_PREFIX_FEED_FAMILIES: frozenset[str] = frozenset({"ORCH", "AOUI", "SMD", "XBF", "ELMS", "LP"})
+
 FEED_IDLE_SA = SearchAttributeKey.for_bool("FeedIdle")
 FEED_NEXT_CARD_SA = SearchAttributeKey.for_keyword("FeedNextCard")
 FEED_BRANCH_SA = SearchAttributeKey.for_keyword("FeedBranch")
@@ -190,9 +193,15 @@ def build_chief_feed_schedule_specs(
             "family": fam,
             "interval_s": int(interval_s),
             "paused": bool(paused),
-            "task_queue": f"chief-{fam.lower()}",
+            "task_queue": _feed_task_queue(fam),
         }
     return specs
+
+
+def _feed_task_queue(family: str) -> str:
+    from . import kaneo_backlog as _kb
+
+    return _kb.feed_task_queue(family)
 
 
 def resolve_active_feed_families(env_cfg: Mapping[str, Any] | None = None) -> tuple[str, ...]:
@@ -204,6 +213,11 @@ def resolve_active_feed_families(env_cfg: Mapping[str, Any] | None = None) -> tu
     services_architecture = not cfg_data.get("active_families_explicit", False) and bool(cfg_data.get("include_architecture_feeds", not cfg_data.get("active_families")))
     if services_architecture:
         active.extend(f for f in ARCHITECTURE_FEED_FAMILIES if f not in active)
+    # Card families without their own chief get their own schedule on the host chief's queue.
+    from . import kaneo_backlog as _kb
+
+    if not cfg_data.get("active_families_explicit", False):
+        active.extend(f for f in _kb.CARD_FEED_FAMILIES if f not in active)
     return tuple(active)
 
 
@@ -673,8 +687,10 @@ async def enqueue_order_to_chief_async(
     ledger: DurableFeedLedger | None = None,
 ) -> dict[str, Any]:
     """Async variant of enqueue_order_to_chief for Temporal async activities."""
+    from . import kaneo_backlog as _kb
+
     fam_u = str(family or "").strip().upper()
-    wf_id = f"chief-{fam_u}"
+    wf_id = f"chief-{_kb.host_chief(fam_u)}"
     payload = _build_enqueue_payload(order)
     sfn = signaller or _RUNTIME_HOOKS.get("signaller") or _async_chief_signaller
     res = sfn(wf_id, "enqueue", payload)
@@ -2107,8 +2123,8 @@ def find_next_approved_order_for_family(
         card_u = card_key.upper()
         order_fam = (fam_m.group(1).strip().upper() if fam_m else card_u.partition("-")[0])
         if order_fam != fam_u:
-            # SmartDock and the architecture family use the existing platform chief.
-            delegated = fam_u == "PLT" and order_fam in ("SMD", "XBF") and card_u.partition("-")[0] == order_fam
+            # Card families with their own feed schedule select orders by card prefix.
+            delegated = fam_u in CARD_PREFIX_FEED_FAMILIES and card_u.partition("-")[0] == fam_u
             if not delegated:
                 continue
             if hold_dir is not None and _is_family_held(pathlib.Path(hold_dir), order_fam):
@@ -2289,7 +2305,42 @@ def attach_open_debt_to_approved_order(
 @activity.defn(name="chief_feed_inspect_board")
 async def chief_feed_inspect_board(family: str) -> dict[str, Any]:
     env_cfg = _cfg_mod.chief_feed_env()
-    return await inspect_chief_board_async(family, hold_dir=env_cfg["hold_dir"])
+    from . import kaneo_backlog as _kb
+
+    fam_u = str(family or "").strip().upper()
+    host = _kb.host_chief(fam_u)
+    board = await inspect_chief_board_async(host, hold_dir=env_cfg["hold_dir"])
+    if host == "CBDC" and board.get("chief_not_running"):
+        started = await _ensure_chief_workflow("CBDC", "chief-cbdc")
+        if started:
+            board = await inspect_chief_board_async(host, hold_dir=env_cfg["hold_dir"])
+    if host != fam_u and isinstance(board, dict):
+        board = {**board, "family": fam_u, "host_chief": host}
+        queued_raw = board.get("queued")
+        queued = len(queued_raw) if isinstance(queued_raw, list) else int(queued_raw or 0)
+        # A delegated family may place one order behind the host chief's running card.
+        if not board.get("board_unreadable") and not board.get("held") and queued == 0:
+            board["idle"] = True
+        board["family_held"] = _is_family_held(pathlib.Path(env_cfg["hold_dir"]), fam_u)
+        if board["family_held"]:
+            board["idle"] = False
+            board["held"] = True
+    return board
+
+
+async def _ensure_chief_workflow(chief: str, task_queue: str) -> bool:
+    """Start the long-lived chief-<CHIEF> ChiefWorkflow when it has never run (idempotent)."""
+    try:
+        cli = await _client_mod.connect()
+        await cli.start_workflow(
+            "ChiefWorkflow",
+            {"chief": chief, "wip": 1, "queue": []},
+            id=f"chief-{chief}",
+            task_queue=task_queue,
+        )
+        return True
+    except Exception as exc:  # already started by a concurrent tick, or Temporal unavailable
+        return "already" in str(exc).lower()
 
 
 @activity.defn(name="chief_feed_next_approved_order")
@@ -2303,7 +2354,7 @@ async def chief_feed_next_approved_order(
     board_cards: set[str] = set()
     board_attempts: set[str] = set()
     if board_seen_card_keys is None and board_seen_attempt_keys is None:
-        board = await inspect_chief_board_async(family, hold_dir=env_cfg["hold_dir"])
+        board = await chief_feed_inspect_board(family)
         if board.get("board_unreadable") or not board.get("idle", False):
             return None
         board_cards = {str(c).strip().upper() for c in (board.get("seen_card_keys") or []) if c}
@@ -2485,6 +2536,10 @@ async def chief_feed_enqueue_order(family: str, order: dict[str, Any]) -> dict[s
 def ba_mvp_iteration_generate(payload: dict[str, Any]) -> dict[str, Any]:
     env_cfg = _cfg_mod.chief_feed_env()
     fam_u = str(payload.get("family") or "").strip().upper()
+    from . import kaneo_backlog as _kb
+    if _kb.is_delegated(fam_u):
+        # Card families are fed from their Kaneo backlog cards, not from new BA increments.
+        return {"status": "card_family_backlog_feed", "family": fam_u, "route_via_gate_a": False}
     from . import quota_governor as _qg
     qstate = _qg.get_current_quota_state()
     if isinstance(qstate, dict) and str(qstate.get("band") or "").upper() == _qg.BAND_RED:
@@ -2614,6 +2669,19 @@ class ChiefFeedWorkflow:
             except Exception:
                 pass
 
+        if workflow.patched("feed-kaneo-backlog-conversion-v1"):
+            # Queued Kaneo cards without an intake order become Gate A drafts (Gate A stays non-blocking).
+            try:
+                conv = await workflow.execute_activity(
+                    "chief_feed_convert_kaneo_backlog",
+                    self._family,
+                    start_to_close_timeout=timedelta(minutes=2),
+                    retry_policy=RetryPolicy(maximum_attempts=2),
+                )
+                self._converted = list((conv or {}).get("converted") or [])
+            except Exception:
+                self._converted = []
+
         board = await workflow.execute_activity(
             "chief_feed_inspect_board",
             self._family,
@@ -2633,6 +2701,14 @@ class ChiefFeedWorkflow:
         held = bool(board.get("held", False))
         explicit_idle = (board["idle"] is True) if "idle" in board else (running == 0 and queued == 0)
         self._idle = bool(explicit_idle and running == 0 and queued == 0 and not held)
+        if (
+            workflow.patched("feed-kaneo-backlog-conversion-v1")
+            and isinstance(board, dict)
+            and board.get("host_chief")
+            and not board.get("board_unreadable", False)
+        ):
+            # Delegated card family: one order may wait behind the host chief's running card.
+            self._idle = bool(explicit_idle and queued == 0 and not held)
 
         if not self._idle or held:
             self._branch = "none"
@@ -3426,3 +3502,32 @@ def chief_feed_cap_rework_intake(payload: dict[str, Any]) -> dict[str, Any]:
         outcome_reader=lambda fam, pending: read_cap_rework_outcome(fam, pending, env_cfg),
         pending_timeout_s=float(env_cfg.get("cap_rework_pending_timeout_s", 7200)),
     )
+
+
+@activity.defn(name="chief_feed_convert_kaneo_backlog")
+def chief_feed_convert_kaneo_backlog(family: str) -> dict[str, Any]:
+    """Turn queued Kaneo cards of this family that have no intake order into Gate A order drafts."""
+    from . import kaneo_backlog as _kb
+
+    env_cfg = _cfg_mod.chief_feed_env()
+    fam_u = str(family or "").strip().upper()
+    quota_band = None
+    try:
+        from . import quota_governor as _qg
+
+        qstate = _qg.get_current_quota_state()
+        if isinstance(qstate, dict) and qstate.get("band"):
+            quota_band = str(qstate.get("band")).upper()
+    except Exception:
+        quota_band = None
+    ledger = DurableFeedLedger(env_cfg["ledger_path"])
+    try:
+        return _kb.convert_backlog_cards(
+            fam_u,
+            orders_dir=env_cfg["orders_dir"],
+            approvals_path=env_cfg["approvals_path"],
+            seen_card_keys=ledger.seen_card_keys(),
+            quota_band=quota_band if quota_band in ("GREEN", "AMBER", "RED") else None,
+        )
+    except Exception as exc:  # conversion failure never blocks dispatch of approved orders
+        return {"status": "conversion_failed", "family": fam_u, "error": _redact_error(f"{type(exc).__name__}: {exc}")[:300]}
