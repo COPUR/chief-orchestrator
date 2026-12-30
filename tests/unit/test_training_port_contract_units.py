@@ -155,7 +155,7 @@ def test_training_controller_failure_branches_budget_eval_mismatch_release_verif
     eval_sha = hashlib.sha256(eval_file.read_bytes()).hexdigest()
     cfg["training"]["locked_eval"]["sha256"] = eval_sha
 
-    # Paid compute refused without Ali's recorded approval
+    # Paid compute refused without owner's recorded approval
     cfg["training"]["runtime"]["attempts"] = [{"adapter": "paid_vm", "tier": "gpu_24g"}]
     cfg["training"]["runtime"]["adapters"]["paid_vm"] = {"accelerator": "gpu", "billing_class": "paid"}
     paid_adapter = TP.FakeNeutralRuntimeAdapter(adapter_id="paid_vm", accelerator="gpu")
@@ -187,3 +187,11 @@ def test_training_controller_failure_branches_budget_eval_mismatch_release_verif
     auth_err = TP.FakeNeutralRuntimeAdapter(adapter_id="auth", inject_auth_error=True)
     with pytest.raises(TP.AuthFailed):
         auth_err.provision(TP.RuntimeSpec("r2", "gpu", ("gpu_24g",), "neutral:5"))
+
+
+def test_training_port_feature_parses_scenarios():
+    feature = ROOT / "tests" / "acceptance" / "features" / "plt" / "34_provider_agnostic_training_port.feature"
+    text = feature.read_text(encoding="utf-8")
+    assert "@PLT-310" in text and "@ORCH-53" in text
+    scenarios = [line.strip() for line in text.splitlines() if line.strip().startswith("Scenario:")]
+    assert len(scenarios) == 4
