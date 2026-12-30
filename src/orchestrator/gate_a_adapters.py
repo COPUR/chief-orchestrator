@@ -6,6 +6,7 @@ import json
 import re
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -69,6 +70,7 @@ class SubprocessProviderAdapter:
         timeout_s: int = 120,
         runner: CommandRunner | None = None,
         repo_registry: Any = None,
+        review_trim_chars: int | None = None,
     ) -> None:
         if not command_template:
             raise ValueError("command_template must be configured")
@@ -76,6 +78,7 @@ class SubprocessProviderAdapter:
         self._timeout_s = min(int(timeout_s), 240)
         self._runner = runner or _default_subprocess_runner
         self._repo_registry = repo_registry
+        self._review_trim_chars = review_trim_chars
 
     def _build_cmd(self, role_cfg: RoleModelConfig) -> list[str]:
         return [
@@ -92,28 +95,101 @@ class SubprocessProviderAdapter:
             from orchestrator.gate_a_automation import _is_valid_repo_relative_feature
             if _is_valid_repo_relative_feature(draft.feature_path) and Path(target_feature).is_file():
                 gaps.remove("missing_gherkin_feature")
-        card_ctx = (draft.card_text or "")[:1500]
-        prompt = (
-            f"Role: gate_a_checker. Evaluate card {draft.card_key} ({draft.target_repo}). "
-            f"Context: {card_ctx} "
-            'Return strict JSON: {"gaps": ["..."]}.'
-        ) + workspace_context
-        rc, stdout, _ = self._runner(self._build_cmd(role_cfg), prompt, self._timeout_s)
-        if rc == 124:
-            return gaps + ["provider_timeout"]
-        if rc != 0:
-            return gaps + [f"provider_exit_{rc}"]
+        from orchestrator import gate_a_review_context as RC
+
         try:
-            payload: Any = _parse_provider_json_verdict(stdout)
-        except ValueError:
-            return gaps + ["provider_invalid_json"]
-        if not isinstance(payload, dict) or not isinstance(payload.get("gaps"), list):
-            return gaps + ["provider_invalid_json"]
+            docs, notices, order = RC.collect_review_documents(draft)
+            decision = RC.reviewer_routing(role_cfg, draft, order)
+            budget = RC.input_budget(decision)
+        except (OSError, ValueError, RuntimeError, KeyError):
+            return gaps + ["provider_unavailable: reviewer context or routing decision unavailable"]
+
+        content = RC.render_documents(docs)
+        metadata: dict[str, Any] = {
+            "context_window": int(decision["context_window"]),
+            "input_budget_tokens": budget,
+            "routing_source": decision.get("source", ""),
+            "documents": [{"name": label, "chars": len(text)} for label, text in docs],
+            "sections": 1,
+            "trimmed": False,
+        }
+        unreadable = [n for n in notices if "could not be read" in n]
+        if unreadable:
+            metadata["unreadable"] = unreadable
+        holder = RC.REVIEW_CONTEXT.get()
+        if holder is not None:
+            holder.clear()
+            holder.update(metadata)
+
+        def record(update: dict[str, Any]) -> None:
+            metadata.update(update)
+            if holder is not None:
+                holder.clear()
+                holder.update(metadata)
+
+        note_text = ("\n" + "\n".join(notices) + "\n") if notices else ""
+
+        def make_prompt(body: str, section: str = "", disclosure: str = "") -> str:
+            return (
+                f"Role: gate_a_checker. Evaluate card {draft.card_key} ({draft.target_repo}). "
+                f"Context: {body} "
+                f"{section}{disclosure}{note_text}"
+                'Return strict JSON: {"gaps": ["..."]}.'
+            ) + workspace_context
+
+        disclosure = ""
+        if self._review_trim_chars is not None and len(content) > self._review_trim_chars:
+            content, trimmed = RC.trim_content(content, self._review_trim_chars)
+            disclosure = RC.trim_notice(trimmed)
+            record({"trimmed": True, "trim": trimmed})
+
+        prompt = make_prompt(content, disclosure=disclosure)
+        prompts = [prompt]
+        if RC.estimate_tokens(prompt) > budget:
+            empty_overhead = RC.estimate_tokens(make_prompt("", section=(
+                "\nThis is section 999999 of 999999 of one review. The complete content is divided across "
+                "consecutive sections; do not report content as missing merely because this section ends.\n"
+            ), disclosure=disclosure))
+            part_budget = budget - empty_overhead - 16
+            try:
+                parts = RC.split_text(content, part_budget)
+            except ValueError:
+                return gaps + ["provider_unavailable: reviewer context window cannot fit the review prompt"]
+            prompts = []
+            for i, part in enumerate(parts, 1):
+                section = (
+                    f"\nThis is section {i} of {len(parts)} of one review. The complete content is divided across "
+                    "consecutive sections; do not report content as missing merely because this section ends.\n"
+                )
+                prompts.append(make_prompt(part, section=section, disclosure=disclosure))
+            if any(RC.estimate_tokens(p) > budget for p in prompts):
+                return gaps + ["provider_unavailable: reviewer context window cannot fit the review prompt"]
+            record({"sections": len(prompts)})
+
         combined = list(gaps)
-        for item in payload["gaps"]:
-            s = str(item).strip()
-            if s and s not in combined:
-                combined.append(s)
+        started = time.monotonic()
+        for index, current in enumerate(prompts):
+            timeout_s = self._timeout_s
+            if len(prompts) > 1 and index > 0:
+                remaining = int(min(900, self._timeout_s * 2) - (time.monotonic() - started))
+                if remaining <= 0:
+                    return combined + ["provider_timeout"]
+                timeout_s = min(timeout_s, remaining)
+            rc, stdout, _ = self._runner(self._build_cmd(role_cfg), current, timeout_s)
+            if rc == 124:
+                return (gaps if index == 0 else combined) + ["provider_timeout"]
+            if rc != 0:
+                return (gaps if index == 0 else combined) + [f"provider_exit_{rc}"]
+            try:
+                payload: Any = _parse_provider_json_verdict(stdout)
+            except ValueError:
+                return (gaps if index == 0 else combined) + ["provider_invalid_json"]
+            if not isinstance(payload, dict) or not isinstance(payload.get("gaps"), list):
+                return (gaps if index == 0 else combined) + ["provider_invalid_json"]
+            for item in payload["gaps"]:
+                s = str(item).strip()
+                if s and s not in combined:
+                    combined.append(s)
         return combined
 
     def remediate_gap(self, role_cfg: RoleModelConfig, draft: CardDraft, gap: str) -> bool:
@@ -215,6 +291,9 @@ def build_adapter_registry_from_config(
                     timeout_s=timeout_s,
                     runner=runner,
                     repo_registry=repo_reg,
+                    review_trim_chars=(
+                        int(pcfg["review_trim_chars"]) if pcfg.get("review_trim_chars") is not None else None
+                    ),
                 ),
             )
     return reg
