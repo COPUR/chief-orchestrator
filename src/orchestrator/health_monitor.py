@@ -1406,7 +1406,7 @@ def den_idle(cfg: dict) -> str:
         return "stopped"
     if status != "running":
         return "unknown"
-    top = cmd(["docker", "top", name, "-eo", "comm,args"], timeout=10)
+    top = cmd(["docker", "top", name, "-eo", "pid,comm,args"], timeout=10)
     if not top.strip():
         return "unknown"
     if "Runner.Worker" in top or "Runner.Worker" in top.replace(" ", ""):
