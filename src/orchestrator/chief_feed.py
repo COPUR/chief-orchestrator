@@ -228,6 +228,7 @@ class DurableFeedLedger:
         self.path = pathlib.Path(path)
         self._attempt_keys: set[str] = set()
         self._card_keys: set[str] = set()
+        self._skipped_unscored: dict[str, dict[str, str]] = {}
         self._load()
 
     def _load(self) -> None:
@@ -240,15 +241,22 @@ class DurableFeedLedger:
         if isinstance(data, dict):
             self._attempt_keys = {str(k) for k in (data.get("attempt_keys") or []) if k}
             self._card_keys = {str(k).upper() for k in (data.get("card_keys") or []) if k}
+            raw_skip = data.get("skipped_unscored")
+            if isinstance(raw_skip, dict):
+                self._skipped_unscored = {
+                    str(k): dict(v) for k, v in raw_skip.items() if k and isinstance(v, dict)
+                }
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-        payload = json.dumps(
-            {"attempt_keys": sorted(self._attempt_keys), "card_keys": sorted(self._card_keys)},
-            indent=1,
-            sort_keys=True,
-        )
+        payload_obj: dict[str, Any] = {
+            "attempt_keys": sorted(self._attempt_keys),
+            "card_keys": sorted(self._card_keys),
+        }
+        if self._skipped_unscored:
+            payload_obj["skipped_unscored"] = dict(sorted(self._skipped_unscored.items()))
+        payload = json.dumps(payload_obj, indent=1, sort_keys=True)
         tmp.write_text(payload, encoding="utf-8")
         os.replace(tmp, self.path)
 
@@ -258,6 +266,24 @@ class DurableFeedLedger:
         if attempt_key:
             self._attempt_keys.add(str(attempt_key).strip())
         self._save()
+
+    def record_skipped_unscored(self, *, card_key: str, attempt_key: str, reason: str) -> bool:
+        """Idempotently record an unscored legacy order skip keyed by attempt_key; returns True iff newly recorded."""
+        key = str(attempt_key or card_key).strip()
+        if not key or key in self._skipped_unscored:
+            return False
+        self._skipped_unscored[key] = {
+            "card_key": str(card_key or "").strip().upper(),
+            "reason": _mask_text(str(reason or "missing_scored_band").strip()),
+        }
+        self._save()
+        return True
+
+    def skipped_unscored_cards(self) -> dict[str, dict[str, str]]:
+        return {k: dict(v) for k, v in self._skipped_unscored.items()}
+
+    def skipped_unscored_attempt_keys(self) -> set[str]:
+        return set(self._skipped_unscored.keys())
 
     def is_seen(self, *, card_key: str = "", attempt_key: str = "") -> bool:
         if attempt_key and str(attempt_key).strip() in self._attempt_keys:
@@ -1427,12 +1453,19 @@ def attach_open_debt_to_approved_order(
         band=base_band,
         debt_ids=debt_ids,
     )
+    t4_verification: dict[str, Any] | None = None
+    if str(routed.get("tier") or "").upper() == "T4":
+        t4_verification = _mr.verify_t4_gemini_xhigh_routing(routed)
+        if not t4_verification["verified"]:
+            raise _mr.InvalidRoutingAttributeError(
+                f"T4 Gemini xhigh verification failed for {order.get('card_key') or fam_u}: {t4_verification['reason']}"
+            )
 
     debt_hash = hashlib.sha256(",".join(debt_ids).encode("utf-8")).hexdigest()[:10]
     dispatched_path = orig_path.parent / ".debt-dispatched" / f"{orig_path.stem}-{debt_hash}.md"
     _atomic_write_text(dispatched_path, enriched_text)
 
-    return {
+    out_order: dict[str, Any] = {
         **order,
         "source_order_path": str(orig_path),
         "order_path": str(dispatched_path),
@@ -1443,6 +1476,9 @@ def attach_open_debt_to_approved_order(
         "effort": str(routed["effort"]),
         "band": str(routed["band"]),
     }
+    if t4_verification is not None:
+        out_order["t4_verification"] = t4_verification
+    return out_order
 
 
 @activity.defn(name="chief_feed_inspect_board")
@@ -1486,7 +1522,7 @@ async def chief_feed_next_approved_order(
             orders_dir=env_cfg["orders_dir"],
             approvals_path=env_cfg["approvals_path"],
             hold_dir=env_cfg["hold_dir"],
-            seen_attempt_keys=ledger.seen_attempt_keys() | board_attempts | skipped_attempts,
+            seen_attempt_keys=ledger.seen_attempt_keys() | ledger.skipped_unscored_attempt_keys() | board_attempts | skipped_attempts,
             seen_card_keys=ledger.seen_card_keys() | board_cards | skipped_cards,
             order_hold_prefixes=tuple(env_cfg["order_hold_prefixes"]),
             approval_hold_phrases=tuple(env_cfg["approval_hold_phrases"]),
@@ -1498,12 +1534,16 @@ async def chief_feed_next_approved_order(
         try:
             return attach_open_debt_to_approved_order(family, nxt)
         except _mr.MissingRoutingDecisionError as exc:
-            import logging as _logging
-            _logging.getLogger(__name__).warning("skipping unroutable legacy order for %s (%s): %s", family, nxt.get("card_key"), exc)
-            if nxt.get("attempt_key"):
-                skipped_attempts.add(str(nxt["attempt_key"]))
-            if nxt.get("card_key"):
-                skipped_cards.add(str(nxt["card_key"]).strip().upper())
+            ck = str(nxt.get("card_key") or "").strip().upper()
+            ak = str(nxt.get("attempt_key") or "")
+            newly_skipped = ledger.record_skipped_unscored(card_key=ck, attempt_key=ak, reason="missing_scored_band")
+            if newly_skipped:
+                import logging as _logging
+                _logging.getLogger(__name__).warning("skipping unroutable legacy order for %s (%s): %s", family, ck, exc)
+            if ak:
+                skipped_attempts.add(ak)
+            if ck:
+                skipped_cards.add(ck)
     return None
 
 

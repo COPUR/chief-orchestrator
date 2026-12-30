@@ -195,6 +195,59 @@ def validate_routing_decision(decision: Mapping[str, Any]) -> dict[str, Any]:
     return dict(decision)
 
 
+def verify_t4_gemini_xhigh_routing(
+    decision: Mapping[str, Any],
+    *,
+    table: Mapping[str, Any] | None = None,
+    attempt: int = 1,
+    max_retries: int = 2,
+) -> dict[str, Any]:
+    """Verify a T4 rework routing decision targets gemini-4-neon-xhigh with xhigh effort and thinking enabled."""
+    failures: list[str] = []
+    try:
+        valid = validate_routing_decision(decision)
+    except InvalidRoutingAttributeError as exc:
+        valid = dict(decision) if isinstance(decision, Mapping) else {}
+        failures.append(str(exc))
+
+    tier = str(valid.get("tier") or "").strip().upper()
+    effort = str(valid.get("effort") or "").strip().lower()
+    concrete = str(valid.get("concrete_model") or "").strip()
+    logical = str(valid.get("model") or "").strip()
+    thinking_mode = str(valid.get("thinking_mode") or "").strip().lower()
+    thinking_budget = int(valid.get("thinking_budget") or 0)
+
+    if tier != "T4":
+        failures.append(f"expected tier T4, got {tier!r}")
+    if concrete != "gemini-4-neon-xhigh":
+        failures.append(f"expected concrete_model 'gemini-4-neon-xhigh', got {concrete!r}")
+    if effort != "xhigh":
+        failures.append(f"expected effort 'xhigh', got {effort!r}")
+    if thinking_mode != "on" or thinking_budget <= 0:
+        failures.append(f"expected thinking_mode='on' with budget>0, got {thinking_mode!r}/{thinking_budget}")
+    if logical and effort:
+        try:
+            resolved = resolve_adapter_model(logical, effort, table=table)
+            if resolved != "gemini-4-neon-xhigh":
+                failures.append(f"adapter resolved {resolved!r} instead of 'gemini-4-neon-xhigh'")
+        except InvalidRoutingAttributeError as exc:
+            failures.append(str(exc))
+
+    att = max(1, int(attempt))
+    mx = max(1, int(max_retries))
+    ok = len(failures) == 0
+    return {
+        "verified": ok,
+        "quarantined": (not ok) and (att >= mx),
+        "attempt": att,
+        "max_retries": mx,
+        "tier": tier,
+        "concrete_model": concrete,
+        "effort": effort,
+        "reason": "ok" if ok else "; ".join(failures),
+    }
+
+
 def build_routing_memo(decision: Mapping[str, Any]) -> dict[str, Any]:
     """Build a validated Temporal workflow memo payload for child workflows and continue-as-new."""
     valid = validate_routing_decision(decision)
