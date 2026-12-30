@@ -196,6 +196,10 @@ def validate_draft_order(text: str, *, card_key: str, mapping: dict[str, str]) -
     return all(tok and tok in s for tok in required)
 
 
+class PaceWaitError(RuntimeError):
+    """RED pace bucket cannot afford the drafting call yet; retry on a later poll without counting a failure."""
+
+
 def _default_agy_drafter(
     prompt: str,
     order_path: pathlib.Path,
@@ -205,6 +209,12 @@ def _default_agy_drafter(
     effort: str | None = None,
 ) -> str:
     eff = validate_effort(effort)
+    from orchestrator import quota_pace as _qp
+
+    _tier = {"low": "T1", "medium": "T2", "high": "T3", "xhigh": "T4"}.get(str(eff).lower(), "T2")
+    _pv = _qp.charge_launch(family="INTAKE", card_key=order_path.stem, tier=_tier, source="intake_drafter")
+    if _pv.get("wait"):
+        raise PaceWaitError(str(_pv.get("reason") or "pace_wait"))
     cmd = ["agy", "-p", prompt, "--effort", eff, "--mode", "plan"]
     if model and str(model).strip():
         cmd.extend(["--model", str(model).strip()])
@@ -347,6 +357,9 @@ def draft_order_for_card(
     runner = agy_runner or _default_agy_drafter
     try:
         runner(prompt, order_path, AGY_TIMEOUT_S)
+    except PaceWaitError as exc:
+        order_path.unlink(missing_ok=True)
+        return {"action": "draft_pace_wait", "order_path": "", "created": False, "attempted": False, "reason": str(exc)}
     except Exception:
         order_path.unlink(missing_ok=True)
         fails[fail_key] = int(fails.get(fail_key, 0)) + 1

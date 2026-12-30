@@ -208,6 +208,57 @@ class PgPaceStore:
         return verdict
 
 
+    def charge(
+        self,
+        *,
+        family: str,
+        card_key: str,
+        tier: str,
+        cost: float,
+        pace: float,
+        burn: float,
+        source: str,
+    ) -> dict[str, Any]:
+        """Debit a non-feed launch from the shared bucket. No family turn is recorded."""
+        s = self.schema
+        fam = str(family or "").upper().replace("'", "")
+        rate = refill_rate(pace, burn)
+        capacity = max(float(pace or 0.0) * BUCKET_HOURS, float(cost))
+        out = self.inner._psql(
+            "BEGIN;"
+            f"SELECT pg_advisory_xact_lock(hashtext('{s}.quota_pace'));"
+            f"INSERT INTO {s}.quota_pace_bucket (id, tokens, updated_at) VALUES (1, {capacity}, now()) "
+            "ON CONFLICT (id) DO UPDATE SET "
+            f"tokens = LEAST({capacity}, {s}.quota_pace_bucket.tokens + "
+            f"GREATEST(0, EXTRACT(EPOCH FROM (now() - {s}.quota_pace_bucket.updated_at)) / 3600.0 * {rate})), "
+            "updated_at = now();"
+            f"SELECT tokens FROM {s}.quota_pace_bucket WHERE id = 1;"
+            "COMMIT;"
+        )
+        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        tokens = float(lines[-1])
+        admit = tokens + 1e-9 >= float(cost)
+        if admit:
+            self.inner._psql(
+                "BEGIN;"
+                f"SELECT pg_advisory_xact_lock(hashtext('{s}.quota_pace'));"
+                f"UPDATE {s}.quota_pace_bucket SET tokens = GREATEST(0, tokens - {float(cost)}), updated_at = now() WHERE id = 1;"
+                "COMMIT;"
+            )
+        src = str(source or "launch").replace("'", "")
+        reason = f"pace_admitted:{src}" if admit else f"pace_bucket:{tokens:.4f}<{float(cost):.4f}:{src}"
+        card = str(card_key or "").replace("'", "")
+        try:
+            self.inner._psql(
+                f"INSERT INTO {s}.quota_pace_events (family, card_key, tier, cost_pct, tokens, burn, pace, admitted, reason) "
+                f"VALUES ('{fam}', '{card}', '{str(tier).upper()}', {float(cost)}, {float(tokens)}, {float(burn)}, "
+                f"{float(pace)}, {'true' if admit else 'false'}, '{reason}');"
+            )
+        except Exception:
+            pass
+        return {"admit": admit, "wait": not admit, "reason": reason, "tokens": tokens, "cost_pct": cost}
+
+
 def evaluate_pace(decision: Mapping[str, Any], *, consume: bool, store: Any = None) -> dict[str, Any]:
     """Pace verdict for a non-floored dispatch. Outside RED it always admits."""
     band = str(decision.get("quota_band") or "GREEN").upper()
@@ -241,4 +292,46 @@ def evaluate_pace(decision: Mapping[str, Any], *, consume: bool, store: Any = No
         # Do not starve families when the pace state is unavailable; the tier caps still apply.
         return {"admit": True, "wait": False, "reason": f"pace_state_unavailable:{type(exc).__name__}"}
     verdict.update({"burn": burn, "pace": pace})
+    return verdict
+
+
+def charge_launch(
+    *,
+    family: str,
+    card_key: str,
+    tier: str,
+    source: str,
+    store: Any = None,
+) -> dict[str, Any]:
+    """Charge one non-feed agy launch (Gate A review, drafter, digest) to the RED pace bucket.
+
+    Outside RED it always admits. In RED the launch spends its tier cost from the same bucket the
+    feed uses, without taking a round-robin family turn. When the bucket cannot afford it the
+    launch waits (never fails); the caller retries later. If pace state is unavailable the launch
+    proceeds, as for feed dispatches.
+    """
+    from . import quota_governor as QG
+
+    try:
+        state = QG.get_current_quota_state() or {}
+    except Exception as exc:
+        return {"admit": True, "wait": False, "reason": f"pace_state_unavailable:{type(exc).__name__}"}
+    band = str(state.get("band") or "GREEN").upper()
+    if band != "RED":
+        return {"admit": True, "wait": False, "reason": "pace_not_red"}
+    burn = float(state.get("burn_rate_pct_per_hr") or 0.0)
+    pace = float(state.get("pace_target_pct_per_hr") or 0.0)
+    if pace <= 0.0:
+        return {"admit": True, "wait": False, "reason": "pace_target_unknown"}
+    try:
+        units = QB.PgBudgetStore().units_last_hour()
+    except Exception:
+        units = {}
+    tier_u = str(tier or "").upper()
+    cost = tier_pct_cost(tier_u, burn_pct_per_hr=burn, units_by_tier_last_hour=units)
+    try:
+        st = store or PgPaceStore()
+        verdict = st.charge(family=family, card_key=card_key, tier=tier_u, cost=cost, pace=pace, burn=burn, source=source)
+    except Exception as exc:
+        return {"admit": True, "wait": False, "reason": f"pace_state_unavailable:{type(exc).__name__}"}
     return verdict

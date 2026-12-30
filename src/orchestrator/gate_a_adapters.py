@@ -41,6 +41,39 @@ def _default_subprocess_runner(cmd: list[str], prompt: str, timeout_s: int) -> t
         return 124, "", "timeout"
 
 
+class PaceWaitError(RuntimeError):
+    """The RED pace bucket cannot afford this provider call yet; retry later (not an infra failure)."""
+
+
+_TIER_BY_MODEL_WORD = (("xhigh", "T4"), ("high", "T3"), ("medium", "T2"), ("low", "T1"))
+
+
+def pace_tier_for(role_cfg: RoleModelConfig) -> str:
+    """Pace tier of a Gate A role from its configured model/effort (no default: unknown -> T3)."""
+    text = f"{role_cfg.model} {role_cfg.effort}".lower()
+    for word, tier in _TIER_BY_MODEL_WORD:
+        if word in text:
+            return tier
+    return "T3"
+
+
+def charge_gate_a_launch(role_cfg: RoleModelConfig, draft: CardDraft) -> None:
+    """Charge a Gate A provider call to the RED pace bucket; raise PaceWaitError when it must wait."""
+    if str(getattr(role_cfg, "provider", "") or "").lower() != "agy":
+        return
+    from orchestrator import quota_pace as _qp
+
+    family = str(getattr(draft, "family", "") or str(draft.card_key).split("-", 1)[0]).upper()
+    verdict = _qp.charge_launch(
+        family=f"GATE-A-{family}",
+        card_key=str(draft.card_key),
+        tier=pace_tier_for(role_cfg),
+        source="gate_a",
+    )
+    if verdict.get("wait"):
+        raise PaceWaitError(str(verdict.get("reason") or "pace_wait"))
+
+
 def _draft_workspace_context(draft: CardDraft) -> tuple[str, str]:
     """Return the family workspace for Gate A and a guardrail appended to provider prompts."""
     from orchestrator import config as cfg_mod
@@ -175,6 +208,7 @@ class SubprocessProviderAdapter:
                 if remaining <= 0:
                     return combined + ["provider_timeout"]
                 timeout_s = min(timeout_s, remaining)
+            charge_gate_a_launch(role_cfg, draft)
             rc, stdout, _ = self._runner(self._build_cmd(role_cfg), current, timeout_s)
             if rc == 124:
                 return (gaps if index == 0 else combined) + ["provider_timeout"]
@@ -197,6 +231,7 @@ class SubprocessProviderAdapter:
             f"Role: subagent_worker. Remediate gap '{gap}' for card {draft.card_key}. "
             'Return strict JSON: {"fixed": true|false}.'
         ) + _draft_workspace_context(draft)[1]
+        charge_gate_a_launch(role_cfg, draft)
         rc, stdout, _ = self._runner(self._build_cmd(role_cfg), prompt, self._timeout_s)
         if rc != 0:
             return False

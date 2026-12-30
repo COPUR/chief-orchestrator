@@ -319,6 +319,38 @@ def _pending_family_drafts(orders_dir: pathlib.Path, family: str, approvals_path
     return n
 
 
+def _approved_undispatched_family_drafts(
+    orders_dir: pathlib.Path,
+    family: str,
+    approvals_path: pathlib.Path,
+    seen_card_keys: set[str] | None,
+) -> int:
+    """Approved backlog drafts of this family whose card the feed has not dispatched yet."""
+    approved_shas: set[str] = set()
+    try:
+        data = json.loads(approvals_path.read_text(encoding="utf-8"))
+        approved_shas = {str(v.get("order_sha256", "")).lower() for v in data.values() if isinstance(v, dict)}
+    except Exception:
+        pass
+    seen = {str(c).strip().upper() for c in (seen_card_keys or set()) if c}
+    n = 0
+    for p in orders_dir.glob(f"backlog-{family.lower()}-*.md"):
+        if p.name.endswith(".card.md"):
+            continue
+        try:
+            raw = p.read_bytes()
+        except OSError:
+            continue
+        if hashlib.sha256(raw).hexdigest().lower() not in approved_shas:
+            continue
+        m = re.search(r"(?im)^\s*Card:\s*([A-Za-z][A-Za-z0-9]*-\d+)", raw.decode("utf-8", errors="replace"))
+        ck = m.group(1).upper() if m else ""
+        if ck and ck in seen:
+            continue
+        n += 1
+    return n
+
+
 def convert_backlog_cards(
     family: str,
     *,
@@ -341,6 +373,11 @@ def convert_backlog_cards(
     if cards is None:
         cards = list_family_queued_cards(fam)
     pending = _pending_family_drafts(od, fam, ap)
+    if str(quota_band or "").upper() == "RED":
+        # In RED the pace keeper dispatches approved orders slowly. Approved backlog drafts that
+        # were never dispatched are queued work too; counting only unapproved drafts let each
+        # Gate A approval free a slot, so new drafts (each a Gate A agy review) kept being made.
+        pending += _approved_undispatched_family_drafts(od, fam, ap, seen_card_keys)
     if pending >= MAX_PENDING_GATE_A_PER_FAMILY:
         return {"status": "gate_a_backlog_pending", "family": fam, "pending": pending, "converted": [], "queued_cards": len(cards)}
     have = _existing_order_cards(od) | _approved_cards(ap) | {str(c).upper() for c in (seen_card_keys or set())}
