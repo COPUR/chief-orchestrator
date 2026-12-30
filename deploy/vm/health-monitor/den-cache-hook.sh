@@ -1,7 +1,8 @@
 
 # BEGIN vm-health-monitor DEN cache limit
 # Runs after each DEN job, before the runner can accept the next job.
-if [ "$RUNNER_NAME" = "copur-free-den" ] && [ "$START_DOCKER_SERVICE" = "true" ]; then
+# GitHub passes RUNNER_NAME to jobs, but not container settings such as START_DOCKER_SERVICE.
+if [ "${RUNNER_NAME:-}" = "copur-free-den" ]; then
   den_cache_over_limit=$(docker system df --format '{{.Type}}|{{.Size}}' 2>/dev/null | awk -F '|' '
     $1 == "Images" || $1 == "Build Cache" || $1 == "Containers" {
       n = $2 + 0

@@ -297,6 +297,7 @@ def test_cache_timer_units():
     ("copur-free-den", "4GB", True),
     ("copur-free-den", "2GB", False),
     ("copur-free-other", "4GB", False),
+    (None, "4GB", False),
 ])
 def test_den_completed_job_hook(tmp_path, runner, size, expected):
     import os
@@ -313,8 +314,11 @@ def test_den_completed_job_hook(tmp_path, runner, size, expected):
         '  echo "Build Cache|0B"\n'
         "fi\n")
     docker.chmod(0o755)
-    env = dict(os.environ, PATH=str(bindir) + ":" + os.environ["PATH"],
-               RUNNER_NAME=runner, START_DOCKER_SERVICE="true")
+    env = dict(os.environ, PATH=str(bindir) + ":" + os.environ["PATH"])
+    env.pop("START_DOCKER_SERVICE", None)
+    env.pop("RUNNER_NAME", None)
+    if runner is not None:
+        env["RUNNER_NAME"] = runner
     calls.touch()
     subprocess.run(["bash", "-eu", str(fragment)], env=env, check=True, capture_output=True)
     assert ("prune" in calls.read_text()) == expected
