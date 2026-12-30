@@ -61,3 +61,13 @@ Revision history: v1 first draft; v2 fixed a front-matter classification bug and
 ## DEC-15 Delta Ledger (`v4.0-ali-1211/owner-rules-20261225-1903.txt`, 457 lines)
 - Source archived unchanged at `sources/v4.0-ali-1211/owner-rules-20261225-1903.txt` (`sha256 be12964ffd4291fae2fae76eea97ffd700d3ee05283a0e6f9973926e2f391b0c`).
 - All 457 lines ledgered in `traceability.csv` with `delta_status` in `{covered, added, held-for-owner-decision}` while keeping `status` compatible with the PLT-171 locked journey.
+
+## DEC-17..DEC-20 EL additions and owner-directed principle (31 Dec 2026, decided at the owner's request)
+- Recorded in `sources/decisions/el-additions-20261231.md` and `sources/decisions/el-additions-and-decisions.md`; every line of the dated source file is ledgered in `traceability.csv`. Existing content remains unchanged.
+
+| Decision | Date | Origin | Module | Rule | Severity | Enforcement target |
+| --- | --- | --- | --- | --- | --- | --- |
+| DEC-17 | 31 Dec 2026 | EL addition, decided at the owner's request | 00-core-governance | RULE-IDEM-01 | BLOCKER | core skill; Gate A check; Gate B check; CI rule (replay test for every new handler); journey test |
+| DEC-18 | 31 Dec 2026 | EL addition, decided at the owner's request | 00-core-governance | RULE-AUTHZ-RES-01 | BLOCKER | core skill; Gate A check; Gate B check; CI rule (policy test matrix); journey test |
+| DEC-19 | 31 Dec 2026 | EL addition, decided at the owner's request | 00-core-governance | RULE-EPOCH-01 | BLOCKER | core skill; Gate A check; Gate B check; CI rule (stale-epoch write test); journey test |
+| DEC-20 | 31 Dec 2026 | Owner-directed golden principle | 00-core-governance | RULE-OPEN-01 | BLOCKER | core skill; Gate A check; Gate B check; CI rule (import or ArchUnit checks; conformance tests on at least two runtimes); journey test |
