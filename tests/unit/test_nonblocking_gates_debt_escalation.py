@@ -839,7 +839,7 @@ def test_r3_5_chief_workflow_recovery_uses_card_tier_or_routing_decision_and_ref
                 )
 
                 board: dict = {}
-                for _ in range(80):
+                for _ in range(400):  # routing ledger step adds activity round-trips before each dispatch
                     board = await handle.query(WF.ChiefWorkflow.board)
                     if board.get("done", 0) >= 2 and board.get("running", 0) == 0 and not board.get("queued"):
                         break

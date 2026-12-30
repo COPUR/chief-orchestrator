@@ -386,6 +386,37 @@ def dispatch_vm_chief_order(
             }
         )
 
+    if routed is not None:
+        # Golden rule: the routing record is persisted (append-only Postgres ledger) BEFORE agy starts.
+        # A failed write refuses the dispatch (fail closed); the chief workflow routes the refusal to
+        # debt/escalation instead of blocking the family.
+        from . import agent_economics_ledger as _ael
+
+        wf_id = run_id = None
+        try:
+            if activity.in_activity():
+                _info = activity.info()
+                wf_id, run_id = _info.workflow_id, _info.workflow_run_id
+        except Exception:
+            wf_id = run_id = None
+        try:
+            _ael.record_dispatch_routing(
+                routed,
+                ledger=refusal_ledger if isinstance(refusal_ledger, _ael.PgAgentEconomicsLedger) else None,
+                family=fam,
+                card_key=card_key or fam,
+                workflow_id=wf_id,
+                run_id=run_id,
+                attempt_key=attempt_key or card_key or fam,
+                capability_tier=norm_tier or None,
+                status="dispatched",
+            )
+        except _ael.RoutingLedgerWriteError as exc:
+            _mr.record_routing_refusal(
+                card_key=card_key or fam, family=fam, reason=f"routing_ledger_write_failed: {exc}", ledger=refusal_ledger
+            )
+            raise
+
     lcfg = cfg.get("locks") or {}
     try:
         with contextlib.ExitStack() as stack:

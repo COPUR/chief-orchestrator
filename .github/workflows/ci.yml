@@ -56,6 +56,14 @@ jobs:
         run: |
           sudo mkdir -p /opt/agent-host/chief-orch-runtime/.venv/bin
           sudo ln -s "$GITHUB_WORKSPACE/.venv-ci/bin/python" /opt/agent-host/chief-orch-runtime/.venv/bin/python
+      - name: Provide the agent-economics Postgres ledger dependency on GitHub-hosted runners
+        if: runner.environment == 'github-hosted'
+        run: |
+          set -euo pipefail
+          docker run -d --name ah-postgres -e POSTGRES_USER=kaneo -e POSTGRES_HOST_AUTH_METHOD=trust postgres:16 >/dev/null
+          for i in $(seq 1 60); do docker exec ah-postgres pg_isready -U kaneo >/dev/null 2>&1 && break; sleep 1; done
+          for i in $(seq 1 30); do docker exec ah-postgres psql -U kaneo -d postgres -v ON_ERROR_STOP=1 -c "create role agent_economics_writer login nosuperuser nocreatedb nocreaterole noinherit;" -c "create database agent_economics;" && break; sleep 2; done
+          docker exec ah-postgres psql -U kaneo -d agent_economics -Atc "select 1"
       - name: Docs check, repo hygiene, auth/RBAC, single-loader, and compose limit gates
         run: PYTHONPATH=src .venv-ci/bin/python -m pytest tests/unit/test_docs_architecture.py tests/unit/test_repo_hygiene.py tests/unit/test_auth_units.py tests/unit/test_config_units.py tests/unit/test_container_limits_units.py -q -p no:cacheprovider
       - name: Intake and reports, host-independent (unit + adapter contract + functional; fakes on loopback, no live calls)
