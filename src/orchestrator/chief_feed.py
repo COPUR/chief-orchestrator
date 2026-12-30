@@ -1683,7 +1683,12 @@ def find_next_approved_order_for_family(
         card_u = card_key.upper()
         order_fam = (fam_m.group(1).strip().upper() if fam_m else card_u.partition("-")[0])
         if order_fam != fam_u:
-            continue
+            # SmartDock and the architecture family use the existing platform chief.
+            delegated = fam_u == "PLT" and order_fam in ("SMD", "XBF") and card_u.partition("-")[0] == order_fam
+            if not delegated:
+                continue
+            if hold_dir is not None and _is_family_held(pathlib.Path(hold_dir), order_fam):
+                continue
         attempt_key = f"{card_key}:{sha[:12]}"
         if attempt_key in seen_att or card_u in seen_cards:
             continue

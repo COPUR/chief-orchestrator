@@ -204,14 +204,22 @@ def order_drafting_topological(
 
 CANONICAL_REPO_MAP: dict[str, set[str]] = {
     "LP": {"COPUR/LoanPayment_POC"},
-    "LEND": {"COPUR/enhanced-loan-management"},
-    "ELMS": {"COPUR/enhanced-loan-management", "COPUR/enterprise-loan-management-system"},
+    "LEND": {"COPUR/enhanced-loan-management", "COPUR/LoanPayment_POC"},
+    "ELMS": {"COPUR/enhanced-loan-management", "COPUR/enterprise-loan-management-system", "COPUR/LoanPayment_POC"},
     "CBDC": {"COPUR/enterprise-loan-management-system"},
     "OPF": {"COPUR/OPF_Agentive_Platform_V4"},
     "DEN": {"COPUR/daily-ev-news-agent"},
     "MSF": {"COPUR/MasruFi_Framework"},
     "CON": {"COPUR/EV_PnC_Consent_decision"},
-    "PLT": {"COPUR/chief-orchestrator", "COPUR/EV_PNC_docs"},
+    "PLT": {
+        "COPUR/chief-orchestrator",
+        "COPUR/EV_PNC_docs",
+        "COPUR/SmartDock",
+        "COPUR/redbank-agentive-enterprise-architecture",
+        "COPUR/EV_PNC_infra-modules",
+    },
+    "SMD": {"COPUR/SmartDock"},
+    "XBF": {"COPUR/AgentiveArchitectureFW_v3"},
 }
 
 
@@ -229,6 +237,12 @@ class RepoRegistry:
             repo = str(entry.get("repo", "")).strip()
             if chief and repo:
                 mapping.setdefault(chief, set()).add(repo)
+            extra = entry.get("gate_a_prefixes") or []
+            if repo and isinstance(extra, (list, tuple)):
+                for prefix in extra:
+                    name = str(prefix).upper().strip()
+                    if name:
+                        mapping.setdefault(name, set()).add(repo)
         return cls(mapping)
 
     @classmethod
