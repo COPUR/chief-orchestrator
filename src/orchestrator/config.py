@@ -1367,3 +1367,18 @@ def agent_economics_pg_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "backend": source.get("AGENT_ECONOMICS_LEDGER_BACKEND", "").strip().lower(),
         "under_pytest": bool(source.get("PYTEST_CURRENT_TEST")),
     }
+
+
+def health_monitor_settings(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Optional local overrides for VM health monitoring (non-secret JSON)."""
+    import json
+
+    source = os.environ if env is None else env
+    path = pathlib.Path(source.get("VM_HEALTH_MONITOR_CONFIG", "").strip()
+                or "/opt/agent-host/vm-health-watchdog/config.json")
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("health monitor settings must be an object")
+    return data
