@@ -41,5 +41,30 @@ with m.locked(d / "state.lock"):
         s["installed_at"] = time.time()
         m.save_state(p, s)
 PY
+HOOK=/opt/agent-host/ci-runners/job-completed-cleanup.sh
+if [[ -f "$HOOK" ]]; then
+  # Rewrite in place so existing single-file container bind mounts see the update.
+  python3 - "$HOOK" "$HERE/den-cache-hook.sh" <<'HOOKPY'
+import pathlib, subprocess, sys
+path, fragment = map(pathlib.Path, sys.argv[1:])
+text = path.read_text()
+begin = "# BEGIN vm-health-monitor DEN cache limit"
+end = "# END vm-health-monitor DEN cache limit"
+new = fragment.read_text().strip() + "\n"
+if begin in text or end in text:
+    if text.count(begin) != 1 or text.count(end) != 1:
+        raise SystemExit("unexpected DEN cache hook markers")
+    left, rest = text.split(begin, 1)
+    _, right = rest.split(end, 1)
+    updated = left + new.rstrip("\n") + right
+else:
+    lines = text.splitlines(keepends=True)
+    index = len(lines) - 1 if lines and lines[-1].strip() == "exit 0" else len(lines)
+    updated = "".join(lines[:index]) + "\n" + new + "".join(lines[index:])
+subprocess.run(["bash", "-n"], input=updated, text=True, check=True)
+with path.open("w") as f:
+    f.write(updated)
+HOOKPY
+fi
 systemctl daemon-reload
 systemctl enable --now vm-health-watchdog.timer vm-den-cache.timer

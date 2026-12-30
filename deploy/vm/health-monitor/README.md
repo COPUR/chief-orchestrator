@@ -52,3 +52,6 @@ caches: the idle DEN CI cache, host Docker build cache and dangling images, pack
 caches, and temporary test files older than six hours. It does not delete source checkouts,
 backups, exports, databases or Docker volumes. It alerts only if free space remains low.
 Dry runs do not delete anything.
+
+The installer also adds the same 3 GiB check to the DEN runner's job-completed hook.
+This handles back-to-back jobs that leave almost no idle time between them.

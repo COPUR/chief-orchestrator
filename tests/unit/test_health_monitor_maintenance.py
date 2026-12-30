@@ -291,3 +291,30 @@ def test_cache_timer_units():
     assert "OnCalendar=*:0/2" in (d / "vm-den-cache.timer").read_text()
     assert "--den-cache" in (d / "vm-den-cache.service").read_text()
     assert subprocess.run(["bash", "-n", str(d / "restart-orchestrator.sh")]).returncode == 0
+
+
+@pytest.mark.parametrize("runner,size,expected", [
+    ("copur-free-den", "4GB", True),
+    ("copur-free-den", "2GB", False),
+    ("copur-free-other", "4GB", False),
+])
+def test_den_completed_job_hook(tmp_path, runner, size, expected):
+    import os
+    fragment = Path(__file__).resolve().parents[2] / "deploy" / "vm" / "health-monitor" / "den-cache-hook.sh"
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    calls = tmp_path / "calls"
+    docker = bindir / "docker"
+    docker.write_text(
+        "#!/bin/sh\n"
+        f'echo "$*" >> "{calls}"\n'
+        'if [ "$1" = system ]; then\n'
+        f'  echo "Images|{size}"\n'
+        '  echo "Build Cache|0B"\n'
+        "fi\n")
+    docker.chmod(0o755)
+    env = dict(os.environ, PATH=str(bindir) + ":" + os.environ["PATH"],
+               RUNNER_NAME=runner, START_DOCKER_SERVICE="true")
+    calls.touch()
+    subprocess.run(["bash", "-eu", str(fragment)], env=env, check=True, capture_output=True)
+    assert ("prune" in calls.read_text()) == expected
