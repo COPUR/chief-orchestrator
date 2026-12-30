@@ -2,7 +2,7 @@ import asyncio, concurrent.futures, os, logging
 from temporalio.worker import Worker
 from .client import connect
 from . import health_monitor_wf as HM, quota_governor_wf as QG
-from . import missing_tier_recovery as MTR, activities as A, chief_feed as CF, debt_escalation as DE, gate_b_prod as GBP, model_routing as MR, release_wf as RW, telegram_colab_llm as TLLM, agent_economics_ledger as AEL, vm_dispatch as VMD, workerboot as WB, debt_reconcile as DRC
+from . import missing_tier_recovery as MTR, activities as A, chief_feed as CF, debt_escalation as DE, gate_b_prod as GBP, model_routing as MR, namespace_cutover as NC, release_wf as RW, telegram_colab_llm as TLLM, agent_economics_ledger as AEL, vm_dispatch as VMD, workerboot as WB, debt_reconcile as DRC
 from .workflows import CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, PolicyProgram, SweepWorkflow, PrGateWorkflow
 
 ACTS = [A.mac_guard, A.kaneo_card, A.render_spec, A.dispatch, VMD.dispatch_vm_chief_order, A.pr_snapshot, A.evaluate_ci, A.evaluate_approvals,
@@ -12,10 +12,11 @@ ACTS = [A.mac_guard, A.kaneo_card, A.render_spec, A.dispatch, VMD.dispatch_vm_ch
         GBP.gate_b_production_sweep_activity,
         DE.escalate_tier_activity, DE.redraft_bad_input_activity,
         MR.routing_compute_decision, AEL.routing_record_dispatch, AEL.routing_record_refusal_debt,
+        NC.namespace_cutover_preflight_activity, NC.namespace_cutover_rollback_activity, NC.change_only_intake_poll_activity, NC.namespace_start_family_workflow_activity,
         MTR.rescore_unrouted_card_activity, MTR.reconcile_missing_tier_refusals_activity, DRC.debt_reconcile_activity] + RW.ACTIVITIES + A.LIVE_ACTIVITIES + [HM.vm_health_monitor_activity, QG.quota_snapshot_activity]
 
 
-WORKFLOWS = [CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, PolicyProgram, SweepWorkflow, PrGateWorkflow, TLLM.ColabLLMSessionWorkflow, CF.ChiefFeedWorkflow, CF.BaMvpIterationWorkflow, GBP.GateBProductionMergeWorkflow, DE.FailureRecoveryWorkflow, DE.DebtEscalationChildWorkflow, MR.RoutingDecisionWorkflow, DRC.DebtReconcileWorkflow] + RW.WORKFLOWS + [HM.VmHealthMonitorWorkflow, QG.QuotaSnapshotWorkflow]
+WORKFLOWS = [CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, PolicyProgram, SweepWorkflow, PrGateWorkflow, TLLM.ColabLLMSessionWorkflow, CF.ChiefFeedWorkflow, CF.BaMvpIterationWorkflow, GBP.GateBProductionMergeWorkflow, DE.FailureRecoveryWorkflow, DE.DebtEscalationChildWorkflow, MR.RoutingDecisionWorkflow, NC.FamilyNamespaceCutoverWorkflow, NC.ChangeOnlyIntakePollWorkflow, DRC.DebtReconcileWorkflow] + RW.WORKFLOWS + [HM.VmHealthMonitorWorkflow, QG.QuotaSnapshotWorkflow]
 
 
 def build_workers(client, c, ex=None, *, serve_architecture_feeds=False):
@@ -79,6 +80,7 @@ def install_runtime_debt_store(c: dict):
     CF.set_chief_feed_runtime_hooks(debt_store=debt_store)
     CF._RUNTIME_HOOKS["recheck_dispatch_debt"] = True
     GBP.set_gate_b_runtime_hooks(debt_store=debt_store)
+    NC.set_namespace_cutover_hooks(debt_store=debt_store)
     return debt_store
 
 
