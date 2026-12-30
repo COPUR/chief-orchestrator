@@ -486,13 +486,13 @@ def test_r2_4_live_gate_b_production_sweep_nonblocking_records_debt_and_only_sec
         p0_router=lambda item: p0s.append(item),
     )
     by_pr = {r["pr_number"]: r for r in sweep["results"]}
-    # Non-security gate findings record DEBT, DO NOT idle family, and DO NOT merge while gates fail
-    assert by_pr[301]["status"] == "debt_recorded"
-    assert by_pr[301]["allow_main_merge"] is False
-    assert by_pr[301]["family_blocked"] is False
+    # Non-security gate findings record DEBT and DO NOT idle family. With CI green and the PR
+    # mergeable, the PR merges; the findings stay as debt (owner rules 28-29 Dec 2026, EL-203).
+    assert by_pr[301]["status"] == "merged"
+    assert any(n == 301 for _, n, _ in merges)
     assert len(by_pr[301]["debt_recorded"]) >= 1
+    assert by_pr[301]["family_blocked"] is False
     assert len(debt_store.open_debt_for(family="DEN", repo="COPUR/daily-ev-news-agent")) >= 1
-    assert all(n != 301 for _, n, _ in merges)
 
     # Security BLOCKER refuses merge to main and routes P0 fix while family stays unblocked
     assert by_pr[302]["status"] == "security_blocked"
@@ -743,7 +743,8 @@ def test_r3_4_gate_b_activity_uses_configured_pg_debt_store_and_real_gh_app_merg
     out = GBP.gate_b_production_sweep_activity({"paused": False, "prs": [pr_nonsec, pr_green]})
     assert out["mode"] == "production"
     by_n = {r["pr_number"]: r for r in out["results"]}
-    assert by_n[501]["status"] == "debt_recorded"
+    assert by_n[501]["status"] == "merged"
+    assert len(by_n[501]["debt_recorded"]) >= 1
     assert by_n[503]["status"] == "merged"
     assert any("vm-live-postgres" in cmd and "insert into" in sql.lower() for cmd, sql in psql_calls), f"expected Postgres DEBT insert on vm-live-postgres, got {psql_calls}"
     assert any("/opt/agent-host/bin/gh-app" in cmd and "merge" in cmd and "--match-head-commit" in cmd for cmd in gh_calls), f"expected real GitHub App merge call, got {gh_calls}"
