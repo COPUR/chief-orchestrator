@@ -77,7 +77,7 @@ def gh_list_open_prs(
     run_fn = runner or _default_gh_runner
     cmd = [
         gh_bin, "pr", "list", "--repo", repo, "--state", "open",
-        "--json", "number,headRefOid,isDraft,author,mergeable,title,body,files,statusCheckRollup,comments",
+        "--json", "number,headRefOid,baseRefOid,baseRefName,headRefName,isDraft,author,mergeable,title,body,files,statusCheckRollup,comments",
     ]
     rc, stdout, stderr = run_fn(cmd, timeout=30)
     if rc != 0:
@@ -128,9 +128,20 @@ def parse_gate_b_audit_comment(
     author: str,
     owning_chief: str,
     trusted_auditors: set[str],
+    verifier_hmac_key: bytes | None = None,
+    automation_auditors: set[str] | None = None,
 ) -> dict[str, Any]:
-    """Parse latest trusted non-author/non-chief GATE-B-AUDIT comment matching exact head_sha."""
+    """Parse latest valid GATE-B-AUDIT comment matching exact head_sha.
+
+    Accepts:
+    1. Automation-identity comments ONLY when cryptographically signed with valid HMAC-SHA256
+       over canonical payload fields and exact head_sha (prevents chief self-forgery).
+    2. Trusted human auditor comments from non-author, non-chief identities.
+    """
+    from . import independent_verifier as _iv
+
     trusted_low = {a.strip().lower() for a in trusted_auditors if a.strip()}
+    auto_low = {a.strip().lower() for a in (automation_auditors or set()) if a.strip()}
     author_low = str(author or "").strip().lower()
     chief_low = str(owning_chief or "").strip().lower()
     for c in reversed(comments or []):
@@ -139,9 +150,13 @@ def parse_gate_b_audit_comment(
             continue
         raw_auth = c.get("author")
         auditor = str(raw_auth.get("login") if isinstance(raw_auth, Mapping) else raw_auth or "").strip().lower()
-        if not auditor or (trusted_low and auditor not in trusted_low):
+        if not auditor:
             continue
-        if auditor == author_low or (chief_low and auditor in (chief_low, f"chief-{chief_low}")):
+        is_automation = auditor in auto_low
+        is_trusted_human = (not trusted_low or auditor in trusted_low) and auditor != author_low and not (
+            chief_low and auditor in (chief_low, f"chief-{chief_low}")
+        )
+        if not is_automation and not is_trusted_human:
             continue
         m = re.search(r"(\{.*\})", body, flags=re.DOTALL)
         if not m:
@@ -150,7 +165,12 @@ def parse_gate_b_audit_comment(
             payload = json.loads(m.group(1))
         except json.JSONDecodeError:
             continue
+        if not isinstance(payload, Mapping):
+            continue
         if str(payload.get("sha") or "").strip() != head_sha:
+            continue
+        sig_valid = _iv.verify_verdict_signature(payload, key=verifier_hmac_key)
+        if is_automation and not sig_valid:
             continue
         b_cov = float(payload.get("bundle_cov") or 0.0)
         m_cov = float(payload.get("min_module_cov") or 0.0)
@@ -159,13 +179,22 @@ def parse_gate_b_audit_comment(
             "sha": head_sha,
             "verdict": str(payload.get("verdict") or "").strip().upper(),
             "auditor": auditor,
+            "signature_valid": sig_valid,
             "coverage_ok": b_cov >= 85.0 and m_cov >= 85.0,
             "bundle_cov": b_cov,
             "min_module_cov": m_cov,
             "integrity_ok": bool(payload.get("integrity_ok")),
             "open_blockers": int(payload.get("open_blockers") or 0),
         }
-    return {"marker": False, "sha": "", "verdict": "", "auditor": "", "coverage_ok": False, "integrity_ok": False}
+    return {
+        "marker": False,
+        "sha": "",
+        "verdict": "",
+        "auditor": "",
+        "signature_valid": False,
+        "coverage_ok": False,
+        "integrity_ok": False,
+    }
 
 
 def collect_pr_gate_inputs(
@@ -175,8 +204,12 @@ def collect_pr_gate_inputs(
     owning_chief: str,
     repo_language: str = "python",
     trusted_auditors: set[str] | None = None,
+    verifier_hmac_key: bytes | None = None,
+    automation_auditors: set[str] | None = None,
 ) -> dict[str, Any]:
     """Derive exact-SHA Gate B inputs from raw GitHub App PR payload (missing inputs fail closed)."""
+    from . import independent_verifier as _iv
+
     head_sha = str(raw_pr.get("headRefOid") or raw_pr.get("head_sha") or "").strip()
     raw_auth = raw_pr.get("author")
     author = str(raw_auth.get("login") if isinstance(raw_auth, Mapping) else raw_auth or "").strip()
@@ -195,13 +228,18 @@ def collect_pr_gate_inputs(
     dep_changed = any(pathlib.Path(fp).name in _DEP_MANIFEST_NAMES for fp in files)
     dep_adoption_ok = (not dep_changed) or any("docs/adoption/" in fp for fp in files)
 
-    trusted = trusted_auditors if trusted_auditors is not None else _cfg_mod.gate_b_prod_env()["trusted_auditors"]
+    gb_env = _cfg_mod.gate_b_prod_env()
+    trusted = trusted_auditors if trusted_auditors is not None else gb_env["trusted_auditors"]
+    auto_aud = automation_auditors if automation_auditors is not None else gb_env["automation_auditors"]
+    eff_key = verifier_hmac_key if verifier_hmac_key is not None else _iv.load_verifier_hmac_key(gb_env)
     audit = parse_gate_b_audit_comment(
         list(raw_pr.get("comments") or []),
         head_sha=head_sha,
         author=author,
         owning_chief=owning_chief,
         trusted_auditors=trusted,
+        verifier_hmac_key=eff_key,
+        automation_auditors=auto_aud,
     )
     return {
         "repo": repo,
@@ -330,8 +368,10 @@ def _check_independent_audit(pr: Mapping[str, Any]) -> tuple[bool, str]:
     auditor = str(audit.get("auditor") or "").strip().lower()
     author = str(pr.get("author") or "").strip().lower()
     chief = str(pr.get("owning_chief") or "").strip().lower()
-    if not auditor or auditor == author or (chief and auditor in (chief, f"chief-{chief}")):
-        return False, "independent_audit_self_review"
+    sig_valid = bool(audit.get("signature_valid"))
+    if not sig_valid:
+        if not auditor or auditor == author or (chief and auditor in (chief, f"chief-{chief}")):
+            return False, "independent_audit_self_review"
     verdict = str(audit.get("verdict") or "").strip().upper()
     if verdict not in ("PASS", "APPROVED") or not bool(audit.get("coverage_ok")) or not bool(audit.get("integrity_ok")):
         return False, "independent_audit_failed"
@@ -708,6 +748,7 @@ def _collect_live_open_prs(
                         owning_chief=chief,
                         repo_language=lang,
                         trusted_auditors=env_cfg["trusted_auditors"],
+                        automation_auditors=env_cfg.get("automation_auditors"),
                     )
                 )
     return collected
