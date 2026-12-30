@@ -264,6 +264,13 @@ class KaneoClient(AssignOnlyKaneoClient):
         if not re.fullmatch(r"[a-z0-9-]{1,40}", status or ""):
             raise OperationRefused("invalid status slug")
         key, task = self._card_project(task_id)
+        lcfg = (self.cfg.get("locks") or {}) if hasattr(self, "cfg") and isinstance(self.cfg, dict) else {}
+        if lcfg.get("enabled") and not dry_run:
+            from . import locks as _locks
+            lm = _locks.LockManager(lcfg)
+            with lm.hold(_locks.resources.kaneo_status(key), f"kaneo:{key}"):
+                return self._write({"card": key, "task_id": task_id, "op": "status", "from": task.get("status"), "to": status}, "moved", dry_run,
+                                   "PUT", f"/api/task/status/{task_id}", {"status": status})
         return self._write({"card": key, "task_id": task_id, "op": "status", "from": task.get("status"), "to": status}, "moved", dry_run,
                            "PUT", f"/api/task/status/{task_id}", {"status": status})
 

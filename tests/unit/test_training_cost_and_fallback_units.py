@@ -324,3 +324,11 @@ def test_config_rejects_unknown_attempt_adapter_and_non_bool_gates_and_safe_stor
     for bad in (".", "manifest.json", "../escape"):
         with pytest.raises(ValueError):
             store.put("run-1", bad, b"x")
+
+
+def test_training_cost_and_fallback_feature_parses_scenarios():
+    feature = pathlib.Path(__file__).resolve().parents[2] / "tests" / "acceptance" / "features" / "plt" / "35_training_cost_and_capacity_fallback.feature"
+    text = feature.read_text(encoding="utf-8")
+    assert "@PLT-312" in text and "@ORCH-54" in text
+    scenarios = [line.strip() for line in text.splitlines() if line.strip().startswith("Scenario:")]
+    assert len(scenarios) == 4
