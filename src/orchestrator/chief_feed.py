@@ -1839,6 +1839,27 @@ def find_next_approved_order_for_family(
         }
         if repo_m:
             out["repo"] = repo_m.group(1).strip()
+        if order_fam == "CON":
+            from . import ev_pnc_registry as _ev
+
+            companion = _ev.companion_text(p)
+            try:
+                meta = _ev.metadata(text)
+                comp_meta = _ev.metadata(companion)
+                has_context = any(
+                    m[k] for m in (meta, comp_meta) for k in ("contexts", "repo_labels", "sources")
+                )
+                if has_context:
+                    resolved_repo = _ev.resolve_text(text, _cfg_mod.cfg(), companion=companion)
+                    if resolved_repo:
+                        out["repo"] = resolved_repo
+            except _ev.ContextResolutionError as exc:
+                import logging as _logging
+
+                _logging.getLogger(__name__).warning(
+                    "skipping order with unresolved EV PnC context card=%s reason=%s", card_key, exc
+                )
+                continue
         if band_m:
             out["band"] = band_m.group(1).strip().upper()
         if tier_m:

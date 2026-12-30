@@ -508,6 +508,12 @@ def _apply_env(c, env):
 
 
 def _validate(c):
+    if "ev_pnc" in c:
+        from .ev_pnc_registry import registry_errors
+
+        problems = registry_errors(c)
+        if problems:
+            raise ConfigError("ev_pnc registry: " + "; ".join(problems))
     w = c["web"]
     if w["host"] not in LOOPBACK:
         raise ConfigError("web.host must be a loopback address")

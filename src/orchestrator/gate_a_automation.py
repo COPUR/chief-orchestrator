@@ -210,7 +210,28 @@ CANONICAL_REPO_MAP: dict[str, set[str]] = {
     "OPF": {"COPUR/OPF_Agentive_Platform_V4"},
     "DEN": {"COPUR/daily-ev-news-agent"},
     "MSF": {"COPUR/MasruFi_Framework"},
-    "CON": {"COPUR/EV_PnC_Consent_decision"},
+    "CON": {
+        "COPUR/EV_PnC_Consent_decision",
+        "COPUR/EV_PnC_Consent_registry",
+        "COPUR/EV_PnC_Consent_contracts",
+        "COPUR/EV_PnC_Consent_testkit",
+        "COPUR/EV_PnC_Consent_infra",
+        "COPUR/EV_PnC_Consent_docs",
+        "COPUR/EV_PNC_invoicing",
+        "COPUR/EV_PNC_planner",
+        "COPUR/EV_PNC_payments",
+        "COPUR/EV_PNC_ocpi-emsp",
+        "COPUR/EV_PNC_hub-gateway",
+        "COPUR/EV_PNC_hub-contracts",
+        "COPUR/EV_PNC_telemetry",
+        "COPUR/EV_PNC_pilot-analytics",
+        "COPUR/EV_PNC_docs",
+        "COPUR/EV_PNC_infra",
+        "COPUR/EV_PNC_infra-modules",
+        "COPUR/EV_PNC_ocpi-model",
+        "COPUR/EV_PNC_simulator",
+        "COPUR/EV_PNC_loyalty",
+    },
     "PLT": {
         "COPUR/chief-orchestrator",
         "COPUR/EV_PNC_docs",
@@ -243,7 +264,9 @@ class RepoRegistry:
                     name = str(prefix).upper().strip()
                     if name:
                         mapping.setdefault(name, set()).add(repo)
-        return cls(mapping)
+        registry = cls(mapping)
+        registry._routing_config = data if isinstance(data, dict) and isinstance(data.get("ev_pnc"), dict) else None
+        return registry
 
     @classmethod
     def from_orchestrator_yaml(cls, config_path: str | Path) -> "RepoRegistry":
@@ -421,6 +444,32 @@ def evaluate_checklist_gaps(
         gaps.append("incomplete_mapping_chain")
     reg = repo_registry or registry or RepoRegistry(CANONICAL_REPO_MAP)
     ok, _ = reg.validate(draft.card_key, draft.family, draft.target_repo)
+    from . import ev_pnc_registry as _ev
+
+    source = str(getattr(draft, "source_order_path", "") or "")
+    card_key_u = str(draft.card_key or "").upper()
+    if ok and (draft.family.upper() == "CON" or card_key_u.startswith("CON-")):
+        routing_data = getattr(reg, "_routing_config", None)
+        try:
+            resolved = None
+            source_read = False
+            if source:
+                sp = Path(source)
+                try:
+                    source_text = sp.read_text(encoding="utf-8")
+                    source_read = True
+                except OSError:
+                    source_text = ""
+                if source_read:
+                    resolved = _ev.resolve_text(
+                        source_text, routing_data, companion=draft.card_text or ""
+                    )
+            if not source_read and draft.card_text:
+                resolved = _ev.resolve_text(draft.card_text, routing_data)
+            if resolved is not None and resolved != draft.target_repo:
+                ok = False
+        except _ev.ContextResolutionError:
+            ok = False
     if not ok:
         gaps.append("invalid_target_repo")
     if draft.card_text is not None:

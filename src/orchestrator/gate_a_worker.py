@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import timedelta
 import hashlib
 import json
@@ -362,6 +363,33 @@ def _approved_shas(approvals_path: pathlib.Path) -> set[str]:
     }
 
 
+def _resolve_context_draft(draft: Any, cfg_data: dict[str, Any] | None) -> Any:
+    """Resolve a CON order's Context before Gate A; leave orders without context metadata unchanged."""
+    if draft is None or isinstance(draft, dict):
+        return draft
+    family = str(getattr(draft, "family", "") or "").upper()
+    key = str(getattr(draft, "card_key", "") or "").upper()
+    if family != "CON" and not key.startswith("CON-"):
+        return draft
+    source = str(getattr(draft, "source_order_path", "") or "")
+    if not source:
+        return draft
+    from . import ev_pnc_registry as ev
+
+    text = pathlib.Path(source).read_text(encoding="utf-8")
+    resolved = ev.resolve_text(text, cfg_data, companion=getattr(draft, "card_text", None) or "")
+    if resolved is None:
+        target = str(getattr(draft, "target_repo", "") or "")
+        if ev.is_ev_pnc_repo(target):
+            known = ev.all_repos(cfg_data if isinstance(cfg_data, dict) and cfg_data.get("ev_pnc") else None)
+            if target not in set(known.values()):
+                raise ev.ContextResolutionError(
+                    f"unregistered_ev_pnc_repo: {target}; register the new repository in the same change"
+                )
+        return draft
+    return replace(draft, target_repo=resolved)
+
+
 def _parse_draft_file(draft_path: pathlib.Path, sha: str) -> CardDraft | None:
     text = draft_path.read_text(encoding="utf-8")
     is_order = bool(re.search(r"(?im)^(?:ORDERS\s+v\d+|Card:|Family:|Repository:)", text))
@@ -678,6 +706,16 @@ async def process_intake_once(
             if existing is not None:
                 results.append({"workflow_id": sha, "card_key": ck, "status": existing})
                 continue
+
+        try:
+            draft = _resolve_context_draft(draft, cfg_data)
+        except (ValueError, OSError) as exc:
+            reason = f"context_routing: {_mask_secret(str(exc))}"
+            quarantined[sha] = reason
+            _save_quarantine(q_path, quarantined)
+            quarantined_count += 1
+            results.append({"workflow_id": sha, "card_key": ck, "status": "needs_refinement", "reason": reason})
+            continue
 
         inp = GateAChecklistInput(
             draft=draft,
