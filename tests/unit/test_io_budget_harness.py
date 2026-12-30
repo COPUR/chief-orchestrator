@@ -247,6 +247,42 @@ def test_orch_12_fails_when_db_file_network_latency_or_dataset_budget_exceeded_e
     assert builtins.open is orig_open
     assert os.listdir is orig_listdir
     assert socket.socket.connect is orig_connect
+
+    # Exercise cursor/connection executemany, executescript, cursor iteration, getattr, and scandir tracking
+    extra_budgets_file = tmp_path / "extra-budgets.json"
+    extra_budgets_file.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "endpoints": {
+                    "demo.extra": {
+                        "max_db_queries": 10,
+                        "max_file_calls": 5,
+                        "max_network_calls": 0,
+                        "max_latency_ms": 500.0,
+                        "dataset_min_rows": 100,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    generous = IBH.get_endpoint_budget("demo.extra", budgets_path=extra_budgets_file)
+    with IBH.measure_endpoint_io(generous, db_connection=raw_conn, seeded_rows=seeded) as s_extra:
+        s_extra.db.executescript("CREATE TEMP TABLE t_extra(v INT);")
+        s_extra.db.executemany("INSERT INTO t_extra(v) VALUES (?)", [(1,), (2,)])
+        cur = s_extra.db.cursor()
+        cur.executescript("INSERT INTO t_extra(v) VALUES (3);")
+        cur.executemany("INSERT INTO t_extra(v) VALUES (?)", [(4,)])
+        vals = [row[0] for row in cur.execute("SELECT v FROM t_extra ORDER BY v")]
+        assert vals == [1, 2, 3, 4]
+        assert cur.rowcount is not None
+        assert s_extra.db.in_transaction is False or s_extra.db.in_transaction is True
+        with os.scandir(tmp_path) as entries:
+            _ = list(entries)
+    assert s_extra.result.db_queries == 5
+    assert s_extra.result.file_calls == 1
+    assert "FAIL" in IBH.format_ci_report([s_db.result])
     raw_conn.close()
 
 
@@ -323,6 +359,33 @@ def test_orch_12_pr_budget_increase_requires_written_justification_and_is_idempo
     }
     v_tight = IBH.verify_budget_file_diff(json.dumps(base_doc), json.dumps(tighter_doc), pr_body="")
     assert v_tight["approved"] is True
+
+    # Lowering dataset_min_rows without justification is rejected; malformed diff JSON fails closed
+    lowered_rows_doc = {
+        "schema_version": "1.0",
+        "endpoints": {
+            "orders.list": {
+                "max_db_queries": 2,
+                "max_file_calls": 0,
+                "max_network_calls": 0,
+                "max_latency_ms": 150.0,
+                "dataset_min_rows": 100,
+            }
+        },
+    }
+    assert IBH.verify_budget_file_diff(json.dumps(base_doc), json.dumps(lowered_rows_doc), pr_body="")["approved"] is False
+    with pytest.raises(IBH.IoBudgetConfigError):
+        IBH.verify_budget_file_diff("{not-json", "{}")
+    with pytest.raises(IBH.IoBudgetConfigError):
+        IBH.load_endpoint_budgets(ROOT / "policy" / "does-not-exist.json")
+    for bad_ep_id, bad_spec in (
+        ("", {"max_db_queries": 1, "max_file_calls": 0, "max_network_calls": 0, "max_latency_ms": 100.0, "dataset_min_rows": 500}),
+        ("ep", {"max_db_queries": 1, "max_file_calls": 0, "max_network_calls": 0, "max_latency_ms": 0.0, "dataset_min_rows": 500}),
+        ("ep", {"max_db_queries": 1, "max_file_calls": 0, "max_network_calls": 0, "max_latency_ms": 100.0, "dataset_min_rows": 0}),
+    ):
+        with pytest.raises(IBH.IoBudgetConfigError):
+            IBH._parse_budget_mapping({"endpoints": {bad_ep_id: bad_spec}}, default_min_rows=500)
+    assert IBH.scan_tests_for_hardcoded_budgets([pathlib.Path(__file__)]) == []
 
 
 def test_orch_12_zero_redis_and_single_loader_hygiene():

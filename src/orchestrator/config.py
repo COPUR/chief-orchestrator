@@ -1559,3 +1559,49 @@ def static_io_rules_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "hot_path_patterns": patterns,
         "baseline_path": baseline_path,
     }
+
+
+def io_budget_harness_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Single-loader settings for the per-endpoint I/O budget test harness (ORCH-12)."""
+    source = os.environ if env is None else env
+
+    en_raw = source.get("IO_BUDGET_HARNESS_ENABLED", "").strip().lower()
+    if not en_raw or en_raw in ("1", "true", "yes", "on"):
+        enabled = True
+    elif en_raw in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid IO_BUDGET_HARNESS_ENABLED (expected boolean): {en_raw!r}")
+
+    raw_file = source.get("IO_BUDGET_FILE", "").strip()
+    if "\x00" in raw_file:
+        raise ConfigError("invalid IO_BUDGET_FILE: NUL byte forbidden")
+    budgets_file = _abs(raw_file or "policy/io-budgets.json")
+
+    raw_rows = source.get("IO_BUDGET_MIN_DATASET_ROWS", "").strip() or "500"
+    try:
+        min_rows = int(raw_rows)
+    except ValueError as exc:
+        raise ConfigError(f"invalid IO_BUDGET_MIN_DATASET_ROWS: {raw_rows!r}") from exc
+    if min_rows < 10 or min_rows > 1_000_000:
+        raise ConfigError(f"IO_BUDGET_MIN_DATASET_ROWS out of bounds (10..1000000): {min_rows}")
+
+    just_key = source.get("IO_BUDGET_JUSTIFICATION_KEY", "").strip() or "IO-Budget-Justification:"
+    if "\x00" in just_key:
+        raise ConfigError("invalid IO_BUDGET_JUSTIFICATION_KEY: NUL byte forbidden")
+
+    raw_min_just = source.get("IO_BUDGET_MIN_JUSTIFICATION_CHARS", "").strip() or "20"
+    try:
+        min_just_chars = int(raw_min_just)
+    except ValueError as exc:
+        raise ConfigError(f"invalid IO_BUDGET_MIN_JUSTIFICATION_CHARS: {raw_min_just!r}") from exc
+    if min_just_chars < 10 or min_just_chars > 500:
+        raise ConfigError(f"IO_BUDGET_MIN_JUSTIFICATION_CHARS out of bounds (10..500): {min_just_chars}")
+
+    return {
+        "enabled": enabled,
+        "budgets_file": budgets_file,
+        "default_dataset_min_rows": min_rows,
+        "justification_token": just_key,
+        "min_justification_chars": min_just_chars,
+    }
