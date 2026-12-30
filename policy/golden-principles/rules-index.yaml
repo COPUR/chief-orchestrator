@@ -368,3 +368,27 @@ rules:
   aliases: []
   targets:
   - module skill; Gate A check; Gate B check; CI rule; journey test
+- id: RULE-IDEM-01
+  severity: BLOCKER
+  module: 00-core-governance
+  aliases: []
+  targets:
+  - core skill; Gate A check; Gate B check; CI rule (replay test for every new handler); journey test
+- id: RULE-AUTHZ-RES-01
+  severity: BLOCKER
+  module: 00-core-governance
+  aliases: []
+  targets:
+  - core skill; Gate A check; Gate B check; CI rule (policy test matrix); journey test
+- id: RULE-EPOCH-01
+  severity: BLOCKER
+  module: 00-core-governance
+  aliases: []
+  targets:
+  - core skill; Gate A check; Gate B check; CI rule (stale-epoch write test); journey test
+- id: RULE-OPEN-01
+  severity: BLOCKER
+  module: 00-core-governance
+  aliases: []
+  targets:
+  - core skill; Gate A check; Gate B check; CI rule (import or ArchUnit checks; conformance tests on at least two runtimes); journey test

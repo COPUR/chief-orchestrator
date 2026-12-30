@@ -11,7 +11,7 @@ Every 5-minute quota snapshot recalibrates from observed consumption:
   into a RED concurrency cap: max(1, floor(target / per-session burn)).
 
 Token usage is read from the local agy conversation stores (read-only). The result is
-stored in Postgres (quota_pace_calibration) and read by the pace keeper. Nothing here
+stored in a local JSON file under the runtime state directory and read by the pace keeper. Nothing here
 calls an external service; if calibration is unavailable the keeper keeps its previous
 behaviour.
 """
@@ -248,6 +248,10 @@ def _median(xs: list[float]) -> float | None:
     return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2.0
 
 
+def _mean(xs: list[float]) -> float | None:
+    return sum(xs) / len(xs) if xs else None
+
+
 def lifetime_tokens_by_tier(convs: Mapping[str, Mapping[str, Any]], *, now: float) -> dict[str, Any]:
     per_tier: dict[str, list[float]] = {t: [] for t in TIERS}
     all_runs: list[float] = []
@@ -272,12 +276,13 @@ def lifetime_tokens_by_tier(convs: Mapping[str, Mapping[str, Any]], *, now: floa
         all_runs.append(tot)
         if dom in per_tier:
             per_tier[dom].append(tot)
-    overall = _median(all_runs)
+    # Expected lifetime cost is the mean: long runs dominate total consumption.
+    overall = _mean(all_runs)
     out: dict[str, Any] = {}
     for t in TIERS:
         vals = per_tier[t]
-        out[t] = _median(vals) if len(vals) >= MIN_FINISHED_RUNS_PER_TIER else overall
-    return {"lifetime_tokens": out, "finished_runs": len(all_runs), "gate_a_tokens": _median(gate), "gate_a_runs": len(gate)}
+        out[t] = _mean(vals) if len(vals) >= MIN_FINISHED_RUNS_PER_TIER else overall
+    return {"lifetime_tokens": out, "finished_runs": len(all_runs), "gate_a_tokens": _mean(gate), "gate_a_runs": len(gate)}
 
 
 def session_burn_tokens_per_hr(convs: Mapping[str, Mapping[str, Any]], *, start: float, end: float) -> float | None:
@@ -347,49 +352,44 @@ def compute_calibration(
 # ---------------------------------------------------------------- Postgres
 
 
-class PgCalibrationStore:
-    def __init__(self) -> None:
-        from .quota_governor import PgQuotaStore
+def calibration_path() -> pathlib.Path:
+    """Calibration file beside the runtime ledger state (var/ is not tracked)."""
+    from . import config as _cfg
 
-        self.inner = PgQuotaStore()
+    return pathlib.Path(_cfg.ROOT) / "var" / "agent-economics" / "quota_pace_calibration.json"
 
-    @property
-    def schema(self) -> str:
-        return self.inner.schema
 
-    def ensure(self) -> None:
-        s = self.schema
-        self.inner._psql(
-            f"CREATE TABLE IF NOT EXISTS {s}.quota_pace_calibration ("
-            "id bigserial PRIMARY KEY, ts timestamptz NOT NULL DEFAULT now(), data jsonb NOT NULL);"
-        )
+class FileCalibrationStore:
+    """Latest calibration in a local JSON file (atomic replace), plus weekly snapshots from Postgres."""
+
+    def __init__(self, path: pathlib.Path | None = None) -> None:
+        self.path = path or calibration_path()
 
     def write(self, data: Mapping[str, Any]) -> None:
-        self.ensure()
-        payload = json.dumps(dict(data)).replace("'", "''")
-        self.inner._psql(f"INSERT INTO {self.schema}.quota_pace_calibration (data) VALUES ('{payload}'::jsonb);")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = dict(data)
+        payload["written_at"] = time.time()
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp, self.path)
 
     def latest(self, *, max_age_minutes: int = 60) -> dict[str, Any] | None:
-        s = self.schema
         try:
-            out = self.inner._psql(
-                f"SELECT data FROM {s}.quota_pace_calibration WHERE ts >= now() - interval '{int(max_age_minutes)} minutes' "
-                "ORDER BY ts DESC LIMIT 1;"
-            )
-        except Exception:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
             return None
-        for line in out.splitlines():
-            line = line.strip()
-            if line.startswith("{"):
-                try:
-                    return json.loads(line)
-                except ValueError:
-                    return None
-        return None
+        if not isinstance(data, dict):
+            return None
+        if time.time() - float(data.get("written_at") or 0.0) > max_age_minutes * 60:
+            return None
+        return data
 
     def weekly_series(self, *, hours: float) -> list[tuple[float, float]]:
-        s = self.schema
-        out = self.inner._psql(
+        from .quota_governor import PgQuotaStore
+
+        inner = PgQuotaStore()
+        s = inner.schema
+        out = inner._psql(
             f"SELECT extract(epoch from ts), remaining_pct FROM {s}.quota_snapshots "
             f"WHERE pool = 'Gemini Models' AND \"window\" = 'weekly' AND ts >= now() - interval '{int(hours * 60)} minutes' ORDER BY ts;"
         )
@@ -420,7 +420,7 @@ def latest_calibration(*, store: Any = None, ttl_s: float = 60.0) -> dict[str, A
     if store is None and _CACHE["data"] is not None and now - float(_CACHE["ts"]) < ttl_s:
         return dict(_CACHE["data"])
     try:
-        data = (store or PgCalibrationStore()).latest()
+        data = (store or FileCalibrationStore()).latest()
     except Exception:
         data = None
     if store is None:
@@ -432,7 +432,7 @@ def latest_calibration(*, store: Any = None, ttl_s: float = 60.0) -> dict[str, A
 def recalibrate(*, pace_target: float, store: Any = None, now: float | None = None, cdir: pathlib.Path | None = None) -> dict[str, Any]:
     """Recompute calibration from snapshots and local agy token usage, and persist it."""
     now = float(now or time.time())
-    st = store or PgCalibrationStore()
+    st = store or FileCalibrationStore()
     weekly = st.weekly_series(hours=CALIBRATION_LOOKBACK_H)
     convs = load_conversations(cdir or conversations_dir(), since=now - 24 * 3600.0)
     data = compute_calibration(weekly=weekly, convs=convs, pace_target=pace_target, now=now)
