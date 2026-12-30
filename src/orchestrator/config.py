@@ -1382,3 +1382,15 @@ def health_monitor_settings(env: dict[str, str] | None = None) -> dict[str, Any]
     if not isinstance(data, dict):
         raise ValueError("health monitor settings must be an object")
     return data
+
+
+def quota_governor_env() -> dict[str, str]:
+    """Single-loader env configuration for the quota-aware model routing governor."""
+    return {
+        "agy_bin": os.environ.get("AGY_BIN", "").strip(),
+        "agy_home": os.environ.get("AGY_HOME", "").strip(),
+        "ssh_connection": os.environ.get("SSH_CONNECTION", "").strip(),
+        "disabled": os.environ.get("QUOTA_GOVERNOR_DISABLED", "").strip().lower(),
+        "enabled": os.environ.get("QUOTA_GOVERNOR_ENABLED", "").strip().lower(),
+        "pg_db": os.environ.get("AGENT_ECONOMICS_PG_DB", "").strip(),
+    }
