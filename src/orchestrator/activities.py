@@ -7,7 +7,7 @@ from __future__ import annotations
 import json, os, pathlib, shutil, subprocess, tempfile, time, datetime as dt
 import yaml
 from temporalio import activity
-from . import gates, releasegate, zerosec
+from . import gates, releasegate, trivy_preflight, zerosec
 from .mask import mask
 
 from . import config as _config
@@ -27,6 +27,9 @@ def now():
 def _run(cmd, env=None, cwd=None, timeout=600):
     r = subprocess.run(cmd, text=True, capture_output=True, env=env, cwd=cwd, timeout=timeout)
     return r.returncode, r.stdout, mask(r.stderr)
+
+
+_DEFAULT_RUN = _run
 
 
 def _append(name, rec):
@@ -251,16 +254,63 @@ def security_scan(chief: str, repo: str, snap: dict) -> dict:
     block = [x.upper() for x in sec["block_severities"]]
     review = [x.upper() for x in sec.get("review_severities", []) if x.upper() not in block]
     sev = ",".join(block + review)
+    pf_cfg = _config.trivy_preflight_env()
+    card_key = str(snap.get("card") or snap.get("card_key") or "")
+    if _run is _DEFAULT_RUN or pf_cfg["explicit_cache_or_policy"]:
+        pf_res = trivy_preflight.ensure_trivy_db_ready(
+            pf_cfg,
+            chief=chief,
+            repo=repo,
+            head_sha=snap["head"],
+            card_key=card_key,
+            heartbeat=activity.heartbeat,
+        )
+        use_cache_dir = pf_cfg["cache_dir"]
+    else:
+        insp = trivy_preflight.inspect_trivy_db(pf_cfg["cache_dir"], max_age_s=pf_cfg["db_max_age_s"])
+        pf_res = trivy_preflight.TrivyPreflightResult(
+            status="cached_fresh" if insp.status == "fresh" else "stubbed_runner",
+            cache_hit=insp.status == "fresh",
+            downloaded=False,
+            waited_for_lock=False,
+            db_age_s=insp.age_s,
+            policy=pf_cfg["policy"],
+        )
+        use_cache_dir = pf_cfg["cache_dir"] if insp.status == "fresh" else ""
+    out["trivy_preflight"] = pf_res.to_telemetry()
 
     def trivy(ref):
         wt = tempfile.mkdtemp(prefix="co-wt-")
         try:
             _run(["git", "-C", m, "worktree", "add", "-q", "--detach", wt, ref])
             activity.heartbeat(f"trivy {ref[:8]}")
-            rc, o, e = _run(["trivy", "fs", "--quiet", "--skip-db-update", "--scanners", "vuln", "--severity", sev,
-                             "--format", "json", wt], timeout=900)
+            cmd = [pf_cfg["trivy_bin"], "fs", "--quiet", "--skip-db-update"]
+            if use_cache_dir:
+                cmd.extend(["--cache-dir", use_cache_dir])
+            cmd.extend(["--scanners", "vuln", "--severity", sev, "--format", "json", wt])
+            try:
+                rc, o, e = _run(cmd, timeout=900)
+            except (FileNotFoundError, PermissionError) as exc:
+                trivy_preflight.handle_trivy_scan_error(
+                    127 if isinstance(exc, FileNotFoundError) else 1,
+                    str(exc),
+                    cfg=pf_cfg,
+                    chief=chief,
+                    repo=repo,
+                    head_sha=snap["head"],
+                    card_key=card_key,
+                    exc=exc,
+                )
             if rc != 0:
-                raise RuntimeError(f"trivy failed: {e[-200:]}")
+                trivy_preflight.handle_trivy_scan_error(
+                    rc,
+                    e,
+                    cfg=pf_cfg,
+                    chief=chief,
+                    repo=repo,
+                    head_sha=snap["head"],
+                    card_key=card_key,
+                )
             ids = set()
             for r in json.loads(o).get("Results") or []:
                 for v in r.get("Vulnerabilities") or []:

@@ -1359,3 +1359,39 @@ def agent_economics_pg_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "backend": source.get("AGENT_ECONOMICS_LEDGER_BACKEND", "").strip().lower(),
         "under_pytest": bool(source.get("PYTEST_CURRENT_TEST")),
     }
+
+
+def trivy_preflight_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Twelve-Factor Trivy vulnerability DB preflight & single-flight bootstrap settings (PLT-744)."""
+    source = os.environ if env is None else env
+    raw_cache = source.get("TRIVY_CACHE_DIR", "").strip()
+    raw_policy = source.get("TRIVY_DB_PREFLIGHT_POLICY", "").strip()
+    policy = (raw_policy or "bootstrap").lower()
+    if policy not in ("bootstrap", "fail_fast"):
+        raise ValueError(f"Invalid TRIVY_DB_PREFLIGHT_POLICY policy: {policy!r} (expected bootstrap or fail_fast)")
+
+    db_max_age_s = int(source.get("TRIVY_DB_MAX_AGE_S", "").strip() or "21600")
+    lock_timeout_s = int(source.get("TRIVY_LOCK_TIMEOUT_S", "").strip() or "180")
+    bootstrap_timeout_s = int(source.get("TRIVY_BOOTSTRAP_TIMEOUT_S", "").strip() or "300")
+    if db_max_age_s <= 0:
+        raise ValueError(f"TRIVY_DB_MAX_AGE_S must be > 0 (got {db_max_age_s})")
+    if lock_timeout_s <= 0:
+        raise ValueError(f"TRIVY_LOCK_TIMEOUT_S must be > 0 (got {lock_timeout_s})")
+    if bootstrap_timeout_s <= 0:
+        raise ValueError(f"TRIVY_BOOTSTRAP_TIMEOUT_S must be > 0 (got {bootstrap_timeout_s})")
+
+    debt_path = (
+        source.get("TRIVY_DEBT_LEDGER_PATH", "").strip()
+        or source.get("DEBT_LEDGER_PATH", "").strip()
+        or "var/debt/debt-ledger.jsonl"
+    )
+    return {
+        "cache_dir": _abs(raw_cache or "var/trivy-cache"),
+        "db_max_age_s": db_max_age_s,
+        "lock_timeout_s": lock_timeout_s,
+        "bootstrap_timeout_s": bootstrap_timeout_s,
+        "policy": policy,
+        "trivy_bin": source.get("TRIVY_BIN", "").strip() or "trivy",
+        "debt_ledger_path": _abs(debt_path),
+        "explicit_cache_or_policy": bool(raw_cache or raw_policy),
+    }

@@ -31,6 +31,38 @@ from orchestrator import config as C  # noqa: E402
 from orchestrator import debt_escalation as DE  # noqa: E402
 
 FEATURE_PATH = REPO_ROOT / "features" / "trivy_db_preflight_guard.feature"
+_JOURNEY_ATTEMPTS: dict[str, int] = {"count": 0}
+
+
+@activity.defn(name="plt744_trivy_preflight_act")
+async def _plt744_preflight_act(chief: str, repo: str, head_sha: str) -> dict:
+    from orchestrator import trivy_preflight as TP
+
+    _JOURNEY_ATTEMPTS["count"] += 1
+
+    def broken_binary(cmd: list[str], timeout: int = 300) -> tuple[int, str, str]:
+        raise FileNotFoundError("trivy binary not installed")
+
+    res = TP.ensure_trivy_db_ready(
+        C.trivy_preflight_env(),
+        chief=chief,
+        repo=repo,
+        head_sha=head_sha,
+        runner=broken_binary,
+    )
+    return res.to_telemetry()
+
+
+@workflow.defn(name="plt744_trivy_preflight_wf", sandboxed=False)
+class _TrivyPreflightJourneyWf:
+    @workflow.run
+    async def run(self, chief: str, repo: str, head_sha: str) -> dict:
+        return await workflow.execute_activity(
+            _plt744_preflight_act,
+            args=[chief, repo, head_sha],
+            start_to_close_timeout=timedelta(seconds=30),
+            retry_policy=RetryPolicy(maximum_attempts=4, initial_interval=timedelta(milliseconds=10)),
+        )
 
 
 def _write_valid_trivy_db(cache_dir: pathlib.Path, *, age_seconds: int = 10) -> pathlib.Path:
@@ -98,6 +130,10 @@ def test_config_trivy_preflight_env_defaults_overrides_and_validation(tmp_path: 
         C.trivy_preflight_env({"TRIVY_DB_PREFLIGHT_POLICY": "invalid_mode"})
     with pytest.raises(ValueError, match="TRIVY_DB_MAX_AGE_S"):
         C.trivy_preflight_env({"TRIVY_DB_MAX_AGE_S": "0"})
+    with pytest.raises(ValueError, match="TRIVY_LOCK_TIMEOUT_S"):
+        C.trivy_preflight_env({"TRIVY_LOCK_TIMEOUT_S": "0"})
+    with pytest.raises(ValueError, match="TRIVY_BOOTSTRAP_TIMEOUT_S"):
+        C.trivy_preflight_env({"TRIVY_BOOTSTRAP_TIMEOUT_S": "-5"})
 
 
 def test_single_flight_concurrent_bootstrap_downloads_once_without_corruption(tmp_path: pathlib.Path) -> None:
@@ -194,7 +230,7 @@ def test_healthy_cached_db_proceeds_immediately_and_exposes_telemetry(
 
     monkeypatch.setattr(A, "_run", fake_run)
     monkeypatch.setattr(A, "_gh", lambda c, a: ("0\n", "id"))
-    scan = ActivityEnvironment().run(A.security_scan, "PLT", "COPUR/chief-orchestrator", {"head": "deadbeef0001"})
+    scan = ActivityEnvironment().run(A.security_scan, "DEN", "COPUR/chief-orchestrator", {"head": "deadbeef0001"})
     assert scan["ok"] is True
     pf = scan["metrics"]["trivy_preflight"]
     assert pf["status"] == "cached_fresh"
@@ -256,7 +292,7 @@ def test_classifier_and_fail_fast_debt_recording_for_non_retryable_errors(tmp_pa
     assert exc_info.value.non_retryable is True
 
     store = DE.DebtLedgerStore(debt_path)
-    open_debt = store.list_open_debt(family="PLT")
+    open_debt = store.open_debt_for(family="PLT")
     assert len(open_debt) == 1
     assert open_debt[0]["gate"] == "security_scan"
     assert "trivy_preflight:" in open_debt[0]["finding"]
@@ -267,54 +303,24 @@ def test_temporal_workflow_does_not_retry_non_retryable_trivy_failure(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Temporal time-skipping journey: non-retryable Trivy failure terminates on attempt 1 (0 wasteful retries)."""
-    from orchestrator import trivy_preflight as TP
-
-    attempts = 0
+    _JOURNEY_ATTEMPTS["count"] = 0
     cache_dir = tmp_path / "cold-cache"
     debt_path = tmp_path / "debt.jsonl"
     monkeypatch.setenv("TRIVY_CACHE_DIR", str(cache_dir))
     monkeypatch.setenv("TRIVY_DB_PREFLIGHT_POLICY", "bootstrap")
     monkeypatch.setenv("TRIVY_DEBT_LEDGER_PATH", str(debt_path))
 
-    @activity.defn(name="plt744_trivy_preflight_act")
-    async def preflight_act(chief: str, repo: str, head_sha: str) -> dict:
-        nonlocal attempts
-        attempts += 1
-
-        def broken_binary(cmd: list[str], timeout: int = 300) -> tuple[int, str, str]:
-            raise FileNotFoundError("trivy binary not installed")
-
-        res = TP.ensure_trivy_db_ready(
-            C.trivy_preflight_env(),
-            chief=chief,
-            repo=repo,
-            head_sha=head_sha,
-            runner=broken_binary,
-        )
-        return res.to_telemetry()
-
-    @workflow.defn(name="plt744_trivy_preflight_wf")
-    class TrivyPreflightJourneyWf:
-        @workflow.run
-        async def run(self, chief: str, repo: str, head_sha: str) -> dict:
-            return await workflow.execute_activity(
-                preflight_act,
-                args=[chief, repo, head_sha],
-                start_to_close_timeout=timedelta(seconds=30),
-                retry_policy=RetryPolicy(maximum_attempts=4, initial_interval=timedelta(milliseconds=10)),
-            )
-
     async def _run_journey() -> None:
         async with await WorkflowEnvironment.start_time_skipping() as env:
             async with Worker(
                 env.client,
                 task_queue="plt-744-test-q",
-                workflows=[TrivyPreflightJourneyWf],
-                activities=[preflight_act],
+                workflows=[_TrivyPreflightJourneyWf],
+                activities=[_plt744_preflight_act],
             ):
                 with pytest.raises(Exception) as wf_exc:
                     await env.client.execute_workflow(
-                        TrivyPreflightJourneyWf.run,
+                        _TrivyPreflightJourneyWf.run,
                         args=["PLT", "COPUR/chief-orchestrator", "feedface9999"],
                         id="plt-744-non-retryable-journey",
                         task_queue="plt-744-test-q",
@@ -322,8 +328,8 @@ def test_temporal_workflow_does_not_retry_non_retryable_trivy_failure(
                 assert isinstance(wf_exc.value.__cause__, ActivityError)
 
     asyncio.run(_run_journey())
-    assert attempts == 1, f"Non-retryable Trivy error must fail on attempt 1, ran {attempts} times"
-    debt_items = DE.DebtLedgerStore(debt_path).list_open_debt(family="PLT")
+    assert _JOURNEY_ATTEMPTS["count"] == 1, f"Non-retryable Trivy error must fail on attempt 1, ran {_JOURNEY_ATTEMPTS['count']} times"
+    debt_items = DE.DebtLedgerStore(debt_path).open_debt_for(family="PLT")
     assert len(debt_items) == 1
     assert "missing_binary" in debt_items[0]["finding"]
 
@@ -341,6 +347,9 @@ def test_corrupt_metadata_and_stale_db_trigger_rebootstrap_and_lock_timeout(tmp_
     _write_valid_trivy_db(bad_meta_dir, age_seconds=5)
     (bad_meta_dir / "db" / "metadata.json").write_text("{corrupt json", encoding="utf-8")
     assert TP.inspect_trivy_db(bad_meta_dir, max_age_s=3600).status == "corrupt"
+
+    assert TP.classify_trivy_error(1, "unknown flag --bad").code == "invalid_config"
+    assert TP.classify_trivy_error(1, "unexpected exit").code == "scanner_error"
 
     # Transient download failure raises retryable RuntimeError (not TrivyNonRetryableError)
     cfg = C.trivy_preflight_env(
@@ -360,6 +369,47 @@ def test_corrupt_metadata_and_stale_db_trigger_rebootstrap_and_lock_timeout(tmp_
         )
     assert not isinstance(net_exc.value, TP.TrivyNonRetryableError)
 
+    # Post-bootstrap still missing DB fails closed as non-retryable and records debt
+    post_debt = tmp_path / "post-debt.jsonl"
+    cfg_post = C.trivy_preflight_env(
+        {
+            "TRIVY_CACHE_DIR": str(tmp_path / "empty-after-dl"),
+            "TRIVY_DB_PREFLIGHT_POLICY": "bootstrap",
+            "TRIVY_DEBT_LEDGER_PATH": str(post_debt),
+        }
+    )
+    with pytest.raises(TP.TrivyNonRetryableError):
+        TP.ensure_trivy_db_ready(
+            cfg_post,
+            chief="PLT",
+            repo="COPUR/chief-orchestrator",
+            head_sha="223344556677",
+            runner=lambda cmd, timeout=300: (0, "ok", ""),
+        )
+    assert len(DE.DebtLedgerStore(post_debt).open_debt_for(family="PLT")) == 1
+
+    # Lock timeout when thread lock is already held
+    lock_path = tmp_path / "held" / ".trivy-db.lock"
+    lock_path.parent.mkdir(parents=True)
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold_lock() -> None:
+        with TP._single_flight_lock(lock_path, timeout_s=2.0):
+            held.set()
+            release.wait(timeout=2.0)
+
+    t = threading.Thread(target=hold_lock)
+    t.start()
+    try:
+        assert held.wait(timeout=2.0)
+        with pytest.raises(TimeoutError):
+            with TP._single_flight_lock(lock_path, timeout_s=0.05):
+                pass
+    finally:
+        release.set()
+        t.join(timeout=2.0)
+
     # Corrupt DB scan failure in activities.security_scan records debt and raises TrivyNonRetryableError
     cache_ok = tmp_path / "ok-cache"
     _write_valid_trivy_db(cache_ok, age_seconds=5)
@@ -374,11 +424,97 @@ def test_corrupt_metadata_and_stale_db_trigger_rebootstrap_and_lock_timeout(tmp_
         A.gates.secret_scan = lambda m, b, h: {"ok": True, "violations": [], "metrics": {}}
         A._run = lambda cmd, **k: (1, "", "FATAL unable to open a db: bolt file corrupt") if cmd[0] == "trivy" else (0, "", "")
         with pytest.raises(TP.TrivyNonRetryableError):
-            ActivityEnvironment().run(A.security_scan, "PLT", "COPUR/chief-orchestrator", {"head": "abcdef012345"})
-        assert len(DE.DebtLedgerStore(debt_path).list_open_debt(family="PLT")) == 1
+            ActivityEnvironment().run(A.security_scan, "DEN", "COPUR/chief-orchestrator", {"head": "abcdef012345"})
+        assert len(DE.DebtLedgerStore(debt_path).open_debt_for(family="DEN")) == 1
+
+        # Missing binary FileNotFoundError during trivy fs also classifies non-retryable
+        def raise_missing(cmd, **k):
+            if cmd[0] == "trivy":
+                raise FileNotFoundError("trivy")
+            return 0, "", ""
+
+        A._run = raise_missing
+        with pytest.raises(TP.TrivyNonRetryableError):
+            ActivityEnvironment().run(A.security_scan, "DEN", "COPUR/chief-orchestrator", {"head": "abcdef012346"})
     finally:
         A._mirror = orig_mirror
         A.gates.secret_scan = orig_secret
         A._run = orig_run
         os.environ.pop("TRIVY_CACHE_DIR", None)
         os.environ.pop("TRIVY_DEBT_LEDGER_PATH", None)
+
+    # Edge cases: invalid/naive ISO timestamps, list metadata.json, unreadable DB, telemetry debt_id, retryable scan err
+    assert TP._parse_iso_ts("") is None
+    assert TP._parse_iso_ts("not-a-timestamp") is None
+    assert TP._parse_iso_ts("2026-12-30T10:00:00") is not None
+
+    list_meta = tmp_path / "list-meta"
+    _write_valid_trivy_db(list_meta, age_seconds=5)
+    (list_meta / "db" / "metadata.json").write_text("[]", encoding="utf-8")
+    assert TP.inspect_trivy_db(list_meta, max_age_s=3600).status == "corrupt"
+
+    assert TP.TrivyPreflightResult("cached_fresh", True, False, False, 5.0, "bootstrap", debt_id="DEBT-1").to_telemetry()["debt_id"] == "DEBT-1"
+
+    # Unreadable DB triggers non-retryable error + debt even under bootstrap policy
+    unread_dir = tmp_path / "unreadable"
+    _write_valid_trivy_db(unread_dir, age_seconds=5)
+    unread_debt = tmp_path / "unread-debt.jsonl"
+    cfg_unread = C.trivy_preflight_env(
+        {
+            "TRIVY_CACHE_DIR": str(unread_dir),
+            "TRIVY_DB_PREFLIGHT_POLICY": "bootstrap",
+            "TRIVY_DEBT_LEDGER_PATH": str(unread_debt),
+        }
+    )
+    orig_open = pathlib.Path.open
+
+    def deny_db_open(self, *a, **kw):
+        if self.name == "trivy.db":
+            raise PermissionError("denied")
+        return orig_open(self, *a, **kw)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(pathlib.Path, "open", deny_db_open)
+        assert TP.inspect_trivy_db(unread_dir, max_age_s=3600).status == "unreadable"
+        with pytest.raises(TP.TrivyNonRetryableError):
+            TP.ensure_trivy_db_ready(cfg_unread, chief="PLT", repo="COPUR/chief-orchestrator", head_sha="aa11bb22")
+
+    # Runner returning non-zero non-retryable stderr and raising non-retryable/retryable exceptions
+    cfg_err = C.trivy_preflight_env(
+        {
+            "TRIVY_CACHE_DIR": str(tmp_path / "runner-err"),
+            "TRIVY_DB_PREFLIGHT_POLICY": "bootstrap",
+            "TRIVY_DEBT_LEDGER_PATH": str(tmp_path / "runner-err-debt.jsonl"),
+        }
+    )
+    with pytest.raises(TP.TrivyNonRetryableError):
+        TP.ensure_trivy_db_ready(
+            cfg_err,
+            chief="PLT",
+            repo="COPUR/chief-orchestrator",
+            head_sha="aa11bb23",
+            runner=lambda cmd, timeout=300: (1, "", "unknown flag --oops"),
+            heartbeat=lambda msg: None,
+        )
+    with pytest.raises(TP.TrivyNonRetryableError):
+        TP.ensure_trivy_db_ready(
+            cfg_err,
+            chief="PLT",
+            repo="COPUR/chief-orchestrator",
+            head_sha="aa11bb24",
+            runner=lambda cmd, timeout=300: (_ for _ in ()).throw(RuntimeError("bolt corrupt db")),
+        )
+    with pytest.raises(RuntimeError) as transient_exc:
+        TP.ensure_trivy_db_ready(
+            cfg_err,
+            chief="PLT",
+            repo="COPUR/chief-orchestrator",
+            head_sha="aa11bb25",
+            runner=lambda cmd, timeout=300: (_ for _ in ()).throw(RuntimeError("connection reset")),
+        )
+    assert not isinstance(transient_exc.value, TP.TrivyNonRetryableError)
+
+    # Retryable scan error raises RuntimeError (not TrivyNonRetryableError)
+    with pytest.raises(RuntimeError) as scan_retry:
+        TP.handle_trivy_scan_error(1, "503 temporary failure", cfg=cfg_err, chief="PLT", repo="o/r", head_sha="aa11")
+    assert not isinstance(scan_retry.value, TP.TrivyNonRetryableError)
