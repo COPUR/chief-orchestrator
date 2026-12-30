@@ -63,6 +63,10 @@ class VmDispatchFailure(VmDispatchError):
     """Raised when agy_dispatch.sh exits non-zero or reports status != ok."""
 
 
+class QuotaExceededError(VmDispatchError):
+    """Raised when agy fails with a quota or HTTP 429 rate-limit error (backoff, not rework)."""
+
+
 class MissingCapabilityTierError(VmDispatchError, MissingRoutingDecisionError):
     """Raised fail-closed when dispatch has no valid scored routing decision or routed capability_tier."""
 
@@ -483,6 +487,8 @@ def dispatch_vm_chief_order(
                 "AGY_EFFORT": resolved_effort,
                 "AGY_THINKING_MODE": str(routed["thinking_mode"]),
                 "AGY_THINKING_BUDGET": str(routed["thinking_budget"]),
+                "AGY_MAX_OUTPUT_TOKENS": str(routed.get("max_output_tokens") or 4096),
+                "AGY_QUOTA_BAND": str(routed.get("quota_band") or "GREEN"),
                 "CHIEF_CAPABILITY_TIER": norm_tier,
             }
         )
@@ -570,7 +576,10 @@ def dispatch_vm_chief_order(
     exit_code = int(parsed["exit_code"])
     status = str(parsed["status"])
     ok = proc.returncode == 0 and exit_code == 0 and status == "ok"
-    final_status = "ok" if ok else "failed"
+    from . import quota_governor as _qg
+    err_blob = f"{proc.stderr or ''}\n{proc.stdout or ''}\n{parsed.get('result') or ''}"
+    quota_hit = (not ok) and _qg.is_quota_error_text(err_blob)
+    final_status = "ok" if ok else ("quota_backoff" if quota_hit else "failed")
 
     outcome = _redact(
         {
@@ -600,6 +609,11 @@ def dispatch_vm_chief_order(
     LOG.info("vm_dispatch completed: family=%s card=%s status=%s", fam, card_key, final_status)
 
     if not ok:
+        if quota_hit:
+            raise QuotaExceededError(
+                f"VM dispatch quota/429 backoff: family={fam} rc={proc.returncode} exit_code={exit_code} status={status}",
+                outcome=outcome,
+            )
         raise VmDispatchFailure(
             f"VM dispatch failed: family={fam} rc={proc.returncode} exit_code={exit_code} status={status}",
             outcome=outcome,
