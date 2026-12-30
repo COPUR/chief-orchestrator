@@ -31,6 +31,31 @@ jobs:
           ln -sfn .venv-ci .venv
           .venv-ci/bin/pip install --quiet -r requirements-dev.txt
           .venv-ci/bin/pip install --quiet --extra-index-url https://download.pytorch.org/whl/cpu torch==2.6.0+cpu transformers==5.27.1 peft==0.22.0
+      - name: Install checksum-verified security scanners
+        if: runner.environment == 'github-hosted'
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/ci-security-tools"
+          mkdir -p "$dir"
+          curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o "$dir/gitleaks.tar.gz"
+          curl -fsSL https://github.com/aquasecurity/trivy/releases/download/v0.74.0/trivy_0.74.0_Linux-64bit.tar.gz -o "$dir/trivy.tar.gz"
+          curl -fsSL https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64 -o "$dir/osv-scanner"
+          cd "$dir"
+          cat > checksums <<'SUMS'
+          551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks.tar.gz
+          2ae6fe3ee734b7fdf11335663e18c75ea12dccc76062f09f164a3b0f8be4371a  trivy.tar.gz
+          fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8  osv-scanner
+          SUMS
+          sha256sum -c checksums
+          tar xzf gitleaks.tar.gz gitleaks
+          tar xzf trivy.tar.gz trivy
+          chmod +x gitleaks trivy osv-scanner
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Provide runtime Python for systemd verification
+        if: runner.environment == 'github-hosted'
+        run: |
+          sudo mkdir -p /opt/agent-host/chief-orch-runtime/.venv/bin
+          sudo ln -s "$GITHUB_WORKSPACE/.venv-ci/bin/python" /opt/agent-host/chief-orch-runtime/.venv/bin/python
       - name: Docs check, repo hygiene, auth/RBAC, single-loader, and compose limit gates
         run: PYTHONPATH=src .venv-ci/bin/python -m pytest tests/unit/test_docs_architecture.py tests/unit/test_repo_hygiene.py tests/unit/test_auth_units.py tests/unit/test_config_units.py tests/unit/test_container_limits_units.py -q -p no:cacheprovider
       - name: Intake and reports, host-independent (unit + adapter contract + functional; fakes on loopback, no live calls)
