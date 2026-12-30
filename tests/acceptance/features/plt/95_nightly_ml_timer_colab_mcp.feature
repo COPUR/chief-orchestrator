@@ -17,14 +17,14 @@ Feature: Nightly ML Training Timer and Colab Adapter Pipeline
     Then it fails closed with hit count > 0 and never includes the matched secret string in its output
 
   @UC-PLT-62 @PLT-FS-13 @PLT-F95 @p0 @eval
-  Scenario: Locked eval v2 SHA-256 is verified before and after the run
-    Given locked eval v2 with expected SHA-256 af738183476df6cbfb1ad8fd22395697a9134e0006aaacd40b09b0c72bb9f78a
+  Scenario: Locked eval v2m SHA-256 is verified before and after the run
+    Given locked eval v2m with expected SHA-256 47c0ebdd5ea95a290222e6d092ea8c571f1e0de206409da629fcc2c97740fb45
     When verify_locked_eval_v2 checks the file
     Then a matching hash passes and any tampered hash fails closed
 
   @UC-PLT-62 @PLT-FS-13 @PLT-F95 @p0 @eval
-  Scenario: Zero overlap between training data and locked eval v2 is enforced
-    Given a training row sharing an id, source_hash, exact prompt, or normalized prefix with locked eval v2
+  Scenario: Zero overlap between training data and locked eval v2m is enforced
+    Given a training row sharing an id, source_hash, exact prompt, or normalized prefix with locked eval v2m
     When check_zero_overlap runs
     Then it fails closed with overlap > 0
 
