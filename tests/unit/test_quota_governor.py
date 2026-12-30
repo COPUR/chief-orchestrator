@@ -185,15 +185,15 @@ def test_cap_and_floor_precedence_in_routing():
         )
         assert d_low["tier"] == "T1", f"expected T1 for {role} in AMBER"
 
-    # RED: regular S4 implementer -> capped at T2, depth scaled 0.5
+    # RED: regular S4 implementer -> prefers T1 carbon, depth scaled 0.5
     d_red = MR.compute_routing_decision(
         card_key="PLT-904", family="PLT", role="implementer", band="S4", quota_band="RED"
     )
     assert d_red["original_tier"] == "T4"
-    assert d_red["tier"] == "T2"
-    assert d_red["capped_tier"] == "T2"
+    assert d_red["tier"] == "T1"
+    assert d_red["capped_tier"] == "T1"
     assert d_red["quota_capped"] is True
-    assert d_red["thinking_budget"] == int(round(4096 * 0.5))
+    assert d_red["thinking_budget"] == 0 and d_red["thinking_mode"] == "off"  # T1 carbon runs thinking off
 
     # RED + gate-debt floor: floor ALWAYS beats cap -> stays T4
     d_red_debt = MR.compute_routing_decision(
@@ -207,7 +207,7 @@ def test_cap_and_floor_precedence_in_routing():
     memo = MR.build_routing_memo(d_red)
     assert memo["original_tier"] == "T4"
     assert memo["quota_band"] == "RED"
-    assert memo["capped_tier"] == "T2"
+    assert memo["capped_tier"] == "T1"
     assert memo["quota_capped"] is True
 
 

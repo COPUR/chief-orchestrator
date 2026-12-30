@@ -2452,19 +2452,22 @@ async def chief_feed_next_approved_order(
             rd_budget = enriched.get("routing_decision") if isinstance(enriched.get("routing_decision"), dict) else {}
             if rd_budget:
                 from . import quota_budget as _qb
-                verdict = _qb.evaluate_admission(rd_budget)
+                verdict = _qb.evaluate_admission({**rd_budget, "family": rd_budget.get("family") or str(family), "card_key": rd_budget.get("card_key") or enriched.get("card_key")})
                 if verdict.get("wait"):
+                    # Pace waits are logged in quota_pace_events; they are not floored waits.
+                    pace_wait = str(verdict.get("reason") or "").startswith("pace_")
                     try:
-                        _qb.PgBudgetStore().record_wait(
-                            family=str(family),
-                            card_key=str(enriched.get("card_key") or ""),
-                            tier=str(verdict.get("tier") or ""),
-                            band=str(verdict.get("band") or ""),
-                            reason=str(verdict.get("reason") or ""),
-                        )
+                        if not pace_wait:
+                            _qb.PgBudgetStore().record_wait(
+                                family=str(family),
+                                card_key=str(enriched.get("card_key") or ""),
+                                tier=str(verdict.get("tier") or ""),
+                                band=str(verdict.get("band") or ""),
+                                reason=str(verdict.get("reason") or ""),
+                            )
                     except Exception:
                         pass
-                    if deferred_floored is None:
+                    if deferred_floored is None and not pace_wait:
                         deferred_floored = enriched
                     ak = str(nxt.get("attempt_key") or "")
                     ck = str(nxt.get("card_key") or "").strip().upper()

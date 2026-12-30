@@ -550,18 +550,19 @@ def dispatch_vm_chief_order(
             wf_id = run_id = None
         from . import quota_budget as _qb
         try:
-            verdict = _qb.evaluate_admission(routed)
+            verdict = _qb.evaluate_admission({**dict(routed), "family": routed.get("family") or fam, "card_key": routed.get("card_key") or card_key or fam}, consume_pace=True)
         except Exception:
             verdict = {"admit": True, "wait": False, "reason": "budget_check_unavailable"}
         if verdict.get("wait"):
             try:
-                _qb.PgBudgetStore().record_wait(
-                    family=fam,
-                    card_key=card_key or fam,
-                    tier=str(verdict.get("tier") or ""),
-                    band=str(verdict.get("band") or ""),
-                    reason=str(verdict.get("reason") or ""),
-                )
+                if not str(verdict.get("reason") or "").startswith("pace_"):
+                    _qb.PgBudgetStore().record_wait(
+                        family=fam,
+                        card_key=card_key or fam,
+                        tier=str(verdict.get("tier") or ""),
+                        band=str(verdict.get("band") or ""),
+                        reason=str(verdict.get("reason") or ""),
+                    )
             except Exception:
                 pass
             return {

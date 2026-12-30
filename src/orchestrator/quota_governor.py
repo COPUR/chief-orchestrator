@@ -511,9 +511,14 @@ def apply_quota_cap(
         if has_floor:
             cap_tier = "T4"
             cap_reason = "red_t4_allowed_floor"
-        else:
+        elif orig == "T2":
+            # The score chose T2 because T1 carbon does not meet the quality floor.
             cap_tier = "T2"
-            cap_reason = "red_cap_t2"
+            cap_reason = "red_t2_score_needs_t2"
+        else:
+            # Non-floored T1, or T3/T4 capped down: prefer T1 carbon in RED.
+            cap_tier = "T1"
+            cap_reason = "red_prefer_t1"
 
     scored_rank = _tier_rank(orig)
     cap_rank = _tier_rank(cap_tier)
@@ -580,6 +585,9 @@ class PgQuotaStore:
         self.user = user or env["user"] or "agent_economics_writer"
 
     def _psql(self, sql: str, variables: Mapping[str, str] | None = None, timeout: int = 30) -> str:
+        from .test_isolation import refuse_production_write
+
+        refuse_production_write(self.schema, sql, db=self.db)
         cmd = [
             "docker",
             "exec",
@@ -719,7 +727,8 @@ class PgQuotaStore:
             f"SELECT COALESCE(tier, 'unknown'), count(*) "
             f"FROM {self.schema}.routing_ledger "
             f"WHERE recorded_at >= now() - (:'mins' || ' minutes')::interval "
-            f"AND COALESCE(event, '') <> 'routing_refused' "
+            f"AND COALESCE(event, '') <> 'routing_refused' "            f"AND NOT EXISTS (SELECT 1 FROM {self.schema}.ledger_exclusions x "
+            f"WHERE x.source_table = 'routing_ledger' AND x.row_id = {self.schema}.routing_ledger.id) "
             f"GROUP BY 1;"
         )
         out = self._psql(sql, variables={"mins": str(max(1, int(window_minutes)))})

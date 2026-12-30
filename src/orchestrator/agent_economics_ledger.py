@@ -338,6 +338,9 @@ class PgAgentEconomicsLedger:
         self.path = f"postgres:{self.schema}.routing_ledger"
 
     def _psql(self, sql: str, variables: Mapping[str, str] | None = None, timeout: int = 60) -> str:
+        from .test_isolation import refuse_production_write
+
+        refuse_production_write(self.schema, sql, db=self.db)
         cmd = ["docker", "exec", "-i", self.container, "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-U", self.user,
                "-d", self.db, "-At", "-F", "\x1f"]
         for k, v in (variables or {}).items():
@@ -424,6 +427,12 @@ revoke update, delete, truncate on {s}.routing_ledger from public;
         if since is not None:
             where = " where coalesce(dispatched_at, recorded_at) >= :'since'::timestamptz"
             variables["since"] = since.isoformat()
+        if s == "agent_economics":
+            excl = (
+                f"not exists (select 1 from {s}.ledger_exclusions x "
+                f"where x.source_table = 'routing_ledger' and x.row_id = {s}.routing_ledger.id)"
+            )
+            where = f"{where} and {excl}" if where else f" where {excl}"
         try:
             out = self._psql(
                 f"select {cols} from {s}.routing_ledger{where} order by id;", variables
@@ -502,7 +511,13 @@ def _release_cfg() -> dict[str, Any]:
 def production_ledger() -> Any:
     """Postgres in production. JSONL only when explicitly selected as a test double."""
     backend = _pg_env()["backend"]
-    if not backend and _pg_env()["under_pytest"] and not _pg_env()["schema"]:
+    from .test_isolation import is_production_schema, under_test
+
+    if under_test() and is_production_schema(_pg_env()["schema"]):
+        # Test processes never sink into the production ledger, even when they inherit
+        # the production backend/schema settings from the VM environment.
+        backend = "jsonl"
+    elif not backend and _pg_env()["under_pytest"] and not _pg_env()["schema"]:
         backend = "jsonl"
     if backend == "jsonl":
         from . import config as _cfg

@@ -1071,8 +1071,10 @@ def chief_activity(cfg: dict) -> dict[str, float]:
     latest: dict[str, float] = {}
     rows = sql(
         "select upper(family), extract(epoch from max(dispatched_at)) "
-        "from agent_economics.routing_ledger "
-        "where status in ('dispatched','ok') group by upper(family)", "agent_economics")
+        "from agent_economics.routing_ledger l "
+        "where status in ('dispatched','ok') "
+        "and not exists (select 1 from agent_economics.ledger_exclusions x "
+        "where x.source_table = 'routing_ledger' and x.row_id = l.id) group by upper(family)", "agent_economics")
     for fam, ts in rows:
         latest[fam] = timestamp(float(ts)) if ts else 0.0
     p = Path(cfg["runtime"]) / "var" / "vm_dispatch" / "idempotency.json"
