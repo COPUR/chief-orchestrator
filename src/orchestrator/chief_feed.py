@@ -47,6 +47,8 @@ ARCHITECTURE_FEED_FAMILIES: tuple[str, ...] = ("PLT-BA", "BDAT-BA")
 
 # Card families whose orders carry the host chief in "Family:" (e.g. AOUI orders say Family: PLT).
 CARD_PREFIX_FEED_FAMILIES: frozenset[str] = frozenset({"ORCH", "AOUI", "SMD", "XBF", "ELMS", "LP"})
+# Maximum host chief queue length that still lets a delegated card family enqueue its turn.
+DELEGATED_HOST_QUEUE_LIMIT = 4
 
 FEED_IDLE_SA = SearchAttributeKey.for_bool("FeedIdle")
 FEED_NEXT_CARD_SA = SearchAttributeKey.for_keyword("FeedNextCard")
@@ -561,6 +563,10 @@ def _normalize_board_response(family: str, board: Any, *, held: bool) -> dict[st
         "family": fam_u,
         "running": running,
         "queued": queued,
+        "queued_cards": sorted(
+            str(e.get("card_key") or e.get("card") or "").strip().upper() if isinstance(e, dict) else str(e).strip().upper()
+            for e in queued_list
+        ),
         "idle": idle,
         "held": held,
         "board_unreadable": False,
@@ -679,6 +685,21 @@ def enqueue_order_to_chief(
     return {"enqueued": True, "family": fam_u, "workflow_id": wf_id, **payload}
 
 
+def _enqueue_claim_allowed(ledger: "DurableFeedLedger", order: Mapping[str, Any], payload: Mapping[str, Any]) -> bool:
+    """Idempotent enqueue by card key: a card already fed is not enqueued again.
+
+    Retries are explicit: outage requeues, and quota/pace waits (the feed marks them retry).
+    """
+    card = str(payload.get("card_key") or "").strip().upper()
+    attempt = str(payload.get("attempt_key") or "")
+    if not card:
+        return True
+    if order.get("feed_retry") or order.get("outage_requeue") or ":outage-requeue-" in attempt:
+        return True
+    fresh = DurableFeedLedger(ledger.path) if hasattr(ledger, "path") else ledger
+    return card not in fresh.seen_card_keys()
+
+
 async def enqueue_order_to_chief_async(
     family: str,
     order: dict[str, Any],
@@ -692,6 +713,8 @@ async def enqueue_order_to_chief_async(
     fam_u = str(family or "").strip().upper()
     wf_id = f"chief-{_kb.host_chief(fam_u)}"
     payload = _build_enqueue_payload(order)
+    if ledger is not None and not _enqueue_claim_allowed(ledger, order, payload):
+        return {"enqueued": False, "duplicate": True, "family": fam_u, "workflow_id": wf_id, **payload}
     sfn = signaller or _RUNTIME_HOOKS.get("signaller") or _async_chief_signaller
     res = sfn(wf_id, "enqueue", payload)
     if inspect.isawaitable(res):
@@ -2059,6 +2082,22 @@ def _card_in_held_list(card_key: str, held_cards: tuple[str, ...]) -> bool:
     return False
 
 
+def card_owner_feed(card_key: str, order_family: str = "") -> str:
+    """Feed family that exclusively owns a card."""
+    card_u = str(card_key or "").strip().upper()
+    prefix = card_u.partition("-")[0]
+    declared = str(order_family or "").strip().upper()
+    if prefix in CARD_PREFIX_FEED_FAMILIES:
+        from . import kaneo_backlog as _kb
+        # ELMS-nnn cards declared Family: CBDC belong to the CBDC feed, not to the ELMS card feed.
+        if declared and declared not in (prefix, _kb.host_chief(prefix)):
+            return declared
+        return prefix
+    # Cards numbered in a host project (BDAT-BA/PLT-BA cards are PLT-nnn) belong to the family
+    # declared by their order.
+    return declared or prefix
+
+
 def find_next_approved_order_for_family(
     family: str,
     *,
@@ -2129,6 +2168,10 @@ def find_next_approved_order_for_family(
                 continue
             if hold_dir is not None and _is_family_held(pathlib.Path(hold_dir), order_fam):
                 continue
+        if card_owner_feed(card_u, order_fam) != fam_u:
+            # Exactly one feed owns a card: the card-prefix feed when the prefix is a card
+            # family (ELMS/LP on LEND, ORCH/AOUI/SMD/XBF on PLT), otherwise the order's family feed.
+            continue
         attempt_key = f"{card_key}:{sha[:12]}"
         if attempt_key in seen_att or card_u in seen_cards:
             continue
@@ -2328,6 +2371,18 @@ async def chief_feed_inspect_board(family: str) -> dict[str, Any]:
         # A delegated family may place one order behind the host chief's running card.
         if not board.get("board_unreadable") and not board.get("held") and queued == 0:
             board["idle"] = True
+        # Fair turns: a delegated card family that has no card of its own waiting on the host queue
+        # may enqueue one, while the host queue stays bounded.
+        queued_cards = [str(c).upper() for c in (board.get("queued_cards") or []) if c]
+        own_waiting = any(card_owner_feed(c) == fam_u for c in queued_cards)
+        if (
+            not board.get("board_unreadable")
+            and not board.get("held")
+            and isinstance(board.get("queued_cards"), list)
+            and not own_waiting
+            and queued < DELEGATED_HOST_QUEUE_LIMIT
+        ):
+            board["idle"] = True
         board["family_held"] = _is_family_held(pathlib.Path(env_cfg["hold_dir"]), fam_u)
         if board["family_held"]:
             board["idle"] = False
@@ -2387,6 +2442,12 @@ async def chief_feed_next_approved_order(
         quota_waiting_cards = _qb_wait.PgBudgetStore().waiting_cards(family=str(family).strip().upper(), window_minutes=180)
     except Exception:
         quota_waiting_cards = set()
+    try:
+        from . import quota_budget as _qb_pace
+        # Pace waits are released from the chief queue; retry them like quota waits.
+        quota_waiting_cards = set(quota_waiting_cards) | _qb_pace.PgBudgetStore().pace_waiting_cards(window_minutes=180)
+    except Exception:
+        pass
     # Outage requeue: cards marked pending are eligible again even though the ledger, the chief board
     # history and the idempotency store still remember their failed outage attempts. They are fed with a
     # fresh attempt key so the dispatcher does not replay the stored failure, and normal routing
@@ -2443,6 +2504,8 @@ async def chief_feed_next_approved_order(
                 return deferred_floored
             return None
         nxt_card = str(nxt.get("card_key") or "").strip().upper()
+        if nxt_card in quota_waiting_cards:
+            nxt = {**nxt, "feed_retry": True}
         if nxt_card in requeue_cards:
             gen = int(requeue_pending[nxt_card].get("generation") or 1)
             base_attempt = str(nxt.get("attempt_key") or "")
@@ -2748,6 +2811,9 @@ class ChiefFeedWorkflow:
         ):
             # Delegated card family: one order may wait behind the host chief's running card.
             self._idle = bool(explicit_idle and queued == 0 and not held)
+            if board.get("idle") is True and not held:
+                # Fair turns decided by the inspect activity (deterministic for replay).
+                self._idle = True
 
         if not self._idle or held:
             self._branch = "none"
