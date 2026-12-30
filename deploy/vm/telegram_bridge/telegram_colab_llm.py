@@ -122,13 +122,36 @@ def scan_prompt_for_leaks(prompt: str) -> str | None:
     return None
 
 
+def sanitize_egress_text(text: str) -> str:
+    """Scrub secrets, host paths, hostnames, and Python tracebacks from outgoing Telegram text."""
+    out = mask(str(text or "")).replace("***MASKED***", "[redacted]")
+    out = re.sub(r"Traceback \(most recent call last\):\n(?:[ \t]+.*\n)+", "[trace-redacted] ", out)
+    out = re.sub(r'File\s+["\'][^"\']+["\'],\s*line\s+\d+(?:,\s*in\s+\S+)?', "[trace-redacted]", out)
+    out = re.sub(
+        r"(?<![A-Za-z0-9._:/-])/(?:home|Users|opt|var|etc|tmp|private|root|srv|mnt|media|usr/local|proc|sys)(?:/[^\s'\"`)\]},;]+)+",
+        "[path-redacted]",
+        out,
+    )
+    out = re.sub(r"(?<![A-Za-z0-9._-])~/[^\s'\"`)\]},;]+", "[path-redacted]", out)
+    out = re.sub(r"\b[A-Za-z]:\\(?:[^\s'\"`)\]},;\\]+\\)*[^\s'\"`)\]},;\\]+", "[path-redacted]", out)
+    out = re.sub(r"(?<![A-Za-z0-9._-])\.\.?/[^\s'\"`)\]},;]+", "[path-redacted]", out)
+    out = re.sub(r"\b[A-Za-z0-9._-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\b", "[host-redacted]", out)
+    out = re.sub(
+        r"\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:local|internal|lan|home\.arpa)\b",
+        "[host-redacted]",
+        out,
+        flags=re.IGNORECASE,
+    )
+    return out
+
+
 def format_llm_reply_chunks(
     text: str,
     *,
     show_think: bool = False,
     auth_header: str = "",
 ) -> list[str]:
-    """Redact secrets/auth header, strip <think> unless enabled, preserve code blocks, and split <= 4096 chars."""
+    """Redact secrets/auth header/paths/traces, strip <think> unless enabled, preserve clean text, and split <= 4096 chars."""
     out = str(text or "")
     if not show_think:
         out = _THINK_RE.sub("", out)
@@ -136,7 +159,7 @@ def format_llm_reply_chunks(
     out = _CTRL_RE.sub("", out)
     if auth_header:
         out = out.replace(auth_header, "[redacted]")
-    out = mask(out).replace("***MASKED***", "[redacted]").strip()
+    out = sanitize_egress_text(out).strip()
     if not out:
         return ["(empty advisory reply)"]
 
@@ -307,7 +330,7 @@ class TelegramColabLLMController:
         try:
             usage = self._colab.usage()
         except Exception as exc:
-            self._sender(self._owner, f"LLM startup failed: {mask(str(exc))}")
+            self._sender(self._owner, f"LLM startup failed: {sanitize_egress_text(str(exc))}")
             return False, "startup_failed"
         included = float(usage.get("included_pro_plus", 0.0)) if isinstance(usage, Mapping) else float(usage)
         if self._ledger is not None:
@@ -343,7 +366,7 @@ class TelegramColabLLMController:
                 break
             except Exception as exc:
                 if not _is_l4_503_error(exc):
-                    self._sender(self._owner, f"LLM startup failed: {mask(str(exc))}")
+                    self._sender(self._owner, f"LLM startup failed: {sanitize_egress_text(str(exc))}")
                     return False, "startup_failed"
                 elapsed = self._clock() - wake_start
                 if elapsed >= self._max_503_wait_s:
@@ -373,7 +396,7 @@ class TelegramColabLLMController:
             self._colab.exec_launch(sid, script)
         except Exception as exc:
             self._teardown("startup_failed")
-            self._sender(self._owner, f"LLM startup failed: {mask(str(exc))}")
+            self._sender(self._owner, f"LLM startup failed: {sanitize_egress_text(str(exc))}")
             return False, "startup_failed"
 
         if self._health_checker is not None:
@@ -387,7 +410,7 @@ class TelegramColabLLMController:
                 except Exception as exc:
                     if not _is_l4_503_error(exc):
                         self._teardown("startup_failed")
-                        self._sender(self._owner, f"LLM startup failed: {mask(str(exc))}")
+                        self._sender(self._owner, f"LLM startup failed: {sanitize_egress_text(str(exc))}")
                         return False, "startup_failed"
                     last_exc = exc
                 elapsed = self._clock() - wake_start
@@ -395,7 +418,7 @@ class TelegramColabLLMController:
                     self._teardown("l4_503_exhausted")
                     self._sender(
                         self._owner,
-                        f"Colab L4 /health unavailable (HTTP 503) after 15m backoff ({mask(str(last_exc))}); queued prompts remain preserved on disk.",
+                        f"Colab L4 /health unavailable (HTTP 503) after 15m backoff ({sanitize_egress_text(str(last_exc))}); queued prompts remain preserved on disk.",
                     )
                     self._record_meta("start_refused", code="l4_503_exhausted")
                     return False, "l4_503_exhausted"
@@ -504,14 +527,14 @@ class TelegramColabLLMController:
                 try:
                     usage = self._colab.usage()
                 except Exception as exc:
-                    self._sender(self._owner, f"LLM status failed: {mask(str(exc))}")
+                    self._sender(self._owner, f"LLM status failed: {sanitize_egress_text(str(exc))}")
                     return {"ok": False, "code": "status_failed"}
                 self.daily_units_used = self._ledger.observe_balance(float(usage.get("included_pro_plus", 0.0)))
             else:
                 try:
                     self._colab.usage()
                 except Exception as exc:
-                    self._sender(self._owner, f"LLM status failed: {mask(str(exc))}")
+                    self._sender(self._owner, f"LLM status failed: {sanitize_egress_text(str(exc))}")
                     return {"ok": False, "code": "status_failed"}
             if self._wf is not None and self.active_session:
                 wf_st = self._wf.query(self.active_session)
