@@ -365,8 +365,12 @@ families:
     - slug: cbdc_settlement_sweep_back
       title: CBDC settlement timeout sweep-back and reconciliation
       use_case_id: UC-CB-03
-      feature_set_id: ELMS-FS-23
-      feature_id: ELMS-F23
+      spec_status: spec_missing
+      spec_missing_reason: >-
+        UC-CB-03 has no feature specification defining its feature set and feature IDs.
+        ELMS-FS-23 and ELMS-F23 belong to UC-ELMS-23 and must not be used for this use case.
+      feature_set_id: null
+      feature_id: null
       happy_scenario: Cross-border CBDC settlement finalizes atomically within liquidity
         window and records settlement receipt
       negative_scenario: Timed-out settlement triggers compensating sweep-back to

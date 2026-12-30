@@ -355,7 +355,12 @@ def test_r1_1_default_runner_passes_agy_effort_env_to_real_script(tmp_path):
 def test_r1_2_3_4_5_6_ba_order_effort_gates_repo_gherkin_and_novelty_check(tmp_path):
     # Verify all family refs IDs against canonical family schemes
     verified = CF.verify_ba_refs_ids(CFG.chief_feed_env()["ba_refs_path"])
-    assert verified["ok"] is True, verified
+    assert verified["ok"] is False, verified
+    assert len(verified.get("missing_specs", [])) == 1, verified
+    assert verified["errors"] == verified["missing_specs"], verified
+    assert verified["missing_specs"][0].startswith("CBDC: spec missing for use_case_id UC-CB-03")
+    for mapped_family in ("PLT", "DEN", "CON", "OPF", "MSF", "LEND"):
+        assert CF.verify_ba_refs_ids(CFG.chief_feed_env()["ba_refs_path"], family=mapped_family)["ok"] is True
     assert set(verified["families"]) >= {"PLT", "DEN", "CON", "OPF", "MSF", "LEND", "CBDC"}
 
     # BA order emits routed CapabilityTier + Effort (!= low) + dependency feature-adoption gate
@@ -571,7 +576,14 @@ def test_r2_3_verify_ba_refs_ids_checks_real_family_specs_and_fails_closed(tmp_p
         CFG.chief_feed_env()["ba_refs_path"],
         family_repo_roots={"DEN": den_repo, "MSF": msf_repo},
     )
-    assert ok["ok"] is True, ok
+    assert ok["ok"] is False, ok
+    assert ok["errors"] == ok["missing_specs"], ok
+    for mapped_family, root in (("DEN", den_repo), ("MSF", msf_repo)):
+        assert CF.verify_ba_refs_ids(
+            CFG.chief_feed_env()["ba_refs_path"],
+            family_repo_roots={mapped_family: root},
+            family=mapped_family,
+        )["ok"] is True
 
     # Repo missing the configured UC ID must fail closed (0 Kaneo cards, 0 drafts, visible ba_status)
     empty_den = tmp_path / "empty-den"
