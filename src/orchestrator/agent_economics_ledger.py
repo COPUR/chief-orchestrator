@@ -160,13 +160,13 @@ class PgAgentEconomicsLedger:
         db: str | None = None,
         user: str | None = None,
     ) -> None:
-        self.schema = schema or os.environ.get("AGENT_ECONOMICS_PG_SCHEMA", "").strip() or "agent_economics"
+        self.schema = schema or _pg_env()["schema"] or "agent_economics"
         if not SCHEMA_RE.match(self.schema):
             raise LedgerError(f"invalid agent economics schema name {self.schema!r}")
         # Dedicated database + least-privilege writer role. Never the Temporal / Kaneo databases.
-        self.container = container or os.environ.get("AGENT_ECONOMICS_PG_CONTAINER", "").strip() or "ah-postgres"
-        self.db = db or os.environ.get("AGENT_ECONOMICS_PG_DB", "").strip() or "agent_economics"
-        self.user = user or os.environ.get("AGENT_ECONOMICS_PG_USER", "").strip() or "agent_economics_writer"
+        self.container = container or _pg_env()["container"] or "ah-postgres"
+        self.db = db or _pg_env()["db"] or "agent_economics"
+        self.user = user or _pg_env()["user"] or "agent_economics_writer"
         if self.db in FORBIDDEN_DBS or self.db.startswith("acc_temporal"):
             raise LedgerError(f"refuse ledger database {self.db!r}: the ledger lives in its own agent_economics database")
         self.path = f"postgres:{self.schema}.routing_ledger"
@@ -184,7 +184,7 @@ class PgAgentEconomicsLedger:
             p.returncode != 0
             and "No such container" in p.stderr
             and self.container != "ah-postgres"
-            and not os.environ.get("AGENT_ECONOMICS_PG_CONTAINER")
+            and not _pg_env()["container"]
         ):
             # Repo default config names a compose container that does not exist on the VM.
             self.container = "ah-postgres"
@@ -311,9 +311,15 @@ revoke update, delete, truncate on {s}.routing_ledger from public;
         self._psql(f"drop schema if exists {self.schema} cascade;")
 
 
+def _pg_env() -> dict[str, Any]:
+    from . import config as _cfg
+
+    return _cfg.agent_economics_pg_env()
+
+
 def admin_user() -> str:
     """Container superuser used only by migrations and tests (DDL); never by the dispatch path."""
-    return os.environ.get("AGENT_ECONOMICS_PG_ADMIN_USER", "").strip() or "kaneo"
+    return _pg_env()["admin_user"] or "kaneo"
 
 
 def _release_cfg() -> dict[str, Any]:
@@ -327,8 +333,8 @@ def _release_cfg() -> dict[str, Any]:
 
 def production_ledger() -> Any:
     """Postgres in production. JSONL only when explicitly selected as a test double."""
-    backend = os.environ.get("AGENT_ECONOMICS_LEDGER_BACKEND", "").strip().lower()
-    if not backend and os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("AGENT_ECONOMICS_PG_SCHEMA"):
+    backend = _pg_env()["backend"]
+    if not backend and _pg_env()["under_pytest"] and not _pg_env()["schema"]:
         backend = "jsonl"
     if backend == "jsonl":
         from . import config as _cfg

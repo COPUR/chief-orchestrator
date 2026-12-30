@@ -1345,3 +1345,17 @@ def gate_b_prod_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "decision_store_path": _abs(source.get("GATE_B_DECISION_STORE_PATH", "").strip() or "var/gate-b/decisions.json"),
         "held_prs": held_prs,
     }
+
+
+def agent_economics_pg_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Twelve-Factor settings for the dedicated append-only agent-economics Postgres ledger (no secrets: access is via docker exec psql)."""
+    source = os.environ if env is None else env
+    return {
+        "schema": source.get("AGENT_ECONOMICS_PG_SCHEMA", "").strip(),
+        "container": source.get("AGENT_ECONOMICS_PG_CONTAINER", "").strip(),
+        "db": source.get("AGENT_ECONOMICS_PG_DB", "").strip(),
+        "user": source.get("AGENT_ECONOMICS_PG_USER", "").strip(),
+        "admin_user": source.get("AGENT_ECONOMICS_PG_ADMIN_USER", "").strip(),
+        "backend": source.get("AGENT_ECONOMICS_LEDGER_BACKEND", "").strip().lower(),
+        "under_pytest": bool(source.get("PYTEST_CURRENT_TEST")),
+    }

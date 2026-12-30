@@ -304,3 +304,122 @@ def test_journey_unrecorded_here_ledger_failure_in_dispatch_refuses_agy(tmp_path
     assert started == [], "agy must not start when the dispatch activity cannot persist the routing record"
     assert board["vm_dispatches"], board
     assert board["running"] == 0, "family must not be left stuck"
+
+
+REPLAY_DIR = pathlib.Path(__file__).resolve().parents[1] / "fixtures" / "temporal_replay"
+
+
+def _replay(workflow_id: str, history) -> None:
+    from temporalio.worker import Replayer
+    from orchestrator import workflows as WF
+
+    asyncio.run(Replayer(workflows=[WF.ChiefWorkflow]).replay_workflow(history))
+
+
+async def _patched_history(tmp_path, card: str, register_routing: bool):
+    from temporalio.client import WorkflowHistory  # noqa: F401
+    from orchestrator import agent_economics_ledger as AEL
+    from orchestrator import debt_escalation as DE
+    from orchestrator import vm_dispatch as VMD
+    from orchestrator import workflows as WF
+
+    order = _order(tmp_path, card)
+    cfg = _cfg(tmp_path)
+
+    def runner(cmd, timeout, env=None):
+        rp = tmp_path / f"res-{card}.json"
+        rp.write_text(json.dumps({"family": "PLT", "order": str(order), "exit_code": 0, "conversation_id": "c", "status": "ok", "result": {}}))
+        return subprocess.CompletedProcess(cmd, 0, stdout=str(rp), stderr="")
+
+    @activity.defn(name="dispatch_vm_chief_order")
+    def real_dispatch(cfg_, family, order_p, card_key="", attempt_key="", conversation_id=None, task_id="", capability_tier="") -> dict:
+        return VMD.dispatch_vm_chief_order(cfg_, family, order_p, card_key, attempt_key, conversation_id, task_id, capability_tier, runner=runner)
+
+    acts = [real_dispatch, DE.escalate_tier_activity, DE.redraft_bad_input_activity]
+    if register_routing:
+        acts += [AEL.routing_record_dispatch, AEL.routing_record_refusal_debt]
+    async with await WorkflowEnvironment.start_local() as env:
+        await _register(env.client)
+        ex = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+        async with Worker(
+            env.client,
+            task_queue=f"journey-routing-replay-{card.lower()}",
+            workflows=[WF.ChiefWorkflow, DE.FailureRecoveryWorkflow, DE.DebtEscalationChildWorkflow],
+            activities=acts,
+            activity_executor=ex,
+        ):
+            h = await env.client.start_workflow(
+                WF.ChiefWorkflow.run,
+                {"chief": "PLT", "wip": 1, "vm_dispatch_cfg": cfg},
+                id=f"chief-PLT-replay-{card.lower()}",
+                task_queue=f"journey-routing-replay-{card.lower()}",
+            )
+            await h.signal("enqueue", {"card_key": card, "order_path": str(order), "attempt_key": f"{card}:j1", "capability_tier": "high"})
+            board = {}
+            for _ in range(300):
+                board = await h.query("board")
+                if board["vm_dispatches"]:
+                    break
+                await asyncio.sleep(0.1)
+            assert board["vm_dispatches"], board
+            hist = await h.fetch_history()
+            await h.cancel()
+            return hist
+
+
+def _pg_schema(monkeypatch):
+    from orchestrator import agent_economics_ledger as AEL
+
+    schema = f"agent_economics_t{uuid.uuid4().hex[:8]}"
+    admin = AEL.PgAgentEconomicsLedger(schema=schema, user=AEL.admin_user())
+    admin.ensure_schema()
+    admin.grant_writer(schema)
+    ledger = AEL.PgAgentEconomicsLedger(schema=schema)
+    monkeypatch.setattr(AEL, "production_ledger", lambda: ledger)
+    return admin
+
+
+@pytest.mark.parametrize("family", ["den", "opf", "lend", "msf", "con"])
+def test_replayer_pre_patch_chief_histories_stay_deterministic(family, monkeypatch):
+    """Histories recorded before chief-dispatch-routing-ledger-v1 must replay on the patched ChiefWorkflow."""
+    import gzip
+    from temporalio.client import WorkflowHistory
+    from orchestrator import config as cfg_mod
+
+    base_cfg = cfg_mod.load(REPLAY_DIR.parents[2] / "config" / "orchestrator.yaml")
+    base_cfg["vm_dispatch"] = {**(base_cfg.get("vm_dispatch") or {}), "enabled": True,
+                               "families": ["DEN", "OPF", "LEND", "MSF", "CON", "PLT"]}
+    monkeypatch.setattr(cfg_mod, "cfg", lambda: base_cfg)
+    gz_path = REPLAY_DIR / f"chief_{family}.json.gz"
+    assert gz_path.is_file(), f"missing replay fixture {gz_path}"
+    raw_json = gzip.decompress(gz_path.read_bytes()).decode("utf-8")
+    _replay(family, WorkflowHistory.from_json(f"chief-{family.upper()}", raw_json))
+
+
+def test_replayer_patched_routing_ledger_history_is_deterministic(tmp_path, monkeypatch):
+    """A history produced by the new patched path (routing_record_dispatch -> SA upsert -> dispatch) replays."""
+    admin = _pg_schema(monkeypatch)
+    try:
+        hist = asyncio.run(_patched_history(tmp_path, "PLT-994", True))
+        names = [e.activity_task_scheduled_event_attributes.activity_type.name for e in hist.events
+                 if e.HasField("activity_task_scheduled_event_attributes")]
+        assert "routing_record_dispatch" in names, names
+        _replay("patched", hist)
+    finally:
+        admin.drop_test_schema()
+
+
+def test_replayer_patched_ledger_refusal_history_is_deterministic(tmp_path, monkeypatch):
+    """A history where the ledger write fails (refusal + debt activity, no agy) replays."""
+    from orchestrator import agent_economics_ledger as AEL
+
+    class _Down:
+        def append(self, rec):
+            raise AEL.LedgerError("postgres unreachable")
+
+    monkeypatch.setattr(AEL, "production_ledger", lambda: _Down())
+    hist = asyncio.run(_patched_history(tmp_path, "PLT-995", True))
+    names = [e.activity_task_scheduled_event_attributes.activity_type.name for e in hist.events
+             if e.HasField("activity_task_scheduled_event_attributes")]
+    assert "routing_record_dispatch" in names and "dispatch_vm_chief_order" not in names, names
+    _replay("refused", hist)
