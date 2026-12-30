@@ -1,0 +1,474 @@
+{
+  "direction": "kaneo-to-github-only",
+  "github_owner": "COPUR",
+  "kaneo_api": "http://127.0.0.1:5173/api",
+  "kaneo_env_file": "/etc/agent-host/kaneo-linux-agent-bot.env",
+  "github_env_file": "/etc/agent-host/github-projects-sync.env",
+  "kaneo_id_field": "Kaneo ID",
+  "sync_marker": "<!-- kaneo-github-sync:created -->",
+  "status_map": {
+    "to-do": "Todo",
+    "planned": "Todo",
+    "backlog": "Todo",
+    "in-progress": "In Progress",
+    "in-review": "In Progress",
+    "decision-needed": "In Progress",
+    "blocked": "In Progress",
+    "done": "Done",
+    "rejected": "Done"
+  },
+  "skip_statuses": [
+    "archived"
+  ],
+  "boards": [
+    {
+      "project_number": 2,
+      "board_title": "OPF Agentive Platform V4 Delivery",
+      "kaneo_workspace": "agentive-ea",
+      "kaneo_project": "OPF",
+      "kaneo_project_id": "z0hc9rp9wi8l08j5nlhab18k",
+      "issue_repo": "OPF_Agentive_Platform_V4",
+      "source_project_number": 2,
+      "shared_board": true
+    },
+    {
+      "project_number": 3,
+      "board_title": "EA-Agentive-Platform v3 Delivery",
+      "kaneo_workspace": "agentive-ea",
+      "kaneo_project": "XBF",
+      "kaneo_project_id": "avve72woshfaq1trw1egls39",
+      "issue_repo": "AgentiveArchitectureFW_v3",
+      "source_project_number": 3,
+      "shared_board": true
+    },
+    {
+      "project_number": 4,
+      "board_title": "AGAP AGAP Enterprise Agentic Architecture Platform Delivery",
+      "kaneo_workspace": "agentive-ea",
+      "kaneo_project": "AGAP",
+      "kaneo_project_id": "n3ai5xk0n0j986bsxbh63204",
+      "issue_repo": "__none__",
+      "source_project_number": 4,
+      "shared_board": true
+    },
+    {
+      "project_number": 5,
+      "board_title": "DEC Tribe decisions (Agentive EA) Delivery",
+      "kaneo_workspace": "agentive-ea",
+      "kaneo_project": "DEC",
+      "kaneo_project_id": "cduwavyaspkpabccv4zxb1gn",
+      "issue_repo": "__none__",
+      "source_project_number": 5,
+      "shared_board": true
+    },
+    {
+      "project_number": 6,
+      "board_title": "DOM Domains (Agentive EA) Delivery",
+      "kaneo_workspace": "agentive-ea",
+      "kaneo_project": "DOM",
+      "kaneo_project_id": "hg8jh6ofospzcxz6y8zlspct",
+      "issue_repo": "__none__",
+      "source_project_number": 6,
+      "shared_board": true
+    },
+    {
+      "project_number": 7,
+      "board_title": "RBF RedBank Agentive Framework (TypeScript) Delivery",
+      "kaneo_workspace": "agentive-ea",
+      "kaneo_project": "RBF",
+      "kaneo_project_id": "xr734or8r0z8l46zxb3rnijo",
+      "issue_repo": "__none__",
+      "source_project_number": 7,
+      "shared_board": true
+    },
+    {
+      "project_number": 8,
+      "board_title": "MLT Colab & ML Training Delivery",
+      "kaneo_workspace": "colab-ml-training",
+      "kaneo_project": "MLT",
+      "kaneo_project_id": "z2suuxgprh4cjs4q0wgm5yo1",
+      "issue_repo": "__none__",
+      "source_project_number": 8
+    },
+    {
+      "project_number": 9,
+      "board_title": "CHAT Chatlon Delivery",
+      "kaneo_workspace": "copur-portfolio-ea",
+      "kaneo_project": "CHAT",
+      "kaneo_project_id": "do1ojeag53pf63i4gzckry0a",
+      "issue_repo": "__none__",
+      "source_project_number": 9
+    },
+    {
+      "project_number": 10,
+      "board_title": "DEC Tribe decisions (Portfolio and EA Observability) Delivery",
+      "kaneo_workspace": "copur-portfolio-ea",
+      "kaneo_project": "DEC",
+      "kaneo_project_id": "gkd49ruvp1z0idxuim4mq7xf",
+      "issue_repo": "__none__",
+      "source_project_number": 10
+    },
+    {
+      "project_number": 11,
+      "board_title": "DOM Domains (Portfolio and EA Observability) Delivery",
+      "kaneo_workspace": "copur-portfolio-ea",
+      "kaneo_project": "DOM",
+      "kaneo_project_id": "lsxfzwvloja395yg3h4rwjhh",
+      "issue_repo": "__none__",
+      "source_project_number": 11,
+      "shared_board": true
+    },
+    {
+      "project_number": 12,
+      "board_title": "EAO EA Observer Delivery",
+      "kaneo_workspace": "copur-portfolio-ea",
+      "kaneo_project": "EAO",
+      "kaneo_project_id": "uupeoxa6pvsisya2c9kzw9wo",
+      "issue_repo": "__none__",
+      "source_project_number": 12,
+      "shared_board": true
+    },
+    {
+      "project_number": 13,
+      "board_title": "ORCH ORCH Delivery",
+      "kaneo_workspace": "copur-portfolio-ea",
+      "kaneo_project": "ORCH",
+      "kaneo_project_id": "u1opi2ouhqw9sotunoks4yvy",
+      "issue_repo": "__none__",
+      "source_project_number": 13,
+      "shared_board": true
+    },
+    {
+      "project_number": 14,
+      "board_title": "PRT Portfolio Delivery",
+      "kaneo_workspace": "copur-portfolio-ea",
+      "kaneo_project": "PRT",
+      "kaneo_project_id": "ivrsxb27nor2vxapbsaf59zq",
+      "issue_repo": "__none__",
+      "source_project_number": 14,
+      "shared_board": true,
+      "card_exclude": [
+        "LP"
+      ]
+    },
+    {
+      "project_number": 15,
+      "board_title": "DEC Tribe decisions (Daily News Intelligence) Delivery",
+      "kaneo_workspace": "daily-news-intelligence",
+      "kaneo_project": "DEC",
+      "kaneo_project_id": "ed9hkvaqijq8xukkxp8svvjn",
+      "issue_repo": "__none__",
+      "source_project_number": 15,
+      "shared_board": true
+    },
+    {
+      "project_number": 16,
+      "board_title": "DEN Daily EV News Delivery",
+      "kaneo_workspace": "daily-news-intelligence",
+      "kaneo_project": "DEN",
+      "kaneo_project_id": "rnfye6azt9632o7r1ehm8157",
+      "issue_repo": "__none__",
+      "source_project_number": 16,
+      "shared_board": true
+    },
+    {
+      "project_number": 17,
+      "board_title": "DNA Daily News Agent Delivery",
+      "kaneo_workspace": "daily-news-intelligence",
+      "kaneo_project": "DNA",
+      "kaneo_project_id": "vz7lw2uif1pj6y6ttb7wxd64",
+      "issue_repo": "__none__",
+      "source_project_number": 17,
+      "shared_board": true
+    },
+    {
+      "project_number": 18,
+      "board_title": "DOM Domains (Daily News Intelligence) Delivery",
+      "kaneo_workspace": "daily-news-intelligence",
+      "kaneo_project": "DOM",
+      "kaneo_project_id": "egfc7i29r9hh9l3mejdj6qk6",
+      "issue_repo": "__none__",
+      "source_project_number": 18,
+      "shared_board": true
+    },
+    {
+      "project_number": 19,
+      "board_title": "MFP My first project (EV PnC setup leftover 1) Delivery",
+      "kaneo_workspace": "ev-pnc",
+      "kaneo_project": "MFP",
+      "kaneo_project_id": "p6xgo8coel0jw1jsadfteh0j",
+      "issue_repo": "__none__",
+      "source_project_number": 19
+    },
+    {
+      "project_number": 20,
+      "board_title": "MFP My first project (EV PnC setup leftover 2) Delivery",
+      "kaneo_workspace": "ev-pnc-767fbe1375b4",
+      "kaneo_project": "MFP",
+      "kaneo_project_id": "m174o18n5pbgr30q9wiser0q",
+      "issue_repo": "__none__",
+      "source_project_number": 20
+    },
+    {
+      "project_number": 21,
+      "board_title": "CON Consent squad Delivery",
+      "kaneo_workspace": "ev-pnc-tribe",
+      "kaneo_project": "CON",
+      "kaneo_project_id": "sp4t2flqyxehy7sgv5xtxfq5",
+      "issue_repo": "__none__",
+      "source_project_number": 21,
+      "shared_board": true
+    },
+    {
+      "project_number": 22,
+      "board_title": "DEC Tribe decisions (EV PnC Tribe) Delivery",
+      "kaneo_workspace": "ev-pnc-tribe",
+      "kaneo_project": "DEC",
+      "kaneo_project_id": "hmhrjnitalm3xmjldt5qbd39",
+      "issue_repo": "__none__",
+      "source_project_number": 22,
+      "shared_board": true
+    },
+    {
+      "project_number": 23,
+      "board_title": "DOM Domains (DDD) (EV PnC Tribe) Delivery",
+      "kaneo_workspace": "ev-pnc-tribe",
+      "kaneo_project": "DOM",
+      "kaneo_project_id": "v1sje3yw1quqruq2i2sr0o4b",
+      "issue_repo": "__none__",
+      "source_project_number": 23,
+      "shared_board": true
+    },
+    {
+      "project_number": 24,
+      "board_title": "INV Invoicing squad Delivery",
+      "kaneo_workspace": "ev-pnc-tribe",
+      "kaneo_project": "INV",
+      "kaneo_project_id": "x8xlodo3gwyng6x0loomlwot",
+      "issue_repo": "__none__",
+      "source_project_number": 24,
+      "shared_board": true
+    },
+    {
+      "project_number": 25,
+      "board_title": "NAV Navigation squad Delivery",
+      "kaneo_workspace": "ev-pnc-tribe",
+      "kaneo_project": "NAV",
+      "kaneo_project_id": "n69n1bjytqo3t99t9if36j1o",
+      "issue_repo": "__none__",
+      "source_project_number": 25,
+      "shared_board": true
+    },
+    {
+      "project_number": 26,
+      "board_title": "PAY Payments squad Delivery",
+      "kaneo_workspace": "ev-pnc-tribe",
+      "kaneo_project": "PAY",
+      "kaneo_project_id": "aevrnuzfsr1k01fjxl8b162t",
+      "issue_repo": "__none__",
+      "source_project_number": 26,
+      "shared_board": true
+    },
+    {
+      "project_number": 27,
+      "board_title": "PLT Platform squad Delivery",
+      "kaneo_workspace": "ev-pnc-tribe",
+      "kaneo_project": "PLT",
+      "kaneo_project_id": "jz60n9vjznpcmi3u0g63qngm",
+      "issue_repo": "__none__",
+      "source_project_number": 27,
+      "shared_board": true
+    },
+    {
+      "project_number": 28,
+      "board_title": "PRD Products (EV PnC) Delivery",
+      "kaneo_workspace": "ev-pnc-tribe",
+      "kaneo_project": "PRD",
+      "kaneo_project_id": "fgz2z9fmb94u8f9tp3uvrr5z",
+      "issue_repo": "__none__",
+      "source_project_number": 28,
+      "shared_board": true
+    },
+    {
+      "project_number": 29,
+      "board_title": "ROA Roaming squad Delivery",
+      "kaneo_workspace": "ev-pnc-tribe",
+      "kaneo_project": "ROA",
+      "kaneo_project_id": "tcibspa13i7t69qq4tzlnzw2",
+      "issue_repo": "__none__",
+      "source_project_number": 29,
+      "shared_board": true
+    },
+    {
+      "project_number": 30,
+      "board_title": "SEC Security squad Delivery",
+      "kaneo_workspace": "ev-pnc-tribe",
+      "kaneo_project": "SEC",
+      "kaneo_project_id": "nw4pf7yfgyxwuyekviluv88o",
+      "issue_repo": "__none__",
+      "source_project_number": 30,
+      "shared_board": true
+    },
+    {
+      "project_number": 31,
+      "board_title": "TEL Telemetry squad Delivery",
+      "kaneo_workspace": "ev-pnc-tribe",
+      "kaneo_project": "TEL",
+      "kaneo_project_id": "upf0zckte8t4tff7q1ten2tx",
+      "issue_repo": "__none__",
+      "source_project_number": 31,
+      "shared_board": true
+    },
+    {
+      "project_number": 32,
+      "board_title": "DEC Tribe decisions (FinTechBankX Banking) Delivery",
+      "kaneo_workspace": "fintechbankx-banking",
+      "kaneo_project": "DEC",
+      "kaneo_project_id": "es90c87q7kxy04zbtphia6kl",
+      "issue_repo": "__none__",
+      "source_project_number": 32,
+      "shared_board": true,
+      "card_exclude": [
+        "CBDC"
+      ]
+    },
+    {
+      "project_number": 33,
+      "board_title": "DOM Domains (FinTechBankX Banking) Delivery",
+      "kaneo_workspace": "fintechbankx-banking",
+      "kaneo_project": "DOM",
+      "kaneo_project_id": "u1iqyczhhrmv1pxodw93x9g0",
+      "issue_repo": "__none__",
+      "source_project_number": 33,
+      "shared_board": true
+    },
+    {
+      "project_number": 34,
+      "board_title": "ELMS Enterprise Loan Management System (ELMS) Delivery",
+      "kaneo_workspace": "fintechbankx-banking",
+      "kaneo_project": "ELMS",
+      "kaneo_project_id": "vqlo5kfxx3hplrq3qg0jwous",
+      "issue_repo": "__none__",
+      "source_project_number": 34,
+      "card_exclude": [
+        "LP",
+        "CBDC"
+      ]
+    },
+    {
+      "project_number": 35,
+      "board_title": "FBX FinTechBankX Platform Delivery",
+      "kaneo_workspace": "fintechbankx-banking",
+      "kaneo_project": "FBX",
+      "kaneo_project_id": "ala3fnjh8ikjylci8vj28x6k",
+      "issue_repo": "__none__",
+      "source_project_number": 35,
+      "shared_board": true
+    },
+    {
+      "project_number": 36,
+      "board_title": "MSF MasruFi Framework Delivery",
+      "kaneo_workspace": "fintechbankx-banking",
+      "kaneo_project": "MSF",
+      "kaneo_project_id": "fdgk0wqrvruqk4e4dwetv1qp",
+      "issue_repo": "__none__",
+      "source_project_number": 36
+    },
+    {
+      "project_number": 37,
+      "board_title": "AOUI Agentive Orchestrator UI Delivery",
+      "kaneo_workspace": "copur-portfolio-ea",
+      "kaneo_project": "AOUI",
+      "kaneo_project_id": "mljquygg3fk48khm47s4xzi1",
+      "issue_repo": "__none__",
+      "source_project_number": 37,
+      "shared_board": true
+    },
+    {
+      "project_number": 38,
+      "board_title": "SMD SmartDock Delivery",
+      "kaneo_workspace": "copur-portfolio-ea",
+      "kaneo_project": "SMD",
+      "kaneo_project_id": "t3kd1544vdervmkd6ihm2ulu",
+      "issue_repo": "__none__",
+      "source_project_number": 38
+    },
+    {
+      "project_number": 39,
+      "board_title": "LP LoanPayment Customer PoC",
+      "kaneo_workspace": "fintechbankx-banking",
+      "kaneo_project": "LP",
+      "kaneo_project_id": "jvbzw0s9fbqiqvrdxm0c3jzz",
+      "issue_repo": "__none__"
+    }
+  ],
+  "no_convert_repos": [
+    "SmartDock"
+  ],
+  "prefix_board_map": {
+    "agentive-ea/OPF": 2,
+    "agentive-ea/XBF": 4,
+    "agentive-ea/AGAP": 4,
+    "agentive-ea/DEC": 2,
+    "agentive-ea/DOM": 4,
+    "agentive-ea/RBF": 4,
+    "colab-ml-training/MLT": 8,
+    "copur-portfolio-ea/CHAT": 9,
+    "copur-portfolio-ea/DEC": 10,
+    "copur-portfolio-ea/DOM": 14,
+    "copur-portfolio-ea/EAO": 27,
+    "copur-portfolio-ea/ORCH": 27,
+    "copur-portfolio-ea/PRT": 14,
+    "copur-portfolio-ea/AOUI": 27,
+    "copur-portfolio-ea/SMD": 38,
+    "daily-news-intelligence/DEC": 16,
+    "daily-news-intelligence/DEN": 16,
+    "daily-news-intelligence/DNA": 16,
+    "daily-news-intelligence/DOM": 16,
+    "ev-pnc/MFP": 19,
+    "ev-pnc-767fbe1375b4/MFP": 20,
+    "ev-pnc-tribe/CON": 21,
+    "ev-pnc-tribe/DEC": 21,
+    "ev-pnc-tribe/DOM": 21,
+    "ev-pnc-tribe/INV": 21,
+    "ev-pnc-tribe/NAV": 21,
+    "ev-pnc-tribe/PAY": 21,
+    "ev-pnc-tribe/PLT": 27,
+    "ev-pnc-tribe/PRD": 21,
+    "ev-pnc-tribe/ROA": 21,
+    "ev-pnc-tribe/SEC": 21,
+    "ev-pnc-tribe/TEL": 21,
+    "fintechbankx-banking/DEC": 35,
+    "fintechbankx-banking/DOM": 35,
+    "fintechbankx-banking/ELMS": 34,
+    "fintechbankx-banking/FBX": 35,
+    "fintechbankx-banking/MSF": 36,
+    "fintechbankx-banking/LP": 39
+  },
+  "card_board_map": {
+    "LP": 39,
+    "CBDC": 40
+  },
+  "card_route_sources": {
+    "LP": [
+      {
+        "kaneo_workspace": "fintechbankx-banking",
+        "kaneo_project": "ELMS"
+      },
+      {
+        "kaneo_workspace": "copur-portfolio-ea",
+        "kaneo_project": "PRT"
+      }
+    ],
+    "CBDC": [
+      {
+        "kaneo_workspace": "fintechbankx-banking",
+        "kaneo_project": "ELMS"
+      },
+      {
+        "kaneo_workspace": "fintechbankx-banking",
+        "kaneo_project": "DEC"
+      }
+    ]
+  }
+}

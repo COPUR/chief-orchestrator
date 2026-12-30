@@ -35,3 +35,5 @@ How chief-orchestrator works, and how it fits with the agents, Kaneo, GitHub and
 * Phase 0 is dry run: no order is sent, no merge is made, no Kaneo card is moved by the orchestrator.
 * The orchestrator reads Kaneo with read-only SQL on `main`; the API route is assign-only and only on a branch.
 * Chiefs (Antigravity chats) and headless agents are started by different mechanisms, both outside this repo.
+
+- [EV PnC context repository registry](ev-pnc-context-registry.md)

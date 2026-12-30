@@ -23,7 +23,7 @@ import traceback
 
 LOCKED_EVAL_SHA = "47c0ebdd5ea95a290222e6d092ea8c571f1e0de206409da629fcc2c97740fb45"  # locked eval v2m (v2 masked with the stricter rules, locked 2026-12-27)
 CHAMPION_WEIGHTS_SHA = "b245cd326233717bba20c4b8622b5852c8d99f2ea4f396fad27df47eefa32ad1"  # run4_sft adapter_model.safetensors
-RULE_V2_SHA = "928f3ced50e35c8eb5c064873c2cb025d08daf633c7ff041df8619819f826362"
+RULE_V2_SHA = "a424d1bae23871bc78adf719947138a8fff91985651a3635394ec8586d9c8384"
 EXIT_INPUT, EXIT_EVAL, EXIT_DATA, EXIT_ADAPTER, EXIT_TRAIN, EXIT_BUDGET = 2, 3, 4, 5, 6, 7
 CFG = {
     "base_model": "Qwen/Qwen3.5-9B",

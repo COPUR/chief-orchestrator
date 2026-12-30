@@ -43,6 +43,8 @@ CHIEF_FEED_FAMILIES: tuple[str, ...] = (
     "BDAT-BA",
 )
 
+ARCHITECTURE_FEED_FAMILIES: tuple[str, ...] = ("PLT-BA", "BDAT-BA")
+
 FEED_IDLE_SA = SearchAttributeKey.for_bool("FeedIdle")
 FEED_NEXT_CARD_SA = SearchAttributeKey.for_keyword("FeedNextCard")
 FEED_BRANCH_SA = SearchAttributeKey.for_keyword("FeedBranch")
@@ -194,11 +196,15 @@ def build_chief_feed_schedule_specs(
 
 
 def resolve_active_feed_families(env_cfg: Mapping[str, Any] | None = None) -> tuple[str, ...]:
-    """Return config-derived active product-family feed list (excludes BA-only pseudo-families)."""
+    """Return config-derived active feed families, including the architecture chiefs by default."""
     cfg_data = dict(env_cfg) if env_cfg is not None else _cfg_mod.chief_feed_env()
     raw = cfg_data.get("active_families") or ("PLT", "DEN", "CON", "OPF", "MSF", "LEND", "CBDC")
-    excluded = {"PLT-BA", "BDAT-BA"}
-    return tuple(str(f).strip().upper() for f in raw if str(f).strip() and str(f).strip().upper() not in excluded)
+    active = [str(f).strip().upper() for f in raw if str(f).strip()]
+    # An explicit family list remains authoritative; defaults also serve the two architecture chiefs.
+    services_architecture = not cfg_data.get("active_families_explicit", False) and bool(cfg_data.get("include_architecture_feeds", not cfg_data.get("active_families")))
+    if services_architecture:
+        active.extend(f for f in ARCHITECTURE_FEED_FAMILIES if f not in active)
+    return tuple(active)
 
 
 async def ensure_chief_feed_schedules(
@@ -654,6 +660,8 @@ _FAMILY_ID_SCHEMES: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str,
     "OPF": (("UC-OPF-",), ("OPF-FS-",), ("OPF-F",)),
     "MSF": (("UC-MSF-", "UC-LN-"), ("MSF-FS-",), ("MSF-F",)),
     "LEND": (("UC-LN-", "UC-ELMS-"), ("LEND-FS-", "ELMS-FS-"), ("LEND-F", "ELMS-F")),
+    "PLT-BA": (("UC-BA-",), ("BA-FS-",), ("BA-F",)),
+    "BDAT-BA": (("UC-BDAT-",), ("BDAT-FS-",), ("BDAT-F",)),
     "CBDC": (("UC-CB-", "UC-ELMS-"), ("CBDC-FS-", "ELMS-FS-"), ("CBDC-F", "ELMS-F")),
 }
 
@@ -666,14 +674,22 @@ def _is_placeholder_id(val: str) -> bool:
     return (not low) or low == "none" or any(tok in low for tok in _PLACEHOLDER_ID_TOKENS)
 
 
+_GENERATED_SPEC_DIRS = frozenset({
+    ".git", "node_modules", "build", "target", "dist", "out", "coverage",
+    ".gradle", ".venv", "venv", "__pycache__", ".next", ".tox",
+})
+
+
 def _scan_repo_spec_ids(repo_root: pathlib.Path) -> dict[str, set[str]]:
     uc_re = re.compile(r"\bUC-[A-Z]+-\d+\b")
     fs_re = re.compile(r"\b[A-Z]+-FS-\d+\b")
     f_re = re.compile(r"\b[A-Z]+-F\d+\b")
     found: dict[str, set[str]] = {"uc": set(), "fs": set(), "f": set()}
-    for pattern in ("*.feature", "*.md"):
-        for fp in repo_root.rglob(pattern):
-            if ".git" in fp.parts or "node_modules" in fp.parts:
+    for top, dirs, files in os.walk(repo_root):
+        dirs[:] = [d for d in dirs if d not in _GENERATED_SPEC_DIRS]
+        for name in files:
+            fp = pathlib.Path(top) / name
+            if fp.suffix not in (".feature", ".md") or fp.is_symlink():
                 continue
             try:
                 txt = fp.read_text(encoding="utf-8", errors="ignore")
@@ -683,6 +699,147 @@ def _scan_repo_spec_ids(repo_root: pathlib.Path) -> dict[str, set[str]]:
             except OSError:
                 continue
     return found
+
+
+def _family_git(repo_root: pathlib.Path, *args: str, timeout: float = 10.0) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(repo_root), *args],
+            capture_output=True, text=True, errors="replace", timeout=timeout, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _committed_feature_spec_exists(repo_root: pathlib.Path, uc: str, fs: str, fi: str) -> dict[str, str] | None:
+    """Find one committed feature spec containing the mapped IDs, regardless of the checked-out branch.
+
+    The family checkout is shared with coding agents, which switch it between branches. Read local and
+    remote-tracking branch tips without changing the working tree or fetching.
+    """
+    if not (repo_root / ".git").exists() or not uc or not fs or not fi:
+        return None
+    refs = _family_git(repo_root, "for-each-ref", "--sort=-committerdate", "--format=%(objectname) %(refname)",
+                       "refs/heads", "refs/remotes")
+    if refs is None or refs.returncode != 0:
+        return None
+    commits: dict[str, str] = {}
+    for line in refs.stdout.splitlines():
+        parts = line.split(" ", 1)
+        if len(parts) == 2 and re.fullmatch(r"[0-9a-f]{40,64}", parts[0]):
+            commits.setdefault(parts[0], parts[1])
+    head = _family_git(repo_root, "rev-parse", "--verify", "HEAD")
+    if head is not None and head.returncode == 0:
+        h = head.stdout.strip()
+        if re.fullmatch(r"[0-9a-f]{40,64}", h):
+            commits.setdefault(h, "HEAD")
+    patterns = [re.compile(r"\b" + re.escape(v) + r"\b") for v in (uc, fs, fi)]
+    keys = list(commits)
+    seen_files: set[tuple[str, str]] = set()
+    deadline = time.monotonic() + 15.0
+    for start in range(0, len(keys), 100):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        chunk = keys[start : start + 100]
+        found = _family_git(repo_root, "grep", "-l", "-z", "-F", "-e", fs, *chunk, "--", "*.feature",
+                            timeout=min(10.0, remaining))
+        if found is None:
+            return None
+        if found.returncode not in (0, 1):
+            return None
+        # With multiple trees git grep -l -z emits <tree>:<path> followed by NUL.
+        entries = found.stdout.split("\0") if "\0" in found.stdout else found.stdout.splitlines()
+        for entry in entries:
+            entry = entry.strip("\n")
+            if ":" not in entry:
+                continue
+            commit, path = entry.split(":", 1)
+            if commit not in commits:
+                continue
+            if any(part in _GENERATED_SPEC_DIRS for part in pathlib.PurePosixPath(path).parts):
+                continue
+            key = (commit, path)
+            if key in seen_files:
+                continue
+            seen_files.add(key)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            show = _family_git(repo_root, "show", f"{commit}:{path}", timeout=min(10.0, remaining))
+            if show is None or show.returncode != 0:
+                continue
+            if all(rx.search(show.stdout) for rx in patterns):
+                return {"commit": commit, "ref": commits[commit], "path": path}
+    return None
+
+
+def _normalize_repo_remote(remote: str) -> str:
+    value = remote.strip().rstrip("/")
+    if value.endswith(".git"):
+        value = value[:-4]
+    parts = value.replace(":", "/").split("/")
+    return "/".join(parts[-2:]).lower() if len(parts) >= 2 else ""
+
+
+def _catalog_spec_exists(repo_root: pathlib.Path, family: str, repo: str, uc: str, fs: str, fi: str) -> bool:
+    """Stable, reviewed snapshot of a family feature spec; survives deletion of merged or old branches."""
+    if not repo or not (repo_root / ".git").exists():
+        return False
+    catalog = pathlib.Path(_cfg_mod.ROOT) / "config" / "ba-spec-catalog.yaml"
+    try:
+        data = yaml.safe_load(catalog.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        return False
+    # The orchestrator runtime keeps its bootstrap bundle as origin and publishes to the github remote.
+    matches = False
+    for name in ("origin", "github"):
+        remote = _family_git(repo_root, "config", "--get", f"remote.{name}.url")
+        if remote is not None and remote.returncode == 0 and _normalize_repo_remote(remote.stdout) == repo.lower():
+            matches = True
+            break
+    if not matches or not isinstance(data, dict):
+        return False
+    for item in data.get("specs") or []:
+        if (
+            isinstance(item, dict)
+            and str(item.get("family") or "").upper() == family
+            and str(item.get("repo") or "").lower() == repo.lower()
+            and (item.get("use_case_id"), item.get("feature_set_id"), item.get("feature_id")) == (uc, fs, fi)
+            and item.get("source_path")
+            and re.fullmatch(r"[0-9a-f]{40}", str(item.get("source_commit") or ""))
+        ):
+            return True
+    return False
+
+
+def _architecture_spec_root(family: str, meta: Mapping[str, Any]) -> tuple[pathlib.Path | None, dict[str, set[str]] | None]:
+    """Read the dedicated committed architecture specification for a business-architecture feed."""
+    if family not in ARCHITECTURE_FEED_FAMILIES or not meta.get("spec_source"):
+        return None, None
+    empty: dict[str, set[str]] = {"uc": set(), "fs": set(), "f": set()}
+    base = pathlib.Path(_cfg_mod.ROOT).resolve()
+    rel = str(meta.get("spec_source_path") or "")
+    source = (base / rel).resolve()
+    allowed = (base / "docs" / "architecture" / "ba-backlog").resolve()
+    if meta.get("spec_source") != "orchestrator" or allowed not in source.parents or source.suffix != ".feature":
+        return base, empty
+    try:
+        rel_source = source.relative_to(base).as_posix()
+    except ValueError:
+        return base, empty
+    if (base / ".git").exists():
+        shown = _family_git(base, "show", f"HEAD:{rel_source}")
+        if shown is None or shown.returncode != 0:
+            return base, empty
+        txt = shown.stdout
+    else:
+        return base, empty
+    return base, {
+        "uc": set(re.findall(r"\bUC-[A-Z]+-\d+\b", txt)),
+        "fs": set(re.findall(r"\b[A-Z]+-FS-\d+\b", txt)),
+        "f": set(re.findall(r"\b[A-Z]+-F\d+\b", txt)),
+    }
 
 
 def verify_ba_refs_ids(
@@ -701,6 +858,7 @@ def verify_ba_refs_ids(
         return {"ok": False, "errors": ["missing families section"], "families": []}
     roots = {str(k).upper(): pathlib.Path(v) for k, v in (family_repo_roots or {}).items() if v}
     errors: list[str] = []
+    missing_specs: list[str] = []
     verified_fams: list[str] = []
     for fam, meta in fams.items():
         fam_u = str(fam).upper()
@@ -714,29 +872,57 @@ def verify_ba_refs_ids(
             errors.append(f"{fam_u}: no increments")
             continue
         repo_spec_ids: dict[str, set[str]] | None = None
+        architecture_root, architecture_ids = _architecture_spec_root(fam_u, meta or {})
         if fam_u in roots:
             if not roots[fam_u].is_dir():
                 errors.append(f"{fam_u}: family repo checkout missing")
                 continue
-            repo_spec_ids = _scan_repo_spec_ids(roots[fam_u])
+            repo_spec_ids = architecture_ids if architecture_root is not None else _scan_repo_spec_ids(roots[fam_u])
+        fallback_cache: dict[tuple[str, str, str], bool] = {}
         for inc in incs:
             uc = str(inc.get("use_case_id") or "").strip()
             fs = str(inc.get("feature_set_id") or "").strip()
             fi = str(inc.get("feature_id") or "").strip()
+            if str(inc.get("spec_status") or "").strip():
+                reason = " ".join(str(inc.get("spec_missing_reason") or "").split())
+                state = str(inc.get("spec_status")).strip()
+                if state != "available":
+                    message = f"{fam_u}: spec missing for use_case_id {uc}"
+                    if reason:
+                        message += f": {reason}"
+                    errors.append(message)
+                    missing_specs.append(message)
+                    continue
             if any(_is_placeholder_id(x) for x in (uc, fs, fi)):
                 errors.append(f"{fam_u}: placeholder ID forbidden ({uc}, {fs}, {fi})")
                 continue
             if not (uc.startswith(uc_ps) and fs.startswith(fs_ps) and fi.startswith(f_ps)):
                 errors.append(f"{fam_u}: invalid IDs ({uc}, {fs}, {fi})")
             if repo_spec_ids is not None:
+                inc_errors: list[str] = []
                 if uc not in repo_spec_ids["uc"]:
-                    errors.append(f"{fam_u}: use_case_id {uc} not found in family specs")
+                    inc_errors.append(f"{fam_u}: use_case_id {uc} not found in family specs")
                 if repo_spec_ids["fs"] and fs not in repo_spec_ids["fs"]:
-                    errors.append(f"{fam_u}: feature_set_id {fs} not found in family specs")
+                    inc_errors.append(f"{fam_u}: feature_set_id {fs} not found in family specs")
                 if repo_spec_ids["f"] and fi not in repo_spec_ids["f"]:
-                    errors.append(f"{fam_u}: feature_id {fi} not found in family specs")
+                    inc_errors.append(f"{fam_u}: feature_id {fi} not found in family specs")
+                if inc_errors and architecture_root is not None:
+                    errors.extend(inc_errors)
+                elif inc_errors:
+                    repo_root = roots[fam_u]
+                    cache_key = (uc, fs, fi)
+                    if cache_key not in fallback_cache:
+                        fallback_cache[cache_key] = (
+                            _catalog_spec_exists(repo_root, fam_u, str((meta or {}).get("repo") or ""), uc, fs, fi)
+                            or _committed_feature_spec_exists(repo_root, uc, fs, fi) is not None
+                        )
+                    if not fallback_cache[cache_key]:
+                        errors.extend(inc_errors)
         verified_fams.append(fam_u)
-    return {"ok": len(errors) == 0, "errors": errors, "families": verified_fams}
+    result: dict[str, Any] = {"ok": len(errors) == 0, "errors": errors, "families": verified_fams}
+    if missing_specs:
+        result["missing_specs"] = missing_specs
+    return result
 
 
 def _http_call_with_503_retry(
@@ -869,10 +1055,14 @@ def _approved_sha_map(approvals_path: pathlib.Path | None) -> set[str]:
     }
 
 
+def _other_architecture_draft(path: pathlib.Path, family: str) -> bool:
+    return family.lower() == "plt" and path.name.startswith("ba-mvp-plt-ba-")
+
+
 def _find_pending_ba_draft(intake_dir: pathlib.Path, fam_l: str, approvals_path: pathlib.Path | None) -> tuple[pathlib.Path, str] | None:
     approved_shas = _approved_sha_map(approvals_path)
     for p in sorted(intake_dir.glob(f"ba-mvp-{fam_l}-*.md")):
-        if p.name.endswith(".card.md") or p.name.startswith("._"):
+        if p.name.endswith(".card.md") or p.name.startswith("._") or _other_architecture_draft(p, fam_l):
             continue
         sha = hashlib.sha256(p.read_bytes()).hexdigest().lower()
         if sha in approved_shas:
@@ -988,7 +1178,7 @@ def _collect_in_flight_ba_keys(
     if not intake_dir.is_dir():
         return slugs, keys
     for p in sorted(intake_dir.glob(f"ba-mvp-{fam_l}-*.md")):
-        if p.name.endswith(".card.md") or p.name.startswith("._"):
+        if p.name.endswith(".card.md") or p.name.startswith("._") or _other_architecture_draft(p, fam_l):
             continue
         if exclude_path is not None and p.resolve() == exclude_path.resolve():
             continue
@@ -1127,6 +1317,22 @@ def generate_ba_mvp_iteration(
     mandate_ref = str(fam_meta.get("mandate_ref") or f"{fam_u} MVP backlog iteration").strip()
     mvp_track = str(fam_meta.get("mvp_track") or f"{fam_u} MVP domain increment").strip()
 
+    missing = [
+        inc for inc in (fam_meta.get("increments") or [])
+        if isinstance(inc, dict) and str(inc.get("spec_status") or "").strip() not in ("", "available")
+    ]
+    if missing:
+        return {
+            "status": "spec_missing",
+            "family": fam_u,
+            "error": "; ".join(
+                f"{fam_u}: spec missing for use_case_id {inc.get('use_case_id') or ''}: "
+                + " ".join(str(inc.get("spec_missing_reason") or "").split())
+                for inc in missing
+            ),
+            "route_via_gate_a": False,
+        }
+
     existing_feats: set[str] = set()
     resolved_fam_root: pathlib.Path | None = pathlib.Path(family_repo_root) if family_repo_root is not None else None
     if require_family_checkout and (resolved_fam_root is None or not resolved_fam_root.is_dir()):
@@ -1137,7 +1343,9 @@ def generate_ba_mvp_iteration(
             "route_via_gate_a": False,
         }
     feature_root = resolved_fam_root
-    if resolved_fam_root is not None and _cfg_mod.is_orchestrator_runtime_path(resolved_fam_root):
+    if resolved_fam_root is not None and fam_u in ARCHITECTURE_FEED_FAMILIES and fam_meta.get("stage_generated_specs") is True:
+        feature_root = _cfg_mod.isolated_ba_spec_root(fam_u)
+    elif resolved_fam_root is not None and _cfg_mod.is_orchestrator_runtime_path(resolved_fam_root):
         # Read mapping specifications from the orchestrator, but never write generated features into it.
         feature_root = _cfg_mod.isolated_ba_spec_root(fam_u)
 
@@ -1248,7 +1456,7 @@ def generate_ba_mvp_iteration(
         family=fam_u,
         existing_dedupe_keys=open_pr_keys | intake_keys,
     )
-    if inc == {} and inc_status == "ba_no_novel_increment" and exhausted_fallback:
+    if inc == {} and inc_status == "ba_no_novel_increment" and (exhausted_fallback or fam_meta.get("continuous_backlog") is True):
         followup = _cap_fallback_increment(
             fam_meta, fam_u, existing_feats | open_pr_slugs | intake_slugs, open_pr_keys | intake_keys
         )
@@ -1683,7 +1891,12 @@ def find_next_approved_order_for_family(
         card_u = card_key.upper()
         order_fam = (fam_m.group(1).strip().upper() if fam_m else card_u.partition("-")[0])
         if order_fam != fam_u:
-            continue
+            # SmartDock and the architecture family use the existing platform chief.
+            delegated = fam_u == "PLT" and order_fam in ("SMD", "XBF") and card_u.partition("-")[0] == order_fam
+            if not delegated:
+                continue
+            if hold_dir is not None and _is_family_held(pathlib.Path(hold_dir), order_fam):
+                continue
         attempt_key = f"{card_key}:{sha[:12]}"
         if attempt_key in seen_att or card_u in seen_cards:
             continue
@@ -1710,6 +1923,27 @@ def find_next_approved_order_for_family(
         }
         if repo_m:
             out["repo"] = repo_m.group(1).strip()
+        if order_fam == "CON":
+            from . import ev_pnc_registry as _ev
+
+            companion = _ev.companion_text(p)
+            try:
+                meta = _ev.metadata(text)
+                comp_meta = _ev.metadata(companion)
+                has_context = any(
+                    m[k] for m in (meta, comp_meta) for k in ("contexts", "repo_labels", "sources")
+                )
+                if has_context:
+                    resolved_repo = _ev.resolve_text(text, _cfg_mod.cfg(), companion=companion)
+                    if resolved_repo:
+                        out["repo"] = resolved_repo
+            except _ev.ContextResolutionError as exc:
+                import logging as _logging
+
+                _logging.getLogger(__name__).warning(
+                    "skipping order with unresolved EV PnC context card=%s reason=%s", card_key, exc
+                )
+                continue
         if band_m:
             out["band"] = band_m.group(1).strip().upper()
         if tier_m:
@@ -1737,6 +1971,9 @@ def attach_open_debt_to_approved_order(
     fam_u = str(family or "").strip().upper()
     repo = str(order.get("repo") or "").strip() or None
     open_debts = _read_open_debts(fam_u, repo, debt_store=debt_store)
+    if _RUNTIME_HOOKS.get("recheck_dispatch_debt"):
+        from . import debt_reconcile as _dr
+        open_debts = _dr.active_dispatch_debt(open_debts)
     open_debts, _debt_sel = _select_dispatch_debt(open_debts, pr_state=pr_state)
     debt_ids = [str(d["debt_id"]) for d in open_debts if d.get("debt_id")]
     if not debt_ids:
@@ -1974,6 +2211,18 @@ class ChiefFeedWorkflow:
             self._upsert_visibility()
             return self.state()
 
+        if workflow.patched("feed-missing-tier-reconcile-v1"):
+            # Past routing refusals (legacy cards with no tier) are re-scored or sent for re-authoring once.
+            try:
+                await workflow.execute_activity(
+                    "reconcile_missing_tier_refusals",
+                    self._family,
+                    start_to_close_timeout=timedelta(seconds=60),
+                    retry_policy=RetryPolicy(maximum_attempts=2),
+                )
+            except Exception:
+                pass
+
         board = await workflow.execute_activity(
             "chief_feed_inspect_board",
             self._family,
@@ -2171,7 +2420,7 @@ def _family_mapping_fields(intake_dir: pathlib.Path, family: str) -> dict[str, s
     if intake_dir.is_dir():
         files = sorted(intake_dir.glob("ba-mvp-" + fam_l + "-*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
         for p in files:
-            if p.name.endswith(".card.md"):
+            if p.name.endswith(".card.md") or _other_architecture_draft(p, fam_l):
                 continue
             text = p.read_text(encoding="utf-8", errors="replace")
             for field in ("UseCaseId", "FeatureSetId", "FeatureId", "Gherkin", "ChoreographyRef"):

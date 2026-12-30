@@ -179,7 +179,7 @@ def test_colab_cli_adapter_l4_only_and_service_anonymity(monkeypatch):
     # Verify byte-identical DS scripts exist and train_nightly.py is deleted
     for fname, prefix in (
         ("nightly_prep.py", "5568bf3b"),
-        ("nightly_train.py", "6b516a49"),
+        ("nightly_train.py", "3a306e3f"),
         ("nightly_backend.py", "23dfaeb0"),
     ):
         p = ROOT / "deploy" / "vm" / "nightly-ml" / fname
