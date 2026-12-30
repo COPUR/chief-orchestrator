@@ -190,7 +190,7 @@ def test_gate_b_stops_retrying_already_skipped_conflicting_pr_head(tmp_path):
         "repo_language": "python",
         "dep_adoption_ok": True,
     }
-    first = gbp.evaluate_and_merge_pr(
+    first = gbp.evaluate_and_merge_pr_prod(
         pr=pr,
         held_prs=set(),
         store=store,
@@ -206,7 +206,7 @@ def test_gate_b_stops_retrying_already_skipped_conflicting_pr_head(tmp_path):
     assert len(debt.open_debt_for(family="PLT")) == 1
     assert len(escalations) == 1
 
-    second = gbp.evaluate_and_merge_pr(
+    second = gbp.evaluate_and_merge_pr_prod(
         pr=pr,
         held_prs=set(),
         store=store,
@@ -221,3 +221,46 @@ def test_gate_b_stops_retrying_already_skipped_conflicting_pr_head(tmp_path):
     assert second["status"] == "idempotent_replay"
     assert len(escalations) == 1
     assert len(comments) == 1
+
+
+def test_ba_generator_respects_pause_flag_and_fails_closed_on_pr_check_error(tmp_path, monkeypatch):
+    from orchestrator import chief_feed as cf
+    from orchestrator import debt_escalation as de
+
+    refs_p = _make_refs(tmp_path)
+    repo = _make_repo(tmp_path)
+    intake = tmp_path / "intake"
+    approvals = tmp_path / "approvals.json"
+    approvals.write_text("{}", encoding="utf-8")
+    debt = de.DebtLedgerStore(tmp_path / "debt.jsonl")
+
+    monkeypatch.setenv("CHIEF_FEED_BA_PAUSED", "1")
+    paused = cf.generate_ba_mvp_iteration(
+        family="DEN",
+        ba_refs_path=refs_p,
+        intake_dir=intake,
+        approvals_path=approvals,
+        family_repo_root=repo,
+        require_family_checkout=True,
+        debt_store=debt,
+        open_prs_fetcher=lambda _repo: [],
+    )
+    assert paused["status"] == "ba_generation_paused"
+    assert paused["route_via_gate_a"] is False
+
+    monkeypatch.delenv("CHIEF_FEED_BA_PAUSED", raising=False)
+    def _boom(_repo):
+        raise RuntimeError("gh unavailable")
+
+    err = cf.generate_ba_mvp_iteration(
+        family="DEN",
+        ba_refs_path=refs_p,
+        intake_dir=intake,
+        approvals_path=approvals,
+        family_repo_root=repo,
+        require_family_checkout=True,
+        debt_store=debt,
+        open_prs_fetcher=_boom,
+    )
+    assert err["status"] == "ba_open_pr_check_failed"
+    assert err["route_via_gate_a"] is False

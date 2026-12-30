@@ -11,6 +11,7 @@ import hashlib
 import json
 import pathlib
 import re
+import subprocess
 from typing import Any, Callable, Mapping
 
 from temporalio import activity, workflow
@@ -808,10 +809,115 @@ def _pending_draft_has_defects(text: str, *, has_increments: bool) -> list[str]:
     return defects
 
 
+
+def _normalize_ba_title(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", str(text or "").lower()).strip()
+
+
+def ba_increment_dedupe_key(family: str, feature_id: str, title: str) -> tuple[str, str, str]:
+    """Canonical dedupe key for BA increments: (FAMILY, FEATURE_ID, normalized_title)."""
+    return (
+        str(family or "").strip().upper(),
+        str(feature_id or "").strip().upper(),
+        _normalize_ba_title(title),
+    )
+
+
+def _fetch_open_prs_for_repo(repo: str) -> list[dict[str, Any]]:
+    """Fetch open PRs for a family repository via gh CLI using the GitHub App token helper."""
+    env = dict(os.environ)
+    if not env.get("GH_TOKEN"):
+        tok_script = pathlib.Path("/opt/agent-host/bin/gh-app-token.sh")
+        if tok_script.is_file():
+            tok_proc = subprocess.run([str(tok_script)], capture_output=True, text=True, timeout=15, shell=False, check=False)
+            if tok_proc.returncode == 0 and tok_proc.stdout.strip():
+                env["GH_TOKEN"] = tok_proc.stdout.strip()
+    proc = subprocess.run(
+        ["gh", "pr", "list", "-R", str(repo), "--state", "open", "--limit", "100", "--json", "number,title,headRefName"],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        shell=False,
+        check=False,
+        env=env,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"gh pr list failed for {repo}: rc={proc.returncode}")
+    data = json.loads(proc.stdout or "[]")
+    return [dict(x) for x in data if isinstance(x, dict)]
+
+
+def _collect_in_flight_ba_keys(
+    intake_dir: pathlib.Path,
+    family: str,
+    *,
+    exclude_path: pathlib.Path | None = None,
+) -> tuple[set[str], set[tuple[str, str, str]]]:
+    """Collect feature slugs and dedupe keys for BA orders already issued in intake (in-flight or approved)."""
+    fam_u = str(family or "").strip().upper()
+    fam_l = fam_u.lower()
+    slugs: set[str] = set()
+    keys: set[tuple[str, str, str]] = set()
+    if not intake_dir.is_dir():
+        return slugs, keys
+    for p in sorted(intake_dir.glob(f"ba-mvp-{fam_l}-*.md")):
+        if p.name.endswith(".card.md") or p.name.startswith("._"):
+            continue
+        if exclude_path is not None and p.resolve() == exclude_path.resolve():
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        gh_m = re.search(r"(?im)^(?:Gherkin|Feature file):\s*(\S+)", text)
+        if gh_m:
+            slugs.add(pathlib.Path(gh_m.group(1).strip()).name)
+        fi_m = re.search(r"(?im)^FeatureId:\s*(\S+)", text)
+        sc_m = re.search(r"(?im)^Scope:\s*(.+)$", text)
+        if fi_m and sc_m:
+            keys.add(ba_increment_dedupe_key(fam_u, fi_m.group(1), sc_m.group(1)))
+    return slugs, keys
+
+
+def _match_open_prs_for_increments(
+    family: str,
+    open_prs: list[Mapping[str, Any]],
+    fam_meta: Mapping[str, Any],
+) -> tuple[set[str], set[tuple[str, str, str]]]:
+    """Match open PR branches and titles against configured BA increments."""
+    fam_u = str(family or "").strip().upper()
+    slugs: set[str] = set()
+    keys: set[tuple[str, str, str]] = set()
+    incs = [x for x in (fam_meta.get("increments") or []) if isinstance(x, dict)]
+    for pr in open_prs or []:
+        head_l = str(pr.get("headRefName") or "").lower()
+        title_raw = str(pr.get("title") or "")
+        title_l = title_raw.lower()
+        title_norm = _normalize_ba_title(title_raw)
+        for inc in incs:
+            slug = str(inc.get("slug") or "").strip()
+            fi = str(inc.get("feature_id") or "").strip()
+            inc_title = str(inc.get("title") or "").strip()
+            inc_norm = _normalize_ba_title(inc_title)
+            matched = (
+                (bool(slug) and (slug.lower() in head_l or slug.lower() in title_l))
+                or (bool(fi) and fi.lower() in title_l)
+                or (bool(inc_norm) and inc_norm in title_norm)
+            )
+            if matched:
+                if slug:
+                    slugs.add(f"{slug}.feature")
+                if fi or inc_title:
+                    keys.add(ba_increment_dedupe_key(fam_u, fi, inc_title))
+    return slugs, keys
+
+
 def _select_concrete_increment(
     fam_meta: Mapping[str, Any],
     *,
     existing_feature_slugs: set[str] | None = None,
+    family: str = "",
+    existing_dedupe_keys: set[tuple[str, str, str]] | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     if "increments" not in fam_meta:
         return None, "legacy"
@@ -829,6 +935,9 @@ def _select_concrete_increment(
         had_valid = True
         slug = str(inc.get("slug") or "").strip()
         if slug and f"{slug}.feature" in existing:
+            continue
+        title = str(inc.get("title") or "").strip()
+        if existing_dedupe_keys and ba_increment_dedupe_key(family, fi, title) in existing_dedupe_keys:
             continue
         return inc, "ok"
     return {}, ("ba_no_novel_increment" if had_valid else "ba_mapping_unresolved")
@@ -851,6 +960,8 @@ def generate_ba_mvp_iteration(
     band: str | None = None,
     capability_tier: str | None = None,
     routing_decision: Mapping[str, Any] | None = None,
+    open_prs_fetcher: Callable[[str], list[dict[str, Any]]] | None = None,
+    max_open_prs: int | None = None,
 ) -> dict[str, Any]:
     """Generate a full BA MVP-iteration chain (UC->FS->feature->Gherkin->Kaneo card->card.md+order.md) for Gate A."""
     refs_p = _resolve_ba_refs_path(ba_refs_path)
@@ -870,6 +981,12 @@ def generate_ba_mvp_iteration(
     out_dir.mkdir(parents=True, exist_ok=True)
     app_p = pathlib.Path(approvals_path) if approvals_path is not None else None
     env_cfg = _cfg_mod.chief_feed_env()
+    if env_cfg.get("ba_generation_paused"):
+        return {
+            "status": "ba_generation_paused",
+            "family": fam_u,
+            "route_via_gate_a": False,
+        }
     max_redrafts = int(env_cfg.get("max_ba_redrafts", 2))
 
     repo = str(fam_meta.get("repo") or "").strip()
@@ -950,7 +1067,47 @@ def generate_ba_mvp_iteration(
         redraft_attempt = cur_att + 1
         redraft_gaps = list((rejection or {}).get("gaps") or inline_defects)
 
-    inc, inc_status = _select_concrete_increment(fam_meta, existing_feature_slugs=existing_feats)
+    open_pr_slugs: set[str] = set()
+    open_pr_keys: set[tuple[str, str, str]] = set()
+    fetcher = open_prs_fetcher or _RUNTIME_HOOKS.get("open_prs_fetcher")
+    if (
+        fetcher is None
+        and kaneo_creator is None
+        and _RUNTIME_HOOKS.get("kaneo_creator") is None
+        and require_family_checkout
+    ):
+        fetcher = _fetch_open_prs_for_repo
+    if fetcher is not None:
+        try:
+            open_prs = list(fetcher(repo) or [])
+        except Exception as exc:
+            return {
+                "status": "ba_open_pr_check_failed",
+                "family": fam_u,
+                "error": _redact_error(f"{type(exc).__name__}: {exc}"),
+                "route_via_gate_a": False,
+            }
+        cap = int(max_open_prs) if max_open_prs is not None else int(env_cfg.get("max_open_prs_per_family", 3))
+        if cap > 0 and len(open_prs) >= cap and not reuse_card_key:
+            return {
+                "status": "ba_open_pr_cap_reached",
+                "family": fam_u,
+                "open_pr_count": len(open_prs),
+                "max_open_prs": cap,
+                "error": f"open PR cap reached ({len(open_prs)} >= {cap}) for {fam_u}",
+                "route_via_gate_a": False,
+            }
+        open_pr_slugs, open_pr_keys = _match_open_prs_for_increments(fam_u, open_prs, fam_meta)
+
+    intake_slugs, intake_keys = _collect_in_flight_ba_keys(
+        out_dir, fam_u, exclude_path=(pending_path if reuse_card_key else None)
+    )
+    inc, inc_status = _select_concrete_increment(
+        fam_meta,
+        existing_feature_slugs=existing_feats | open_pr_slugs | intake_slugs,
+        family=fam_u,
+        existing_dedupe_keys=open_pr_keys | intake_keys,
+    )
     if inc == {} or (inc is None and (require_kaneo or require_family_checkout)):
         fail_st = inc_status if inc == {} else "ba_mapping_unresolved"
         return {
