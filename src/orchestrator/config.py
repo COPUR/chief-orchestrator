@@ -1464,3 +1464,41 @@ def family_namespace_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "cutover_interval_s": interval_s,
         "task_queue": source.get("NAMESPACE_CUTOVER_TASK_QUEUE", "").strip() or "chief-plt",
     }
+
+
+def reliability_controls_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Single-loader settings for Temporal-native reliability controls (PLT-751 / UC-PLT-751)."""
+    source = os.environ if env is None else env
+
+    raw_ttl = source.get("RELIABILITY_STALE_LOCK_TTL_S", "").strip() or "300"
+    try:
+        stale_ttl = float(raw_ttl)
+    except ValueError as exc:
+        raise ConfigError(f"invalid RELIABILITY_STALE_LOCK_TTL_S: {raw_ttl!r}") from exc
+    if stale_ttl < 30.0 or stale_ttl > 3600.0:
+        raise ConfigError(f"RELIABILITY_STALE_LOCK_TTL_S out of bounds (30..3600): {stale_ttl}")
+
+    raw_hb = source.get("RELIABILITY_HEARTBEAT_TIMEOUT_S", "").strip() or "60"
+    try:
+        hb_timeout = float(raw_hb)
+    except ValueError as exc:
+        raise ConfigError(f"invalid RELIABILITY_HEARTBEAT_TIMEOUT_S: {raw_hb!r}") from exc
+    if hb_timeout < 10.0 or hb_timeout > 600.0:
+        raise ConfigError(f"RELIABILITY_HEARTBEAT_TIMEOUT_S out of bounds (10..600): {hb_timeout}")
+
+    raw_cap = source.get("RELIABILITY_MAX_CONCURRENT_PER_FAMILY", "").strip() or "3"
+    try:
+        max_conc = int(raw_cap)
+    except ValueError as exc:
+        raise ConfigError(f"invalid RELIABILITY_MAX_CONCURRENT_PER_FAMILY: {raw_cap!r}") from exc
+    if max_conc < 1 or max_conc > 16:
+        raise ConfigError(f"RELIABILITY_MAX_CONCURRENT_PER_FAMILY out of bounds (1..16): {max_conc}")
+
+    return {
+        "stale_lock_ttl_s": stale_ttl,
+        "heartbeat_timeout_s": hb_timeout,
+        "max_concurrent_per_family": max_conc,
+        "locks_dir": _abs(source.get("RELIABILITY_LOCKS_DIR", "").strip() or "var/locks/feed"),
+        "recovery_log": _abs(source.get("RELIABILITY_RECOVERY_LOG", "").strip() or "var/reliability/lock-recovery.jsonl"),
+        "quarantine_dir": _abs(source.get("RELIABILITY_QUARANTINE_DIR", "").strip() or "var/quarantine"),
+    }
