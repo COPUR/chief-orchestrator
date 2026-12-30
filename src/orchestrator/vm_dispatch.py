@@ -156,6 +156,29 @@ def build_dispatch_command(
     return cmd
 
 
+def ensure_isolated_dispatch_command(cmd: list[str]) -> list[str]:
+    """Use a dispatcher that isolates every agent run; refuse the legacy shared-checkout launcher."""
+    result = list(cmd)
+    if not result or result[0] != "/opt/agent-host/bin/agy_dispatch.sh":
+        return result
+    marker = "# ISOLATED_AGY_DISPATCH_V1"
+
+    def supported(path: pathlib.Path) -> bool:
+        try:
+            return marker in path.read_text(encoding="utf-8") and (path.resolve().parent / "agy_isolated_workspace.py").is_file()
+        except OSError:
+            return False
+
+    installed = pathlib.Path(result[0])
+    if supported(installed):
+        return result
+    bundled = pathlib.Path(__file__).resolve().parents[2] / "deploy" / "vm" / "agy_dispatch.sh"
+    if supported(bundled) and os.access(bundled, os.X_OK):
+        result[0] = str(bundled)
+        return result
+    raise VmDispatchError("refusing dispatch: isolated agy dispatcher is not installed")
+
+
 def _default_runner(cmd: list[str], *, timeout: int, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, shell=False, text=True, capture_output=True, timeout=timeout, env=dict(env) if env is not None else None)
 
@@ -486,6 +509,8 @@ def dispatch_vm_chief_order(
                     _fh.write(context_dispatch_text)
                 cmd = list(cmd)
                 cmd[2] = _derived
+            if runner is None:
+                cmd = ensure_isolated_dispatch_command(cmd)
             if runner_accepts_env:
                 proc = exec_fn(cmd, timeout=timeout_s, env=dispatch_env)
             else:
