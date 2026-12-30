@@ -208,12 +208,21 @@ def _default_agy_drafter(
     cmd = ["agy", "-p", prompt, "--effort", eff, "--mode", "plan"]
     if model and str(model).strip():
         cmd.extend(["--model", str(model).strip()])
-    r = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-    )
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="agy-intake-") as isolated:
+        git_dir = pathlib.Path(isolated) / ".git"
+        (git_dir / "objects").mkdir(parents=True)
+        (git_dir / "refs" / "heads").mkdir(parents=True)
+        (git_dir / "HEAD").write_text("ref: refs/heads/isolated" + chr(10), encoding="utf-8")
+        (git_dir / "config").write_text("[core]" + chr(10) + "repositoryformatversion = 0" + chr(10) + "bare = false" + chr(10), encoding="utf-8")
+        r = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            cwd=isolated,
+        )
     if r.returncode != 0:
         raise RuntimeError(f"agy draft failed rc={r.returncode}")
     content = r.stdout.strip() or prompt
