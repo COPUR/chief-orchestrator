@@ -31,6 +31,32 @@ def merge_gates(ci: dict, ap: dict, tdd: dict, sec: dict, pol: dict, threshold: 
             "policy": bool(pol.get("ok"))}
 
 
+def gate_b_automerge_gates(ci: dict, tdd: dict, sec: dict, pol: dict, *, mergeable: bool = True, threshold: float = THRESHOLD) -> dict:
+    """Autonomous Gate B evaluation (UC-PLT-59): >= 85% bundle AND per-module coverage, no human/Telegram approval wait."""
+    m = tdd.get("metrics") or {}
+    codes = {v.get("code") for v in tdd.get("violations") or []}
+    bundle_cov = m.get("coverage_lines")
+    min_mod_cov = m.get("min_module_coverage")
+    cov_ok = (
+        bundle_cov is not None
+        and float(bundle_cov) >= threshold
+        and min_mod_cov is not None
+        and float(min_mod_cov) >= threshold
+        and "coverage_gaming" not in codes
+        and int(m.get("ignore_pragmas_added") or 0) == 0
+    )
+    manifest_ok = not (codes & MANIFEST_CODES) and int(m.get("inherited_missing") or 0) == 0
+    return {
+        "ci_green": bool(ci.get("ok")),
+        "coverage_ge_85_bundle_and_modules": bool(cov_ok),
+        "cumulative_manifest_pass": bool(manifest_ok),
+        "mergeable": bool(mergeable),
+        "tdd": bool(tdd.get("ok")),
+        "security": bool(sec.get("ok")),
+        "policy": bool(pol.get("ok")),
+    }
+
+
 def blocking(gates: dict) -> list:
     return [k for k in ORDER if k in gates and not gates[k]] + sorted(k for k, v in gates.items() if k not in ORDER and not v)
 

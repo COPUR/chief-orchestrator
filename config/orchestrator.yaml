@@ -60,12 +60,12 @@ repos:
         paths: [nodejs/src/services/newsPublishing/guardrails.ts]
         probe: {module: nodejs/src/services/newsPublishing/guardrails.ts, functions: [containsPublishingSecret, redactPublishingData]}
         golden: tests/fixtures/golden/DEN-S2/v1
-  - {slug: con, chief: CON, repo: COPUR/EV_PnC_Consent_decision, enabled: false}
-  - {slug: opf, chief: OPF, repo: COPUR/OPF_Agentive_Platform_V4, enabled: false}
-  - {slug: msf, chief: MSF, repo: COPUR/MasruFi_Framework, enabled: false}
-  - {slug: lend, chief: LEND, repo: COPUR/enhanced-loan-management, enabled: false}
-  - {slug: cbdc, chief: CBDC, repo: COPUR/enterprise-loan-management-system, enabled: false}
-  - {slug: plt, chief: PLT, repo: COPUR/n8n-mcp, enabled: false}
+  - {slug: con, chief: CON, repo: COPUR/EV_PnC_Consent_decision, enabled: true, test_runner: manifest}
+  - {slug: opf, chief: OPF, repo: COPUR/OPF_Agentive_Platform_V4, enabled: true, test_runner: manifest}
+  - {slug: msf, chief: MSF, repo: COPUR/MasruFi_Framework, enabled: true, test_runner: manifest}
+  - {slug: lend, chief: LEND, repo: COPUR/enhanced-loan-management, enabled: true, test_runner: manifest}
+  - {slug: cbdc, chief: CBDC, repo: COPUR/enterprise-loan-management-system, enabled: true, test_runner: manifest}
+  - {slug: plt, chief: PLT, repo: COPUR/n8n-mcp, enabled: true, test_runner: manifest}
 
 # Family merge gate (Ali approved 9 Dec 2026 18:41 Dubai). Every family repository merges ONLY through the orchestrator
 # gate (mergegates.py): CI green, coverage > 85 % without exclusions, cumulative manifest, TDD, security, policy, and
@@ -110,6 +110,23 @@ chiefs:
   heartbeat_ttl_s: 900
   health_check_s: 120
   requeue_wait_s: 300
+  ai_inventory:
+    enabled: true
+    default_limit: 100
+    max_limit: 500
+    io_budget:
+      max_reads: 1
+      max_audit_writes: 1
+      max_latency_ms: 250
+  ai_inventory_volume:
+    records: 10000
+    seed: 42
+    iterations: 12
+    page_limit: 100
+    max_p95_regression_pct: 10.0
+    min_free_disk_gb: 5.0
+    fault_delay_ms: 0
+    baseline_file: regression/ai-inventory-volume-baseline.json
 
 # The base above stays the safe Phase 0 configuration. The live profile is merged on top only for the process that runs
 # it: the approved launchd worker com.copur.chief-orch.den (CHIEF_QUEUE=chief-den), or CHIEF_PROFILE=live for an operator
@@ -129,3 +146,22 @@ profiles:
       poll: {max_items: 500}     # the cap is per poll in card-number order; 50 hid new cards behind the Backlog
       sources:
         kaneo: {enabled: true, projects: [DEN], statuses: [to-do], via: api, poll_interval_s: 120}
+
+
+kaneo_cache:
+  enabled: false
+  url: redis://127.0.0.1:6379/0
+  password_file: /etc/agent-host-redis/redis-password
+  namespace: kaneo
+  ttl_s: 30.0
+  rate_per_s: 2.0
+  burst: 2
+  max_retry_after_s: 60.0
+  service_keys: {}
+locks:
+  enabled: false
+  url: redis://127.0.0.1:6379/0
+  password_file: /etc/agent-host-redis/redis-password
+  ttl_s: 30.0
+  wait_s: 0.0
+  namespace: orch

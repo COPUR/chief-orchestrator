@@ -25,10 +25,14 @@ def test_policy_and_intention_loaders():
     assert A.now().endswith("+04:00") or "+" in A.now() or "-" in A.now()
 
 
-def test_gh_env_prefers_keychain_token_else_login(monkeypatch):
+def test_gh_env_prefers_keychain_token_else_login(monkeypatch, tmp_path):
+    helper = tmp_path / "gh-app-token.sh"
+    helper.write_text("#!/bin/sh\necho tok123\n")
+    monkeypatch.setitem(A._C, "vm_github", {"token_helper": str(helper), "app_name": "linux-agent-host-pilot"})
+    monkeypatch.delenv("GH_TOKEN", raising=False)
     monkeypatch.setattr(A, "_run", lambda cmd, **k: (0, "tok123\n", ""))
     env, ident = A._gh_env("DEN")
-    assert env["GH_TOKEN"] == "tok123" and ident == "keychain:chief.den.github-pat"
+    assert env["GH_TOKEN"] == "tok123" and ident == "gh-app:linux-agent-host-pilot"
     monkeypatch.setattr(A, "_run", lambda cmd, **k: (44, "", "not found"))
     env, ident = A._gh_env("DEN")
     assert ident == "gh-login(read-only)"
@@ -43,11 +47,21 @@ def test_gh_wrapper_success_and_failure(monkeypatch):
         A._gh("DEN", ["pr", "list"])
 
 
-def test_mac_guard_parses_json_or_falls_back(monkeypatch):
+def test_mac_guard_parses_json_or_falls_back(monkeypatch, tmp_path):
+    guard_script = tmp_path / "mac_guard.sh"
+    guard_script.write_text("#!/bin/sh\n")
+    monkeypatch.setattr(A, "GUARD", guard_script)
     monkeypatch.setattr(A, "_run", lambda cmd, **k: (0, 'noise\n{"ok":true,"reason":"safe"}\n', ""))
     assert run(A.mac_guard) == {"ok": True, "reason": "safe"}
     monkeypatch.setattr(A, "_run", lambda cmd, **k: (3, "garbage", ""))
     assert run(A.mac_guard) == {"ok": False, "reason": "unparsed"}
+    # Linux VM native guard when script is absent (Gap 5)
+    monkeypatch.setattr(A, "GUARD", tmp_path / "missing_guard.sh")
+    linux_res = run(A.mac_guard)
+    assert linux_res["platform"] == "linux-vm"
+    assert isinstance(linux_res["ok"], bool)
+    assert isinstance(linux_res["load_pct"], float)
+    assert isinstance(linux_res["free_mem_pct"], float)
 
 
 def test_kaneo_card_parses_row_and_sanitises_slug(monkeypatch):

@@ -26,8 +26,39 @@ DEFAULTS = {
              "oidc": {"issuer": "", "client_id": "", "redirect_uri": "", "role_claim": "realm_access.roles",
                       "role_map": {"release-manager": "release-manager", "viewer": "viewer"}}},
     "xp": {"verified_package": 40, "rejected_package": -20, "green_inherited_test": 5, "green_inherited_cap": 50,
-           "clean_rollback": 30, "seed": {"as_of": None, "chiefs": {}}, "canvas_url": ""},
-    "worker": {"queue": None},
+           "clean_rollback": 30, "merged_pr": 25, "green_ci": 10, "kaneo_closed": 15, "transcript": 5,
+           "seed": {"as_of": None, "chiefs": {}}, "canvas_url": ""},
+    "arena": {
+        "live_only": True,
+        "stale_running_after_s": 14400,
+        "summaries_db": "~/.gemini/antigravity/conversation_summaries.db",
+        "locks_dir": "~/grok-handover/locks",
+        "watch_state_file": "~/kaneo-pm-work/agent-runner/watch-state.json",
+        "github_limit": 20,
+        "io_budget": {"max_reads": 6, "max_writes": 0, "max_network_calls": 32, "max_latency_ms": 5000},
+    },
+    "worker": {
+        "queue": None,
+        "connect": {"initial_s": 2, "factor": 2.0, "max_s": 60, "max_wait_s": 0},
+        "log": {"file": None, "max_bytes": 10 * 1024 * 1024, "keep": 3, "check_s": 30},
+    },
+    "vm_github": {
+        "token_helper": "/opt/agent-host/bin/gh-app-token.sh",
+        "app_name": "linux-agent-host-pilot",
+        "installation_id": "196848969",
+    },
+    "vm_dispatch": {
+        "enabled": False,
+        "script_path": "/opt/agent-host/bin/agy_dispatch.sh",
+        "families": ["DEN", "PLT", "CON", "MSF", "OPF", "CBDC", "LEND", "ELMS", "AGAP", "FBX", "XBF"],
+        "timeout_s": 2700,
+        "result_dir": "~/grok-handover/var/agy-results",
+        "state_file": "var/vm_dispatch/idempotency.json",
+        "hold_dir": "~/grok-handover/locks",
+        "kaneo_secret_file": "/etc/agent-host/kaneo-orchestrator.env",
+        "kaneo_base_url": "http://127.0.0.1:5173",
+        "released_cards": [],
+    },
     "canary": {"build_id": "unversioned", "fail": False},
     # Acceptance runs (Phase 0) get their own queue chief-acceptance-<pid>; the live queues are served by the launchd
     # workers (com.copur.chief-orch.*) and must never be used or disturbed by a test.
@@ -151,6 +182,7 @@ DEFAULTS = {
             "z0hc9rp9wi8l08j5nlhab18k": {"project": "OPF", "user_id": "H0rkmIlSdepK4GKcW4nTAqAxOcSVFhOh", "agent": "opf-agent"},
             "fdgk0wqrvruqk4e4dwetv1qp": {"project": "MSF", "user_id": "82rJFuduuzJL29jg0tJ1R4uR2PrXBQfK", "agent": "msf-agent"},
             "rnfye6azt9632o7r1ehm8157": {"project": "DEN", "user_id": "FP3XXQXgsueYPRTktCuoxuanTJsbiNjw", "agent": "den-agent"},
+            "u1opi2ouhqw9sotunoks4yvy": {"project": "ORCH", "user_id": "Tq3D24XnERkORX6qhAVbgyasIDVzN4jq", "agent": "orchestrator-agent"},
         },
     },
     # Chief registry + gateway (Ali, 9 Dec 2026 15:34 Dubai): chiefs onboard themselves; dispatch only to registered, healthy
@@ -160,6 +192,236 @@ DEFAULTS = {
         "store_dir": "var/chiefs", "heartbeat_ttl_s": 900, "health_check_s": 120, "requeue_wait_s": 300,
         "token_registry_secret": "chief.orch.chief-tokens", "token_env": "CHIEF_GATEWAY_TOKEN",
         "token_secret_env": "CHIEF_GATEWAY_TOKEN_SECRET", "protocol_version": "2025-06-18",
+        "ai_inventory": {
+            "enabled": True,
+            "default_limit": 100,
+            "max_limit": 500,
+            "io_budget": {"max_reads": 1, "max_audit_writes": 1, "max_latency_ms": 250},
+        },
+        "ai_inventory_volume": {
+            "records": 10000,
+            "seed": 42,
+            "iterations": 12,
+            "page_limit": 100,
+            "max_p95_regression_pct": 10.0,
+            "min_free_disk_gb": 5.0,
+            "fault_delay_ms": 0,
+            "baseline_file": "regression/ai-inventory-volume-baseline.json",
+        },
+    },
+    "container_limits": {
+        "max_always_on_runner_cpus": 4.0,
+        "mcp_agent": {"mem_limit": "256m", "memswap_limit": "256m", "cpus": 0.25, "restart": "unless-stopped"},
+        "ci_runners": {
+            "runner-elms": {"mem_limit": "2g", "memswap_limit": "2g", "cpus": 1.2},
+            "runner-den": {"mem_limit": "3g", "memswap_limit": "3g", "cpus": 1.0},
+            "runner-orch": {"mem_limit": "2g", "memswap_limit": "2g", "cpus": 0.7},
+            "runner-plt": {"mem_limit": "2g", "memswap_limit": "2g", "cpus": 0.55},
+            "runner-msf": {"mem_limit": "2g", "memswap_limit": "2g", "cpus": 0.55},
+        },
+        "on_demand_proposal": {
+            "runner-jeff": {"cpus": 0.5, "mem_limit": "2g"},
+            "runner-den-mail": {"cpus": 0.5, "mem_limit": "1g"},
+            "runner-den-media": {"cpus": 0.5, "mem_limit": "1g"},
+            "runner-opf-v3": {"cpus": 0.5, "mem_limit": "1536m"},
+        },
+    },
+    "gui_delivery": {
+        "adapter": "container",
+        "pilot_stage": 1,
+        "allowed_apps": ["com.google.antigravity", "com.google.antigravity-ide"],
+        "action_log": "var/gui-delivery/actions.jsonl",
+        "receipts_file": "var/gui-delivery/receipts.jsonl",
+        "containers_snapshot_dir": "var/gui-delivery/snapshots",
+        "watch_state_file": "~/grok-handover/watch-state.json",
+        "kaneo_url": "http://127.0.0.1:5173",
+        "temporal_target": "127.0.0.1:7233",
+        "darwin": {
+            "host": "127.0.0.1",
+            "port": 8089,
+            "chiefax_path": "~/grok-handover/tools/chiefax",
+            "llama_server_bin": "llama-server",
+            "model_id": "Qwen3VL-8B-Instruct-Q4_K_M",
+            "model_path": "~/grok-handover/models/gui-delivery/Qwen3VL-8B-Instruct-Q4_K_M.gguf",
+            "model_sha256": "67d1659bfe71b89d50b45a4ad1a9e5b997e5bb16ce5da66a6a6167abd569e9e2",
+            "mmproj_path": "~/grok-handover/models/gui-delivery/mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf",
+            "mmproj_sha256": "c6ba85508d82f42590e6eb77d5340369ab6fecf107a7561d809523d8aa5f3bfd",
+            "context_size": 8192,
+            "hard_cap_s": 600,
+        },
+        "resource_gate": {
+            "min_reclaimable_gib": 10.0,
+            "abort_freeable_gib": 3.0,
+            "max_swap_gb": 10.0,
+            "min_free_disk_gb": 15.0,
+            "max_load1": 20.0,
+            "slot_lock": "~/grok-handover/locks/model-slot.lock",
+        },
+        "io_budget": {"max_reads": 4, "max_writes": 4, "max_network_calls": 2, "max_latency_ms": 500},
+    },
+    "decision_llm": {
+        "enabled": True,
+        "adapter": "container",
+        "shadow_mode": False,
+        "active_model_version": "v1",
+        "store_file": "var/decision-llm/records.jsonl",
+        "export_dir": "var/decision-llm/exports",
+        "registry_file": "var/decision-llm/registry.json",
+        "eval": {
+            "set_file": "regression/decision-eval.jsonl",
+            "sha256_file": "regression/decision-eval.jsonl.sha256",
+            "min_gain_pct": 2.0,
+            "max_per_type_drop_pct": 3.0,
+        },
+        "darwin": {
+            "host": "127.0.0.1",
+            "port": 8091,
+            "model_id": "Qwen3.5-9B",
+            "fallback_model_id": "Qwen3.5-4B",
+            "model_path": "~/grok-handover/models/decision-llm/Qwen3.5-9B-Q4_K_M.gguf",
+            "model_sha256": "",
+            "context_size": 8192,
+            "timeout_s": 15,
+            "retrieval_top_k": 5,
+            "confidence_threshold": 0.7,
+        },
+        "resource_gate": {
+            "min_reclaimable_gib": 10.0,
+            "max_swap_mb": 512.0,
+            "min_free_disk_gb": 15.0,
+            "max_load1": 20.0,
+            "slot_lock": "~/grok-handover/locks/model-slot.lock",
+        },
+        "io_budget": {"max_reads": 2, "max_writes": 2, "max_network_calls": 1, "max_latency_ms": 250},
+    },
+    "training": {
+        "adapter": "fake",
+        "enabled": False,
+        "colab": {
+            "cli_bin": "~/.local/bin/colab",
+            "auth_mode": "oauth2",
+            "gpu": "A100",
+            "gpu_fallbacks": ["A100", "L4", "T4"],
+            "high_mem": True,
+            "session_prefix": "orch-decision-llm",
+            "background": True,
+            "monthly_budget_cap_units": 100.0,
+            "per_run_budget_cap_units": 25.0,
+            "min_balance_units": 10.0,
+            "idle_timeout_s": 1800,
+            "activity_timeout_s": 10800,
+            "max_retries": 2,
+            "artifact_dir": "var/decision-llm/artifacts",
+        },
+    },
+    "gui_orchestrator": {
+        "enabled": False,
+        "shadow_mode": True,
+        "advisory_mode": False,
+        "advisory_agreement_threshold": None,
+        "halt_state_file": "var/gui-delivery/halt-state.json",
+        "retry": {"initial_s": 1, "backoff": 2.0, "max_interval_s": 30, "max_attempts": 3},
+        "activity_timeout_s": 60,
+        "verify": {
+            "min_coverage_pct": 85.0,
+            "max_rework_rounds": 2,
+            "verify_records_file": "var/gui-delivery/verify-records.jsonl",
+            "io_budget": {"max_reads": 4, "max_writes": 2, "max_network_calls": 1, "max_latency_ms": 300},
+        },
+        "io_budget": {"max_reads": 6, "max_writes": 6, "max_network_calls": 1, "max_latency_ms": 500},
+    },
+    "decision_pipeline": {
+        "enabled": True,
+        "chain": {
+            "compressed": True,
+            "output_dir": "var/decision-llm/chains",
+            "state_file": "var/decision-llm/chain_cursor.json",
+            "summaries_db": "~/.gemini/antigravity/conversation_summaries.db",
+            "merge_log_path": "~/grok-handover/merge-decisions.jsonl",
+            "max_failure_summary_chars": 500,
+            "io_budget": {"max_reads": 6, "max_writes": 3, "max_network_calls": 0, "max_latency_ms": 500},
+        },
+        "labelling": {
+            "output_file": "var/decision-llm/labelled_chains.jsonl.gz",
+            "training_export_file": "var/decision-llm/training_closed.jsonl",
+            "preference_pairs_file": "var/decision-llm/preference_pairs.jsonl",
+            "io_budget": {"max_reads": 6, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
+        },
+        "area": {
+            "areas": [
+                "management/decision",
+                "technology/architecture",
+                "implementation",
+                "business",
+                "data",
+            ],
+            "output_file": "var/decision-llm/tagged_chains.jsonl.gz",
+            "io_budget": {"max_reads": 6, "max_writes": 3, "max_network_calls": 0, "max_latency_ms": 500},
+        },
+        "colab_masking": {
+            "runtime": "colab_cpu",
+            "export_dir": "var/decision-llm/colab-export",
+            "high_risk_areas": ["implementation", "data"],
+            "audit_sample_rate_high_risk": 0.5,
+            "audit_sample_rate_default": 0.1,
+            "io_budget": {"max_reads": 10, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
+        },
+        "mistake_memory": {
+            "enabled": True,
+            "store_file": "var/decision-llm/mistake_memory.jsonl",
+            "top_k": 3,
+            "max_lesson_chars": 240,
+            "io_budget": {"max_reads": 2, "max_writes": 1, "max_network_calls": 0, "max_latency_ms": 200},
+        },
+        "stratified_eval": {
+            # Per-area regression threshold is TO BE DECIDED by Ali / Lead (None = fail-closed 0% regression until set)
+            "per_area_regression_threshold_pct": None,
+            "min_gain_pct": 2.0,
+            "min_change_request_recall": 0.6,
+            "self_consistency_rounds": 3,
+            "io_budget": {"max_reads": 4, "max_writes": 1, "max_network_calls": 0, "max_latency_ms": 300},
+        },
+    },
+    "anonymization": {
+        "enabled": False,
+        "on_premise_only": True,
+        "key_version": "v1",
+        "key_ref": "env:ANONYMIZATION_HMAC_KEY",
+        "timestamp_granularity": "date",
+        "count_bucket_size": 10,
+        "keep_coverage_exact": True,
+        "min_k_anonymity": 3,
+        "allowlist_fields": [
+            "record_id",
+            "conversation_id",
+            "decision_type",
+            "area",
+            "decision_date",
+            "coverage_pct",
+            "step_count_bucket",
+            "inputs",
+            "decision",
+            "rationale",
+            "outcome",
+        ],
+        "export_dir": "var/decision-llm/anonymized",
+        "wipe_log": "var/decision-llm/wipe-audit.jsonl",
+        "io_budget": {"max_reads": 10, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
+    },
+    "subagent_sweep": {
+        "enabled": False,
+        "stall_minutes": 30,
+        "repeated_error_threshold": 3,
+        "tail_bytes": 262144,
+        "max_tail_lines": 200,
+        "sources": {
+            "summaries_db": "~/.gemini/antigravity/conversation_summaries.db",
+            "brain_dir": "~/.gemini/antigravity/brain",
+        },
+        "state_file": "var/subagent-sweep/state.json",
+        "dataset_dir": "var/subagent-sweep/dataset",
+        "economy_file": "var/subagent-sweep/economy-signals.json",
+        "io_budget": {"max_reads": 200, "max_writes": 6, "max_network_calls": 0, "max_latency_ms": 2000},
     },
 }
 # Queues the intake worker may never use (Ali, 9 Dec 2026): the chiefs', the CVE rescan's, the release lanes', the steward's.
@@ -208,8 +470,16 @@ def _apply_env(c, env):
     r = c["release"]
     r["store"] = env.get("CHIEF_RELEASE_STORE", r["store"]); r["file_dir"] = env.get("CHIEF_RELEASE_FILE_DIR", r["file_dir"])
     r["schema"] = env.get("CHIEF_RELEASE_SCHEMA", r["schema"]); r["var_dir"] = env.get("CHIEF_RELEASE_VAR_DIR", r["var_dir"])
+    if env.get("CHIEF_PG_CONTAINER"):
+        r["pg_container"] = env["CHIEF_PG_CONTAINER"]
+    if env.get("CHIEF_PG_DB"):
+        r["pg_db"] = env["CHIEF_PG_DB"]
+    if env.get("CHIEF_PG_USER"):
+        r["pg_user"] = env["CHIEF_PG_USER"]
     if env.get("CHIEF_QUEUE"):
         c["worker"]["queue"] = env["CHIEF_QUEUE"]
+    if env.get("CHIEF_LOG_FILE"):
+        c["worker"]["log"]["file"] = env["CHIEF_LOG_FILE"]
     if env.get("CHIEF_ACCEPTANCE_QUEUE"):
         c["acceptance"]["queue"] = env["CHIEF_ACCEPTANCE_QUEUE"]
     at = c["acceptance"]["temporal"]
@@ -225,6 +495,33 @@ def _apply_env(c, env):
     c["reports"]["dir"] = env.get("CHIEF_REPORTS_DIR", c["reports"]["dir"])
     c["canary"] = {"build_id": env.get("CHIEF_BUILD_ID", c["canary"]["build_id"]),
                    "fail": env.get("CHIEF_CANARY_FAIL", "1" if c["canary"]["fail"] else "0") == "1"}
+    gd = c["gui_delivery"]
+    if env.get("CHIEF_GUI_DELIVERY_ADAPTER"):
+        gd["adapter"] = env["CHIEF_GUI_DELIVERY_ADAPTER"]
+    if "CHIEF_GUI_PILOT_STAGE" in env:
+        gd["pilot_stage"] = _int(env, "CHIEF_GUI_PILOT_STAGE", gd["pilot_stage"])
+    dl = c["decision_llm"]
+    if env.get("CHIEF_DECISION_ADAPTER"):
+        dl["adapter"] = env["CHIEF_DECISION_ADAPTER"]
+    if env.get("CHIEF_DECISION_MODEL_VERSION"):
+        dl["active_model_version"] = env["CHIEF_DECISION_MODEL_VERSION"]
+    tr = c["training"]
+    if env.get("CHIEF_TRAINING_ADAPTER"):
+        tr["adapter"] = env["CHIEF_TRAINING_ADAPTER"]
+    if "CHIEF_TRAINING_MONTHLY_CAP" in env:
+        try:
+            tr["colab"]["monthly_budget_cap_units"] = float(env["CHIEF_TRAINING_MONTHLY_CAP"])
+        except ValueError:
+            raise ConfigError("CHIEF_TRAINING_MONTHLY_CAP must be a number")
+    if "CHIEF_EVAL_AREA_REGRESSION_PCT" in env:
+        raw_thr = str(env["CHIEF_EVAL_AREA_REGRESSION_PCT"]).strip()
+        if raw_thr.lower() in ("", "none", "tbd"):
+            c["decision_pipeline"]["stratified_eval"]["per_area_regression_threshold_pct"] = None
+        else:
+            try:
+                c["decision_pipeline"]["stratified_eval"]["per_area_regression_threshold_pct"] = float(raw_thr)
+            except ValueError:
+                raise ConfigError("CHIEF_EVAL_AREA_REGRESSION_PCT must be a float")
 
 
 def _validate(c):
@@ -247,10 +544,24 @@ def _validate(c):
         raise ConfigError("release.export_file must be a relative path inside the repo")
     if c["limiter"]["wait_s"] < 0 or c["limiter"]["poll_s"] < 1:
         raise ConfigError("limiter.wait_s must be >= 0 and limiter.poll_s >= 1")
+    wc = c["worker"]["connect"]
+    if wc["initial_s"] <= 0 or wc["factor"] < 1.0 or wc["max_s"] < wc["initial_s"] or wc["max_wait_s"] < 0:
+        raise ConfigError("worker.connect settings are unsafe")
+    wl = c["worker"]["log"]
+    if wl["max_bytes"] < 1024 or wl["keep"] < 0 or wl["check_s"] <= 0:
+        raise ConfigError("worker.log settings are unsafe")
     _validate_acceptance_temporal(c)
     _validate_intake(c)
     _validate_live(c)
     _validate_merge_gate(c)
+    _validate_container_limits(c)
+    _validate_gui_delivery(c)
+    _validate_decision_and_training(c)
+    _validate_gui_orchestrator(c)
+    _validate_decision_pipeline(c)
+    _validate_arena(c)
+    _validate_anonymization(c)
+    _validate_subagent_sweep(c)
     seen = set()
     for r in c["repos"]:
         if not r.get("slug") or not re.match(r"^[a-z0-9-]+$", r["slug"]):
@@ -381,6 +692,202 @@ def _validate_live(c):
          "chiefs.health_check_s must be >= 1 and below heartbeat_ttl_s")
     _req(isinstance(ch["requeue_wait_s"], int) and ch["requeue_wait_s"] >= 1, "chiefs.requeue_wait_s must be >= 1")
     _req(NAME_RE.match(str(ch["token_registry_secret"])) is not None, "chiefs.token_registry_secret is not a safe name")
+    ai = ch.get("ai_inventory")
+    _req(isinstance(ai, dict), "chiefs.ai_inventory must be a mapping")
+    _req(isinstance(ai.get("enabled"), bool), "chiefs.ai_inventory.enabled must be true or false")
+    dl, ml = ai.get("default_limit"), ai.get("max_limit")
+    _req(type(dl) is int and type(ml) is int and 1 <= dl <= ml <= 1000,
+         "chiefs.ai_inventory.default_limit/max_limit must satisfy 1 <= default_limit <= max_limit <= 1000")
+    b = ai.get("io_budget")
+    _req(isinstance(b, dict), "chiefs.ai_inventory.io_budget must be a mapping")
+    for k in ("max_reads", "max_audit_writes", "max_latency_ms"):
+        _req(type(b.get(k)) is int and b[k] >= 1, f"chiefs.ai_inventory.io_budget.{k} must be an integer >= 1")
+    v = ch.get("ai_inventory_volume")
+    _req(isinstance(v, dict), "chiefs.ai_inventory_volume must be a mapping")
+    _req(type(v.get("records")) is int and v["records"] >= 100, "chiefs.ai_inventory_volume.records must be an integer >= 100")
+    _req(type(v.get("seed")) is int, "chiefs.ai_inventory_volume.seed must be an integer")
+    _req(type(v.get("iterations")) is int and v["iterations"] >= 1, "chiefs.ai_inventory_volume.iterations must be an integer >= 1")
+    _req(type(v.get("page_limit")) is int and 1 <= v["page_limit"] <= ml,
+         "chiefs.ai_inventory_volume.page_limit must be 1..max_limit")
+    for fk in ("max_p95_regression_pct", "min_free_disk_gb"):
+        val = v.get(fk)
+        _req(type(val) in (int, float) and val >= 0, f"chiefs.ai_inventory_volume.{fk} must be a number >= 0")
+    _req(type(v.get("fault_delay_ms")) is int and v["fault_delay_ms"] >= 0,
+         "chiefs.ai_inventory_volume.fault_delay_ms must be an integer >= 0")
+    _req(isinstance(v.get("baseline_file"), str) and bool(v["baseline_file"].strip()),
+         "chiefs.ai_inventory_volume.baseline_file must be a non-empty string")
+
+
+def _validate_container_limits(c):
+    cl = c["container_limits"]
+    cap = float(cl["max_always_on_runner_cpus"])
+    _req(0 < cap <= 6.0, "container_limits.max_always_on_runner_cpus must be 0..6")
+    total = sum(float(v["cpus"]) for v in cl["ci_runners"].values())
+    _req(total <= cap + 1e-9, f"container_limits.ci_runners cpu sum {total} exceeds cap {cap}")
+    _req(cl["mcp_agent"]["restart"] == "unless-stopped", "container_limits.mcp_agent.restart must be unless-stopped")
+
+
+def _validate_gui_delivery(c):
+    gd = c["gui_delivery"]
+    _req(gd.get("adapter") in ("container", "darwin", "linux"), "gui_delivery.adapter must be container, darwin or linux")
+    _req(gd.get("pilot_stage") in (1, 3, 7), "gui_delivery.pilot_stage must be 1, 3 or 7")
+    _req(all("hermes" not in str(a).lower() for a in gd.get("allowed_apps", [])), "hermes is forbidden")
+    dw = gd["darwin"]
+    _req(dw.get("host") in LOOPBACK, "gui_delivery.darwin.host must be loopback")
+    _req(isinstance(dw.get("port"), int) and 1024 <= dw["port"] <= 65535, "gui_delivery.darwin.port must be 1024..65535")
+    _req(0 < int(dw["hard_cap_s"]) <= 600, "gui_delivery.darwin.hard_cap_s must be 1..600")
+    rg = gd["resource_gate"]
+    _req(float(rg["min_reclaimable_gib"]) >= 10.0, "gui_delivery.resource_gate.min_reclaimable_gib must be >= 10.0")
+    _req(float(rg["abort_freeable_gib"]) >= 3.0, "gui_delivery.resource_gate.abort_freeable_gib must be >= 3.0")
+    _req(0 <= float(rg["max_swap_gb"]) <= 10.0, "gui_delivery.resource_gate.max_swap_gb must be 0..10")
+    _req(float(rg["min_free_disk_gb"]) >= 15.0, "gui_delivery.resource_gate.min_free_disk_gb must be >= 15.0")
+    _req(0 < float(rg["max_load1"]) <= 20.0, "gui_delivery.resource_gate.max_load1 must be 0..20")
+    ib = gd["io_budget"]
+    for k in ("max_reads", "max_writes", "max_network_calls", "max_latency_ms"):
+        _req(type(ib.get(k)) is int and ib[k] >= 1, f"gui_delivery.io_budget.{k} must be an integer >= 1")
+
+
+def _validate_decision_and_training(c):
+    dl = c["decision_llm"]
+    _req(isinstance(dl.get("enabled"), bool), "decision_llm.enabled must be true or false")
+    _req(dl.get("adapter") in ("container", "darwin", "linux"), "decision_llm.adapter must be container, darwin or linux")
+    _req(isinstance(dl.get("shadow_mode"), bool), "decision_llm.shadow_mode must be true or false")
+    dw = dl["darwin"]
+    _req(dw.get("host") in LOOPBACK, "decision_llm.darwin.host must be a loopback address")
+    _req(isinstance(dw.get("port"), int) and 1024 <= dw["port"] <= 65535, "decision_llm.darwin.port must be 1024..65535")
+    _req(isinstance(dw.get("context_size"), int) and 512 <= dw["context_size"] <= 16384, "decision_llm.darwin.context_size must be 512..16384")
+    _req(isinstance(dw.get("timeout_s"), (int, float)) and 1 <= float(dw["timeout_s"]) <= 120, "decision_llm.darwin.timeout_s must be 1..120")
+    rg = dl["resource_gate"]
+    _req(float(rg["min_reclaimable_gib"]) >= 10.0, "decision_llm.resource_gate.min_reclaimable_gib must be >= 10.0")
+    _req(0 <= float(rg["max_swap_mb"]) <= 512.0, "decision_llm.resource_gate.max_swap_mb must be 0..512")
+    _req(float(rg["min_free_disk_gb"]) >= 15.0, "decision_llm.resource_gate.min_free_disk_gb must be >= 15.0")
+    _req(0 < float(rg["max_load1"]) <= 20.0, "decision_llm.resource_gate.max_load1 must be 0..20")
+    ib = dl["io_budget"]
+    for k in ("max_reads", "max_writes", "max_network_calls", "max_latency_ms"):
+        _req(type(ib.get(k)) is int and ib[k] >= 1, f"decision_llm.io_budget.{k} must be an integer >= 1")
+    tr = c["training"]
+    _req(tr.get("adapter") in ("fake", "colab_cli"), "training.adapter must be fake or colab_cli")
+    _req(isinstance(tr.get("enabled"), bool), "training.enabled must be true or false")
+    co = tr["colab"]
+    _req(co.get("auth_mode") in ("oauth2", "adc"), "training.colab.auth_mode must be oauth2 or adc")
+    _req(co.get("gpu") in ("A100", "L4", "T4"), "training.colab.gpu must be A100, L4 or T4")
+    _req(float(co["monthly_budget_cap_units"]) > 0, "training.colab.monthly_budget_cap_units must be > 0")
+    _req(float(co["per_run_budget_cap_units"]) > 0, "training.colab.per_run_budget_cap_units must be > 0")
+
+
+def _validate_gui_orchestrator(c):
+    go = c["gui_orchestrator"]
+    _req(isinstance(go.get("enabled"), bool), "gui_orchestrator.enabled must be true or false")
+    _req(isinstance(go.get("shadow_mode"), bool), "gui_orchestrator.shadow_mode must be true or false")
+    _req(isinstance(go.get("advisory_mode"), bool), "gui_orchestrator.advisory_mode must be true or false")
+    athr = go.get("advisory_agreement_threshold")
+    _req(athr is None or 0.0 <= float(athr) <= 1.0,
+         "gui_orchestrator.advisory_agreement_threshold must be None or 0..1")
+    rt = go["retry"]
+    _req(type(rt.get("initial_s")) is int and rt["initial_s"] >= 1, "gui_orchestrator.retry.initial_s must be integer >= 1")
+    _req(float(rt["backoff"]) >= 1.0, "gui_orchestrator.retry.backoff must be >= 1.0")
+    _req(type(rt.get("max_interval_s")) is int and rt["max_interval_s"] >= rt["initial_s"],
+         "gui_orchestrator.retry.max_interval_s must be >= initial_s")
+    _req(type(rt.get("max_attempts")) is int and 1 <= rt["max_attempts"] <= 10,
+         "gui_orchestrator.retry.max_attempts must be 1..10")
+    _req(type(go.get("activity_timeout_s")) is int and go["activity_timeout_s"] >= 1,
+         "gui_orchestrator.activity_timeout_s must be integer >= 1")
+    ib = go["io_budget"]
+    for k in ("max_reads", "max_writes", "max_network_calls", "max_latency_ms"):
+        _req(type(ib.get(k)) is int and ib[k] >= 1, f"gui_orchestrator.io_budget.{k} must be an integer >= 1")
+    vf = go["verify"]
+    _req(float(vf["min_coverage_pct"]) >= 85.0, "gui_orchestrator.verify.min_coverage_pct must be >= 85.0")
+    _req(type(vf.get("max_rework_rounds")) is int and 1 <= vf["max_rework_rounds"] <= 10,
+         "gui_orchestrator.verify.max_rework_rounds must be 1..10")
+    vib = vf["io_budget"]
+    for k in ("max_reads", "max_writes", "max_network_calls", "max_latency_ms"):
+        _req(type(vib.get(k)) is int and vib[k] >= 1, f"gui_orchestrator.verify.io_budget.{k} must be an integer >= 1")
+
+
+def _validate_decision_pipeline(c):
+    dp = c["decision_pipeline"]
+    _req(isinstance(dp.get("enabled"), bool), "decision_pipeline.enabled must be true or false")
+    ch = dp["chain"]
+    _req(isinstance(ch.get("compressed"), bool), "decision_pipeline.chain.compressed must be true or false")
+    _req(type(ch.get("max_failure_summary_chars")) is int and 64 <= ch["max_failure_summary_chars"] <= 2000,
+         "decision_pipeline.chain.max_failure_summary_chars must be 64..2000")
+    _req(isinstance(dp["area"].get("areas"), list) and len(dp["area"]["areas"]) == 5,
+         "decision_pipeline.area.areas must contain all 5 knowledge areas")
+    cm = dp["colab_masking"]
+    _req(isinstance(cm.get("runtime"), str) and bool(cm["runtime"]),
+         "decision_pipeline.colab_masking.runtime must be set")
+    _req(0.0 < float(cm["audit_sample_rate_default"]) <= float(cm["audit_sample_rate_high_risk"]) <= 1.0,
+         "decision_pipeline.colab_masking audit sample rates must satisfy 0 < default <= high_risk <= 1")
+    mm = dp["mistake_memory"]
+    _req(isinstance(mm.get("enabled"), bool), "decision_pipeline.mistake_memory.enabled must be true or false")
+    _req(type(mm.get("top_k")) is int and 1 <= mm["top_k"] <= 20, "decision_pipeline.mistake_memory.top_k must be 1..20")
+    _req(type(mm.get("max_lesson_chars")) is int and 32 <= mm["max_lesson_chars"] <= 1000,
+         "decision_pipeline.mistake_memory.max_lesson_chars must be 32..1000")
+    se = dp["stratified_eval"]
+    thr = se.get("per_area_regression_threshold_pct")
+    _req(thr is None or float(thr) >= 0.0,
+         "decision_pipeline.stratified_eval.per_area_regression_threshold_pct must be None or >= 0")
+    _req(0.0 <= float(se["min_change_request_recall"]) <= 1.0,
+         "decision_pipeline.stratified_eval.min_change_request_recall must be 0..1")
+    _req(type(se.get("self_consistency_rounds")) is int and 1 <= se["self_consistency_rounds"] <= 15,
+         "decision_pipeline.stratified_eval.self_consistency_rounds must be 1..15")
+    for sub_name in ("chain", "labelling", "area", "colab_masking", "mistake_memory", "stratified_eval"):
+        ib = dp[sub_name]["io_budget"]
+        for k in ("max_reads", "max_writes", "max_latency_ms"):
+            _req(type(ib.get(k)) is int and ib[k] >= 1, f"decision_pipeline.{sub_name}.io_budget.{k} must be an integer >= 1")
+        _req(type(ib.get("max_network_calls")) is int and ib["max_network_calls"] >= 0,
+             f"decision_pipeline.{sub_name}.io_budget.max_network_calls must be an integer >= 0")
+
+
+def _validate_arena(c):
+    ar = c["arena"]
+    _req(isinstance(ar.get("live_only"), bool), "arena.live_only must be true or false")
+    _req(type(ar.get("stale_running_after_s")) is int and ar["stale_running_after_s"] >= 60,
+         "arena.stale_running_after_s must be integer >= 60")
+    _req(type(ar.get("github_limit")) is int and 1 <= ar["github_limit"] <= 100,
+         "arena.github_limit must be 1..100")
+    ib = ar["io_budget"]
+    for k in ("max_reads", "max_network_calls", "max_latency_ms"):
+        _req(type(ib.get(k)) is int and ib[k] >= 1, f"arena.io_budget.{k} must be an integer >= 1")
+    _req(type(ib.get("max_writes")) is int and ib["max_writes"] == 0, "arena.io_budget.max_writes must be 0")
+
+
+def _validate_anonymization(c):
+    an = c["anonymization"]
+    _req(isinstance(an.get("enabled"), bool), "anonymization.enabled must be true or false")
+    _req(isinstance(an.get("on_premise_only"), bool) and an["on_premise_only"] is True,
+         "anonymization.on_premise_only must stay true")
+    _req(an.get("timestamp_granularity") in ("date", "month"),
+         "anonymization.timestamp_granularity must be date or month")
+    _req(type(an.get("count_bucket_size")) is int and an["count_bucket_size"] >= 1,
+         "anonymization.count_bucket_size must be integer >= 1")
+    _req(type(an.get("min_k_anonymity")) is int and an["min_k_anonymity"] >= 1,
+         "anonymization.min_k_anonymity must be integer >= 1")
+    _req(isinstance(an.get("allowlist_fields"), list) and len(an["allowlist_fields"]) >= 1,
+         "anonymization.allowlist_fields must be non-empty list")
+    ib = an["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(type(ib.get(k)) is int and ib[k] >= 1, f"anonymization.io_budget.{k} must be integer >= 1")
+    _req(type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+         "anonymization.io_budget.max_network_calls must be 0")
+
+
+def _validate_subagent_sweep(c):
+    sw = c["subagent_sweep"]
+    _req(isinstance(sw.get("enabled"), bool), "subagent_sweep.enabled must be true or false")
+    _req(type(sw.get("stall_minutes")) is int and sw["stall_minutes"] >= 1,
+         "subagent_sweep.stall_minutes must be integer >= 1")
+    _req(type(sw.get("repeated_error_threshold")) is int and sw["repeated_error_threshold"] >= 2,
+         "subagent_sweep.repeated_error_threshold must be integer >= 2")
+    _req(type(sw.get("tail_bytes")) is int and sw["tail_bytes"] >= 1024,
+         "subagent_sweep.tail_bytes must be integer >= 1024")
+    _req(type(sw.get("max_tail_lines")) is int and 1 <= sw["max_tail_lines"] <= 5000,
+         "subagent_sweep.max_tail_lines must be 1..5000")
+    ib = sw["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(type(ib.get(k)) is int and ib[k] >= 1, f"subagent_sweep.io_budget.{k} must be integer >= 1")
+    _req(type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+         "subagent_sweep.io_budget.max_network_calls must be 0")
 
 
 def is_live(c, chief) -> bool:
@@ -420,7 +927,7 @@ def _validate_intake(c):
     i = c["intake"]
     check_intake_queue(i["queue"], c)
     _req(isinstance(i["dry_run"], bool), "intake.dry_run must be true or false")
-    _req(i["handoff"]["mode"] in ("record", "child", "start"), "intake.handoff.mode must be record, child or start")
+    _req(i["handoff"]["mode"] in ("record", "child", "start", "chief_enqueue"), "intake.handoff.mode must be record, child, start or chief_enqueue")
     mi = i["poll"]["max_items"]
     _req(isinstance(mi, int) and not isinstance(mi, bool) and 1 <= mi <= 1000, "intake.poll.max_items must be an integer 1..1000")
     _req(i.get("colocate_on") is None or (isinstance(i["colocate_on"], str) and i["colocate_on"].startswith("chief-")),
@@ -553,6 +1060,34 @@ def _profile(doc, env):
     return name
 
 
+def _resolve_vm_pg_container(doc, c, env) -> None:
+    """Resolve the VM Postgres container for non-DEN workers when base release.pg_container still carries the legacy default."""
+    if env.get("CHIEF_PG_CONTAINER"):
+        return
+    r = c.get("release")
+    if not isinstance(r, dict) or str(r.get("store") or "").lower() != "pg":
+        return
+    default_pg = DEFAULTS["release"]["pg_container"]
+    if r.get("pg_container") != default_pg:
+        return
+    profile_pgs: set[str] = set()
+    for prof in (doc.get("profiles") or {}).values():
+        if isinstance(prof, dict):
+            prel = prof.get("release")
+            if isinstance(prel, dict):
+                cand = str(prel.get("pg_container") or "").strip()
+                if cand and cand != default_pg:
+                    profile_pgs.add(cand)
+    if len(profile_pgs) == 1:
+        r["pg_container"] = next(iter(profile_pgs))
+
+
+def has_explicit_config(env=None) -> bool:
+    """Return True when CHIEF_CONFIG or CHIEF_PG_CONTAINER is explicitly configured in the environment."""
+    source = os.environ if env is None else env
+    return bool(source.get("CHIEF_CONFIG", "").strip() or source.get("CHIEF_PG_CONTAINER", "").strip())
+
+
 def load(path=None, env=None) -> dict:
     env = dict(os.environ) if env is None else env
     path = path or env.get("CHIEF_CONFIG") or DEFAULT_FILE
@@ -562,12 +1097,52 @@ def load(path=None, env=None) -> dict:
     if c["profile"]:
         c = _merge(c, doc["profiles"][c["profile"]])
     _apply_env(c, env)
+    _resolve_vm_pg_container(doc, c, env)
     c["repos"] = [_merge(REPO_DEFAULTS, r) for r in c["repos"]]
     _validate(c)
     for k in ("mac_guard", "gui_lock", "pqc_probe", "var_dir"):
         c["paths"][k] = _abs(c["paths"][k])
     c["limiter"]["lock_dir"] = _abs(c["limiter"]["lock_dir"])
     c["chiefs"]["store_dir"] = _abs(c["chiefs"]["store_dir"])
+    gd = c["gui_delivery"]
+    for k in ("action_log", "receipts_file", "containers_snapshot_dir", "watch_state_file"):
+        gd[k] = _abs(gd[k])
+    gd["darwin"]["chiefax_path"] = _abs(gd["darwin"]["chiefax_path"])
+    gd["darwin"]["model_path"] = _abs(gd["darwin"]["model_path"])
+    gd["darwin"]["mmproj_path"] = _abs(gd["darwin"]["mmproj_path"])
+    gd["resource_gate"]["slot_lock"] = _abs(gd["resource_gate"]["slot_lock"])
+    dl = c["decision_llm"]
+    for k in ("store_file", "export_dir", "registry_file"):
+        dl[k] = _abs(dl[k])
+    dl["eval"]["set_file"] = _abs(dl["eval"]["set_file"])
+    dl["eval"]["sha256_file"] = _abs(dl["eval"]["sha256_file"])
+    dl["darwin"]["model_path"] = _abs(dl["darwin"]["model_path"])
+    dl["resource_gate"]["slot_lock"] = _abs(dl["resource_gate"]["slot_lock"])
+    tr = c["training"]["colab"]
+    tr["cli_bin"] = _abs(tr["cli_bin"])
+    tr["artifact_dir"] = _abs(tr["artifact_dir"])
+    c["gui_orchestrator"]["halt_state_file"] = _abs(c["gui_orchestrator"]["halt_state_file"])
+    c["gui_orchestrator"]["verify"]["verify_records_file"] = _abs(c["gui_orchestrator"]["verify"]["verify_records_file"])
+    ch = c["decision_pipeline"]["chain"]
+    for k in ("output_dir", "state_file", "summaries_db", "merge_log_path"):
+        ch[k] = _abs(ch[k])
+    lbl = c["decision_pipeline"]["labelling"]
+    for k in ("output_file", "training_export_file", "preference_pairs_file"):
+        lbl[k] = _abs(lbl[k])
+    c["decision_pipeline"]["area"]["output_file"] = _abs(c["decision_pipeline"]["area"]["output_file"])
+    c["decision_pipeline"]["colab_masking"]["export_dir"] = _abs(c["decision_pipeline"]["colab_masking"]["export_dir"])
+    c["decision_pipeline"]["mistake_memory"]["store_file"] = _abs(c["decision_pipeline"]["mistake_memory"]["store_file"])
+    ar = c["arena"]
+    for k in ("summaries_db", "locks_dir", "watch_state_file"):
+        ar[k] = _abs(ar[k])
+    an = c["anonymization"]
+    an["export_dir"] = _abs(an["export_dir"])
+    an["wipe_log"] = _abs(an["wipe_log"])
+    sw = c["subagent_sweep"]
+    for k in ("state_file", "dataset_dir", "economy_file"):
+        sw[k] = _abs(sw[k])
+    sw["sources"]["summaries_db"] = _abs(sw["sources"]["summaries_db"])
+    sw["sources"]["brain_dir"] = _abs(sw["sources"]["brain_dir"])
     r = c["release"]
     r["file_dir"], r["var_dir"], r["export_dir"] = _abs(r["file_dir"]), _abs(r["var_dir"]), _abs(r["export_dir"])
     r["packages_dir"], r["plans_dir"] = str(pathlib.Path(r["var_dir"]) / "packages"), str(pathlib.Path(r["var_dir"]) / "plans")
@@ -600,3 +1175,262 @@ def repo(c, slug) -> dict:
         if r["slug"] == slug:
             return r
     raise ConfigError(f"unknown repo {slug}")
+
+
+def gate_a_quarantine_path(env: dict[str, str] | None = None) -> pathlib.Path:
+    """Return configurable writable Gate A quarantine path from env via single config loader."""
+    source = os.environ if env is None else env
+    explicit = source.get("GATE_A_QUARANTINE_PATH", "").strip()
+    if explicit:
+        return pathlib.Path(explicit)
+    state_dir = source.get("ORCHESTRATOR_STATE_DIR", "").strip() or "var/gate-a"
+    return pathlib.Path(state_dir) / "gate-a-quarantine.json"
+
+
+def gate_a_runtime_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Return Twelve-Factor Gate A worker runtime configuration from env with portable defaults."""
+    source = os.environ if env is None else env
+    return {
+        "config_path": source.get("CHIEF_CONFIG", "").strip() or str(DEFAULT_FILE),
+        "intake_dir": source.get("GATE_A_INTAKE_DIR", "").strip() or str(pathlib.Path("~/grok-handover/orders/intake").expanduser()),
+        "approvals_path": source.get("GATE_A_APPROVALS_PATH", "").strip() or "/etc/agent-host-agents/order-approvals.json",
+        "kaneo_api_url": source.get("KANEO_API_URL", "").strip() or "http://127.0.0.1:5173",
+        "kaneo_api_key": source.get("KANEO_API_KEY", "").strip(),
+        "kaneo_env_file": source.get("KANEO_ENV_FILE", "").strip() or "/etc/agent-host/kaneo-linux-agent-bot.env",
+        "credentials_dir": source.get("CREDENTIALS_DIRECTORY", "").strip(),
+    }
+
+
+def _parse_csv_tokens(raw: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    s = str(raw or "").strip()
+    if not s:
+        return default
+    sep = "|" if "|" in s else ","
+    return tuple(tok.strip() for tok in s.split(sep) if tok.strip())
+
+
+def _parse_kaneo_project_map(env: dict[str, str]) -> dict[str, str]:
+    """Build project-slug -> Kaneo projectId map from config defaults + optional env override."""
+    mapping: dict[str, str] = {}
+    owners = (DEFAULTS.get("kaneo") or {}).get("expected_owners") or {}
+    for pid, meta in owners.items():
+        if isinstance(meta, dict) and meta.get("project"):
+            mapping[str(meta["project"]).strip().upper()] = str(pid).strip()
+    raw = str(env.get("CHIEF_FEED_KANEO_PROJECT_MAP", "")).strip()
+    if raw:
+        if raw.startswith("{"):
+            import json as _json
+            parsed = _json.loads(raw)
+            if isinstance(parsed, dict):
+                for k, v in parsed.items():
+                    if str(k).strip() and str(v).strip():
+                        mapping[str(k).strip().upper()] = str(v).strip()
+        else:
+            for item in raw.split(","):
+                if "=" in item:
+                    k, v = item.split("=", 1)
+                    if k.strip() and v.strip():
+                        mapping[k.strip().upper()] = v.strip()
+    return mapping
+
+
+def _default_family_repo_roots(ba_refs_path: str, workspace_root: str, *, workspace_overridden: bool) -> dict[str, str]:
+    """Derive default per-family checkout paths from workspace_root + workspace_rel in ba-choreography-refs.yaml."""
+    out: dict[str, str] = {}
+    ws = pathlib.Path(workspace_root)
+    refs_p = pathlib.Path(ba_refs_path)
+    if refs_p.is_file():
+        try:
+            data = yaml.safe_load(refs_p.read_text(encoding="utf-8")) or {}
+            fams = data.get("families") if isinstance(data, dict) else None
+            if isinstance(fams, dict):
+                for fam, meta in fams.items():
+                    if not isinstance(meta, dict):
+                        continue
+                    fam_u = str(fam).strip().upper()
+                    rel = str(meta.get("workspace_rel") or "").strip()
+                    if rel:
+                        cand = ws / rel
+                        if fam_u == "PLT" and not workspace_overridden and (ROOT / "tests/acceptance/features/plt").is_dir():
+                            cand = ROOT
+                        out[fam_u] = str(cand)
+        except Exception:
+            pass
+    return out
+
+
+def is_orchestrator_runtime_path(path: str | pathlib.Path) -> bool:
+    """True when path is the orchestrator's own checkout or lies inside it."""
+    root = pathlib.Path(ROOT).resolve()
+    p = pathlib.Path(path).expanduser().resolve()
+    return p == root or root in p.parents
+
+
+def isolated_ba_spec_root(family: str) -> pathlib.Path:
+    """Writable spec staging root outside the orchestrator checkout."""
+    ws = pathlib.Path(chief_feed_env()["workspace_root"])
+    fam = str(family).strip().upper()
+    target = ws / fam / "ba-specs"
+    if is_orchestrator_runtime_path(target):
+        raise ConfigError("BA spec workspace must be outside the orchestrator runtime")
+    return target
+
+
+def _parse_family_repo_roots(env: dict[str, str]) -> dict[str, str]:
+    """Parse optional FAMILY=path mapping from CHIEF_FEED_FAMILY_REPO_ROOTS."""
+    out: dict[str, str] = {}
+    raw = str(env.get("CHIEF_FEED_FAMILY_REPO_ROOTS", "")).strip()
+    if not raw:
+        return out
+    if raw.startswith("{"):
+        import json as _json
+        parsed = _json.loads(raw)
+        if isinstance(parsed, dict):
+            for k, v in parsed.items():
+                if str(k).strip() and str(v).strip():
+                    out[str(k).strip().upper()] = _abs(str(v).strip())
+    else:
+        for item in raw.split(","):
+            if "=" in item:
+                k, v = item.split("=", 1)
+                if k.strip() and v.strip():
+                    out[k.strip().upper()] = _abs(v.strip())
+    return out
+
+
+def chief_feed_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor ChiefFeedWorkflow settings via single config loader."""
+    source = os.environ if env is None else env
+    raw_ba_refs = source.get("CHIEF_FEED_BA_REFS_PATH", "").strip() or "config/ba-choreography-refs.yaml"
+    ba_refs_resolved = _abs(raw_ba_refs)
+    raw_ba_features_env = source.get("CHIEF_FEED_BA_FEATURES_DIR", "").strip()
+    raw_ba_features = raw_ba_features_env or "tests/acceptance/features"
+    ba_features_resolved = _abs(raw_ba_features)
+    ba_features_dir_overridden = bool(raw_ba_features_env) and not ba_features_resolved.startswith(str(ROOT))
+    raw_ws_env = source.get("CHIEF_FEED_WORKSPACE_ROOT", "").strip()
+    workspace_root = _abs(raw_ws_env) if raw_ws_env else str(pathlib.Path("~/agent-work").expanduser())
+    explicit_family_repo_roots = _parse_family_repo_roots(source)
+    family_repo_roots = _default_family_repo_roots(
+        ba_refs_resolved,
+        workspace_root,
+        workspace_overridden=bool(raw_ws_env),
+    )
+    family_repo_roots.update(explicit_family_repo_roots)
+    hold_dir = source.get("CHIEF_FEED_HOLD_DIR", "").strip() or str(pathlib.Path("~/grok-handover/locks").expanduser())
+    ledger_path = source.get("CHIEF_FEED_LEDGER_PATH", "").strip() or str(pathlib.Path(hold_dir) / "chief-feed-ledger.json")
+    return {
+        "interval_s": int(source.get("CHIEF_FEED_INTERVAL_S", "").strip() or "300"),
+        "paused": source.get("CHIEF_FEED_PAUSED", "").strip().lower() in ("1", "true", "yes"),
+        "ba_refs_path": ba_refs_resolved,
+        "ba_features_dir": ba_features_resolved,
+        "ba_features_dir_overridden": ba_features_dir_overridden,
+        "workspace_root": workspace_root,
+        "orders_dir": source.get("CHIEF_FEED_ORDERS_DIR", "").strip() or str(pathlib.Path("~/grok-handover/orders/intake").expanduser()),
+        "approvals_path": source.get("CHIEF_FEED_APPROVALS_PATH", "").strip() or "/etc/agent-host-agents/order-approvals.json",
+        "hold_dir": hold_dir,
+        "ledger_path": ledger_path,
+        "temporal_namespace": source.get("TEMPORAL_NAMESPACE", "").strip() or "agentops",
+        "order_hold_prefixes": _parse_csv_tokens(
+            source.get("CHIEF_FEED_ORDER_HOLD_PREFIXES", ""),
+            ("Do not start until",),
+        ),
+        "approval_hold_phrases": _parse_csv_tokens(
+            source.get("CHIEF_FEED_APPROVAL_HOLD_PHRASES", ""),
+            ("not dispatched", "waits for", "waiting for", "held", "do not start"),
+        ),
+        "held_cards": _parse_csv_tokens(source.get("CHIEF_FEED_HELD_CARDS", ""), ()),
+        "released_cards": _parse_csv_tokens(source.get("CHIEF_FEED_RELEASED_CARDS", ""), ()),
+        "kaneo_base_url": (
+            source.get("CHIEF_FEED_KANEO_BASE_URL", "").strip()
+            or source.get("KANEO_API_URL", "").strip()
+            or "http://127.0.0.1:5173"
+        ).rstrip("/"),
+        "kaneo_api_key": (
+            source.get("CHIEF_FEED_KANEO_API_KEY", "").strip()
+            or source.get("KANEO_API_KEY", "").strip()
+        ),
+        "kaneo_env_file": (
+            source.get("CHIEF_FEED_KANEO_ENV_FILE", "").strip()
+            or source.get("KANEO_ENV_FILE", "").strip()
+            or "/etc/agent-host/kaneo-linux-agent-bot.env"
+        ),
+        "kaneo_project_map": _parse_kaneo_project_map(source),
+        "active_families": _parse_csv_tokens(
+            source.get("CHIEF_FEED_FAMILIES", ""),
+            ("PLT", "DEN", "CON", "OPF", "MSF", "LEND", "CBDC"),
+        ),
+        "ensure_queue": source.get("CHIEF_FEED_ENSURE_QUEUE", "").strip() or "chief-plt",
+        "initial_paused_families": _parse_csv_tokens(
+            source.get("CHIEF_FEED_INITIAL_PAUSED_FAMILIES", ""),
+            ("CON",),
+        ),
+        "max_ba_redrafts": int(source.get("CHIEF_FEED_MAX_BA_REDRAFTS", "").strip() or "2"),
+        "max_open_prs_per_family": int(source.get("CHIEF_FEED_MAX_OPEN_PRS", "").strip() or "3"),
+        "ba_generation_paused": source.get("CHIEF_FEED_BA_PAUSED", "").strip().lower() in ("1", "true", "yes"),
+        "gate_a_verdicts_path": _abs(
+            source.get("GATE_A_VERDICTS_PATH", "").strip() or "var/gate-a/gate-a-verdicts.json"
+        ),
+        "family_repo_roots": family_repo_roots,
+        "explicit_family_repo_roots": explicit_family_repo_roots,
+        "tier_effort_map": {
+            "low": "low",
+            "standard": "low",
+            "medium": "medium",
+            "elevated": "medium",
+            "high": "high",
+            "max": "xhigh",
+        },
+    }
+
+
+def model_routing_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor RULE-GOV-05 model & effort routing settings via single config loader."""
+    source = os.environ if env is None else env
+    return {
+        "routing_table_path": _abs(source.get("MODEL_ROUTING_TABLE_PATH", "").strip() or "config/routing-table.yaml"),
+        "ledger_path": _abs(source.get("AGENT_ECONOMICS_LEDGER_PATH", "").strip() or "var/agent-economics/ledger.jsonl"),
+        "schedule_id": source.get("ROUTING_RECONCILE_SCHEDULE_ID", "").strip() or "routing-reconcile",
+        "interval_s": int(source.get("ROUTING_RECONCILE_INTERVAL_S", "").strip() or "900"),
+        "overlap_policy": (source.get("ROUTING_RECONCILE_OVERLAP_POLICY", "").strip() or "SKIP").upper(),
+        "namespace": source.get("ROUTING_TEMPORAL_NAMESPACE", "").strip() or "agentops",
+        "min_recal_samples": int(source.get("ROUTING_RECAL_MIN_SAMPLES", "").strip() or "20"),
+        "drift_threshold_pct": float(source.get("ROUTING_DRIFT_THRESHOLD_PCT", "").strip() or "15.0"),
+    }
+
+
+def gate_b_prod_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor Gate B production merge settings (production default, never dry-run)."""
+    source = os.environ if env is None else env
+    raw_iv = int(source.get("GATE_B_MERGE_INTERVAL_S", "").strip() or "900")
+    interval_s = min(900, max(600, raw_iv))
+    default_holds = (
+        "COPUR/chief-orchestrator#146",
+        "COPUR/chief-orchestrator#147",
+        "COPUR/chief-orchestrator#148",
+        "COPUR/chief-orchestrator#149",
+        "COPUR/chief-orchestrator#152",
+        "COPUR/chief-orchestrator#153",
+    )
+    held_prs = set(_parse_csv_tokens(source.get("GATE_B_HELD_PRS", ""), default_holds))
+    raw_act_to = int(source.get("GATE_B_ACTIVITY_TIMEOUT_S", "").strip() or "300")
+    activity_timeout_s = max(180, raw_act_to)
+    trusted_auditors = set(
+        _parse_csv_tokens(
+            source.get("GATE_B_TRUSTED_AUDITORS", ""),
+            ("independent-auditor", "engineering-lead", "gate-b-auditor"),
+        )
+    )
+    return {
+        "mode": "production",
+        "paused": source.get("GATE_B_MERGE_PAUSED", "").strip().lower() in ("1", "true", "yes"),
+        "schedule_id": source.get("GATE_B_MERGE_SCHEDULE_ID", "").strip() or "gate-b-merge",
+        "interval_s": interval_s,
+        "overlap_policy": (source.get("GATE_B_MERGE_OVERLAP_POLICY", "").strip() or "SKIP").upper(),
+        "namespace": source.get("TEMPORAL_NAMESPACE", "").strip() or "agentops",
+        "activity_timeout_s": activity_timeout_s,
+        "gh_app_bin": source.get("GATE_B_GH_APP_BIN", "").strip() or "/opt/agent-host/bin/gh-app",
+        "trusted_auditors": trusted_auditors,
+        "ledger_path": _abs(source.get("GATE_B_LEDGER_PATH", "").strip() or "var/gate-b/gate-b-decisions.jsonl"),
+        "decision_store_path": _abs(source.get("GATE_B_DECISION_STORE_PATH", "").strip() or "var/gate-b/decisions.json"),
+        "held_prs": held_prs,
+    }
