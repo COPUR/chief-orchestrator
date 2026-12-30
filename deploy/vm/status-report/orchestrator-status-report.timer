@@ -1,0 +1,11 @@
+[Unit]
+Description=Send the orchestrator status report to Ali on Telegram every 15 minutes, 07:00-23:45 TSİ
+
+[Timer]
+OnCalendar=*-*-* 07..23:00/15:00
+Persistent=false
+AccuracySec=30s
+Unit=orchestrator-status-report.service
+
+[Install]
+WantedBy=timers.target
