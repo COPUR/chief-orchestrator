@@ -81,6 +81,61 @@ select l.*,
 from agent_economics.routing_ledger l;
 revoke all on agent_economics.routing_ledger_labeled from public;
 grant select on agent_economics.routing_ledger_labeled to agent_economics_writer;
+
+create table if not exists agent_economics.quota_snapshots (
+  id bigserial primary key,
+  ts timestamptz not null default now(),
+  pool text not null,
+  "window" text not null,
+  remaining_pct double precision not null,
+  reset_at timestamptz
+);
+
+create index if not exists quota_snapshots_pool_win_ts_idx
+  on agent_economics.quota_snapshots (pool, "window", ts desc);
+
+drop trigger if exists quota_snapshots_append_only on agent_economics.quota_snapshots;
+create trigger quota_snapshots_append_only
+  before update or delete on agent_economics.quota_snapshots
+  for each row execute function agent_economics.no_mutation();
+
+drop trigger if exists quota_snapshots_no_truncate on agent_economics.quota_snapshots;
+create trigger quota_snapshots_no_truncate
+  before truncate on agent_economics.quota_snapshots
+  for each statement execute function agent_economics.no_mutation();
+
+create table if not exists agent_economics.quota_band_history (
+  id bigserial primary key,
+  ts timestamptz not null default now(),
+  band text not null,
+  prev_band text,
+  raw_band text,
+  weekly_remaining_pct double precision,
+  five_hour_remaining_pct double precision,
+  burn_rate_pct_per_hr double precision not null default 0,
+  pace_target_pct_per_hr double precision not null default 0,
+  hours_to_reset double precision,
+  reason text,
+  alerted boolean not null default false
+);
+
+create index if not exists quota_band_history_ts_idx
+  on agent_economics.quota_band_history (ts desc);
+
+drop trigger if exists quota_band_history_append_only on agent_economics.quota_band_history;
+create trigger quota_band_history_append_only
+  before update or delete on agent_economics.quota_band_history
+  for each row execute function agent_economics.no_mutation();
+
+drop trigger if exists quota_band_history_no_truncate on agent_economics.quota_band_history;
+create trigger quota_band_history_no_truncate
+  before truncate on agent_economics.quota_band_history
+  for each statement execute function agent_economics.no_mutation();
+
+grant select, insert on agent_economics.quota_snapshots to agent_economics_writer;
+grant usage, select on sequence agent_economics.quota_snapshots_id_seq to agent_economics_writer;
+grant select, insert on agent_economics.quota_band_history to agent_economics_writer;
+grant usage, select on sequence agent_economics.quota_band_history_id_seq to agent_economics_writer;
 SQL
 )
 

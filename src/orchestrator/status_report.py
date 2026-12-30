@@ -928,7 +928,12 @@ def main(argv: list[str] | None = None) -> int:
     kind = "daily" if daily else "15dk"
     window = a.window_minutes or (daily_window_minutes(now) if daily else 15)
     snap = asyncio.run(collect_live(window_minutes=window, now=now))
-    parts = render_report(snap, kind=kind, header_lines=[services_line()])
+    from . import quota_governor as _qg
+    parts = render_report(
+        snap,
+        kind=kind,
+        header_lines=[services_line(), _qg.render_quota_window_status(window_minutes=window, now_utc=now)],
+    )
     if a.dry_run:
         print("\n\n".join(parts))
         print(f"--- {len(parts)} message(s), families={len(snap['families'])}")

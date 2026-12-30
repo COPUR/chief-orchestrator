@@ -54,7 +54,13 @@ if [[ -z "$CONV" && -s "$STATE_DIR/$FAM.conversation" ]]; then
   CONV="$(cat "$STATE_DIR/$FAM.conversation")"
 fi
 
-ARGS=(-p "$PROMPT" --output-format json --print-timeout "$TIMEOUT" --effort "$EFFORT" --mode "$MODE" --sandbox)
+ARGS=(-p "$PROMPT" --output-format json --print-timeout "$TIMEOUT" --mode "$MODE" --sandbox)
+# agy 1.6.6 rejects --effort for models whose name already encodes the effort tier (e.g. gemini-4-neon-xhigh).
+# Effort stays mandatory and validated above (fail closed); only the CLI flag is omitted in that case.
+case "$MODEL" in
+  *-"$EFFORT") ;;
+  *) ARGS+=(--effort "$EFFORT") ;;
+esac
 [[ -n "$MODEL" ]] && ARGS+=(--model "$MODEL")
 [[ -n "$CONV" ]] && ARGS+=(--conversation "$CONV")
 [[ -f "$SCHEMA" ]] && ARGS+=(--json-schema "$SCHEMA")
