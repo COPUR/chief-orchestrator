@@ -348,6 +348,11 @@ def evaluate_quota_band(
     effective_band = raw_band
 
     severity = {BAND_GREEN: 0, BAND_AMBER: 1, BAND_RED: 2}
+    if prev_u in VALID_BANDS and prev_u != raw_band and prev_dt is None and severity[raw_band] < severity[prev_u]:
+        # An unknown entry time cannot prove that the minimum hold has elapsed.
+        effective_band = prev_u
+        hysteresis_held = True
+        reasons.append(f"hysteresis_hold({prev_u},raw={raw_band},entry_time_unknown)")
     if prev_u in VALID_BANDS and prev_u != raw_band and prev_dt is not None:
         held_minutes = (now - prev_dt).total_seconds() / 60.0
         # Hold only a relaxation (toward GREEN). A move to a stricter band applies immediately,
@@ -375,6 +380,98 @@ def evaluate_quota_band(
         "reason": "; ".join(reasons),
         "evaluated_at": now.isoformat(timespec="seconds"),
     }
+
+
+def evaluate_quota_band_from_snapshots(
+    snapshots: Sequence[Mapping[str, Any]],
+    *,
+    prev_band: str | None = None,
+    prev_band_entered_at: datetime | str | None = None,
+    now_utc: datetime | None = None,
+    hysteresis_minutes: int = HYSTERESIS_MINUTES,
+    metrics: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Require both a minimum band age and sustained improved snapshots before relaxing.
+
+    The recovery interval is derived from persisted snapshots, so every worker and the
+    scheduled evaluator agree without storing additional state. Tightening is immediate.
+    """
+    now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    m = metrics if metrics is not None else compute_burn_and_pace(snapshots, now_utc=now, pool=QUOTA_POOL_GEMINI)
+    state = evaluate_quota_band(
+        m,
+        prev_band=prev_band,
+        prev_band_entered_at=prev_band_entered_at,
+        now_utc=now,
+        hysteresis_minutes=hysteresis_minutes,
+    )
+    prev_u = str(prev_band or "").strip().upper()
+    raw = state["raw_band"]
+    severity = {BAND_GREEN: 0, BAND_AMBER: 1, BAND_RED: 2}
+    by_severity = {v: k for k, v in severity.items()}
+    if (
+        prev_u not in VALID_BANDS
+        or severity[raw] >= severity[prev_u]
+        or state["hysteresis_held"]
+        or hysteresis_minutes <= 0
+    ):
+        return state
+
+    entered = _parse_ts(prev_band_entered_at)
+    rows: list[tuple[datetime, Mapping[str, Any]]] = []
+    for row in snapshots:
+        if str(row.get("pool") or "").strip() != QUOTA_POOL_GEMINI:
+            continue
+        dt = _parse_ts(row.get("ts"))
+        if dt is not None:
+            rows.append((dt, row))
+    times = sorted(
+        {dt for dt, row in rows if _normalize_window(str(row.get("window") or "")) == "weekly"},
+        reverse=True,
+    )
+
+    effective = prev_u
+    stable_minutes = 0.0
+    if not state["stale"] and times and entered is not None:
+        latest = times[0]
+        worst = severity[raw]
+        newer = latest
+        for t in times:
+            # Recorded transition times are truncated to whole seconds.
+            if t < entered.replace(microsecond=0):
+                break
+            if (newer - t).total_seconds() > 600.0:
+                # Two or more missing 5-minute observations break continuity.
+                break
+            past = [row for dt, row in rows if dt <= t]
+            historical = evaluate_quota_band(
+                compute_burn_and_pace(past, now_utc=t, pool=QUOTA_POOL_GEMINI),
+                now_utc=t,
+            )["raw_band"]
+            candidate = max(worst, severity[historical])
+            if candidate >= severity[prev_u]:
+                break
+            worst = candidate
+            newer = t
+            stable_minutes = (latest - t).total_seconds() / 60.0
+            if stable_minutes >= float(hysteresis_minutes):
+                effective = by_severity[worst]
+                break
+
+    # Preserve the documented stale-data fallback only after the minimum band age;
+    # stale data is handled by evaluate_quota_band above.
+    if state["stale"]:
+        return state
+
+    state["band"] = effective
+    state["hysteresis_held"] = effective != raw
+    state["transitioned"] = effective != prev_u
+    if effective != raw:
+        state["reason"] += (
+            f"; hysteresis_hold({prev_u},raw={raw},stable={stable_minutes:.1f}m,"
+            f"required={hysteresis_minutes}m)"
+        )
+    return state
 
 
 def apply_quota_cap(
@@ -664,11 +761,12 @@ def get_current_quota_state(*, now_utc: datetime | None = None, use_cache: bool 
         snaps = store.read_recent_snapshots(window_minutes=90, pool=QUOTA_POOL_GEMINI)
         prev = store.read_latest_band_transition()
         metrics = compute_burn_and_pace(snaps, now_utc=now_utc, pool=QUOTA_POOL_GEMINI)
-        state = evaluate_quota_band(
-            metrics,
+        state = evaluate_quota_band_from_snapshots(
+            snaps,
             prev_band=prev.get("band") if prev else None,
             prev_band_entered_at=prev.get("ts") if prev else None,
             now_utc=now_utc,
+            metrics=metrics,
         )
     except Exception as exc:
         state = evaluate_quota_band(
@@ -694,11 +792,12 @@ def render_quota_window_status(
         snaps = st.read_recent_snapshots(window_minutes=90, pool=QUOTA_POOL_GEMINI)
         prev = st.read_latest_band_transition()
         metrics = compute_burn_and_pace(snaps, now_utc=now, pool=QUOTA_POOL_GEMINI)
-        state = evaluate_quota_band(
-            metrics,
+        state = evaluate_quota_band_from_snapshots(
+            snaps,
             prev_band=prev.get("band") if prev else None,
             prev_band_entered_at=prev.get("ts") if prev else None,
             now_utc=now,
+            metrics=metrics,
         )
     except Exception as exc:
         state = evaluate_quota_band(
