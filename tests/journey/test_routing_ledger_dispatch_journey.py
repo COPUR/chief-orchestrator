@@ -442,6 +442,9 @@ def test_replayer_long_lived_chief_records_routing_after_upgrade(tmp_path, monke
     dispatched: list[str] = []
 
     def pre_ledger_patched(patch_id: str) -> bool:
+        # This test represents a run started before per-card patches were replaced by stable ones.
+        if patch_id == "chief-stable-patch-ids-v3":
+            return False
         if patch_id.startswith("chief-dispatch-routing-ledger-v1"):
             return False
         return original_patched(patch_id)

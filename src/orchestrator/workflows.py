@@ -285,6 +285,25 @@ class ChiefWorkflow:
         self.queue, self.running, self.done, self.vm_dispatches, self.recoveries = [], 0, 0, [], []
         self._vm_cfg = None
         self._routing: dict = {}
+        self._stable_patches = False
+        self._rollover_to_stable_patches = False
+
+    @workflow.signal
+    def rollover_to_stable_patches(self) -> None:
+        # Recorded in history, so the rollover point is deterministic on replay.
+        if not self._stable_patches:
+            self._rollover_to_stable_patches = True
+
+    @workflow.query
+    def patch_id_mode(self) -> str:
+        return "stable" if self._stable_patches else "legacy"
+
+    def _card_patch(self, prefix: str) -> bool:
+        # Legacy runs keep the exact per-card checks their history recorded.
+        # Stable runs record each patch once for the whole run.
+        if getattr(self, "_stable_patches", False):
+            return workflow.patched(f"{prefix}-stable")
+        return workflow.patched(f"{prefix}-{getattr(self, '_card_sequence', 0)}")
 
     @workflow.query
     def current_routing(self) -> dict:
@@ -308,7 +327,7 @@ class ChiefWorkflow:
             seq = getattr(self, "_card_sequence", 0) + 1
             self._card_sequence = seq
             if not use_recovery_v1:
-                use_recovery_v1 = workflow.patched(f"chief-card-failure-recovery-v2-{seq}")
+                use_recovery_v1 = self._card_patch("chief-card-failure-recovery-v2")
         completed_ok = False
         vm_cfg = self._vm_cfg if self._vm_cfg is not None else _config.cfg()
         vm_enabled = bool((vm_cfg.get("vm_dispatch") or {}).get("enabled"))
@@ -317,9 +336,7 @@ class ChiefWorkflow:
             # Temporal memoizes a patch id for the whole run. Long-lived chief runs replayed after this
             # deploy evaluate a run-wide id during replay (marker absent -> false) and keep false for every
             # later card, so each card gets its own patch id (same pattern as chief-card-failure-recovery-v2).
-            record_routing_v1 = workflow.patched(
-                f"chief-dispatch-routing-ledger-v1-{getattr(self, '_card_sequence', 0)}"
-            )
+            record_routing_v1 = self._card_patch("chief-dispatch-routing-ledger-v1")
         routing_refused = False
         try:
             if vm_enabled and record_routing_v1:
@@ -397,7 +414,7 @@ class ChiefWorkflow:
                         pass
                     if (
                         _MISSING_TIER_REFUSAL in reason or "MissingCapabilityTierError" in reason
-                    ) and workflow.patched(f"chief-predispatch-missing-tier-v1-{getattr(self, '_card_sequence', 0)}"):
+                    ) and self._card_patch("chief-predispatch-missing-tier-v1"):
                         # The pre-dispatch routing step refused an unscorable card: request order re-authoring once.
                         try:
                             rescored = await workflow.execute_activity(
@@ -490,8 +507,7 @@ class ChiefWorkflow:
                     # Historical quota waits recorded before the release change slept for
                     # five minutes and requeued the card. Preserve those commands on replay.
                     # Each card gets its own patch id because Temporal memoizes patch ids.
-                    release_id = f"chief-quota-wait-release-v2-{getattr(self, '_card_sequence', 0)}"
-                    if workflow.in_workflow() and not workflow.patched(release_id):
+                    if workflow.in_workflow() and not self._card_patch("chief-quota-wait-release-v2"):
                         await workflow.sleep(timedelta(minutes=5))
                         self.queue.append({**c, "quota_waited_seconds": int(c.get("quota_waited_seconds") or 0) + 300})
                         return
@@ -562,7 +578,7 @@ class ChiefWorkflow:
                     missing_tier
                     and not is_bad_input
                     and workflow.in_workflow()
-                    and workflow.patched(f"chief-missing-tier-reauthor-v2-{getattr(self, '_card_sequence', 0)}")
+                    and self._card_patch("chief-missing-tier-reauthor-v2")
                 ):
                     # Dispatch already tried to re-score; an unscorable card goes to order re-authoring once.
                     rescored = await workflow.execute_activity(
@@ -660,14 +676,30 @@ class ChiefWorkflow:
             self._vm_cfg = a["vm_dispatch_cfg"]
         # signals can arrive before run() starts: keep them, behind the carried-over queue
         self.queue = list(a.get("queue", [])) + self.queue
+        # Existing runs have no marker here and keep replaying their legacy per-card patches
+        # until they continue as new. Every newly started or continued run uses stable ids.
+        self._stable_patches = (
+            a.get("stable_patch_ids") is True or workflow.patched("chief-stable-patch-ids-v3")
+        )
+        if self._stable_patches:
+            self._rollover_to_stable_patches = False
         workflow.upsert_search_attributes([CHIEF.value_set(chief), PROGRAM.value_set("chief-loop")])
-        while not workflow.info().is_continue_as_new_suggested():
-            await workflow.wait_condition(lambda: bool(self.queue) and self.running < wip)
+        while not workflow.info().is_continue_as_new_suggested() and not self._rollover_to_stable_patches:
+            await workflow.wait_condition(
+                lambda: self._rollover_to_stable_patches or (bool(self.queue) and self.running < wip)
+            )
+            if self._rollover_to_stable_patches:
+                break
             c = self.queue.pop(0)
             self.running += 1
             asyncio.ensure_future(self._run_card(c, chief))
         await workflow.wait_condition(lambda: self.running == 0)
-        workflow.continue_as_new({"chief": chief, "wip": wip, "queue": self.queue})
+        next_input = {"chief": chief, "wip": wip, "queue": self.queue}
+        if self._rollover_to_stable_patches:
+            next_input["stable_patch_ids"] = True
+            if a.get("vm_dispatch_cfg") is not None:
+                next_input["vm_dispatch_cfg"] = a["vm_dispatch_cfg"]
+        workflow.continue_as_new(next_input)
 
 
 @workflow.defn
