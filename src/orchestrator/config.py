@@ -1359,3 +1359,69 @@ def agent_economics_pg_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "backend": source.get("AGENT_ECONOMICS_LEDGER_BACKEND", "").strip().lower(),
         "under_pytest": bool(source.get("PYTEST_CURRENT_TEST")),
     }
+
+
+def root_cause_diagnosis_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Twelve-Factor settings for PLT-730 root-cause grouped diagnosis via the single config loader."""
+    source = os.environ if env is None else env
+    raw_iv = int(source.get("ROOT_CAUSE_DIAGNOSIS_INTERVAL_S", "").strip() or "900")
+    interval_s = max(60, raw_iv)
+    return {
+        "schedule_id": source.get("ROOT_CAUSE_DIAGNOSIS_SCHEDULE_ID", "").strip() or "root-cause-diagnosis-15m",
+        "interval_s": interval_s,
+        "overlap_policy": (source.get("ROOT_CAUSE_DIAGNOSIS_OVERLAP_POLICY", "").strip() or "SKIP").upper(),
+        "namespace": (
+            source.get("ROOT_CAUSE_DIAGNOSIS_NAMESPACE", "").strip()
+            or source.get("TEMPORAL_NAMESPACE", "").strip()
+            or "agentops"
+        ),
+        "ensure_queue": (
+            source.get("ROOT_CAUSE_DIAGNOSIS_ENSURE_QUEUE", "").strip()
+            or source.get("CHIEF_FEED_ENSURE_QUEUE", "").strip()
+            or "chief-plt"
+        ),
+        "task_queue": source.get("ROOT_CAUSE_DIAGNOSIS_TASK_QUEUE", "").strip() or "chief-plt",
+        "paused": source.get("ROOT_CAUSE_DIAGNOSIS_PAUSED", "").strip().lower() in ("1", "true", "yes"),
+        "families": _parse_csv_tokens(
+            source.get("ROOT_CAUSE_DIAGNOSIS_FAMILIES", "") or source.get("CHIEF_FEED_FAMILIES", ""),
+            ("PLT", "DEN", "CON", "OPF", "MSF", "LEND", "CBDC"),
+        ),
+        "pg_container": (
+            source.get("ROOT_CAUSE_DIAGNOSIS_PG_CONTAINER", "").strip()
+            or source.get("AGENT_ECONOMICS_PG_CONTAINER", "").strip()
+            or "ah-postgres"
+        ),
+        "pg_db": (
+            source.get("ROOT_CAUSE_DIAGNOSIS_PG_DB", "").strip()
+            or source.get("AGENT_ECONOMICS_PG_DB", "").strip()
+            or "agent_economics"
+        ),
+        "pg_user": (
+            source.get("ROOT_CAUSE_DIAGNOSIS_PG_USER", "").strip()
+            or source.get("AGENT_ECONOMICS_PG_USER", "").strip()
+            or "agent_economics_writer"
+        ),
+        "pg_admin_user": (
+            source.get("ROOT_CAUSE_DIAGNOSIS_PG_ADMIN_USER", "").strip()
+            or source.get("AGENT_ECONOMICS_PG_ADMIN_USER", "").strip()
+            or "kaneo"
+        ),
+        "pg_schema": source.get("ROOT_CAUSE_DIAGNOSIS_PG_SCHEMA", "").strip() or "root_cause_diagnosis",
+        "gh_app_bin": (
+            source.get("ROOT_CAUSE_DIAGNOSIS_GH_APP_BIN", "").strip()
+            or source.get("GATE_B_GH_APP_BIN", "").strip()
+            or "/opt/agent-host/bin/gh-app"
+        ),
+        "issue_label": source.get("ROOT_CAUSE_DIAGNOSIS_ISSUE_LABEL", "").strip() or "root-cause-diagnosis",
+        "model_timeout_s": int(source.get("ROOT_CAUSE_DIAGNOSIS_MODEL_TIMEOUT_S", "").strip() or "30"),
+        "max_window_events": int(source.get("ROOT_CAUSE_DIAGNOSIS_MAX_WINDOW_EVENTS", "").strip() or "500"),
+        "continue_as_new_threshold": int(source.get("ROOT_CAUSE_DIAGNOSIS_CAN_THRESHOLD", "").strip() or "50"),
+        "superseded_prs": _parse_csv_tokens(
+            source.get("ROOT_CAUSE_DIAGNOSIS_SUPERSEDED_PRS", ""),
+            ("COPUR/chief-orchestrator#164", "#164", "pull request 164", "pr 164", "pr#164"),
+        ),
+        "superseded_cards": _parse_csv_tokens(
+            source.get("ROOT_CAUSE_DIAGNOSIS_SUPERSEDED_CARDS", ""),
+            ("PLT-244",),
+        ),
+    }

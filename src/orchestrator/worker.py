@@ -1,7 +1,7 @@
 import asyncio, concurrent.futures, os, logging
 from temporalio.worker import Worker
 from .client import connect
-from . import missing_tier_recovery as MTR, activities as A, chief_feed as CF, debt_escalation as DE, gate_b_prod as GBP, model_routing as MR, release_wf as RW, telegram_colab_llm as TLLM, agent_economics_ledger as AEL, vm_dispatch as VMD, workerboot as WB
+from . import missing_tier_recovery as MTR, activities as A, chief_feed as CF, debt_escalation as DE, gate_b_prod as GBP, model_routing as MR, release_wf as RW, root_cause_diagnosis as RCD, telegram_colab_llm as TLLM, agent_economics_ledger as AEL, vm_dispatch as VMD, workerboot as WB
 from .workflows import CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, PolicyProgram, SweepWorkflow, PrGateWorkflow
 
 ACTS = [A.mac_guard, A.kaneo_card, A.render_spec, A.dispatch, VMD.dispatch_vm_chief_order, A.pr_snapshot, A.evaluate_ci, A.evaluate_approvals,
@@ -11,10 +11,10 @@ ACTS = [A.mac_guard, A.kaneo_card, A.render_spec, A.dispatch, VMD.dispatch_vm_ch
         GBP.gate_b_production_sweep_activity,
         DE.escalate_tier_activity, DE.redraft_bad_input_activity,
         MR.routing_compute_decision, AEL.routing_record_dispatch, AEL.routing_record_refusal_debt,
-        MTR.rescore_unrouted_card_activity, MTR.reconcile_missing_tier_refusals_activity] + RW.ACTIVITIES + A.LIVE_ACTIVITIES
+        MTR.rescore_unrouted_card_activity, MTR.reconcile_missing_tier_refusals_activity] + RW.ACTIVITIES + RCD.ACTIVITIES + A.LIVE_ACTIVITIES
 
 
-WORKFLOWS = [CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, PolicyProgram, SweepWorkflow, PrGateWorkflow, TLLM.ColabLLMSessionWorkflow, CF.ChiefFeedWorkflow, CF.BaMvpIterationWorkflow, GBP.GateBProductionMergeWorkflow, DE.FailureRecoveryWorkflow, DE.DebtEscalationChildWorkflow, MR.RoutingDecisionWorkflow] + RW.WORKFLOWS
+WORKFLOWS = [CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, PolicyProgram, SweepWorkflow, PrGateWorkflow, TLLM.ColabLLMSessionWorkflow, CF.ChiefFeedWorkflow, CF.BaMvpIterationWorkflow, GBP.GateBProductionMergeWorkflow, DE.FailureRecoveryWorkflow, DE.DebtEscalationChildWorkflow, MR.RoutingDecisionWorkflow] + RW.WORKFLOWS + RCD.WORKFLOWS
 
 
 def build_workers(client, c, ex=None):
@@ -64,6 +64,21 @@ async def maybe_ensure_chief_feed_schedules(client, c):
         return None
 
 
+async def maybe_ensure_root_cause_diagnosis_schedule(client, c):
+    """Idempotently register diagnostic search attributes and ensure 15m SKIP schedule on the designated queue."""
+    from . import config
+    env_cfg = config.root_cause_diagnosis_env()
+    target_q = str(env_cfg.get("ensure_queue") or "").strip()
+    cur_q = str((c.get("worker") or {}).get("queue") or "").strip()
+    if not target_q or cur_q != target_q:
+        return None
+    try:
+        return await RCD.ensure_root_cause_diagnosis_schedule(client, env_cfg=env_cfg)
+    except Exception as exc:
+        logging.getLogger("orchestrator.worker").warning("root-cause-diagnosis schedule ensure skipped: %s", exc)
+        return None
+
+
 def install_runtime_debt_store(c: dict):
     """Install the configured Postgres/file debt store from orchestrator config onto feed and Gate B activities."""
     if not isinstance(c.get("release"), dict) or not c["release"]:
@@ -71,6 +86,7 @@ def install_runtime_debt_store(c: dict):
     debt_store = DE.open_debt_store(c)
     CF.set_chief_feed_runtime_hooks(debt_store=debt_store)
     GBP.set_gate_b_runtime_hooks(debt_store=debt_store)
+    RCD.set_diagnosis_runtime_hooks(debt_store=debt_store)
     return debt_store
 
 
@@ -81,7 +97,14 @@ async def main():
         c_ = config.load()
         install_runtime_debt_store(c_)
         c = await WB.connect_with_retry()
+        loop = asyncio.get_running_loop()
+        RCD.set_diagnosis_runtime_hooks(
+            visibility_reader=lambda fam, since_ts=None: asyncio.run_coroutine_threadsafe(
+                RCD.read_temporal_visibility_failures(c, fam, since_ts=since_ts), loop
+            ).result(timeout=30),
+        )
         await maybe_ensure_chief_feed_schedules(c, c_)
+        await maybe_ensure_root_cause_diagnosis_schedule(c, c_)
         try:
             await GBP.ensure_gate_b_merge_schedule_with_retry(c)
         except Exception as exc:

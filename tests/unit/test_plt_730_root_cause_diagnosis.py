@@ -987,3 +987,336 @@ def test_github_app_issue_adapter_commands_and_pg_drop_guard():
     for bad_db in ("temporal", "temporal_visibility", "kaneo", "postgres"):
         with pytest.raises(RCD.DiagnosisStoreError, match="refuse"):
             RCD.PgDiagnosisStore(db=bad_db)
+
+
+def test_collect_diagnostic_events_from_visibility_routing_ledger_debt_and_signals(tmp_path):
+    from types import SimpleNamespace
+    from datetime import datetime, timezone
+    from orchestrator import debt_escalation as DE
+    from orchestrator import model_routing as MR
+    from orchestrator import root_cause_diagnosis as RCD
+
+    # 1. Async Temporal visibility reader collects Failed/TimedOut/Terminated and filters by family
+    class _FakeStatus:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class _FakeClient:
+        async def list_workflows(self, query: str):
+            assert "ExecutionStatus IN ('Failed', 'TimedOut', 'Terminated')" in query
+            items = [
+                SimpleNamespace(
+                    id="chief-PLT-1",
+                    run_id="r1",
+                    task_queue="chief-plt",
+                    status=_FakeStatus("WORKFLOW_EXECUTION_STATUS_FAILED"),
+                    search_attributes={"Chief": ["PLT"], "CardKey": ["PLT-401"]},
+                    start_time=datetime(2026, 12, 30, 8, 5, tzinfo=timezone.utc),
+                ),
+                SimpleNamespace(
+                    id="chief-DEN-1",
+                    run_id="r2",
+                    task_queue="chief-den",
+                    status=_FakeStatus("WORKFLOW_EXECUTION_STATUS_TIMED_OUT"),
+                    search_attributes={"Chief": ["DEN"], "CardKey": ["DEN-401"]},
+                    start_time=datetime(2026, 12, 30, 8, 6, tzinfo=timezone.utc),
+                ),
+                SimpleNamespace(
+                    id="wf-plt-term",
+                    run_id="r3",
+                    task_queue="chief-plt",
+                    status=_FakeStatus("WORKFLOW_EXECUTION_STATUS_TERMINATED"),
+                    search_attributes={},
+                    start_time=datetime(2026, 12, 30, 8, 7, tzinfo=timezone.utc),
+                ),
+            ]
+            for it in items:
+                yield it
+
+    vis_events = asyncio.run(
+        RCD.read_temporal_visibility_failures(_FakeClient(), "PLT", since_ts="2026-12-30T08:00:00Z")
+    )
+    assert len(vis_events) == 2
+    assert {e["status"] for e in vis_events} == {"FAILED", "TERMINATED"}
+
+    # 2. Full collector: visibility + routing ledger (refused + repeated rework) + debt store (routing_ledger only, never self) + signals
+    ledger = MR.AgentEconomicsLedger(tmp_path / "ae.jsonl")
+    ledger.append(
+        {
+            "dispatch_key": "dk-ref-1",
+            "family": "PLT",
+            "card_key": "PLT-402",
+            "status": "refused",
+            "event": "routing_refused",
+            "reason": "no routing decision",
+            "updated_at": "2026-12-30T08:08:00Z",
+        }
+    )
+    ledger.append(
+        {
+            "dispatch_key": "dk-rew-1",
+            "family": "PLT",
+            "card_key": "PLT-403",
+            "status": "running",
+            "rework_round": 2,
+            "rationale": "repeated test failure",
+            "updated_at": "2026-12-30T08:09:00Z",
+        }
+    )
+    ledger.append(
+        {
+            "dispatch_key": "dk-old",
+            "family": "PLT",
+            "card_key": "PLT-400",
+            "status": "refused",
+            "updated_at": "2026-12-29T00:00:00Z",
+        }
+    )
+    ledger.append({"dispatch_key": "dk-den", "family": "DEN", "card_key": "DEN-1", "status": "refused", "updated_at": "2026-12-30T08:09:00Z"})
+
+    debt_store = DE.DebtLedgerStore(tmp_path / "debt.jsonl")
+    debt_store.record_debt(
+        family="PLT",
+        repo="COPUR/chief-orchestrator",
+        card_key="PLT-404",
+        gate="routing_ledger",
+        finding="postgres unreachable",
+        severity="major",
+        src_ref="dispatch:PLT-404:1",
+    )
+    debt_store.record_debt(
+        family="PLT",
+        repo="COPUR/chief-orchestrator",
+        card_key="PLT-405",
+        gate="root_cause_diagnosis",
+        finding="must never self-ingest",
+        severity="major",
+        src_ref="root-cause:infrastructure:postgres-unavailable",
+    )
+
+    collected = RCD.collect_diagnostic_events(
+        "PLT",
+        since_ts="2026-12-30T08:00:00Z",
+        visibility_reader=lambda _f, _s: [{"status": "FAILED", "message": "vis fail", "card_key": "PLT-401"}, {"status": "COMPLETED", "message": "ignore"}],
+        routing_ledger=ledger,
+        debt_store=debt_store,
+        extra_events=[{"family": "PLT", "card_key": "PLT-406", "message": "signal event"}, {"family": "DEN", "message": "other fam"}],
+    )
+    sources = [c["source"] for c in collected]
+    assert "temporal_visibility" in sources
+    assert "routing_ledger" in sources
+    assert "debt_ledger" in sources
+    assert "signal" in sources
+    assert all(c.get("card_key") != "PLT-405" for c in collected), "must not self-ingest root_cause_diagnosis debt"
+    assert all(c.get("card_key") != "PLT-400" for c in collected), "watermark since_ts filter must skip older entries"
+
+    # Resilient when routing_ledger or debt_store raises
+    class _Broken:
+        def read_all(self):
+            raise RuntimeError("ledger down")
+
+        def open_debt_for(self, **_kw):
+            raise RuntimeError("debt down")
+
+    resilient = RCD.collect_diagnostic_events("PLT", routing_ledger=_Broken(), debt_store=_Broken())
+    assert resilient == []
+
+
+def test_explain_unknown_cause_success_non_unknown_invalid_routing_and_child_workflow_activity(tmp_path, pg_diag_store):
+    from temporalio.testing import WorkflowEnvironment
+    from temporalio.worker import Worker
+    from orchestrator import debt_escalation as DE
+    from orchestrator import model_routing as MR
+    from orchestrator import root_cause_diagnosis as RCD
+
+    # Non-unknown group -> never calls model
+    out_non = RCD.explain_unknown_cause({"classification": "infrastructure"})
+    assert out_non == {"model_called": False, "model_fallback_status": "not_applicable", "model_explanation": ""}
+
+    # Invalid routing decision -> refused_unrouted, zero model call
+    ledger = MR.AgentEconomicsLedger(tmp_path / "ledger.jsonl")
+    out_bad = RCD.explain_unknown_cause(
+        {"classification": "unknown", "family": "PLT", "root_cause_key": "unknown:abc", "affected_cards": ["PLT-777"]},
+        routing_decision={"model": "unknown-model", "effort": "high"},
+        model_invoker=lambda *_a, **_kw: pytest.fail("must not invoke model on invalid routing"),
+        routing_ledger=ledger,
+    )
+    assert out_bad["model_called"] is False and out_bad["model_fallback_status"] == "refused_unrouted"
+
+    # Valid routing decision + no invoker -> no_model_invoker
+    routed = MR.compute_routing_decision(card_key="PLT-777", family="PLT", role="reviewer", band="S3")
+    out_no_inv = RCD.explain_unknown_cause(
+        {"classification": "unknown", "family": "PLT", "root_cause_key": "unknown:abc", "affected_cards": ["PLT-777"], "evidence_samples": ["mystery"]},
+        routing_decision=routed,
+        model_invoker=None,
+        routing_ledger=ledger,
+    )
+    assert out_no_inv["model_fallback_status"] == "no_model_invoker"
+
+    # Valid routing decision + working invoker -> explained via workflow activity
+    debt_store = DE.DebtLedgerStore(tmp_path / "debt.jsonl")
+    sample_leak_path = "/" + "home/sample-x/y"
+    RCD.set_diagnosis_runtime_hooks(
+        store=pg_diag_store,
+        debt_store=debt_store,
+        routing_decision_provider=lambda _g: routed,
+        model_invoker=lambda prompt, *, decision, timeout_s: f"hypothesis for {decision['concrete_model']} at {sample_leak_path}",
+        routing_ledger=ledger,
+        event_collector=lambda fam, since_ts=None: [
+            {
+                "event_id": "unk-wf-1",
+                "family": fam,
+                "card_key": "PLT-778",
+                "workflow_id": "chief-PLT",
+                "task_queue": "chief-plt",
+                "status": "FAILED",
+                "error_type": "OpaqueCustomFault",
+                "message": "unclassified frobnicator drift",
+                "ts": "2026-12-30T08:15:00Z",
+            }
+        ],
+    )
+    try:
+        async def _run():
+            async with await WorkflowEnvironment.start_time_skipping() as env:
+                ex = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+                async with Worker(
+                    env.client,
+                    task_queue="diag-test-unk",
+                    workflows=RCD.WORKFLOWS,
+                    activities=RCD.ACTIVITIES,
+                    activity_executor=ex,
+                ):
+                    return await env.client.execute_workflow(
+                        RCD.FamilyDiagnosisChildWorkflow.run,
+                        {"family": "PLT", "window_id": "2026-12-30T08:15:00Z", "upsert_sa": False},
+                        id="/plt/orchestrator-diagnosis/uc-plt-730/mvp-1/family-diagnosis/v01/plt-unk",
+                        task_queue="diag-test-unk",
+                    )
+
+        res = asyncio.run(_run())
+    finally:
+        RCD.clear_diagnosis_runtime_hooks()
+
+    grp = pg_diag_store.get_group("PLT", res["groups"][0]["root_cause_key"])
+    assert grp is not None
+    assert grp["model_fallback_status"] == "explained"
+    assert "gemini-4-" in grp["model_explanation"]
+    assert "sample-x" not in grp["model_explanation"]
+
+
+def test_classification_branches_repo_resolution_issue_adapter_errors_and_store_guards(tmp_path, pg_diag_store):
+    from orchestrator import root_cause_diagnosis as RCD
+
+    # Exercise remaining root-cause key buckets
+    assert RCD.compute_root_cause_key("infrastructure", "Error", "x", {"root_cause_hint": "custom_bucket"}) == "infrastructure:custom_bucket"
+    assert RCD.compute_root_cause_key("infrastructure", "MemoryError", "out of memory oom") == "infrastructure:memory-exhausted"
+    assert RCD.compute_root_cause_key("infrastructure", "RuntimeError", "temporal unreachable grpc") == "infrastructure:temporal-unavailable"
+    assert RCD.compute_root_cause_key("infrastructure", "OSError", "connection refused") == "infrastructure:connection-refused"
+    assert RCD.compute_root_cause_key("infrastructure", "TimeoutError", "heartbeat timeout") == "infrastructure:execution-timeout"
+    assert RCD.compute_root_cause_key("infrastructure", "RuntimeError", "generic infra") == "infrastructure:runtime-fault"
+    assert RCD.compute_root_cause_key("transient", "HTTPError", "503 service unavailable") == "transient:upstream-unavailable"
+
+    # Repo resolution fallback to orchestrator config & default
+    missing_refs = tmp_path / "no-refs.yaml"
+    assert RCD.resolve_family_repo("DEN", ba_refs_path=missing_refs, cfg_data={"repos": [{"chief": "DEN", "repo": "COPUR/daily-ev-news-agent"}]}) == "COPUR/daily-ev-news-agent"
+    assert RCD.resolve_family_repo("UNKNOWN_FAM", ba_refs_path=missing_refs, cfg_data={"repos": []}) == "COPUR/chief-orchestrator"
+
+    # GitHubAppIssueAdapter error & existing-issue paths
+    def _existing_runner(cmd, *, timeout=30):
+        return 0, json.dumps([{"number": 77, "title": "Root cause: infrastructure:disk-exhausted", "body": ""}]), ""
+
+    ad_ok = RCD.GitHubAppIssueAdapter(gh_app_bin="/opt/agent-host/bin/gh-app", runner=_existing_runner)
+    found = ad_ok.find_open_issue("COPUR/chief-orchestrator", "infrastructure:disk-exhausted")
+    assert found and found["number"] == 77
+
+    ad_err = RCD.GitHubAppIssueAdapter(gh_app_bin="/opt/agent-host/bin/gh-app", runner=lambda _c, timeout=30: (1, "", "rate limited"))
+    with pytest.raises(RuntimeError, match="gh issue list failed"):
+        ad_err.find_open_issue("COPUR/chief-orchestrator", "x")
+    with pytest.raises(RuntimeError, match="gh issue create failed"):
+        ad_err.create_issue("COPUR/chief-orchestrator", "t", "b", ["lbl"])
+    with pytest.raises(RuntimeError, match="gh issue comment failed"):
+        ad_err.comment_issue("COPUR/chief-orchestrator", 1, "b")
+
+    # PgDiagnosisStore guards & list_groups(family=None)
+    with pytest.raises(RCD.DiagnosisStoreError, match="invalid diagnostic schema"):
+        RCD.PgDiagnosisStore(schema="bad_schema")
+    with pytest.raises(RCD.DiagnosisStoreError, match="invalid Postgres role"):
+        pg_diag_store.admin.grant_writer(role="bad-role!")
+    with pytest.raises(ValueError, match="requires"):
+        pg_diag_store.mark_group_resolved(family="", root_cause_key="x", verified_by="r", verification_ref="v")
+    with pytest.raises(ValueError, match="unknown diagnostic cause"):
+        pg_diag_store.mark_group_resolved(family="PLT", root_cause_key="missing:key", verified_by="r", verification_ref="v")
+    assert isinstance(pg_diag_store.list_groups(), list)
+
+    # Worker boot schedule helper: matching queue, non-matching queue, and error swallowed cleanly
+    from orchestrator import worker as W
+
+    fake_client = MagicMock()
+    fake_client.namespace = "agentops"
+    fake_client.operator_service.add_search_attributes = AsyncMock(return_value=None)
+    fake_client.create_schedule = AsyncMock(return_value=None)
+    assert asyncio.run(W.maybe_ensure_root_cause_diagnosis_schedule(fake_client, {"worker": {"queue": "chief-den"}})) is None
+    ensured = asyncio.run(W.maybe_ensure_root_cause_diagnosis_schedule(fake_client, {"worker": {"queue": "chief-plt"}}))
+    assert ensured is not None and ensured["schedule_id"] == "root-cause-diagnosis-15m"
+    fake_client.create_schedule = AsyncMock(side_effect=RuntimeError("boom"))
+    assert asyncio.run(W.maybe_ensure_root_cause_diagnosis_schedule(fake_client, {"worker": {"queue": "chief-plt"}})) is None
+
+
+def test_workflow_continue_as_new_and_update_validator_rejects_empty_fields(tmp_path, pg_diag_store):
+    from temporalio.client import WorkflowUpdateFailedError
+    from temporalio.testing import WorkflowEnvironment
+    from temporalio.worker import Worker
+    from orchestrator import debt_escalation as DE
+    from orchestrator import root_cause_diagnosis as RCD
+
+    debt_store = DE.DebtLedgerStore(tmp_path / "debt.jsonl")
+    RCD.set_diagnosis_runtime_hooks(
+        store=pg_diag_store,
+        debt_store=debt_store,
+        event_collector=lambda _fam, since_ts=None: [],
+    )
+    try:
+        async def _run():
+            async with await WorkflowEnvironment.start_time_skipping() as env:
+                ex = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+                async with Worker(
+                    env.client,
+                    task_queue="diag-test-can",
+                    workflows=RCD.WORKFLOWS,
+                    activities=RCD.ACTIVITIES,
+                    activity_executor=ex,
+                ):
+                    h = await env.client.start_workflow(
+                        RCD.RootCauseDiagnosisWorkflow.run,
+                        {
+                            "families": ["PLT"],
+                            "window_id": "2026-12-30T08:00:00Z",
+                            "continuous": True,
+                            "continue_as_new_threshold": 2,
+                            "upsert_sa": False,
+                        },
+                        id="/plt/orchestrator-diagnosis/uc-plt-730/mvp-1/root-cause-diagnosis/v01/can",
+                        task_queue="diag-test-can",
+                    )
+                    with pytest.raises(WorkflowUpdateFailedError):
+                        await h.execute_update(
+                            RCD.RootCauseDiagnosisWorkflow.mark_cause_resolved,
+                            {"family": "PLT", "root_cause_key": "", "verified_by": "", "verification_ref": ""},
+                        )
+                    # Second scan hits continue_as_new_threshold=2 and continues as new seamlessly
+                    await h.signal(RCD.RootCauseDiagnosisWorkflow.trigger_scan, {"window_id": "2026-12-30T08:15:00Z"})
+                    for _ in range(100):
+                        s = await h.query(RCD.RootCauseDiagnosisWorkflow.diagnosis_summary)
+                        if s.get("scan_count", 0) >= 3:
+                            break
+                        await asyncio.sleep(0.05)
+                    await h.signal(RCD.RootCauseDiagnosisWorkflow.stop, {})
+                    return await h.result()
+
+        out = asyncio.run(_run())
+    finally:
+        RCD.clear_diagnosis_runtime_hooks()
+
+    assert out["scan_count"] >= 3
+
