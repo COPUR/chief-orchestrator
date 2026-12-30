@@ -2196,6 +2196,7 @@ class RootCauseDiagnosisWorkflow:
 
         first_window = str(cfg.get("window_id") or workflow.now().strftime("%Y-%m-%dT%H:%M:%SZ"))
         await self._run_scan_cycle(window_id=first_window, upsert_sa=upsert_sa)
+        scans_in_run = 1
 
         if not continuous:
             return self.diagnosis_summary()
@@ -2208,7 +2209,8 @@ class RootCauseDiagnosisWorkflow:
             next_win = self._requested_window_id or workflow.now().strftime("%Y-%m-%dT%H:%M:%SZ")
             self._requested_window_id = ""
             await self._run_scan_cycle(window_id=next_win, upsert_sa=upsert_sa)
-            if self._scan_count >= can_threshold or workflow.info().is_continue_as_new_suggested():
+            scans_in_run += 1
+            if scans_in_run >= can_threshold or workflow.info().is_continue_as_new_suggested():
                 workflow.continue_as_new(
                     {
                         "families": list(self._families),

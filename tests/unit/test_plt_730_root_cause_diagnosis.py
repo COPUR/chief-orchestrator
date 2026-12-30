@@ -1265,6 +1265,7 @@ def test_classification_branches_repo_resolution_issue_adapter_errors_and_store_
 
 def test_workflow_continue_as_new_and_update_validator_rejects_empty_fields(tmp_path, pg_diag_store):
     from temporalio.client import WorkflowUpdateFailedError
+    from temporalio.service import RPCError
     from temporalio.testing import WorkflowEnvironment
     from temporalio.worker import Worker
     from orchestrator import debt_escalation as DE
@@ -1276,6 +1277,7 @@ def test_workflow_continue_as_new_and_update_validator_rejects_empty_fields(tmp_
         debt_store=debt_store,
         event_collector=lambda _fam, since_ts=None: [],
     )
+    wf_id = "/plt/orchestrator-diagnosis/uc-plt-730/mvp-1/root-cause-diagnosis/v01/can"
     try:
         async def _run():
             async with await WorkflowEnvironment.start_time_skipping() as env:
@@ -1296,9 +1298,10 @@ def test_workflow_continue_as_new_and_update_validator_rejects_empty_fields(tmp_
                             "continue_as_new_threshold": 2,
                             "upsert_sa": False,
                         },
-                        id="/plt/orchestrator-diagnosis/uc-plt-730/mvp-1/root-cause-diagnosis/v01/can",
+                        id=wf_id,
                         task_queue="diag-test-can",
                     )
+                    first_run_id = h.result_run_id
                     with pytest.raises(WorkflowUpdateFailedError):
                         await h.execute_update(
                             RCD.RootCauseDiagnosisWorkflow.mark_cause_resolved,
@@ -1306,17 +1309,27 @@ def test_workflow_continue_as_new_and_update_validator_rejects_empty_fields(tmp_
                         )
                     # Second scan hits continue_as_new_threshold=2 and continues as new seamlessly
                     await h.signal(RCD.RootCauseDiagnosisWorkflow.trigger_scan, {"window_id": "2026-12-30T08:15:00Z"})
+                    latest_h = env.client.get_workflow_handle(wf_id)
+                    new_run_id = first_run_id
                     for _ in range(100):
-                        s = await h.query(RCD.RootCauseDiagnosisWorkflow.diagnosis_summary)
-                        if s.get("scan_count", 0) >= 3:
-                            break
+                        try:
+                            desc = await latest_h.describe()
+                            if desc.run_id and desc.run_id != first_run_id:
+                                new_run_id = desc.run_id
+                                s = await latest_h.query(RCD.RootCauseDiagnosisWorkflow.diagnosis_summary)
+                                if s.get("scan_count", 0) >= 3:
+                                    break
+                        except RPCError:
+                            pass
                         await asyncio.sleep(0.05)
-                    await h.signal(RCD.RootCauseDiagnosisWorkflow.stop, {})
-                    return await h.result()
+                    await latest_h.signal(RCD.RootCauseDiagnosisWorkflow.stop, {})
+                    out = await latest_h.result()
+                    return first_run_id, new_run_id, out
 
-        out = asyncio.run(_run())
+        first_run_id, new_run_id, out = asyncio.run(_run())
     finally:
         RCD.clear_diagnosis_runtime_hooks()
 
+    assert new_run_id != first_run_id, "continue_as_new must start a fresh Temporal run_id"
     assert out["scan_count"] >= 3
 
