@@ -585,6 +585,7 @@ def _emit_gate_a_heartbeat(detail: str) -> None:
 
 
 GATE_A_INFRA_ATTEMPTS = 3
+GATE_A_PACE_WAIT = "pace_wait"  # RED pace bucket cannot afford the review yet; retry later
 _GATE_A_INFRA_RE = re.compile(r"^provider_(?:invalid_json|timeout|exit_-?\d+|error|unavailable)(?:$|[: ].*)")
 _GATE_A_HARD_GAPS = ("invalid_target_repo",)
 
@@ -643,7 +644,12 @@ async def _run_reviewer(checker: Any, role: RoleModelConfig, draft: CardDraft, c
     context.clear()
     token = REVIEW_CONTEXT.set(context)
     try:
-        return await asyncio.to_thread(checker.run_checklist, role, draft)
+        try:
+            return await asyncio.to_thread(checker.run_checklist, role, draft)
+        except Exception as exc:
+            if type(exc).__name__ == "PaceWaitError":
+                return [GATE_A_PACE_WAIT]
+            raise
     finally:
         REVIEW_CONTEXT.reset(token)
 
@@ -693,6 +699,14 @@ async def _execute_nonblocking_gate_a(
                     d.card_key, attempt, role.model, role.effort, ",".join(infra),
                 )
             exhausted = bool(infra) and attempt >= GATE_A_INFRA_ATTEMPTS
+
+        if GATE_A_PACE_WAIT in [str(g) for g in gaps]:
+            # Quota pacing: no provider call was made. Wait and review again; never an infra failure,
+            # never an approval without review, and the pipeline is not blocked (other drafts proceed).
+            if not direct:
+                return {"card_key": d.card_key, "status": "PACE_WAIT", "reason": GATE_A_PACE_WAIT}
+            await _infra_backoff_sleep(60.0)
+            continue
 
         if infra and not exhausted:
             if not direct:
@@ -837,6 +851,10 @@ async def execute_gate_a(
     _emit_gate_a_heartbeat(f"checklist:{inp.draft.card_key}:0")
     review_context: dict[str, Any] = {}
     gaps = await _run_reviewer(checker, inp.roles.gate_a_checker, inp.draft, review_context)
+    while GATE_A_PACE_WAIT in [str(g) for g in gaps]:
+        # Quota pacing: wait for the RED pace bucket instead of reviewing or remediating.
+        await _infra_backoff_sleep(60.0)
+        gaps = await _run_reviewer(checker, inp.roles.gate_a_checker, inp.draft, review_context)
     attempt = 0
     while gaps and attempt < inp.max_retries:
         attempt += 1
@@ -848,6 +866,9 @@ async def execute_gate_a(
                 fixed_any = True
         _emit_gate_a_heartbeat(f"checklist:{inp.draft.card_key}:{attempt}")
         gaps = await _run_reviewer(checker, inp.roles.gate_a_checker, inp.draft, review_context)
+        while GATE_A_PACE_WAIT in [str(g) for g in gaps]:
+            await _infra_backoff_sleep(60.0)
+            gaps = await _run_reviewer(checker, inp.roles.gate_a_checker, inp.draft, review_context)
         if not fixed_any:
             break
 
@@ -1130,6 +1151,10 @@ class GateAAutomationWorkflow:
                     if err_type in ("PermissionError", "KaneoAuthError", "MissingRegistryError", "KeyError"):
                         failures[-1]["error"] = err_type
             else:
+                if result.get("status") == "PACE_WAIT":
+                    # Not an attempt: sleep one pace tick and review again without counting infra failures.
+                    await workflow.sleep(timedelta(seconds=300))
+                    continue
                 if result.get("status") != "INFRA_RETRY":
                     return result
                 failures = list(result.get("infra_failures") or failures)
