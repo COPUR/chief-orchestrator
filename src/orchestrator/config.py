@@ -1382,3 +1382,71 @@ def health_monitor_settings(env: dict[str, str] | None = None) -> dict[str, Any]
     if not isinstance(data, dict):
         raise ValueError("health monitor settings must be an object")
     return data
+
+
+_VALID_TEMPORAL_NS_RE = re.compile(r"^[a-z][a-z0-9-]{1,62}$")
+_DEFAULT_REQUIRED_ROUTING_SA = (
+    "Chief",
+    "CardKey",
+    "Program",
+    "CardState",
+    "RoutingTier",
+    "RoutingModel",
+    "RoutingBand",
+    "RoutingEffort",
+    "RoutingThinking",
+)
+
+
+def family_namespace_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Twelve-Factor settings for Temporal family namespace registry, SA verification, change-only poll, and phased cutover (PLT-748)."""
+    source = os.environ if env is None else env
+    default_ns = source.get("TEMPORAL_NAMESPACE", "").strip() or "agentops"
+    if not _VALID_TEMPORAL_NS_RE.match(default_ns):
+        raise ValueError(f"Invalid default Temporal namespace: {default_ns!r}")
+
+    enabled_raw = source.get("FAMILY_NAMESPACE_CUTOVER_FAMILIES", "").strip()
+    cutover_enabled = {
+        tok.strip().upper() for tok in enabled_raw.split(",") if tok.strip()
+    } if enabled_raw else set()
+
+    overrides: dict[str, str] = {}
+    raw_ov = source.get("FAMILY_NAMESPACE_OVERRIDES", "").strip()
+    if raw_ov:
+        for pair in raw_ov.split(","):
+            if not pair.strip():
+                continue
+            fam, sep, ns = pair.partition("=")
+            fam_u, ns_s = fam.strip().upper(), ns.strip()
+            if not sep or not fam_u or not _VALID_TEMPORAL_NS_RE.match(ns_s):
+                raise ValueError(f"Invalid family namespace override {pair!r} (expected FAM=valid-namespace)")
+            overrides[fam_u] = ns_s
+
+    req_sa = _parse_csv_tokens(
+        source.get("FAMILY_NAMESPACE_REQUIRED_SA", ""),
+        _DEFAULT_REQUIRED_ROUTING_SA,
+    )
+    raw_iv = int(source.get("NAMESPACE_CUTOVER_INTERVAL_S", "").strip() or "900")
+    interval_s = min(3600, max(60, raw_iv))
+
+    debt_path = (
+        source.get("FAMILY_NAMESPACE_DEBT_LEDGER_PATH", "").strip()
+        or source.get("DEBT_LEDGER_PATH", "").strip()
+        or "var/debt/debt-ledger.jsonl"
+    )
+    return {
+        "default_namespace": default_ns,
+        "cutover_enabled_families": cutover_enabled,
+        "registry_overrides": overrides,
+        "required_search_attributes": req_sa,
+        "cutover_state_path": _abs(
+            source.get("FAMILY_NAMESPACE_CUTOVER_STATE_PATH", "").strip() or "var/namespace-cutover/state.json"
+        ),
+        "intake_digest_state_path": _abs(
+            source.get("INTAKE_CHANGE_ONLY_STATE_PATH", "").strip() or "var/intake/dir-digest.json"
+        ),
+        "debt_ledger_path": _abs(debt_path),
+        "cutover_schedule_id": source.get("NAMESPACE_CUTOVER_SCHEDULE_ID", "").strip() or "namespace-cutover-preflight",
+        "cutover_interval_s": interval_s,
+        "task_queue": source.get("NAMESPACE_CUTOVER_TASK_QUEUE", "").strip() or "chief-plt",
+    }

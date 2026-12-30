@@ -333,3 +333,43 @@ def test_temporal_workflows_end_to_end_cutover_rollback_and_change_only_poll_jou
     s2 = asyncio.run(NC.ensure_namespace_cutover_schedule(fake_client))
     assert s1["overlap_policy"] == "SKIP" and s1["already_exists"] is False
     assert s2["already_exists"] is True
+
+
+def test_sa_inspector_errors_missing_namespace_temporal_probe_and_missing_dir(tmp_path: pathlib.Path) -> None:
+    """Covers inspector exceptions, non-existent namespace debt recording, Temporal client SA probe, and missing intake dir."""
+    from orchestrator import namespace_cutover as NC
+
+    debt_store = DE.DebtLedgerStore(tmp_path / "err-debt.jsonl")
+
+    ver_exc, d1 = NC.verify_namespace_search_attributes(
+        "fam-cbdc",
+        inspector=lambda ns: (_ for _ in ()).throw(RuntimeError("rpc unavailable")),
+        family="CBDC",
+        debt_store=debt_store,
+    )
+    assert ver_exc.ok is False and d1
+
+    ver_missing, d2 = NC.verify_namespace_search_attributes(
+        "fam-lend",
+        inspector=lambda ns: {"exists": False, "attributes": {}},
+        family="LEND",
+        debt_store=debt_store,
+    )
+    assert ver_missing.ok is False and d2
+
+    # Mocked Temporal workflow_service + operator_service probe
+    fake_client = MagicMock()
+    fake_client.workflow_service.describe_namespace = AsyncMock(return_value=MagicMock())
+    sa_resp = MagicMock()
+    sa_resp.custom_attributes = {"Chief": 1, "RoutingTier": 1}
+    fake_client.operator_service.list_search_attributes = AsyncMock(return_value=sa_resp)
+    probe = asyncio.run(NC.inspect_temporal_namespace_attributes(fake_client, "fam-plt"))
+    assert probe["exists"] is True and set(probe["attributes"].keys()) == {"Chief", "RoutingTier"}
+
+    # Missing intake directory produces deterministic digest with 0 files
+    snap = NC.compute_directory_digest(tmp_path / "no-such-dir")
+    assert snap["file_count"] == 0 and len(snap["digest"]) == 64
+
+    with pytest.raises(NC.NamespaceConfigError):
+        NC.CutoverStateStore(tmp_path / "st.json").rollback_family_cutover("NO_FAM", registry={})
+
