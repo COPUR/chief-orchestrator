@@ -151,3 +151,14 @@ def test_shadow_scoring_only_after_loop_close_and_advisory_promotion_gate(tmp_pa
         SM.request_advisory_promotion(c, high_sc, ali_approved=True, actor={"user": "orch-1", "role": "orchestrator"})
     promo_ok = SM.request_advisory_promotion(c, high_sc, ali_approved=True, actor={"user": "lead-1", "role": "lead"})
     assert promo_ok["advisory_enabled"] is True
+
+
+def test_shadow_and_advisory_feature_parses_scenarios():
+    import pathlib
+    from gherkin.parser import Parser
+    from gherkin.token_scanner import TokenScanner
+
+    feat = pathlib.Path(__file__).resolve().parents[2] / "tests/acceptance/features/plt/25_shadow_and_advisory_mode.feature"
+    doc = Parser().parse(TokenScanner(feat.read_text(encoding="utf-8")))
+    scenarios = [ch["scenario"] for ch in doc["feature"]["children"] if ch.get("scenario")]
+    assert len(scenarios) == 2
