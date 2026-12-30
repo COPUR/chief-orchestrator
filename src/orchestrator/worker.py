@@ -1,7 +1,7 @@
 import asyncio, concurrent.futures, os, logging
 from temporalio.worker import Worker
 from .client import connect
-from . import missing_tier_recovery as MTR, activities as A, chief_feed as CF, debt_escalation as DE, gate_b_prod as GBP, model_routing as MR, release_wf as RW, telegram_colab_llm as TLLM, agent_economics_ledger as AEL, vm_dispatch as VMD, workerboot as WB, debt_reconcile as DRC
+from . import missing_tier_recovery as MTR, activities as A, chief_feed as CF, debt_escalation as DE, gate_b_prod as GBP, model_routing as MR, release_wf as RW, telegram_colab_llm as TLLM, temporal_intake_lifecycle as TIL, agent_economics_ledger as AEL, vm_dispatch as VMD, workerboot as WB, debt_reconcile as DRC
 from .workflows import CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, PolicyProgram, SweepWorkflow, PrGateWorkflow
 
 ACTS = [A.mac_guard, A.kaneo_card, A.render_spec, A.dispatch, VMD.dispatch_vm_chief_order, A.pr_snapshot, A.evaluate_ci, A.evaluate_approvals,
@@ -11,10 +11,11 @@ ACTS = [A.mac_guard, A.kaneo_card, A.render_spec, A.dispatch, VMD.dispatch_vm_ch
         GBP.gate_b_production_sweep_activity,
         DE.escalate_tier_activity, DE.redraft_bad_input_activity,
         MR.routing_compute_decision, AEL.routing_record_dispatch, AEL.routing_record_refusal_debt,
-        MTR.rescore_unrouted_card_activity, MTR.reconcile_missing_tier_refusals_activity, DRC.debt_reconcile_activity] + RW.ACTIVITIES + A.LIVE_ACTIVITIES
+        MTR.rescore_unrouted_card_activity, MTR.reconcile_missing_tier_refusals_activity, DRC.debt_reconcile_activity,
+        TIL.classify_and_route_owner_message, TIL.collect_and_render_truthful_report, TIL.sweep_kaneo_lifecycle_activity] + RW.ACTIVITIES + A.LIVE_ACTIVITIES
 
 
-WORKFLOWS = [CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, PolicyProgram, SweepWorkflow, PrGateWorkflow, TLLM.ColabLLMSessionWorkflow, CF.ChiefFeedWorkflow, CF.BaMvpIterationWorkflow, GBP.GateBProductionMergeWorkflow, DE.FailureRecoveryWorkflow, DE.DebtEscalationChildWorkflow, MR.RoutingDecisionWorkflow, DRC.DebtReconcileWorkflow] + RW.WORKFLOWS
+WORKFLOWS = [CardWorkflow, ChiefWorkflow, TddGateProgram, SecurityProgram, PolicyProgram, SweepWorkflow, PrGateWorkflow, TLLM.ColabLLMSessionWorkflow, CF.ChiefFeedWorkflow, CF.BaMvpIterationWorkflow, GBP.GateBProductionMergeWorkflow, DE.FailureRecoveryWorkflow, DE.DebtEscalationChildWorkflow, MR.RoutingDecisionWorkflow, DRC.DebtReconcileWorkflow, TIL.OwnerMessageIntakeWorkflow, TIL.TruthfulStatusReportWorkflow, TIL.TruthfulStatusReportChildWorkflow, TIL.KaneoLifecycleWorkflow, TIL.KaneoLifecycleSweepChildWorkflow] + RW.WORKFLOWS
 
 
 def build_workers(client, c, ex=None):
@@ -58,7 +59,10 @@ async def maybe_ensure_chief_feed_schedules(client, c):
     if not target_q or cur_q != target_q:
         return None
     try:
-        return await CF.ensure_chief_feed_schedules(client)
+        res = await CF.ensure_chief_feed_schedules(client)
+        await TIL.ensure_truthful_report_schedule(client)
+        await TIL.ensure_kaneo_lifecycle_schedule(client)
+        return res
     except Exception as exc:
         logging.getLogger("orchestrator.worker").warning("chief feed schedule ensure skipped: %s", exc)
         return None

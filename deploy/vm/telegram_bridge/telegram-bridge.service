@@ -1,7 +1,7 @@
 [Unit]
 Description=Telegram human-in-the-loop bridge (long polling, outbound only)
-After=network-online.target
-Wants=network-online.target
+After=network-online.target docker.service
+Wants=network-online.target docker.service
 
 [Service]
 Type=simple
@@ -15,6 +15,8 @@ EnvironmentFile=/etc/agent-host/telegram.env
 ExecStart=/opt/agent-host/chief-orch-runtime/.venv/bin/python /opt/agent-host/telegram_bridge/telegram_bridge.py run
 Restart=always
 RestartSec=5
+RestartSteps=5
+RestartMaxDelaySec=60s
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict

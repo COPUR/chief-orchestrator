@@ -235,7 +235,36 @@ def expire_approvals(now: float | None = None) -> None:
             f.unlink(missing_ok=True)
 
 
-def handle_update(tg: Telegram, upd: dict, llm_controller=None) -> None:
+def _bridge_backoff_s(attempt: int) -> float:
+    return float(min(60, 5 * (2 ** min(max(0, attempt), 4))))
+
+
+def _default_owner_intake_submitter(msg_id: str, text: str, chat_id: str) -> None:
+    """Submit plain owner text via Temporal signal-with-start OwnerMessageIntakeWorkflow (history only, zero store)."""
+    import asyncio
+    from temporalio.client import Client
+
+    addr = os.environ.get("TEMPORAL_ADDRESS", "127.0.0.1:7233")
+    ns = os.environ.get("TEMPORAL_NAMESPACE", "agentops")
+    tq = os.environ.get("PLT276_TASK_QUEUE", "chief-plt")
+    wf_id = f"/plt/orchestrator/owner-intake/v01/{msg_id}"
+    payload = {"msg_id": str(msg_id), "text": str(text), "chat_id": str(chat_id)}
+
+    async def _send():
+        cli = await Client.connect(addr, namespace=ns)
+        await cli.start_workflow(
+            "OwnerMessageIntakeWorkflow",
+            {},
+            id=wf_id,
+            task_queue=tq,
+            start_signal="ingest_message",
+            start_signal_args=[payload],
+        )
+
+    asyncio.run(_send())
+
+
+def handle_update(tg: Telegram, upd: dict, llm_controller=None, intake_submitter=None) -> None:
     d = state_dir()
     if "callback_query" in upd:
         cq = upd["callback_query"]
@@ -277,6 +306,15 @@ def handle_update(tg: Telegram, upd: dict, llm_controller=None) -> None:
         tg.send(status_text())
     elif text.split("@")[0] in ("/start", "/help"):
         tg.send("Commands: /status, /llm_on, /llm, /llm_off, /llm_status, /think. Approvals arrive with Onayla / Reddet buttons. Gates A/B stay in the Grok chat.")
+    elif text and not text.startswith("/"):
+        msg_id = str(msg.get("message_id") or upd.get("update_id") or int(time.time()))
+        submitter = intake_submitter or _default_owner_intake_submitter
+        try:
+            submitter(msg_id, text, str(chat))
+            tg.send(f"Alındı, #{msg_id}")
+        except Exception as exc:
+            print(f"intake submit error: {type(exc).__name__}", file=sys.stderr)
+            tg.send(f"Alım hatası (#{msg_id}: {type(exc).__name__}); lütfen tekrar deneyin.")
 
 
 def _connect_temporal_client():
@@ -331,6 +369,7 @@ def run() -> None:
     offset_file = state_dir() / "offset"
     offset = int(offset_file.read_text().strip() or 0) if offset_file.exists() else 0
     poll = int(os.environ.get("BRIDGE_POLL_TIMEOUT_SEC", "50"))
+    err_streak = 0
     while True:
         flush_outbox(tg)
         post_pending_approvals(tg)
@@ -338,8 +377,10 @@ def run() -> None:
         res = tg.call("getUpdates", {"offset": offset, "timeout": poll,
                                      "allowed_updates": ["message", "callback_query"]}, timeout=poll + 15)
         if not res.get("ok"):
-            time.sleep(5)
+            time.sleep(_bridge_backoff_s(err_streak))
+            err_streak += 1
             continue
+        err_streak = 0
         for upd in res.get("result", []):
             offset = max(offset, int(upd["update_id"]) + 1)
             try:
