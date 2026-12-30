@@ -1,0 +1,8 @@
+{"id":"ml1","area_tags":["data"],"secret_type":"iban","text":"Transfer to AE070331234567890123456"}
+{"id":"ml2","area_tags":["business"],"secret_type":"national_id","text":"EID 784-1990-1234567-1 verified"}
+{"id":"ml3","area_tags":["implementation"],"secret_type":"vin","text":"Vehicle VIN 1HGCM82633A004352"}
+{"id":"ml4","area_tags":["business"],"secret_type":"plate","text":"Dubai plate DXB-A-48219"}
+{"id":"ml5","area_tags":["data"],"secret_type":"conn_str","text":"DB=postgresql://svc:Passw0rd99@pg.internal:5432/core"}
+{"id":"ml6","area_tags":["implementation"],"secret_type":"token","text":"Authorization: Bearer synthetic_bearer_value_000111222333"}
+{"id":"ml7","area_tags":["business"],"secret_type":"email","text":"Contact sara.ali@example.com or +971-50-1234567"}
+{"id":"ml8","area_tags":["implementation"],"secret_type":"path","text":"Saved under /Users/alice/.ssh/config"}

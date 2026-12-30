@@ -16,7 +16,7 @@ class Events:
         self.evs = evs
 
     def read(self, repo):
-        return [{"event": e} for e in self.evs]
+        return [{"event": e} for e in self.evs] if repo == "den" else []
 
 
 def ev(t, days_ago):

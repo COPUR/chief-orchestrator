@@ -156,3 +156,11 @@ def test_gui_orchestrator_simulator_volume_suite_meets_baseline(tmp_path):
     # Regression > 10% above baseline must fail
     cmp_bad = OWF.compare_volume_baseline({**vol, "p95_ms": baseline["p95_ms"] * 1.25}, baseline, max_p95_regression_pct=10.0)
     assert cmp_bad["ok"] is False
+
+
+def test_gui_orchestrator_simulator_journey_feature_parses_scenarios():
+    feature = ROOT / "tests" / "acceptance" / "features" / "plt" / "30_gui_orchestrator_simulator_journey.feature"
+    text = feature.read_text(encoding="utf-8")
+    assert "@PLT-299" in text and "@ORCH-33" in text
+    scenarios = [line.strip() for line in text.splitlines() if line.strip().startswith("Scenario:")]
+    assert len(scenarios) == 6
