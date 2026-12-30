@@ -685,6 +685,118 @@ def _scan_repo_spec_ids(repo_root: pathlib.Path) -> dict[str, set[str]]:
     return found
 
 
+def _family_git(repo_root: pathlib.Path, *args: str, timeout: float = 10.0) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(repo_root), *args],
+            capture_output=True, text=True, errors="replace", timeout=timeout, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _committed_feature_spec_exists(repo_root: pathlib.Path, uc: str, fs: str, fi: str) -> dict[str, str] | None:
+    """Find one committed feature spec containing the mapped IDs, regardless of the checked-out branch.
+
+    The family checkout is shared with coding agents, which switch it between branches. Read local and
+    remote-tracking branch tips without changing the working tree or fetching.
+    """
+    if not (repo_root / ".git").exists() or not uc or not fs or not fi:
+        return None
+    refs = _family_git(repo_root, "for-each-ref", "--sort=-committerdate", "--format=%(objectname) %(refname)",
+                       "refs/heads", "refs/remotes")
+    if refs is None or refs.returncode != 0:
+        return None
+    commits: dict[str, str] = {}
+    for line in refs.stdout.splitlines():
+        parts = line.split(" ", 1)
+        if len(parts) == 2 and re.fullmatch(r"[0-9a-f]{40,64}", parts[0]):
+            commits.setdefault(parts[0], parts[1])
+    head = _family_git(repo_root, "rev-parse", "--verify", "HEAD")
+    if head is not None and head.returncode == 0:
+        h = head.stdout.strip()
+        if re.fullmatch(r"[0-9a-f]{40,64}", h):
+            commits.setdefault(h, "HEAD")
+    patterns = [re.compile(r"\b" + re.escape(v) + r"\b") for v in (uc, fs, fi)]
+    keys = list(commits)
+    seen_files: set[tuple[str, str]] = set()
+    deadline = time.monotonic() + 15.0
+    for start in range(0, len(keys), 100):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        chunk = keys[start : start + 100]
+        found = _family_git(repo_root, "grep", "-l", "-z", "-F", "-e", fs, *chunk, "--", "*.feature",
+                            timeout=min(10.0, remaining))
+        if found is None:
+            return None
+        if found.returncode not in (0, 1):
+            return None
+        # With multiple trees git grep -l -z emits <tree>:<path> followed by NUL.
+        entries = found.stdout.split("\0") if "\0" in found.stdout else found.stdout.splitlines()
+        for entry in entries:
+            entry = entry.strip("\n")
+            if ":" not in entry:
+                continue
+            commit, path = entry.split(":", 1)
+            if commit not in commits:
+                continue
+            if any(part in ("node_modules", ".git", "build", "target") for part in pathlib.PurePosixPath(path).parts):
+                continue
+            key = (commit, path)
+            if key in seen_files:
+                continue
+            seen_files.add(key)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            show = _family_git(repo_root, "show", f"{commit}:{path}", timeout=min(10.0, remaining))
+            if show is None or show.returncode != 0:
+                continue
+            if all(rx.search(show.stdout) for rx in patterns):
+                return {"commit": commit, "ref": commits[commit], "path": path}
+    return None
+
+
+def _normalize_repo_remote(remote: str) -> str:
+    value = remote.strip().rstrip("/")
+    if value.endswith(".git"):
+        value = value[:-4]
+    parts = value.replace(":", "/").split("/")
+    return "/".join(parts[-2:]).lower() if len(parts) >= 2 else ""
+
+
+def _catalog_spec_exists(repo_root: pathlib.Path, family: str, repo: str, uc: str, fs: str, fi: str) -> bool:
+    """Stable, reviewed snapshot of a family feature spec; survives deletion of merged or old branches."""
+    if not repo or not (repo_root / ".git").exists():
+        return False
+    catalog = pathlib.Path(_cfg_mod.ROOT) / "config" / "ba-spec-catalog.yaml"
+    try:
+        data = yaml.safe_load(catalog.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        return False
+    # The orchestrator runtime keeps its bootstrap bundle as origin and publishes to the github remote.
+    matches = False
+    for name in ("origin", "github"):
+        remote = _family_git(repo_root, "config", "--get", f"remote.{name}.url")
+        if remote is not None and remote.returncode == 0 and _normalize_repo_remote(remote.stdout) == repo.lower():
+            matches = True
+            break
+    if not matches or not isinstance(data, dict):
+        return False
+    for item in data.get("specs") or []:
+        if (
+            isinstance(item, dict)
+            and str(item.get("family") or "").upper() == family
+            and str(item.get("repo") or "").lower() == repo.lower()
+            and (item.get("use_case_id"), item.get("feature_set_id"), item.get("feature_id")) == (uc, fs, fi)
+            and item.get("source_path")
+            and re.fullmatch(r"[0-9a-f]{40}", str(item.get("source_commit") or ""))
+        ):
+            return True
+    return False
+
+
 def verify_ba_refs_ids(
     ba_refs_path: str | pathlib.Path,
     *,
@@ -719,6 +831,7 @@ def verify_ba_refs_ids(
                 errors.append(f"{fam_u}: family repo checkout missing")
                 continue
             repo_spec_ids = _scan_repo_spec_ids(roots[fam_u])
+        fallback_cache: dict[tuple[str, str, str], bool] = {}
         for inc in incs:
             uc = str(inc.get("use_case_id") or "").strip()
             fs = str(inc.get("feature_set_id") or "").strip()
@@ -729,12 +842,23 @@ def verify_ba_refs_ids(
             if not (uc.startswith(uc_ps) and fs.startswith(fs_ps) and fi.startswith(f_ps)):
                 errors.append(f"{fam_u}: invalid IDs ({uc}, {fs}, {fi})")
             if repo_spec_ids is not None:
+                inc_errors: list[str] = []
                 if uc not in repo_spec_ids["uc"]:
-                    errors.append(f"{fam_u}: use_case_id {uc} not found in family specs")
+                    inc_errors.append(f"{fam_u}: use_case_id {uc} not found in family specs")
                 if repo_spec_ids["fs"] and fs not in repo_spec_ids["fs"]:
-                    errors.append(f"{fam_u}: feature_set_id {fs} not found in family specs")
+                    inc_errors.append(f"{fam_u}: feature_set_id {fs} not found in family specs")
                 if repo_spec_ids["f"] and fi not in repo_spec_ids["f"]:
-                    errors.append(f"{fam_u}: feature_id {fi} not found in family specs")
+                    inc_errors.append(f"{fam_u}: feature_id {fi} not found in family specs")
+                if inc_errors:
+                    repo_root = roots[fam_u]
+                    cache_key = (uc, fs, fi)
+                    if cache_key not in fallback_cache:
+                        fallback_cache[cache_key] = (
+                            _catalog_spec_exists(repo_root, fam_u, str((meta or {}).get("repo") or ""), uc, fs, fi)
+                            or _committed_feature_spec_exists(repo_root, uc, fs, fi) is not None
+                        )
+                    if not fallback_cache[cache_key]:
+                        errors.extend(inc_errors)
         verified_fams.append(fam_u)
     return {"ok": len(errors) == 0, "errors": errors, "families": verified_fams}
 
