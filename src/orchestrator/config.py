@@ -1463,3 +1463,66 @@ def family_namespace_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "cutover_interval_s": interval_s,
         "task_queue": source.get("NAMESPACE_CUTOVER_TASK_QUEUE", "").strip() or "chief-plt",
     }
+
+
+def _parse_bounded_int(source: dict[str, str], name: str, default: int, lo: int, hi: int) -> int:
+    raw = source.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise ConfigError(f"invalid {name} (expected integer): {raw!r}") from exc
+    if val < lo or val > hi:
+        raise ConfigError(f"{name} out of bounds ({lo}..{hi}): {val}")
+    return val
+
+
+def _parse_bounded_float(source: dict[str, str], name: str, default: float, lo: float, hi: float) -> float:
+    import math
+
+    raw = source.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise ConfigError(f"invalid {name} (expected number): {raw!r}") from exc
+    if not math.isfinite(val) or val < lo or val > hi:
+        raise ConfigError(f"{name} out of bounds ({lo}..{hi}): {val}")
+    return val
+
+
+def java_build_wrapper_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Single-loader settings for Java/Gradle build memory capping and serialization (PLT-791 / UC-PLT-791)."""
+    source = os.environ if env is None else env
+
+    max_heap_mb = _parse_bounded_int(source, "JAVA_BUILD_MAX_HEAP_MB", 1536, 128, 8192)
+    max_metaspace_mb = _parse_bounded_int(source, "JAVA_BUILD_MAX_METASPACE_MB", 384, 64, 2048)
+    gradle_max_workers = _parse_bounded_int(source, "JAVA_BUILD_GRADLE_MAX_WORKERS", 2, 1, 8)
+
+    daemon_raw = source.get("JAVA_BUILD_GRADLE_DAEMON", "").strip().lower()
+    if not daemon_raw or daemon_raw in ("0", "false", "no", "off"):
+        gradle_daemon = False
+    elif daemon_raw in ("1", "true", "yes", "on"):
+        gradle_daemon = True
+    else:
+        raise ConfigError(f"invalid JAVA_BUILD_GRADLE_DAEMON (expected boolean): {daemon_raw!r}")
+
+    lock_timeout_s = _parse_bounded_float(source, "JAVA_BUILD_LOCK_TIMEOUT_S", 300.0, 0.05, 7200.0)
+    lock_poll_s = _parse_bounded_float(source, "JAVA_BUILD_LOCK_POLL_S", 0.05, 0.01, 5.0)
+
+    raw_lock = source.get("JAVA_BUILD_LOCK_PATH", "").strip()
+    if "\x00" in raw_lock:
+        raise ConfigError("invalid JAVA_BUILD_LOCK_PATH: NUL byte not allowed")
+    lock_path = _abs(raw_lock or "var/locks/java-build.lock")
+
+    return {
+        "max_heap_mb": max_heap_mb,
+        "max_metaspace_mb": max_metaspace_mb,
+        "gradle_max_workers": gradle_max_workers,
+        "gradle_daemon": gradle_daemon,
+        "lock_timeout_s": lock_timeout_s,
+        "lock_poll_s": lock_poll_s,
+        "lock_path": lock_path,
+    }

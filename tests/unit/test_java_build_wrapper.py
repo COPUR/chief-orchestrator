@@ -328,3 +328,52 @@ def test_plt_791_cli_errors_and_hygiene(tmp_path):
         elif isinstance(node, ast.ImportFrom):
             assert "redis" not in (node.module or "").lower()
     assert "os.environ.get(" not in src and "os.getenv(" not in src and "os.environ[" not in src
+
+
+def test_plt_791_in_process_lock_run_and_cli_paths(tmp_path, monkeypatch):
+    from orchestrator import config as C
+    from orchestrator import java_build_wrapper as JBW
+
+    lock_file = tmp_path / "inproc.lock"
+    cfg = C.java_build_wrapper_env(
+        env={
+            "JAVA_BUILD_LOCK_PATH": str(lock_file),
+            "JAVA_BUILD_LOCK_TIMEOUT_S": "0.15",
+            "JAVA_BUILD_LOCK_POLL_S": "0.02",
+        }
+    )
+
+    assert JBW.prepare_command([], cfg) == []
+
+    with pytest.raises(C.ConfigError):
+        JBW.run_wrapped_build([], cfg=cfg)
+
+    # In-process success and nonzero exit preservation
+    assert JBW.run_wrapped_build([sys.executable, "-c", "pass"], cfg=cfg, base_env={"PATH": os.environ.get("PATH", "")}) == 0
+    assert JBW.run_wrapped_build([sys.executable, "-c", "import sys; sys.exit(7)"], cfg=cfg, base_env={"PATH": os.environ.get("PATH", "")}) == 7
+
+    # In-process lock contention -> BuildLockTimeoutError and main() -> EXIT_LOCK_TIMEOUT
+    holder_lock = JBW.BuildLock(lock_file, timeout_s=1.0, poll_s=0.02)
+    waiter_lock = JBW.BuildLock(lock_file, timeout_s=0.1, poll_s=0.02)
+    with holder_lock.acquire():
+        with pytest.raises(JBW.BuildLockTimeoutError):
+            with waiter_lock.acquire():
+                pass  # pragma: no cover
+
+        monkeypatch.setenv("JAVA_BUILD_LOCK_PATH", str(lock_file))
+        monkeypatch.setenv("JAVA_BUILD_LOCK_TIMEOUT_S", "0.1")
+        monkeypatch.setenv("JAVA_BUILD_LOCK_POLL_S", "0.02")
+        assert JBW.main(["--", sys.executable, "-c", "pass"]) == JBW.EXIT_LOCK_TIMEOUT
+
+    # In-process main() success after lock release and config error path
+    assert JBW.main(["--", sys.executable, "-c", "pass"]) == 0
+    monkeypatch.setenv("JAVA_BUILD_MAX_HEAP_MB", "invalid")
+    assert JBW.main([sys.executable, "-c", "pass"]) == JBW.EXIT_CONFIG_ERROR
+
+    # Direct process group termination helper
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"], start_new_session=True)
+    JBW._terminate_process_group(sleeper, signal.SIGTERM)
+    assert sleeper.poll() is not None
+    # Already exited process is a safe no-op
+    JBW._terminate_process_group(sleeper, signal.SIGTERM)
+
