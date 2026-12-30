@@ -1,0 +1,42 @@
+# Required check `architect-approval-on-head` (Ali approved 9 Dec 2026 18:41 Dubai): the PR's CURRENT head SHA must carry
+# cicd-devsecops + at least 2 BDAT architect verdicts (security or technology too for auth/token/RBAC/secret/CI/gate
+# changes); verdicts on older commits never count. Push to main audits that the merge went through the merge gate
+# (status merged-via-gate). Shared, tested tool pinned below: COPUR/fintechbankx-platform-delivery-iac-cicd-templates
+# tools/architect-approval (docs/delivery/architect-approval-on-head.md, incl. the single-identity limitation).
+# Repo hygiene rule: self-hosted only and pull_request/push/workflow_dispatch triggers only, so verdicts given as PR
+# comments are picked up on the next push or by re-running: gh workflow run architect-approval -f pr=<number>.
+name: architect-approval
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number to re-evaluate after new verdicts
+        required: true
+concurrency:
+  group: architect-approval-${{ github.event.pull_request.number || inputs.pr || github.sha }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+  statuses: write
+jobs:
+  evaluate:
+    runs-on: [self-hosted, copur-free, linux, arm64]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: COPUR/fintechbankx-platform-delivery-iac-cicd-templates
+          ref: abb09d99481307aba2efb71a192bd7e10cb10955
+          path: .architect-approval
+          sparse-checkout: tools/architect-approval
+          persist-credentials: false
+      - name: Evaluate verdicts on the head and publish the status
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          AAG_PR: ${{ inputs.pr }}
+        run: python3 .architect-approval/tools/architect-approval/approval_gate.py

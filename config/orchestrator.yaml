@@ -67,6 +67,26 @@ repos:
   - {slug: cbdc, chief: CBDC, repo: COPUR/enterprise-loan-management-system, enabled: true, test_runner: manifest}
   - {slug: plt, chief: PLT, repo: COPUR/n8n-mcp, enabled: true, test_runner: manifest}
 
+# Family merge gate (Ali approved 9 Dec 2026 18:41 Dubai). Every family repository merges ONLY through the orchestrator
+# gate (mergegates.py): CI green, coverage > 85 % without exclusions, cumulative manifest, TDD, security, policy, and
+# architect verdicts on the exact head per the family policy below (default: cicd-devsecops + 2 BDAT; auth/token/RBAC/
+# secret/CI/gate changes also need security or technology). Every repos[] entry above must be enrolled here (validated).
+# require_status: also demand the CI status architect-approval-on-head; flip to true per family once its caller workflow
+# is merged on the default branch.
+merge_gate:
+  trusted_authors: [COPUR]
+  families:
+    DEN:  {repos: [COPUR/daily-ev-news-agent]}
+    CON:  {repos: [COPUR/EV_PnC_Consent_decision, COPUR/EV_PnC_Consent_registry, COPUR/EV_PnC_Consent_testkit]}
+    OPF:  {repos: [COPUR/OPF_Agentive_Platform_V4]}
+    MSF:  {repos: [COPUR/MasruFi_Framework]}
+    LEND: {repos: [COPUR/enhanced-loan-management, COPUR/fintechbankx-lendingpayments-loan-lifecycle-core]}
+    CBDC: {repos: [COPUR/enterprise-loan-management-system]}
+    PLT:  {repos: [COPUR/n8n-mcp, COPUR/EV_PNC_infra-modules, COPUR/fintechbankx-platform-delivery-iac-cicd-templates]}
+    AGAP: {repos: [COPUR/AGAP-Agentic-Architecture-Platform]}
+    FBX:  {repos: [COPUR/fintechbankx-platform-identity-iam-keycloak-ldap]}
+    XBF:  {repos: [COPUR/AgentiveArchitectureFW_v3]}
+
 # Assign-only Kaneo client (Ali approved 9 Dec 2026 10:31 Dubai, relayed by Kai). Enforced in src/orchestrator/kaneo_assign.py:
 # only GET /api/task/{taskId} + PUT /api/task/assignee/{taskId}; the assignee must be the expected owner of the card's project.
 kaneo:
