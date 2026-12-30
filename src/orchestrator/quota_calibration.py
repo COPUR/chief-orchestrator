@@ -248,6 +248,10 @@ def _median(xs: list[float]) -> float | None:
     return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2.0
 
 
+def _mean(xs: list[float]) -> float | None:
+    return sum(xs) / len(xs) if xs else None
+
+
 def lifetime_tokens_by_tier(convs: Mapping[str, Mapping[str, Any]], *, now: float) -> dict[str, Any]:
     per_tier: dict[str, list[float]] = {t: [] for t in TIERS}
     all_runs: list[float] = []
@@ -272,12 +276,13 @@ def lifetime_tokens_by_tier(convs: Mapping[str, Mapping[str, Any]], *, now: floa
         all_runs.append(tot)
         if dom in per_tier:
             per_tier[dom].append(tot)
-    overall = _median(all_runs)
+    # Expected lifetime cost is the mean: long runs dominate total consumption.
+    overall = _mean(all_runs)
     out: dict[str, Any] = {}
     for t in TIERS:
         vals = per_tier[t]
-        out[t] = _median(vals) if len(vals) >= MIN_FINISHED_RUNS_PER_TIER else overall
-    return {"lifetime_tokens": out, "finished_runs": len(all_runs), "gate_a_tokens": _median(gate), "gate_a_runs": len(gate)}
+        out[t] = _mean(vals) if len(vals) >= MIN_FINISHED_RUNS_PER_TIER else overall
+    return {"lifetime_tokens": out, "finished_runs": len(all_runs), "gate_a_tokens": _mean(gate), "gate_a_runs": len(gate)}
 
 
 def session_burn_tokens_per_hr(convs: Mapping[str, Mapping[str, Any]], *, start: float, end: float) -> float | None:

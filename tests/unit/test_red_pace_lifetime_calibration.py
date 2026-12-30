@@ -104,3 +104,13 @@ def test_red_pauses_ba_drafts_even_with_open_debt(monkeypatch):
     monkeypatch.setattr(CF, "_read_open_debts", lambda *a, **k: [{"debt_id": "DEBT-X", "severity": "major"}])
     out = CF.ba_mvp_iteration_generate({"family": "LEND"})
     assert out["status"] == "paused_quota_red"
+
+
+def test_calibrated_bucket_refills_at_target_and_keeps_savings(monkeypatch):
+    monkeypatch.setattr(QP, "_current_calibration", lambda: {"tier_cost_pct": {"T1": 1.12, "T2": 0.2, "GATE_A": 0.02}})
+    assert QP.refill_rate(0.44, 3.0) == 0.44
+    assert QP.bucket_capacity(0.44, 0.02) == 1.12
+
+    monkeypatch.setattr(QP, "_current_calibration", lambda: None)
+    assert QP.refill_rate(0.5, 1.0) == 0.25
+    assert QP.bucket_capacity(0.44, 0.02) == 0.44
