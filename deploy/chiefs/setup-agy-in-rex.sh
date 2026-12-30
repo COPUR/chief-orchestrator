@@ -19,7 +19,7 @@ NEW='CHIEF_FAMILY="$FAM" agy-in-rex "${ARGS[@]}"'
 SUDO=""
 if [ ! -w "$BIN" ]; then SUDO="sudo"; fi
 
-routed() { grep -qF "$NEW" "$DISPATCH"; }
+routed() { grep -qF "$NEW" "$DISPATCH" || grep -qF 'AGY_IN_REX_BIN' "$DISPATCH"; }
 
 case "$CMD" in
   install)

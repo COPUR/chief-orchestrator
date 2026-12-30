@@ -476,6 +476,18 @@ class ChiefWorkflow:
                         minutes=50,
                     )
                 self.vm_dispatches.append(outcome)
+                if (
+                    workflow.in_workflow()
+                    and isinstance(outcome, dict)
+                    and outcome.get("rex_session")
+                    and workflow.patched(f"chief-rex-session-memo-v1-{getattr(self, '_card_sequence', 0)}")
+                ):
+                    workflow.upsert_memo(
+                        {
+                            "rex_session": str(outcome["rex_session"]),
+                            "rex_mode": str(outcome.get("rex_mode") or "rex_named_session"),
+                        }
+                    )
                 completed_ok = True
             else:
                 await workflow.execute_child_workflow(CardWorkflow.run, {**c, "chief": chief}, id=f"card-{c['card_key']}-{workflow.uuid4().hex[:6]}")
