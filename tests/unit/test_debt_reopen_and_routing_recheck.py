@@ -242,7 +242,7 @@ def _dispatch(env, tmp_path, debt_ids, *, family="LEND", extra=""):
 
 def test_open_real_debt_still_raises_dispatch_tier(routing, tmp_path):
     store = routing["store"]
-    d = _rec(store, "LEND", pr=38, finding="gate_b:ci_failed")
+    d = _rec(store, "LEND", pr=38, finding="gate_b:ci_failed", card="LEND-181")
     res = _dispatch(routing, tmp_path, [d["debt_id"]])
     assert res["ok"] is True
     assert res["decision"]["tier"] == "T4"
@@ -284,9 +284,9 @@ def test_gate_a_superseded_debt_does_not_uplift_before_next_reconciliation(routi
 
 def test_partial_supersession_keeps_only_open_debt_and_escalation(routing, tmp_path):
     store = routing["store"]
-    stale = _rec(store, "LEND", pr=38, finding="gate_b:ci_pending")
-    live = _rec(store, "LEND", pr=39, finding="gate_b:ci_failed")
-    internal = _rec(store, "LEND", pr=38, finding="cap_rework_exhausted_top_tier pr#38 head abcdef123456")
+    stale = _rec(store, "LEND", pr=38, finding="gate_b:ci_pending", card="LEND-181")
+    live = _rec(store, "LEND", pr=39, finding="gate_b:ci_failed", card="LEND-181")
+    internal = _rec(store, "LEND", pr=38, finding="cap_rework_exhausted_top_tier pr#38 head abcdef123456", card="LEND-181")
     routing["history"].append(_b(REPO, 38, []))
     res = _dispatch(routing, tmp_path, [stale["debt_id"], live["debt_id"], internal["debt_id"]])
     assert res["ok"] is True, res

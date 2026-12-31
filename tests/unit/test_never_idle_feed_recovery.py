@@ -61,6 +61,10 @@ def test_chief_feed_next_approved_order_skips_unscored_legacy_order_when_debt_ex
 
     debt_store = de.DebtLedgerStore(tmp_path / "debt.jsonl")
     debt_store.record_debt(family="PLT", repo="COPUR/chief-orchestrator", card_key="PLT-175", gate="gate_b", finding="gate_b:not_mergeable", severity="major", src_ref="COPUR/chief-orchestrator#175")
+    from orchestrator import debt_scope
+    monkeypatch.setattr(debt_scope, "known_links", lambda: {
+        ("copur/chief-orchestrator", 175): {"PLT-187", "PLT-280"}
+    })
 
     base_env = cfg_mod.chief_feed_env()
     monkeypatch.setattr(cfg_mod, "chief_feed_env", lambda *a, **k: {
