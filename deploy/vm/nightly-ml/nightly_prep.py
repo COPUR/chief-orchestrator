@@ -495,6 +495,513 @@ def synth_pairs(rows, rnd):
     return out
 
 
+# ---------------------------------------------------------------- non-blocking leak remediation
+LEAK_REDACTION = "<REDACTED>"
+CONTENT_FIELDS = {"messages", "prompt", "chosen", "rejected", "response", "content", "completion", "text", "answer", "ref"}
+PRIVATE_HEADER = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+PRIVATE_BLOCK = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----")
+
+
+def leak_report_path(out):
+    """Local report beside the prepared data; never part of the upload bundle."""
+    out = os.path.abspath(out)
+    parent, base = os.path.split(out)
+    return os.path.join(parent, "leak_report.json" if base == "data" else base + ".leak_report.json")
+
+
+def _write_local_report(path, report):
+    fd, tmp = tempfile.mkstemp(prefix=".leak-report-", dir=os.path.dirname(os.path.abspath(path)))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=1, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _json_lines(path):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return [line for line in f.read().split("\n") if line.strip()]
+
+
+def _scanner_error(g):
+    return any(g.get(k, 0) < 0 for k in ("masker_scan", "gitleaks", "extended"))
+
+
+def _rule_findings(masker, obj):
+    """Return (gate, rule, matched value) without retaining anything in public reports."""
+    out = []
+    mk = masker.mk
+    rules = getattr(mk, "RULES", [])
+    for s in strings(obj):
+        scan = getattr(mk, "SCAN", None)
+        if scan is not None:
+            for name, rx in scan:
+                for m in rx.finditer(s):
+                    valid = getattr(mk, "SCAN_VALID", {}).get(name)
+                    value = m.group(0)
+                    if valid and not valid(value):
+                        continue
+                    if name == "PRIVATE_KEY":
+                        blocks = list(PRIVATE_BLOCK.finditer(s))
+                        enclosing = next((b.group(0) for b in blocks if b.start() <= m.start() < b.end()), None)
+                        value = enclosing or ""
+                    out.append(("masker_scan", name, value))
+            for name, rx, _repl, _valid in rules:
+                if name == "ASSIGNED_SECRET" and hasattr(mk, "_assigned"):
+                    for m in rx.finditer(s):
+                        if mk._assigned(m) != m.group(0):
+                            out.append(("masker_scan", name, m.group(3)))
+        for name, rx, _ph in masker.ext + masker.names:
+            for m in rx.finditer(s):
+                out.append(("extended", str(name), m.group(0)))
+        for m in IP_RE.finditer(s):
+            if not (m.group(0).startswith("127.") or m.group(0) == "0.0.0.0"):
+                out.append(("extended", "IP", m.group(0)))
+    return out
+
+
+def _gitleaks_details(d, gitleaks):
+    with tempfile.TemporaryDirectory() as t:
+        rp = os.path.join(t, "details.json")
+        subprocess.run(
+            [gitleaks, "dir", d, "--no-banner", "--log-level", "error", "--report-format", "json", "--report-path", rp, "--exit-code", "0"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        with open(rp, encoding="utf-8") as f:
+            data = json.load(f)
+    if not isinstance(data, list):
+        raise ValueError("invalid scanner report")
+    return data
+
+
+class _LeakCleaner:
+    def __init__(self, d, masker, gitleaks, stage="preparation", repo_patterns=()):
+        self.d = d
+        self.masker = masker
+        self.gitleaks = gitleaks
+        self.stage = stage
+        self.repo_patterns = list(repo_patterns)
+        self.files = {}
+        self.entries = []
+        self.secrets = set()
+        self.changed = set()
+        for fn in sorted(os.listdir(d)):
+            p = os.path.join(d, fn)
+            if not os.path.isfile(p):
+                continue
+            if fn in ("train_sft.jsonl", "dpo.jsonl"):
+                self.files[fn] = []
+                for i, line in enumerate(_json_lines(p)):
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        obj = line
+                    self.files[fn].append({"index": i, "obj": obj, "line": line, "dropped": False, "changed": False})
+            elif fn.endswith(".json"):
+                with open(p, encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+                try:
+                    obj = json.loads(text)
+                except json.JSONDecodeError:
+                    obj = text
+                self.files[fn] = [{"index": 0, "obj": obj, "line": text, "dropped": False, "changed": False}]
+
+    def records(self):
+        for fn, rows in self.files.items():
+            for row in rows:
+                if not row["dropped"]:
+                    yield fn, row
+
+    def safe_label(self, value, fallback):
+        value = str(value)
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", value):
+            return fallback
+        if any(s and s in value for s in self.secrets):
+            return fallback
+        if _rule_findings(self.masker, value) or any(rx.search(value) for rx in self.repo_patterns):
+            return fallback
+        if self.masker.mk.mask_text(value) != value:
+            return fallback
+        return value
+
+    def entry(self, fn, row, gate, rule, action):
+        public_file = fn if fn in ("train_sft.jsonl", "dpo.jsonl", "counts.json", "state.next.json") else "metadata"
+        rid = None
+        if row is not None:
+            ordinal = f"record-{row['index'] + 1}"
+            obj = row["obj"]
+            rid = self.safe_label(obj["id"], ordinal) if isinstance(obj, dict) and obj.get("id") is not None else ordinal
+        public_rule = self.safe_label(rule, gate + "-rule")
+        for e in self.entries:
+            if e["_fn"] == fn and e["_row"] is row and e["gate"] == gate and e["rule"] == public_rule and e["_rule_raw"] == rule:
+                if not row or not row["dropped"]:
+                    e["count"] += 1
+                return e
+        e = {
+            "gate": gate,
+            "rule": public_rule,
+            "file": public_file,
+            "record_id": rid,
+            "action": action,
+            "count": 1,
+            "_fn": fn,
+            "_row": row,
+            "_rule_raw": rule,
+        }
+        self.entries.append(e)
+        return e
+
+    def drop(self, fn, row, gate, rule, reason):
+        row["dropped"] = True
+        self.changed.add(fn)
+        self.entry(fn, row, gate, rule, "dropped")
+        for e in self.entries:
+            if e["_row"] is row and e["_fn"] == fn:
+                e["action"] = "dropped"
+                e["reason"] = reason
+
+    def details(self, gate_result):
+        found = []  # (file, row, gate, rule, value)
+        seen = collections.Counter()
+        for fn, row in self.records():
+            for gate, rule, value in _rule_findings(self.masker, row["obj"]):
+                found.append((fn, row, gate, rule, value))
+                seen[gate] += 1
+            if self.repo_patterns and (fn.endswith(".json") or fn.endswith(".jsonl")):
+                for s in strings(row["obj"]):
+                    for rx in self.repo_patterns:
+                        for m in rx.finditer(s):
+                            found.append((fn, row, "repo_rules", "REPO", m.group(0)))
+
+        if gate_result.get("gitleaks", 0) > 0:
+            gl = _gitleaks_details(self.d, self.gitleaks)
+            root = os.path.abspath(self.d)
+            for f in gl:
+                if not isinstance(f, dict):
+                    continue
+                fp = os.path.abspath(str(f.get("File", "")))
+                if os.path.dirname(fp) != root:
+                    # Some scanner wrappers report a basename only.
+                    raw = str(f.get("File", ""))
+                    if raw not in self.files:
+                        continue
+                    fp = os.path.join(root, raw)
+                fn = os.path.basename(fp)
+                rows = self.files.get(fn)
+                if rows is None:
+                    continue
+                rule = str(f.get("RuleID") or "gitleaks")
+                secret = f.get("Secret")
+                secret = secret if isinstance(secret, str) and secret != "REDACTED" else ""
+                matches = []
+                for row in rows:
+                    if row["dropped"]:
+                        continue
+                    if secret and any(secret in s for s in strings(row["obj"])):
+                        matches.append(row)
+                    elif secret and secret in _serialize(row["obj"]):
+                        matches.append(row)
+                if matches:
+                    for row in matches:
+                        val = secret
+                        if rule == "private-key" or PRIVATE_HEADER.search(secret):
+                            val = self._private_value(row["obj"], secret)
+                        found.append((fn, row, "gitleaks", rule, val))
+                    seen["gitleaks"] += 1
+        return found
+
+    @staticmethod
+    def _private_value(obj, secret):
+        for s in strings(obj):
+            for b in PRIVATE_BLOCK.finditer(s):
+                if secret and secret in b.group(0):
+                    return b.group(0)
+        return ""
+
+    def redact(self, fn, row, values):
+        values = sorted({v for v in values if v}, key=len, reverse=True)
+        if not values:
+            return False
+
+        def transform(v, content):
+            if isinstance(v, str):
+                hits = [x for x in values if x in v]
+                if not hits:
+                    return v
+                if not content:
+                    raise ValueError("metadata match")
+                pattern = "|".join(re.escape(x) for x in values)
+                return re.sub(pattern, lambda _m: LEAK_REDACTION, v)
+            if isinstance(v, list):
+                return [transform(x, content) for x in v]
+            if isinstance(v, dict):
+                result = {}
+                for k, x in v.items():
+                    nk = k
+                    if any(secret in str(k) for secret in values):
+                        if not fn.endswith(".json"):
+                            raise ValueError("key match")
+                        nk = transform(k, True)
+                        if nk in result or (nk != k and nk in v):
+                            raise ValueError("key collision")
+                    eligible = (k in CONTENT_FIELDS) if v is row["obj"] else content
+                    if fn.endswith(".json"):
+                        eligible = True
+                    if k in ("role",) and not fn.endswith(".json"):
+                        eligible = False
+                    result[nk] = transform(x, eligible)
+                return result
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                if any(x in str(v) for x in values):
+                    raise ValueError("numeric match")
+            return v
+
+        try:
+            if not isinstance(row["obj"], (dict, list)):
+                return False
+            new = transform(row["obj"], False)
+        except ValueError:
+            return False
+        rendered = list(strings(new))
+        raw = _serialize(new)
+        if any(x in raw or any(x in s for s in rendered) for x in values):
+            return False
+        if new == row["obj"]:
+            return False
+        row["obj"] = new
+        row["changed"] = True
+        self.changed.add(fn)
+        return True
+
+    def flush(self):
+        for fn in sorted(self.changed):
+            p = os.path.join(self.d, fn)
+            rows = [r for r in self.files[fn] if not r["dropped"]]
+            # Remove the previous file first so no stale unredacted content remains.
+            fd, tmp = tempfile.mkstemp(prefix=".clean-", dir=self.d)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    if fn.endswith(".jsonl"):
+                        for row in rows:
+                            if row["changed"]:
+                                f.write(json.dumps(row["obj"], ensure_ascii=False) + "\n")
+                            else:
+                                f.write(row["line"] + "\n")
+                    else:
+                        json.dump(rows[0]["obj"] if rows else {}, f, indent=1, sort_keys=True)
+                os.replace(tmp, p)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+
+    def isolate(self, predicate=None):
+        """Locate unscanned-detail findings by scanning groups; isolate each affected record."""
+        scan_one = predicate or (lambda d: self.masker.gate(d, self.gitleaks)["pass"])
+
+        def test(items):
+            with tempfile.TemporaryDirectory() as t:
+                grouped = collections.defaultdict(list)
+                for fn, row in items:
+                    grouped[fn].append(row)
+                for fn, rows in grouped.items():
+                    with open(os.path.join(t, fn), "w", encoding="utf-8") as f:
+                        if fn.endswith(".jsonl"):
+                            for row in rows:
+                                f.write(json.dumps(row["obj"], ensure_ascii=False) + "\n")
+                        else:
+                            json.dump(rows[0]["obj"] if rows else {}, f)
+                result = scan_one(t)
+                if isinstance(result, dict):
+                    if _scanner_error(result):
+                        raise PrepError(EXIT_GATE, "leak scanner failed during remediation")
+                    return bool(result["pass"])
+                return bool(result)
+
+        bad = []
+
+        def find(items):
+            if not items or test(items):
+                return
+            if len(items) == 1:
+                bad.append(items[0])
+                return
+            mid = len(items) // 2
+            find(items[:mid])
+            find(items[mid:])
+
+        find(list(self.records()))
+        return bad
+
+
+def _serialize(obj):
+    return json.dumps(obj, ensure_ascii=False)
+
+
+def _repo_hits(d, patterns):
+    if not patterns:
+        return False
+    for fn in sorted(os.listdir(d)):
+        p = os.path.join(d, fn)
+        if os.path.isfile(p) and fn in ("train_sft.jsonl", "dpo.jsonl", "counts.json", "state.next.json"):
+            with open(p, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+            if any(rx.search(text) for rx in patterns):
+                return True
+    return False
+
+
+def clean_leak_gate(d, masker, gitleaks, report_path, guard=None, stage="preparation", repo_patterns=()):
+    """Redact or drop findings, then require a clean full rescan before returning."""
+    initial = masker.gate(d, gitleaks)
+    cleaner = _LeakCleaner(d, masker, gitleaks, stage=stage, repo_patterns=repo_patterns)
+    repo_bad = _repo_hits(d, cleaner.repo_patterns)
+
+    def report(final):
+        entries = []
+        for e in cleaner.entries:
+            pub = {k: v for k, v in e.items() if not k.startswith("_")}
+            row = e["_row"]
+            ordinal = f"record-{row['index'] + 1}" if row is not None else None
+            if pub["record_id"] is not None:
+                pub["record_id"] = cleaner.safe_label(pub["record_id"], ordinal)
+            pub["rule"] = cleaner.safe_label(pub["rule"], e["gate"] + "-rule")
+            entries.append(pub)
+        by_rule = collections.Counter(e["rule"] for e in entries)
+        return {
+            "stage": stage,
+            "total": len(entries),
+            "redacted": sum(e["action"] == "redacted" for e in entries),
+            "dropped": sum(e["action"] == "dropped" for e in entries),
+            "dropped_records": sum(r["dropped"] for rows in cleaner.files.values() for r in rows),
+            "by_rule": dict(sorted(by_rule.items())),
+            "initial_gate": _safe_gate_counts(initial, cleaner),
+            "final_gate": _safe_gate_counts(final, cleaner) if final is not None else None,
+            "findings": entries,
+            "occurrences": sum(e["count"] for e in entries),
+        }
+
+    def save(final):
+        rep = report(final)
+        _write_local_report(report_path, rep)
+        return rep
+
+    if initial["pass"] and not repo_bad:
+        return initial, save(initial)
+
+    if _scanner_error(initial):
+        failed = save(initial)
+        _log_leak_report(failed)
+        raise PrepError(EXIT_GATE, "leak scanner failed: " + json.dumps(failed["initial_gate"]))
+
+    try:
+        found = cleaner.details(initial)
+    except Exception:
+        # Details are optional for locating findings; isolation below still uses the full gate.
+        found = []
+
+    for _fn, _row, _gate, _rule, value in found:
+        if value:
+            cleaner.secrets.add(value)
+
+    groups = {}
+    for fn, row, gate, rule, value in found:
+        key = (fn, row["index"])
+        groups.setdefault(key, {"fn": fn, "row": row, "items": []})["items"].append((gate, rule, value))
+
+    for group in groups.values():
+        fn, row, items = group["fn"], group["row"], group["items"]
+        values = [v for _g, _r, v in items]
+        if all(values) and cleaner.redact(fn, row, values):
+            for gate, rule, _value in items:
+                cleaner.entry(fn, row, gate, rule, "redacted")
+        else:
+            for gate, rule, _value in items:
+                cleaner.drop(fn, row, gate, rule, "redaction_not_proven_safe")
+
+    cleaner.flush()
+
+    def current():
+        g = masker.gate(d, gitleaks)
+        if _scanner_error(g):
+            failed = save(g)
+            _log_leak_report(failed)
+            raise PrepError(EXIT_GATE, "leak scanner failed during remediation")
+        return g, g["pass"] and not _repo_hits(d, cleaner.repo_patterns)
+
+    final, ok = current()
+    if not ok:
+        try:
+            remaining = cleaner.details(final)
+        except Exception:
+            remaining = []
+        for fn, row, gate, rule, value in remaining:
+            if value:
+                cleaner.secrets.add(value)
+            cleaner.drop(fn, row, gate, rule, "match_survived_cleaning")
+        cleaner.flush()
+        final, ok = current()
+
+    if not ok:
+        # Covers scanner findings that cannot be mapped to a decoded field (for example encoded data).
+        def isolated_gate(t):
+            g = masker.gate(t, gitleaks)
+            if _scanner_error(g):
+                return g
+            return {"pass": g["pass"] and not _repo_hits(t, cleaner.repo_patterns)}
+
+        for fn, row in cleaner.isolate(isolated_gate):
+            cleaner.drop(fn, row, "leak_gate", "unlocalized", "redaction_not_proven_safe")
+        cleaner.flush()
+        final, ok = current()
+
+    if ok and guard is not None:
+        dropped_overlap = False
+        for fn, row in list(cleaner.records()):
+            if row["changed"] and fn in ("train_sft.jsonl", "dpo.jsonl"):
+                obj = row["obj"]
+                check = obj
+                if isinstance(obj, dict) and isinstance(obj.get("prompt"), str):
+                    check = dict(obj, prompt=[{"content": obj["prompt"]}])
+                try:
+                    overlap = guard.hit(check, new=False)
+                except (AttributeError, IndexError, KeyError, TypeError):
+                    # An unrecognized changed record cannot be proven isolated from the locked eval.
+                    overlap = "unrecognized"
+                if overlap:
+                    cleaner.drop(fn, row, "eval_overlap", "eval_overlap", "eval_overlap_after_redaction")
+                    dropped_overlap = True
+        if dropped_overlap:
+            cleaner.flush()
+            final, ok = current()
+
+    rep = save(final)
+    _log_leak_report(rep)
+    if not ok:
+        raise PrepError(EXIT_GATE, "leak gate failed after remediation: " + json.dumps(rep["final_gate"]))
+    return final, rep
+
+
+def _safe_gate_counts(g, cleaner):
+    out = dict(g)
+    if "extended_by_rule" in out:
+        c = collections.Counter()
+        for k, v in out["extended_by_rule"].items():
+            c[cleaner.safe_label(k, "extended-rule")] += v
+        out["extended_by_rule"] = dict(c)
+    return out
+
+
+def _log_leak_report(rep):
+    # Structured, value-free findings go to the existing service run log.
+    summary = {k: rep[k] for k in ("stage", "total", "redacted", "dropped", "dropped_records", "by_rule", "findings")}
+    print("LEAK_REPORT " + json.dumps(summary, sort_keys=True), file=sys.stderr, flush=True)
+
+
 # ---------------------------------------------------------------- isolation, balance, counts
 def user_of(r):
     msgs = r.get("messages") or r.get("prompt")
@@ -732,15 +1239,30 @@ def run(a):
         raise PrepError(EXIT_EVAL, "locked eval sha mismatch at end")
     with open(os.path.join(a.out, "counts.json"), "w") as f:
         json.dump(counts, f, indent=1, sort_keys=True)
-    counts["gate"] = masker.gate(a.out, a.gitleaks)
-    with open(os.path.join(a.out, "counts.json"), "w") as f:
-        json.dump(counts, f, indent=1, sort_keys=True)
-    if not counts["gate"]["pass"]:
+    try:
+        counts["gate"], leak_report = clean_leak_gate(a.out, masker, a.gitleaks, leak_report_path(a.out), guard=guard)
+    except Exception:
         for fn in ("train_sft.jsonl", "dpo.jsonl"):
             p = os.path.join(a.out, fn)
             if os.path.exists(p):
                 os.remove(p)
-        raise PrepError(EXIT_GATE, "leak gate failed: " + json.dumps(counts["gate"]))
+        raise
+    counts["leak_report"] = {k: leak_report[k] for k in ("total", "occurrences", "redacted", "dropped", "dropped_records")}
+    if not skip and leak_report["dropped_records"]:
+        train = load_jsonl(os.path.join(a.out, "train_sft.jsonl"))
+        pairs = load_jsonl(os.path.join(a.out, "dpo.jsonl"))
+        counts.update(
+            train_rows=len(train),
+            dpo_rows=len(pairs),
+            train_by_area_label=table(train),
+            dpo_by_area_basis=table(pairs, "area", "basis"),
+        )
+        if not train or not pairs:
+            skip = True
+            counts["skip"] = True
+            counts["skip_reason"] = "no_safe_training_data"
+    with open(os.path.join(a.out, "counts.json"), "w") as f:
+        json.dump(counts, f, indent=1, sort_keys=True)
     with open(os.path.join(a.out, "state.next.json"), "w") as f:
         json.dump({"seen_ids": sorted(seen | ({r["_new_key"] for r in new_sft} if not skip else set()))}, f)
     files = [fn for fn in ("train_sft.jsonl", "dpo.jsonl", "counts.json", "state.next.json") if os.path.exists(os.path.join(a.out, fn))]

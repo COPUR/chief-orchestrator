@@ -19,9 +19,11 @@ import re
 import shutil
 import subprocess
 import tarfile
+import types
 import time
 from typing import Any, Callable, Sequence
 
+from .mask import _PATTERNS as LEGACY_SECRET_PATTERNS
 from .mask import mask
 
 LOCKED_EVAL_V2_SHA256 = "47c0ebdd5ea95a290222e6d092ea8c571f1e0de206409da629fcc2c97740fb45"
@@ -188,6 +190,13 @@ def format_turkish_telegram_summary(result: dict[str, Any]) -> str:
         f"kalan_runtime={result.get('remaining_runtimes', 0)} "
         f"drive={result.get('drive_upload', 'n/a')}"
     )
+    leaks = result.get("leak_report")
+    if isinstance(leaks, dict):
+        rules = ",".join(str(k) for k in list((leaks.get("by_rule") or {}).keys())[:5]) or "none"
+        text += (
+            f" sizinti={leaks.get('total', 0)} maskelenen={leaks.get('redacted', 0)}"
+            f" cikarilan={leaks.get('dropped', 0)} kurallar={rules}"
+        )
     return mask(text)[:MAX_TELEGRAM_SUMMARY_CHARS]
 
 
@@ -338,6 +347,104 @@ def run_ds_masker_gate(
     return {"ok": all_ok, "pass": all_ok, "dirs": results}
 
 
+def _clean_upload_data(
+    nightly_dir: pathlib.Path,
+    data_dir: pathlib.Path,
+    *,
+    scripts_dir: pathlib.Path,
+    masker_dir: pathlib.Path | None,
+    name_rules_path: pathlib.Path | None,
+    repos_list_path: pathlib.Path | None,
+    eval_path: pathlib.Path,
+    gitleaks_bin: str,
+    legacy: bool = False,
+    gitleaks_fn: Callable[[pathlib.Path], int] | None = None,
+    name_rules_patterns: Sequence[str] = (),
+) -> None:
+    """Apply the same remediation when the pre-upload scan finds a prepared-data match."""
+    spec = importlib.util.spec_from_file_location("nightly_prep_upload_clean", scripts_dir / "nightly_prep.py")
+    if not (spec and spec.loader):
+        return
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    staged = nightly_dir / "data"
+    report_path = nightly_dir.parent.parent / "upload_leak_report.json"
+    # The report stays outside the directory that is archived.
+    if legacy:
+        class LegacyMasker:
+            def __init__(self):
+                self.mk = types.SimpleNamespace(
+                    SCAN=[("LEGACY_SECRET", p) for p in LEGACY_SECRET_PATTERNS],
+                    SCAN_VALID={},
+                    RULES=[],
+                    mask_text=mask,
+                )
+                self.ext = [("TOKEN", EXTENDED_SECRET_RE, "<SECRET>")]
+                self.names = [
+                    ("NAME_RULE", re.compile(p, re.IGNORECASE), "<OWNER>")
+                    for p in name_rules_patterns if p
+                ]
+
+            def gate(self, d, _gitleaks):
+                r = run_triple_leak_gate(d, gitleaks_fn=gitleaks_fn, name_rules_patterns=name_rules_patterns)
+                return {
+                    "masker_scan": r["mask_hits"],
+                    "gitleaks": r["gitleaks_hits"],
+                    "extended_by_rule": {},
+                    "extended": r["extended_hits"] + r["name_rule_hits"],
+                    "pass": r["ok"],
+                }
+
+        masker = LegacyMasker()
+        patterns = []
+        guard = mod.EvalGuard(mod.load_jsonl(str(eval_path)), mask)
+    else:
+        repo_names = {l.strip() for l in repos_list_path.read_text(encoding="utf-8").splitlines() if l.strip()}
+        repo_names |= set(getattr(mod, "REMOTE_NAMES", set()))
+        masker = mod.Masker(str(masker_dir), str(name_rules_path), repo_names - {"mock"})
+        patterns = [re.compile(rf"\b{re.escape(rn)}\b", re.IGNORECASE) for rn in (repo_names - {"mock"}) if rn]
+        guard = mod.EvalGuard(mod.load_jsonl(str(eval_path)), masker.text)
+    before = {p.name: p.read_bytes() for p in staged.iterdir() if p.is_file()}
+    try:
+        mod.clean_leak_gate(
+            str(staged), masker, gitleaks_bin, str(report_path),
+            guard=guard, stage="upload", repo_patterns=patterns,
+        )
+    except mod.PrepError:
+        return
+    after = {p.name: p.read_bytes() for p in staged.iterdir() if p.is_file()}
+    changed = [name for name in after if before.get(name) != after[name]]
+    if not changed:
+        return
+    counts_path = staged / "counts.json"
+    if counts_path.exists():
+        counts = json.loads(counts_path.read_text(encoding="utf-8"))
+        if isinstance(counts, dict) and "train_rows" in counts:
+            train = mod.load_jsonl(str(staged / "train_sft.jsonl"))
+            pairs = mod.load_jsonl(str(staged / "dpo.jsonl"))
+            counts.update(
+                train_rows=len(train),
+                dpo_rows=len(pairs),
+                train_by_area_label=mod.table(train),
+                dpo_by_area_basis=mod.table(pairs, "area", "basis"),
+            )
+            counts_path.write_text(json.dumps(counts, indent=1, sort_keys=True), encoding="utf-8")
+            if "counts.json" not in changed:
+                changed.append("counts.json")
+    sums = staged / "SHA256SUMS"
+    if sums.exists():
+        lines = []
+        for line in sums.read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[1] in changed:
+                line = f"{hashlib.sha256((staged / parts[1]).read_bytes()).hexdigest()}  {parts[1]}"
+            lines.append(line)
+        sums.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        changed.append("SHA256SUMS")
+    for name in changed:
+        shutil.copy2(staged / name, data_dir / name)
+
+
 def build_upload_bundle(
     *,
     bundle_dir: pathlib.Path,
@@ -434,6 +541,41 @@ def build_upload_bundle(
     else:
         leak = run_triple_leak_gate(nightly_dir, gitleaks_fn=gitleaks_fn, name_rules_patterns=name_rules_patterns)
     if not leak["ok"]:
+        ds = masker_dir is not None and name_rules_path is not None and repos_list_path is not None
+        _clean_upload_data(
+            nightly_dir,
+            data_dir,
+            scripts_dir=scripts_dir,
+            masker_dir=masker_dir,
+            name_rules_path=name_rules_path,
+            repos_list_path=repos_list_path,
+            eval_path=eval_path,
+            gitleaks_bin=gitleaks_bin,
+            legacy=not ds,
+            gitleaks_fn=gitleaks_fn,
+            name_rules_patterns=name_rules_patterns,
+        )
+        if ds:
+            leak = run_ds_masker_gate(
+                nightly_dir,
+                scripts_dir=scripts_dir,
+                masker_dir=masker_dir,
+                name_rules_path=name_rules_path,
+                repos_list_path=repos_list_path,
+                gitleaks_bin=gitleaks_bin,
+            )
+        else:
+            leak = run_triple_leak_gate(nightly_dir, gitleaks_fn=gitleaks_fn, name_rules_patterns=name_rules_patterns)
+        if leak["ok"]:
+            upload_report = bundle_dir.parent / "upload_leak_report.json"
+            if upload_report.exists():
+                details = json.loads(upload_report.read_text(encoding="utf-8"))
+                if details.get("dropped_records"):
+                    for fname in ("train_sft.jsonl", "dpo.jsonl"):
+                        p = nightly_dir / "data" / fname
+                        if p.exists() and not p.read_text(encoding="utf-8").strip():
+                            return {"ok": False, "code": "skipped_night"}
+    if not leak["ok"]:
         return {"ok": False, "code": "aborted_upload_leak", "leak": leak}
 
     tgz_path = bundle_dir / "in.tgz"
@@ -499,7 +641,30 @@ def run_interface_nightly(
     """Execute INTERFACE 1-3 end-to-end with zero stubs and fail-closed gates."""
     now = clock or time.monotonic
 
+    def _with_leak_report(res: dict[str, Any]) -> dict[str, Any]:
+        reports = []
+        for name in ("leak_report.json", "upload_leak_report.json"):
+            p = run_dir / name
+            if p.is_file():
+                try:
+                    obj = json.loads(p.read_text(encoding="utf-8"))
+                    if isinstance(obj, dict):
+                        reports.append((name, obj))
+                except (OSError, ValueError):
+                    continue
+        if not reports:
+            return res
+        total = {"total": 0, "redacted": 0, "dropped": 0, "dropped_records": 0}
+        rules: dict[str, int] = {}
+        for _name, obj in reports:
+            for k in total:
+                total[k] += int(obj.get(k, 0))
+            for rule, count in (obj.get("by_rule") or {}).items():
+                rules[rule] = rules.get(rule, 0) + int(count)
+        return {**res, "leak_report": {**total, "by_rule": rules, "reports": [name for name, _obj in reports]}}
+
     def _notify_and_return(res: dict[str, Any]) -> dict[str, Any]:
+        res = _with_leak_report(res)
         if telegram_sender:
             telegram_sender(format_turkish_telegram_summary(res))
         return res
@@ -529,6 +694,10 @@ def run_interface_nightly(
         gitleaks_bin=gitleaks_bin,
     )
     if not bundle["ok"]:
+        if bundle["code"] == "skipped_night":
+            return _notify_and_return(
+                {"status": "skipped_night", "units_before": 0.0, "units_after": 0.0, "remaining_runtimes": 0, "drive_upload": "skipped"}
+            )
         return _notify_and_return({"status": bundle["code"], "leak": bundle.get("leak")})
 
     units_before = float(adapter.get_units())
@@ -624,9 +793,7 @@ def run_interface_nightly(
         "drive_upload": drive_status,
         "state_updated": state_updated,
     }
-    if telegram_sender:
-        telegram_sender(format_turkish_telegram_summary(out))
-    return out
+    return _notify_and_return(out)
 
 
 def _send_telegram_via_bridge(msg: str) -> None:
