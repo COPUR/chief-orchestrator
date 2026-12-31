@@ -128,8 +128,8 @@ def test_orch30_config_defaults_and_all_failure_modes_fallback_to_rules(tmp_path
     assert oq["answered_for_owner"] is False
 
     # 4) Advisory mode stays off without the owner approval + threshold
-    assert OWF.can_enable_advisory_mode(c_run, shadow_agreement=0.99, ali_approved=False)["advisory_mode"] is False
-    assert OWF.can_enable_advisory_mode(c_run, shadow_agreement=0.99, ali_approved=True)["advisory_mode"] is False  # threshold is None (TBD)
+    assert OWF.can_enable_advisory_mode(c_run, shadow_agreement=0.99, owner_approved=False)["advisory_mode"] is False
+    assert OWF.can_enable_advisory_mode(c_run, shadow_agreement=0.99, owner_approved=True)["advisory_mode"] is False  # threshold is None (TBD)
 
 
 def test_workflow_runs_decision_port_shadow_and_records_hash_linked_audit(tmp_path):

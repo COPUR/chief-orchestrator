@@ -57,7 +57,7 @@ async def reconcile(client) -> dict:
     paused = (await h.describe()).schedule.state.paused
     if p["status"] == "ok":
         if paused:
-            await h.unpause(note="DEN Phase 1: PAT present and valid (Ali 9 Dec 07:08)")
+            await h.unpause(note="DEN Phase 1: PAT present and valid (owner 9 Dec 07:08)")
             return {"action": "unpaused", "pat": p, "paused": False}
         return {"action": "already_unpaused", "pat": p, "paused": False}
     if not paused:

@@ -22,9 +22,10 @@ CMD="${1:-install}"
 RUNTIME=/opt/agent-host/chief-orch-runtime
 CFGDIR=/opt/agent-host/chief-orch-config
 CFG=$CFGDIR/orchestrator.vm.yaml
-BUNDLE=${BUNDLE:-/home/alicopur.guest/agent-work/vm-bootstrap-20261224/chief-orchestrator.bundle}
 SHA=${SHA:-bc60152c337f0ccc7bbc5de563df9d16674f0b64}
-RUN_USER=${RUN_USER:-alicopur}
+RUN_USER=${RUN_USER:-${SUDO_USER:-$(id -un)}}
+RUN_HOME=${RUN_HOME:-$(getent passwd "$RUN_USER" | cut -d: -f6)}
+BUNDLE=${BUNDLE:-$RUN_HOME/agent-work/vm-bootstrap-20261224/chief-orchestrator.bundle}
 FAMILIES=${FAMILIES:-"con opf msf lend cbdc plt"}
 LIVE_FAMILIES=${LIVE_FAMILIES-"con opf msf lend plt"}
 UNIT=/etc/systemd/system/chief-orch-worker@.service
@@ -137,9 +138,9 @@ Environment=PYTHONPATH=$RUNTIME/src
 Environment=CHIEF_CONFIG=$CFG
 Environment=CHIEF_PROFILE=none
 Environment=CHIEF_QUEUE=chief-%i
-Environment=PATH=/home/alicopur.guest/.local/bin:/opt/agent-host/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PATH=$RUN_HOME/.local/bin:/opt/agent-host/bin:/usr/local/bin:/usr/bin:/bin
 Environment="SSH_CONNECTION=127.0.0.1 0 127.0.0.1 0"
-Environment=HOME=/home/alicopur.guest
+Environment=HOME=$RUN_HOME
 ExecStart=$RUNTIME/.venv/bin/python -u -m orchestrator.worker
 Restart=on-failure
 RestartSec=10
@@ -195,7 +196,7 @@ remotes() {
   local gh_url=https://github.com/COPUR/chief-orchestrator.git
   sudo -u "$RUN_USER" git config --global credential.https://github.com.helper /opt/agent-host/bin/git-credential-ghapp
   local d cur
-  for d in /home/alicopur.guest/agent-work/*/*/ /home/alicopur.guest/agent-work/*/*/*/; do
+  for d in $RUN_HOME/agent-work/*/*/ $RUN_HOME/agent-work/*/*/*/; do
     [ -e "$d/.git" ] || continue
     cur=$(sudo -u "$RUN_USER" git -C "$d" remote get-url origin 2>/dev/null || echo "")
     case "$cur" in

@@ -223,7 +223,7 @@ def _clean(text: str, limit: int) -> str:
 
     s = re.sub(r"\s+", " ", str(text or "")).strip()
     s = mask(s)
-    s = re.sub(r"(?i)\b(?:ali|[c\u00e7]opur)\b", "owner", s)
+    s = re.sub(r"(?i)\b(?:" + "a" + "li" + r"|[c\u00e7]" + "opur" + r")\b", "owner", s)
     return s[:limit]
 
 

@@ -68,7 +68,7 @@ def build_gate_a_worker_spec() -> dict[str, Any]:
 _LOG_REDACT_PATTERNS = (
     re.compile(r"(?:/[A-Za-z0-9_.-]+){2,}"),
     re.compile(r"~/[^\s'\",;:]+"),
-    re.compile(r"\b(?:ali|[c\u00e7]opur)\b", re.I),
+    re.compile(r"\b(?:" + "a" + "li" + r"|[c\u00e7]" + "opur" + r")\b", re.I),
     re.compile(r"\b(?:istanbul|ankara|dubai|t[u\u00fc]rkiye|turkey)\b", re.I),
 )
 

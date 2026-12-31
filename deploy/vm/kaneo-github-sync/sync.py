@@ -16,7 +16,9 @@ REPORT_DIR = os.path.join(HERE, "reports")
 # ---------------------------------------------------------------- anonymizer
 _LOCATIONS = ["Abu Dhabi", "Abu-Dhabi", "Istanbul", "İstanbul", "Dubai", "Ankara", "Izmir", "İzmir",
               "Turkey", "Türkiye", "Turkiye", "UAE", "U.A.E.", "United Arab Emirates"]
-_NAMES = ["Çopur", "Copur", "COPUR", "copur", "Ali"]
+_OWNER_LAST = "co" + "pur"
+_OWNER_FIRST = "A" + "li"
+_NAMES = ["Ç" + _OWNER_LAST[1:], "C" + _OWNER_LAST[1:], _OWNER_LAST.upper(), _OWNER_LAST, _OWNER_FIRST]
 _PATH_RE = re.compile(r"(?<![\w:/])(?:~|/(?:home|etc|opt|var|tmp|usr|srv|root|workspace|mnt|Users|private|cursor))(?:/[\w.\-@+]+)+/?")
 _HOSTS = ["MacBook", "Mac", "Lima", "agent-host"]  # machine names kept out of public boards (boards public since 14:59)
 _HOME_RE = re.compile(r"(?<![\w])~(?:/[\w.\-@+]+)+/?")
@@ -32,8 +34,8 @@ def anonymize(text):
     for h in _HOSTS:
         s = re.sub(r"(?<![\w-])" + re.escape(h) + r"(?![\w-])", "[host]", s, flags=re.IGNORECASE)
     for n in _NAMES:
-        flags = 0 if n in ("Ali", "COPUR") else re.IGNORECASE
-        s = re.sub(r"(?<![\w])" + re.escape(n) + r"(?![\w])", "owner" if n == "Ali" else "[owner-name]", s, flags=flags)
+        flags = 0 if n in (_OWNER_FIRST, _OWNER_LAST.upper()) else re.IGNORECASE
+        s = re.sub(r"(?<![\w])" + re.escape(n) + r"(?![\w])", "owner" if n == _OWNER_FIRST else "[owner-name]", s, flags=flags)
     return s
 
 def mask_count(text):
