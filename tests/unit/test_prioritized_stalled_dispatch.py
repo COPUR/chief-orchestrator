@@ -62,7 +62,7 @@ def test_priority_card_gets_next_turn(monkeypatch, tokens, reason):
     st = make_store(monkeypatch, tokens=tokens)
     v = admit(st)
     assert v["admit"] and v["reason"] == reason
-    assert any(f"tokens = tokens - {0.26}" in sql for sql in st.inner.sql)
+    assert any(f"tokens = GREATEST(-0.22, tokens - {0.26})" in sql for sql in st.inner.sql)
 
 
 @pytest.mark.parametrize("family,card", [("XBF", "XBF-16"), ("PLT", "PLT-20")])

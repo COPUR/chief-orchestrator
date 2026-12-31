@@ -112,5 +112,5 @@ def test_calibrated_bucket_refills_at_target_and_keeps_savings(monkeypatch):
     assert QP.bucket_capacity(0.44, 0.02) == 1.12
 
     monkeypatch.setattr(QP, "_current_calibration", lambda: None)
-    assert QP.refill_rate(0.5, 1.0) == 0.25
+    assert QP.refill_rate(0.5, 1.0) == 0.5  # always the weekly target
     assert QP.bucket_capacity(0.44, 0.02) == 0.44

@@ -57,7 +57,7 @@ def test_negative_bucket_trickle_debits_full_cost_atomically(tier):
     assert v["admit"] and v["reason"] == "pace_trickle"
     debit = next(q for q in inner.sql if "WITH debit" in q)
     assert "pg_advisory_xact_lock" in debit
-    assert "tokens = tokens - 1.19" in debit
+    assert "tokens = GREATEST(-0.2, tokens - 1.19)" in debit
     assert "interval '20 minutes'" in debit
     assert "interval '60 seconds'" in debit  # shared startup reservation, including floored launches
     assert any("pace_trickle'" in q and "INSERT INTO" in q for q in inner.sql)
