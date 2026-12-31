@@ -315,6 +315,74 @@ class PgBudgetStore:
         return units
 
 
+FLOORED_RESERVATION_S = 60  # an admitted floored run may not have started its agy process yet
+FLOORED_RESERVATION_REASON = "floored_launch_reservation"
+
+
+def reserve_floored_launch(
+    *,
+    family: str,
+    card_key: str,
+    tier: str,
+    running_total: int,
+    consume: bool,
+    store: Any = None,
+) -> dict[str, Any]:
+    """Serialize RED floored T3/T4 launches across families.
+
+    Feeds of different families run on their own ticks, and an admitted agy process takes a
+    moment to appear in the process list. Without a shared reservation two floored T4 jobs (and
+    a minimum-progress T1/T2 run) could all pass the concurrency check in the same second.
+    The reservation is a row in quota_pace_events written under the same advisory lock the pace
+    keeper uses, so floored and paced launches see each other. Tier floors are not changed:
+    a refused job waits and is retried on a later tick.
+    """
+    tier_u = str(tier or "").upper()
+    limit = concurrency_limit("RED", tier_u) or 1
+    try:
+        from . import quota_pace as _qp
+
+        cal = _qp._current_calibration() or {}
+        if cal.get("concurrency_cap") is not None:
+            limit = min(limit, max(1, int(cal.get("concurrency_cap") or 1)))
+    except Exception:
+        pass
+    st = store or PgBudgetStore()
+    s = st.inner.schema
+    fam = str(family or "").upper().replace("'", "")
+    card = str(card_key or "").replace("'", "")
+    window = int(FLOORED_RESERVATION_S)
+    recent_sql = (
+        f"SELECT count(*) FROM {s}.quota_pace_events WHERE admitted "
+        f"AND ts > clock_timestamp() - interval '{window} seconds'"
+    )
+    out = st.inner._psql(
+        "BEGIN;"
+        f"SELECT pg_advisory_xact_lock(hashtext('{s}.quota_pace'));"
+        + recent_sql + ";"
+        "COMMIT;"
+    )
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    recent = int(lines[-1]) if lines and lines[-1].isdigit() else 0
+    busy = max(int(running_total or 0), recent)
+    if busy >= limit:
+        return {"admit": False, "wait": True, "reason": f"floored_concurrency:{busy}>={limit}", "limit": limit}
+    if not consume:
+        return {"admit": True, "wait": False, "reason": "floored_slot_available", "limit": limit}
+    out = st.inner._psql(
+        "BEGIN;"
+        f"SELECT pg_advisory_xact_lock(hashtext('{s}.quota_pace'));"
+        f"WITH ins AS (INSERT INTO {s}.quota_pace_events (family, card_key, tier, admitted, reason) "
+        f"SELECT '{fam}', '{card}', '{tier_u}', true, '{FLOORED_RESERVATION_REASON}' "
+        f"WHERE ({recent_sql}) < {int(limit)} RETURNING 1) SELECT count(*) FROM ins;"
+        "COMMIT;"
+    )
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    if not lines or lines[-1] != "1":
+        return {"admit": False, "wait": True, "reason": f"floored_concurrency:reservation>={limit}", "limit": limit}
+    return {"admit": True, "wait": False, "reason": "floored_reserved", "limit": limit}
+
+
 def evaluate_admission(decision: Mapping[str, Any], *, consume_pace: bool = False) -> dict[str, Any]:
     band = str(decision.get("quota_band") or "GREEN").upper()
     tier = str(decision.get("tier") or "").upper()
@@ -347,6 +415,26 @@ def evaluate_admission(decision: Mapping[str, Any], *, consume_pace: bool = Fals
         units_used_hour=float(units.get(tier, 0.0)),
         hourly_budget=budget,
     )
+    if (
+        verdict.get("admit")
+        and floored
+        and band == "RED"
+        and tier in ("T3", "T4")
+        and verdict.get("reason") == "within_budget"
+    ):
+        try:
+            slot = reserve_floored_launch(
+                family=str(decision.get("family") or ""),
+                card_key=str(decision.get("card_key") or ""),
+                tier=tier,
+                running_total=sum(int(v or 0) for v in running.values()),
+                consume=consume_pace,
+            )
+        except Exception:
+            slot = {"admit": True, "wait": False, "reason": "floored_reservation_unavailable"}
+        verdict["floored_slot"] = slot
+        if slot.get("wait"):
+            verdict.update({"admit": False, "wait": True, "reason": str(slot.get("reason"))})
     if verdict.get("admit") and not floored and band in ("RED", "AMBER"):
         from . import quota_pace as _qp
 
