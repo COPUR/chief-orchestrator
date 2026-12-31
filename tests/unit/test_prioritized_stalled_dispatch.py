@@ -183,8 +183,19 @@ def test_floored_and_ordinary_quota_waits_keep_release_behavior(monkeypatch, tie
     assert wf.board()["running"] == 0
 
 
-def test_temporal_keeps_priority_card_first_and_retries_through_dispatch(monkeypatch):
+@pytest.mark.parametrize("legacy_patches_disabled", [False, True])
+def test_temporal_keeps_priority_card_first_and_retries_through_dispatch(monkeypatch, legacy_patches_disabled):
     monkeypatch.setattr(W.workflow, "upsert_search_attributes", lambda *a, **kw: None)
+    if legacy_patches_disabled:
+        # A restarted long-lived chief memoizes the original patch ids as false.
+        real_patched = W.workflow.patched
+
+        def patched(patch_id, **kw):
+            if patch_id in ("chief-stalled-priority-queue-v1", "chief-stalled-priority-retain-v1-stable"):
+                return False
+            return real_patched(patch_id, **kw)
+
+        monkeypatch.setattr(W.workflow, "patched", patched)
     calls = []
     routed = []
 
