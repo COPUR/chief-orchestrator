@@ -20,6 +20,8 @@ ROLES = {
         "export.manifest",
         "export.upload",
         "runtime.sovereignty.check",
+        "runtime.teardown",
+        "runtime.teardown.verify",
     },
     "lead": {
         "read",
@@ -35,8 +37,18 @@ ROLES = {
         "export.approve",
         "export.upload",
         "runtime.sovereignty.check",
+        "runtime.teardown",
+        "runtime.teardown.verify",
     },
-    "trainer": {"read", "training.run", "pipeline.train", "export.upload", "runtime.sovereignty.check"},
+    "trainer": {
+        "read",
+        "training.run",
+        "pipeline.train",
+        "export.upload",
+        "runtime.sovereignty.check",
+        "runtime.teardown",
+        "runtime.teardown.verify",
+    },
 }
 
 

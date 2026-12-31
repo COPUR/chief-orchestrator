@@ -416,6 +416,17 @@ DEFAULTS = {
         "audit_log": "var/decision-llm/runtime-sovereignty-audit.jsonl",
         "io_budget": {"max_reads": 4, "max_writes": 2, "max_network_calls": 0, "max_latency_ms": 250},
     },
+    "runtime_teardown": {
+        "enabled": True,
+        "require_zero_remaining_files": True,
+        "overwrite_passes": 1,
+        "activity_timeout_s": 120,
+        "retry_max_attempts": 3,
+        "staging_root": "var/decision-llm/ephemeral-staging",
+        "evidence_dir": "var/decision-llm/teardown-evidence",
+        "audit_log": "var/decision-llm/runtime-teardown-audit.jsonl",
+        "io_budget": {"max_reads": 8, "max_writes": 16, "max_network_calls": 0, "max_latency_ms": 500},
+    },
     "subagent_sweep": {
         "enabled": False,
         "stall_minutes": 30,
@@ -545,6 +556,13 @@ def _apply_env(c, env):
         rs["attestation_file"] = str(env["CHIEF_RUNTIME_SOV_ATTESTATION_FILE"]).strip()
     if env.get("CHIEF_RUNTIME_SOV_AUDIT_LOG"):
         rs["audit_log"] = str(env["CHIEF_RUNTIME_SOV_AUDIT_LOG"]).strip()
+    rtd = c["runtime_teardown"]
+    if env.get("CHIEF_RUNTIME_TEARDOWN_STAGING_ROOT"):
+        rtd["staging_root"] = str(env["CHIEF_RUNTIME_TEARDOWN_STAGING_ROOT"]).strip()
+    if env.get("CHIEF_RUNTIME_TEARDOWN_EVIDENCE_DIR"):
+        rtd["evidence_dir"] = str(env["CHIEF_RUNTIME_TEARDOWN_EVIDENCE_DIR"]).strip()
+    if env.get("CHIEF_RUNTIME_TEARDOWN_AUDIT_LOG"):
+        rtd["audit_log"] = str(env["CHIEF_RUNTIME_TEARDOWN_AUDIT_LOG"]).strip()
 
 
 def _validate(c):
@@ -591,6 +609,7 @@ def _validate(c):
     _validate_anonymization(c)
     _validate_export_manifest(c)
     _validate_runtime_sovereignty(c)
+    _validate_runtime_teardown(c)
     _validate_subagent_sweep(c)
     seen = set()
     for r in c["repos"]:
@@ -885,6 +904,27 @@ def _validate_runtime_sovereignty(c):
          "runtime_sovereignty.io_budget.max_network_calls must be 0")
 
 
+def _validate_runtime_teardown(c):
+    rt = c["runtime_teardown"]
+    _req(isinstance(rt.get("enabled"), bool), "runtime_teardown.enabled must be true or false")
+    _req(rt.get("require_zero_remaining_files") is True,
+         "runtime_teardown.require_zero_remaining_files must stay true")
+    _req(type(rt.get("overwrite_passes")) is int and 1 <= rt["overwrite_passes"] <= 5,
+         "runtime_teardown.overwrite_passes must be integer 1..5")
+    _req(type(rt.get("activity_timeout_s")) is int and 10 <= rt["activity_timeout_s"] <= 3600,
+         "runtime_teardown.activity_timeout_s must be integer 10..3600")
+    _req(type(rt.get("retry_max_attempts")) is int and 1 <= rt["retry_max_attempts"] <= 10,
+         "runtime_teardown.retry_max_attempts must be integer 1..10")
+    for pk in ("staging_root", "evidence_dir", "audit_log"):
+        _req(isinstance(rt.get(pk), str) and bool(rt[pk].strip()),
+             f"runtime_teardown.{pk} must be a non-empty path string")
+    ib = rt["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(type(ib.get(k)) is int and ib[k] >= 1, f"runtime_teardown.io_budget.{k} must be integer >= 1")
+    _req(type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+         "runtime_teardown.io_budget.max_network_calls must be 0")
+
+
 def _validate_subagent_sweep(c):
     sw = c["subagent_sweep"]
     _req(isinstance(sw.get("enabled"), bool), "subagent_sweep.enabled must be true or false")
@@ -1156,6 +1196,9 @@ def load(path=None, env=None) -> dict:
     rs = c["runtime_sovereignty"]
     rs["attestation_file"] = _abs(rs["attestation_file"])
     rs["audit_log"] = _abs(rs["audit_log"])
+    rtd = c["runtime_teardown"]
+    for k in ("staging_root", "evidence_dir", "audit_log"):
+        rtd[k] = _abs(rtd[k])
     sw = c["subagent_sweep"]
     for k in ("state_file", "dataset_dir", "economy_file"):
         sw[k] = _abs(sw[k])
