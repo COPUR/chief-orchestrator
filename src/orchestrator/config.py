@@ -392,6 +392,15 @@ DEFAULTS = {
         "wipe_log": "var/decision-llm/wipe-audit.jsonl",
         "io_budget": {"max_reads": 10, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
     },
+    "export_manifest": {
+        "enabled": True,
+        "require_second_approver": False,
+        "signing_key_ref": "env:EXPORT_MANIFEST_SIGNING_KEY",
+        "key_version": "v1",
+        "audit_log": "var/decision-llm/export-manifest-audit.jsonl",
+        "manifest_filename": "export-manifest.signed.json",
+        "io_budget": {"max_reads": 32, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
+    },
     "subagent_sweep": {
         "enabled": False,
         "stall_minutes": 30,
@@ -550,6 +559,7 @@ def _validate(c):
     _validate_decision_pipeline(c)
     _validate_arena(c)
     _validate_anonymization(c)
+    _validate_export_manifest(c)
     _validate_subagent_sweep(c)
     seen = set()
     for r in c["repos"]:
@@ -787,6 +797,23 @@ def _validate_anonymization(c):
         _req(type(ib.get(k)) is int and ib[k] >= 1, f"anonymization.io_budget.{k} must be integer >= 1")
     _req(type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
          "anonymization.io_budget.max_network_calls must be 0")
+
+
+def _validate_export_manifest(c):
+    em = c["export_manifest"]
+    _req(isinstance(em.get("enabled"), bool), "export_manifest.enabled must be true or false")
+    _req(isinstance(em.get("require_second_approver"), bool),
+         "export_manifest.require_second_approver must be true or false")
+    _req(isinstance(em.get("key_version"), str) and bool(em["key_version"].strip()),
+         "export_manifest.key_version must be non-empty string")
+    _req(isinstance(em.get("manifest_filename"), str) and bool(em["manifest_filename"].strip())
+         and "/" not in em["manifest_filename"],
+         "export_manifest.manifest_filename must be a bare filename")
+    ib = em["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(type(ib.get(k)) is int and ib[k] >= 1, f"export_manifest.io_budget.{k} must be integer >= 1")
+    _req(type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+         "export_manifest.io_budget.max_network_calls must be 0")
 
 
 def _validate_subagent_sweep(c):
@@ -1055,6 +1082,8 @@ def load(path=None, env=None) -> dict:
     an = c["anonymization"]
     an["export_dir"] = _abs(an["export_dir"])
     an["wipe_log"] = _abs(an["wipe_log"])
+    em = c["export_manifest"]
+    em["audit_log"] = _abs(em["audit_log"])
     sw = c["subagent_sweep"]
     for k in ("state_file", "dataset_dir", "economy_file"):
         sw[k] = _abs(sw[k])

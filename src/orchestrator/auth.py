@@ -17,6 +17,8 @@ ROLES = {
         "pipeline.tag",
         "pipeline.mask",
         "pipeline.shadow",
+        "export.manifest",
+        "export.upload",
     },
     "lead": {
         "read",
@@ -28,8 +30,11 @@ ROLES = {
         "pipeline.label",
         "pipeline.mask",
         "pipeline.eval",
+        "export.manifest",
+        "export.approve",
+        "export.upload",
     },
-    "trainer": {"read", "training.run", "pipeline.train"},
+    "trainer": {"read", "training.run", "pipeline.train", "export.upload"},
 }
 
 
