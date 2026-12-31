@@ -205,14 +205,24 @@ def load_conversations(cdir: pathlib.Path, *, since: float) -> dict[str, dict[st
 # ---------------------------------------------------------------- calibration math
 
 
+SNAPSHOT_JITTER_PCT = 1.0  # reported remaining quota can fluctuate by one rounding point
+
+
 def cumulative_drop(series: list[tuple[float, float]]) -> list[tuple[float, float]]:
-    """Cumulative consumed percentage; increases of remaining (window resets) are ignored."""
+    """Cumulative consumed percentage.
+
+    A one-point upward fluctuation is rounding noise and cancels the preceding or following
+    drop; counting only the drops would report consumption while the host is idle. A larger
+    increase is a window reset and is ignored.
+    """
     res = []
     c = 0.0
     prev = None
     for ts, rem in series:
-        if prev is not None and prev - rem > 0:
-            c += prev - rem
+        if prev is not None:
+            change = prev - rem
+            if change > 0 or (change < 0 and -change <= SNAPSHOT_JITTER_PCT):
+                c += change
         prev = rem
         res.append((ts, c))
     return res
@@ -233,7 +243,7 @@ def weekly_pct_per_million(weekly: list[tuple[float, float]], gens: Iterable[tup
         return {"pct_per_million": None, "drop": 0.0, "tokens": 0}
     t0, c0 = inside[0]
     t1, c1 = inside[-1]
-    drop = c1 - c0
+    drop = max(0.0, c1 - c0)
     tokens = sum(tok for ts, _tier, tok in gens if t0 <= ts < t1)
     if tokens < MIN_TOKENS_FOR_RATIO or drop <= 0:
         return {"pct_per_million": None, "drop": drop, "tokens": tokens}
