@@ -31,7 +31,7 @@ from temporalio.exceptions import ApplicationError
 with workflow.unsafe.imports_passed_through():
     from ..mask import mask as _mask
     from . import masking as _dl_masking
-    from . import rbac
+    from . import rbac, sovereignty_audit
 
 SCHEMA_VERSION = "runtime-teardown-evidence-v1"
 GENESIS_HASH = "0" * 64
@@ -430,6 +430,17 @@ def verify_zero_remaining_files(
             "evidence_path": _mask(str(evidence_path)),
             "actor": actor_user,
         },
+    )
+    sovereignty_audit.record_if_configured(
+        cfg,
+        run_id=safe_run_id,
+        step="teardown",
+        actor=actor,
+        content_sha256=evidence_sha,
+        target=str(session_name),
+        outcome="succeeded",
+        session_name=str(session_name),
+        metadata={"remaining_total": 0, "workload_failed": bool(workload_failed)},
     )
     latency_ms = (time.monotonic() - t0) * 1000.0
     io_usage = _enforce_io_budget(rt_cfg["io_budget"], reads=reads, writes=2, latency_ms=latency_ms)

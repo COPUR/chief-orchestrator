@@ -10,7 +10,7 @@ import os
 import pathlib
 import subprocess
 
-from . import masking, rbac
+from . import masking, rbac, sovereignty_audit
 
 log = logging.getLogger("chief.decision_llm.training")
 
@@ -96,12 +96,20 @@ def _verify_masked_dataset(job: TrainingJob) -> dict:
 class ColabCliAdapter(TrainingPort):
     """Wraps official google-colab-cli (`colab`) for Colab Pro+ background sessions."""
 
-    def __init__(self, training_cfg: dict, *, run=None, artifact_dir: str | pathlib.Path | None = None):
+    def __init__(
+        self,
+        training_cfg: dict,
+        *,
+        run=None,
+        artifact_dir: str | pathlib.Path | None = None,
+        sovereignty_cfg: dict | None = None,
+    ):
         self.cfg = training_cfg
         self.colab_cfg = training_cfg["colab"]
         self.cli = os.path.expanduser(self.colab_cfg["cli_bin"])
         self.run = run or self._default_run
         self.artifact_dir = pathlib.Path(artifact_dir or self.colab_cfg["artifact_dir"])
+        self.sovereignty_cfg = sovereignty_cfg
 
     @staticmethod
     def _default_run(cmd, timeout=120, env=None):
@@ -165,9 +173,33 @@ class ColabCliAdapter(TrainingPort):
         excerpt = ""
         try:
             gpu_used = self._start_with_fallback(session)
+            ds_sha, ds_bytes = sovereignty_audit.compute_file_sha256(job.dataset_path)
             rc_up, _, err_up = self._exec_cli(["upload", "-s", session, job.dataset_path, "masked_decisions.jsonl"])
             if rc_up != 0:
+                sovereignty_audit.record_if_configured(
+                    self.sovereignty_cfg,
+                    run_id=job.run_id,
+                    step="upload",
+                    actor=actor,
+                    content_sha256=ds_sha,
+                    target="masked_decisions.jsonl",
+                    outcome="failed",
+                    byte_count=ds_bytes,
+                    session_name=session,
+                )
                 raise RuntimeError(f"upload failed: {err_up}")
+            sovereignty_audit.record_if_configured(
+                self.sovereignty_cfg,
+                run_id=job.run_id,
+                step="upload",
+                actor=actor,
+                content_sha256=ds_sha,
+                target="masked_decisions.jsonl",
+                outcome="succeeded",
+                byte_count=ds_bytes,
+                session_name=session,
+                metadata={"gpu": gpu_used, "base_model": job.base_model},
+            )
             exec_args = ["exec", "-s", session]
             if self.colab_cfg.get("background", True):
                 exec_args.append("--background")
@@ -184,9 +216,26 @@ class ColabCliAdapter(TrainingPort):
                 units_used = float(meta.get("units_used", job.estimated_units))
             except ValueError:
                 units_used = float(job.estimated_units)
-            rc_dl, _, err_dl = self._exec_cli(["download", "-s", session, "adapter.gguf", str(run_artifacts / "adapter.gguf")])
+            adapter_dest = run_artifacts / "adapter.gguf"
+            rc_dl, _, err_dl = self._exec_cli(["download", "-s", session, "adapter.gguf", str(adapter_dest)])
             if rc_dl != 0:
                 raise RuntimeError(f"download failed: {err_dl}")
+            if adapter_dest.is_file():
+                dl_sha, dl_bytes = sovereignty_audit.compute_file_sha256(adapter_dest)
+            else:
+                dl_sha, dl_bytes = sovereignty_audit.compute_sha256_bytes(b""), 0
+            sovereignty_audit.record_if_configured(
+                self.sovereignty_cfg,
+                run_id=job.run_id,
+                step="download",
+                actor=actor,
+                content_sha256=dl_sha,
+                target="adapter.gguf",
+                outcome="succeeded",
+                byte_count=dl_bytes,
+                session_name=session,
+                metadata={"gpu": gpu_used, "units_used": units_used},
+            )
         finally:
             self.stop(session)
 

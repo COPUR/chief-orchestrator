@@ -112,7 +112,7 @@ def run_training_activity(
         )
     if adapter is None:
         if tr_cfg["adapter"] == "colab_cli":
-            adapter = training.ColabCliAdapter(tr_cfg)
+            adapter = training.ColabCliAdapter(tr_cfg, sovereignty_cfg=cfg)
         else:
             adapter = training.FakeTrainingAdapter(tr_cfg)
     return adapter.run_training(job, actor=actor)

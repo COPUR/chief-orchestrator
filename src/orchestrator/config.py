@@ -427,6 +427,14 @@ DEFAULTS = {
         "audit_log": "var/decision-llm/runtime-teardown-audit.jsonl",
         "io_budget": {"max_reads": 8, "max_writes": 16, "max_network_calls": 0, "max_latency_ms": 500},
     },
+    "sovereignty_audit": {
+        "enabled": True,
+        "store_file": "var/decision-llm/sovereignty-aaa-audit.jsonl",
+        "retention_days": 365,
+        "max_query_limit": 200,
+        "required_steps": ["access", "upload", "download", "teardown"],
+        "io_budget": {"max_reads": 8, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
+    },
     "subagent_sweep": {
         "enabled": False,
         "stall_minutes": 30,
@@ -563,6 +571,13 @@ def _apply_env(c, env):
         rtd["evidence_dir"] = str(env["CHIEF_RUNTIME_TEARDOWN_EVIDENCE_DIR"]).strip()
     if env.get("CHIEF_RUNTIME_TEARDOWN_AUDIT_LOG"):
         rtd["audit_log"] = str(env["CHIEF_RUNTIME_TEARDOWN_AUDIT_LOG"]).strip()
+    sa = c["sovereignty_audit"]
+    if env.get("CHIEF_SOVEREIGNTY_AUDIT_STORE_FILE"):
+        sa["store_file"] = str(env["CHIEF_SOVEREIGNTY_AUDIT_STORE_FILE"]).strip()
+    if "CHIEF_SOVEREIGNTY_AUDIT_RETENTION_DAYS" in env:
+        sa["retention_days"] = _int(env, "CHIEF_SOVEREIGNTY_AUDIT_RETENTION_DAYS", sa["retention_days"])
+    if "CHIEF_SOVEREIGNTY_AUDIT_MAX_QUERY_LIMIT" in env:
+        sa["max_query_limit"] = _int(env, "CHIEF_SOVEREIGNTY_AUDIT_MAX_QUERY_LIMIT", sa["max_query_limit"])
 
 
 def _validate(c):
@@ -610,6 +625,7 @@ def _validate(c):
     _validate_export_manifest(c)
     _validate_runtime_sovereignty(c)
     _validate_runtime_teardown(c)
+    _validate_sovereignty_audit(c)
     _validate_subagent_sweep(c)
     seen = set()
     for r in c["repos"]:
@@ -925,6 +941,25 @@ def _validate_runtime_teardown(c):
          "runtime_teardown.io_budget.max_network_calls must be 0")
 
 
+def _validate_sovereignty_audit(c):
+    sa = c["sovereignty_audit"]
+    _req(sa.get("enabled") is True, "sovereignty_audit.enabled must stay true for AAA data sovereignty")
+    _req(isinstance(sa.get("store_file"), str) and bool(sa["store_file"].strip()),
+         "sovereignty_audit.store_file must be a non-empty path string")
+    _req(type(sa.get("retention_days")) is int and 30 <= sa["retention_days"] <= 3650,
+         "sovereignty_audit.retention_days must be integer 30..3650")
+    _req(type(sa.get("max_query_limit")) is int and 1 <= sa["max_query_limit"] <= 1000,
+         "sovereignty_audit.max_query_limit must be integer 1..1000")
+    req_steps = sa.get("required_steps")
+    _req(isinstance(req_steps, list) and req_steps == ["access", "upload", "download", "teardown"],
+         "sovereignty_audit.required_steps must equal ['access', 'upload', 'download', 'teardown']")
+    ib = sa["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(type(ib.get(k)) is int and ib[k] >= 1, f"sovereignty_audit.io_budget.{k} must be integer >= 1")
+    _req(type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+         "sovereignty_audit.io_budget.max_network_calls must be 0")
+
+
 def _validate_subagent_sweep(c):
     sw = c["subagent_sweep"]
     _req(isinstance(sw.get("enabled"), bool), "subagent_sweep.enabled must be true or false")
@@ -1199,6 +1234,8 @@ def load(path=None, env=None) -> dict:
     rtd = c["runtime_teardown"]
     for k in ("staging_root", "evidence_dir", "audit_log"):
         rtd[k] = _abs(rtd[k])
+    sa = c["sovereignty_audit"]
+    sa["store_file"] = _abs(sa["store_file"])
     sw = c["subagent_sweep"]
     for k in ("state_file", "dataset_dir", "economy_file"):
         sw[k] = _abs(sw[k])
