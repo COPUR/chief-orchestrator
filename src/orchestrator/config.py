@@ -401,6 +401,21 @@ DEFAULTS = {
         "manifest_filename": "export-manifest.signed.json",
         "io_budget": {"max_reads": 32, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
     },
+    "runtime_sovereignty": {
+        "enabled": True,
+        "enforce_on_training": False,
+        "require_dedicated_runtime": True,
+        "dedicated_project_id": "dm-sov-dedicated-prod",
+        "approved_regions": ["eu-west-1", "eu-central-1", "me-central-1"],
+        "required_sharing": "owner_only",
+        "allowed_owner_principals": ["owner-principal"],
+        "require_mfa": True,
+        "allowed_auth_methods": ["oauth2_mfa", "hardware_key_mfa", "oidc_pkce_mfa"],
+        "max_principals": 1,
+        "attestation_file": "var/decision-llm/runtime-attestation.json",
+        "audit_log": "var/decision-llm/runtime-sovereignty-audit.jsonl",
+        "io_budget": {"max_reads": 4, "max_writes": 2, "max_network_calls": 0, "max_latency_ms": 250},
+    },
     "subagent_sweep": {
         "enabled": False,
         "stall_minutes": 30,
@@ -515,6 +530,21 @@ def _apply_env(c, env):
                 c["decision_pipeline"]["stratified_eval"]["per_area_regression_threshold_pct"] = float(raw_thr)
             except ValueError:
                 raise ConfigError("CHIEF_EVAL_AREA_REGRESSION_PCT must be a float")
+    rs = c["runtime_sovereignty"]
+    if "CHIEF_RUNTIME_SOV_APPROVED_REGIONS" in env:
+        rs["approved_regions"] = [
+            tok.strip() for tok in str(env["CHIEF_RUNTIME_SOV_APPROVED_REGIONS"]).split(",") if tok.strip()
+        ]
+    if env.get("CHIEF_RUNTIME_SOV_PROJECT_ID"):
+        rs["dedicated_project_id"] = str(env["CHIEF_RUNTIME_SOV_PROJECT_ID"]).strip()
+    if "CHIEF_RUNTIME_SOV_OWNER_PRINCIPALS" in env:
+        rs["allowed_owner_principals"] = [
+            tok.strip() for tok in str(env["CHIEF_RUNTIME_SOV_OWNER_PRINCIPALS"]).split(",") if tok.strip()
+        ]
+    if env.get("CHIEF_RUNTIME_SOV_ATTESTATION_FILE"):
+        rs["attestation_file"] = str(env["CHIEF_RUNTIME_SOV_ATTESTATION_FILE"]).strip()
+    if env.get("CHIEF_RUNTIME_SOV_AUDIT_LOG"):
+        rs["audit_log"] = str(env["CHIEF_RUNTIME_SOV_AUDIT_LOG"]).strip()
 
 
 def _validate(c):
@@ -560,6 +590,7 @@ def _validate(c):
     _validate_arena(c)
     _validate_anonymization(c)
     _validate_export_manifest(c)
+    _validate_runtime_sovereignty(c)
     _validate_subagent_sweep(c)
     seen = set()
     for r in c["repos"]:
@@ -814,6 +845,44 @@ def _validate_export_manifest(c):
         _req(type(ib.get(k)) is int and ib[k] >= 1, f"export_manifest.io_budget.{k} must be integer >= 1")
     _req(type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
          "export_manifest.io_budget.max_network_calls must be 0")
+
+
+_STRONG_RUNTIME_AUTH_METHODS = frozenset({"oauth2_mfa", "hardware_key_mfa", "oidc_pkce_mfa", "webauthn_mfa"})
+_REGION_ID_RE = re.compile(r"^[a-z]{2,6}-[a-z0-9-]+-[0-9]{1,2}$")
+
+
+def _validate_runtime_sovereignty(c):
+    rs = c["runtime_sovereignty"]
+    _req(isinstance(rs.get("enabled"), bool), "runtime_sovereignty.enabled must be true or false")
+    _req(isinstance(rs.get("enforce_on_training"), bool),
+         "runtime_sovereignty.enforce_on_training must be true or false")
+    _req(rs.get("require_dedicated_runtime") is True,
+         "runtime_sovereignty.require_dedicated_runtime must stay true")
+    _req(isinstance(rs.get("dedicated_project_id"), str)
+         and NAME_RE.match(rs["dedicated_project_id"].strip()) is not None,
+         "runtime_sovereignty.dedicated_project_id must be a safe non-empty project identifier")
+    regs = rs.get("approved_regions")
+    _req(isinstance(regs, list) and len(regs) >= 1
+         and all(isinstance(r, str) and _REGION_ID_RE.match(r.strip()) is not None for r in regs),
+         "runtime_sovereignty.approved_regions must be a non-empty list of valid region identifiers")
+    _req(rs.get("required_sharing") == "owner_only",
+         "runtime_sovereignty.required_sharing must be owner_only")
+    owners = rs.get("allowed_owner_principals")
+    _req(isinstance(owners, list) and len(owners) >= 1
+         and all(isinstance(p, str) and NAME_RE.match(p.strip()) is not None for p in owners),
+         "runtime_sovereignty.allowed_owner_principals must be a non-empty list of safe principal identifiers")
+    _req(rs.get("require_mfa") is True, "runtime_sovereignty.require_mfa must stay true")
+    methods = rs.get("allowed_auth_methods")
+    _req(isinstance(methods, list) and len(methods) >= 1
+         and all(isinstance(m, str) and m in _STRONG_RUNTIME_AUTH_METHODS for m in methods),
+         "runtime_sovereignty.allowed_auth_methods must contain only strong MFA authentication methods")
+    _req(type(rs.get("max_principals")) is int and rs["max_principals"] == 1,
+         "runtime_sovereignty.max_principals must be 1 for owner-only access")
+    ib = rs["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(type(ib.get(k)) is int and ib[k] >= 1, f"runtime_sovereignty.io_budget.{k} must be integer >= 1")
+    _req(type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+         "runtime_sovereignty.io_budget.max_network_calls must be 0")
 
 
 def _validate_subagent_sweep(c):
@@ -1084,6 +1153,9 @@ def load(path=None, env=None) -> dict:
     an["wipe_log"] = _abs(an["wipe_log"])
     em = c["export_manifest"]
     em["audit_log"] = _abs(em["audit_log"])
+    rs = c["runtime_sovereignty"]
+    rs["attestation_file"] = _abs(rs["attestation_file"])
+    rs["audit_log"] = _abs(rs["audit_log"])
     sw = c["subagent_sweep"]
     for k in ("state_file", "dataset_dir", "economy_file"):
         sw[k] = _abs(sw[k])

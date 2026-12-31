@@ -235,6 +235,58 @@ def test_training_gate_and_check_cli_script_block_run_on_sovereignty_failure(tmp
 
     env = {"PYTHONPATH": str(ROOT / "src")}
 
+    # Direct in-process run_cli coverage for success, blocked (rc=2), and RBAC/policy error (rc=3)
+    rc_direct_ok, rep_direct_ok = RS.run_cli(
+        [
+            "--config",
+            str(cfg_file),
+            "--snapshot",
+            str(snap_ok_path),
+            "--run-id",
+            "direct-ok",
+            "--actor-user",
+            "owner-lead",
+            "--actor-role",
+            "lead",
+        ],
+        env={},
+    )
+    assert rc_direct_ok == 0 and rep_direct_ok["allowed"] is True
+
+    rc_direct_bad, rep_direct_bad = RS.run_cli(
+        [
+            "--config",
+            str(cfg_file),
+            "--snapshot",
+            str(snap_bad_path),
+            "--run-id",
+            "direct-bad",
+            "--actor-user",
+            "owner-lead",
+            "--actor-role",
+            "lead",
+        ],
+        env={},
+    )
+    assert rc_direct_bad == 2 and rep_direct_bad["reason_code"] == "region_unapproved"
+
+    rc_direct_rbac, rep_direct_rbac = RS.run_cli(
+        [
+            "--config",
+            str(cfg_file),
+            "--snapshot",
+            str(snap_ok_path),
+            "--run-id",
+            "direct-rbac",
+            "--actor-user",
+            "viewer-1",
+            "--actor-role",
+            "viewer",
+        ],
+        env={},
+    )
+    assert rc_direct_rbac == 3 and rep_direct_rbac["reason_code"] == "policy_or_rbac_error"
+
     # 1. CLI passes with exit 0 on compliant snapshot
     proc_ok = subprocess.run(
         [
@@ -357,6 +409,42 @@ def test_rbac_io_budget_missing_snapshot_and_audit_tamper_detection(tmp_path):
             run_id="run-corrupt",
         )
     assert exc_corrupt.value.reason_code == "attestation_corrupt"
+
+    list_json_path = tmp_path / "list.json"
+    list_json_path.write_text("[1, 2, 3]", encoding="utf-8")
+    cfg["runtime_sovereignty"]["attestation_file"] = str(list_json_path)
+    with pytest.raises(RS.RuntimeAccessBlockedError) as exc_list:
+        RS.verify_and_gate_runtime(
+            cfg,
+            runtime_snapshot=None,
+            actor={"user": "orch-1", "role": "orchestrator"},
+            run_id="run-list",
+        )
+    assert exc_list.value.reason_code == "attestation_corrupt"
+
+    # Disabled policy, empty principals, and malformed principal entry also fail closed
+    cfg_dis = cfg_mod.load(None, env={})
+    cfg_dis["runtime_sovereignty"]["audit_log"] = str(tmp_path / "dis-audit.jsonl")
+    cfg_dis["runtime_sovereignty"]["enabled"] = False
+    with pytest.raises(RS.RuntimeAccessBlockedError) as exc_dis:
+        RS.verify_and_gate_runtime(
+            cfg_dis,
+            runtime_snapshot=snap,
+            actor={"user": "owner-lead", "role": "lead"},
+            run_id="run-dis",
+        )
+    assert exc_dis.value.reason_code == "policy_disabled"
+
+    cfg_dis["runtime_sovereignty"]["enabled"] = True
+    for bad_princ in ([], ["not-a-dict"]):
+        with pytest.raises(RS.RuntimeAccessBlockedError) as exc_princ:
+            RS.verify_and_gate_runtime(
+                cfg_dis,
+                runtime_snapshot=_compliant_snapshot(principals=bad_princ),  # type: ignore[arg-type]
+                actor={"user": "owner-lead", "role": "lead"},
+                run_id="run-bad-princ",
+            )
+        assert exc_princ.value.reason_code == "unauthorized_principal"
 
     # I/O budget overrun fails closed
     cfg["runtime_sovereignty"]["io_budget"]["max_writes"] = 0
