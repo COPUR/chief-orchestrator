@@ -7,12 +7,15 @@ carries ``input_tokens``, ``cache_read_tokens`` and ``output_tokens``; their sum
 current dispatch is the session's token usage (the same figure that reached 28.9M on ELMS-70).
 
 A session is terminated when it exceeds its tier's token or wall-clock ceiling (defaults calibrated
-from the p95 of successful historical runs), or when the stall watchdog sees it waiting on / polling
-background work (``schedule`` timers, "running as a background task") without file or commit progress.
+from the p95 of successful historical runs), or when the stall watchdog detects CI or background-task
+polling, repeated or near-identical tool calls, or high token growth or token rate without file or
+commit progress.
 """
 from __future__ import annotations
 
 import datetime as dt
+import re
+from collections import Counter
 import json
 import os
 import pathlib
@@ -36,12 +39,76 @@ MODEL_TIER = {
     "gemini-4-neon-high": "T3",
     "gemini-4-neon-xhigh": "T4",
 }
-# Stall watchdog defaults.
-DEFAULT_STALL = {
-    "poll_repeats": 3,        # schedule/background waits since last file or commit progress
-    "poll_idle_s": 360,       # ...and no such progress for at least this long
+# Stall watchdog defaults. Thresholds were checked against all successful historical transcripts.
+DEFAULT_STALL: dict[str, Any] = {
     "silence_s": 720,         # no new transcript step at all for this long (successful max gap 11.3 min)
 }
+CI_POLL_RE = re.compile(
+    r"(pr checks|statuscheckrollup|run view|run watch|run list|check-runs|actions/runs|actions/jobs|github actions|\bci\b)",
+    re.I,
+)
+# Polling alone is common in successful sessions near their end. Each rule therefore combines
+# polling or repetition with continued token use and no workspace change.
+STALL_RULES: list[dict[str, Any]] = [
+    {
+        "name": "repeated CI polling after background waits",
+        "reason": "stall_polling",
+        "min": {"ci": 6, "timers_total": 5, "tokens": 20_000_000, "polls": 2},
+    },
+    {
+        "name": "prolonged polling without workspace change",
+        "reason": "stall_polling",
+        "min": {"waited": 840, "polls": 2},
+        "tiers": ["T1", "T2"],
+    },
+    {
+        "name": "repeated identical or near-identical tool calls",
+        "reason": "stall_repeated_tools",
+        "min": {"similar": 4, "timers_total": 5, "polls": 1},
+        "tiers": ["T1"],
+    },
+    {
+        "name": "repeated tool calls during prolonged polling",
+        "reason": "stall_repeated_tools",
+        "min": {"repeated": 4, "waited": 360, "polls": 2},
+        "tiers": ["T1"],
+    },
+    {
+        "name": "token growth across repeated CI waits",
+        "reason": "stall_token_growth",
+        "min": {"since": 1_000_000, "ci_total": 8, "timers_total": 8, "polls": 1},
+    },
+    {
+        "name": "token growth without workspace change",
+        "reason": "stall_token_growth",
+        "min": {"since": 7_500_000, "idle": 120},
+        "tiers": ["T1", "T2", "T3"],
+    },
+    {
+        "name": "token growth without workspace change",
+        "reason": "stall_token_growth",
+        "min": {"since": 10_500_000, "idle": 120},
+        "tiers": ["T4"],
+    },
+    {
+        "name": "high token rate during prolonged polling",
+        "reason": "stall_token_rate",
+        "min": {"rate": 700_000, "waited": 360, "polls": 2, "idle": 360},
+        "tiers": ["T1", "T2", "T3"],
+    },
+    {
+        "name": "high token rate during repeated background waits",
+        "reason": "stall_token_rate",
+        "min": {"rate": 1_000_000, "timers_total": 4, "tokens": 12_000_000, "elapsed": 1_800, "since": 1_000_000},
+    },
+    {
+        "name": "high token rate during CI polling",
+        "reason": "stall_token_rate",
+        "min": {"rate": 1_300_000, "polls": 3, "idle": 120},
+        "tiers": ["T1"],
+    },
+]
+
 WRITE_TOOLS = {"write_file", "edit_file", "replace_file_content", "multi_replace_file_content", "write_to_file"}
 
 
@@ -134,13 +201,62 @@ def read_steps(paths: list[pathlib.Path], started_at: float) -> list[dict[str, A
     return steps
 
 
+def _arg_text(tc: Mapping[str, Any]) -> str:
+    args = tc.get("args") or {}
+    if not isinstance(args, Mapping):
+        return str(args)
+    v = None
+    for k in ("CommandLine", "Prompt", "Path"):
+        if args.get(k):
+            v = args[k]
+            break
+    if v is None:
+        return json.dumps(args, ensure_ascii=False, sort_keys=True)
+    s = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+    try:
+        if s.startswith('"') and s.endswith('"'):
+            decoded = json.loads(s)
+            if isinstance(decoded, str):
+                s = decoded
+    except ValueError:
+        pass
+    return s
+
+
+def _normalize(s: str) -> str:
+    s = re.sub(r"\|\|\s*true", "", s.lower())
+    s = re.sub(r"\b[0-9a-f]{7,}\b", "#", s)
+    s = re.sub(r"\d+", "#", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
 def summarize(steps: list[dict[str, Any]], started_at: float) -> dict[str, Any]:
     tokens = 0
     calls = 0
     last_progress = started_at
     last_step = started_at
-    polls = 0
     waits_background = 0
+    polls = 0
+    ci_polls = 0
+    first_poll = None
+    tokens_at_progress = 0
+    ci_total = 0
+    timers_total = 0
+    repeats: Counter[str] = Counter()
+    recent: list[tuple[str, set[str]]] = []
+    near = 0
+    repeated = 0
+
+    def progress(ts: float) -> None:
+        nonlocal last_progress, polls, ci_polls, first_poll, tokens_at_progress, near, repeated
+        last_progress = ts
+        polls = ci_polls = 0
+        first_poll = None
+        tokens_at_progress = tokens
+        repeats.clear()
+        recent.clear()
+        near = repeated = 0
+
     for rec in steps:
         ts = rec["_ts"]
         last_step = max(last_step, ts)
@@ -151,15 +267,41 @@ def summarize(steps: list[dict[str, Any]], started_at: float) -> dict[str, Any]:
             for tc in rec.get("tool_calls") or []:
                 name = str(tc.get("name") or "")
                 if name in WRITE_TOOLS:
-                    last_progress, polls = ts, 0
-                elif name == "schedule":
-                    polls += 1
+                    progress(ts)
+                    continue
+                if name not in ("run_command", "schedule", "manage_task", "read_file"):
+                    continue
+                v = _arg_text(tc)
+                if name != "read_file":
+                    is_ci = bool(CI_POLL_RE.search(v)) and (name != "run_command" or len(v) < 1200)
+                    if is_ci or name in ("schedule", "manage_task"):
+                        polls += 1
+                        if first_poll is None:
+                            first_poll = ts
+                    if is_ci:
+                        ci_polls += 1
+                        ci_total += 1
+                    if name == "schedule":
+                        timers_total += 1
+                key = name + ":" + _normalize(v)
+                repeats[key] += 1
+                repeated = max(repeated, repeats[key])
+                words = {w for w in re.findall(r"[a-z_]+", v.lower()) if len(w) > 2}
+                if words and name != "read_file":
+                    similar = 1
+                    for prev_name, prev_words in recent:
+                        if prev_name == name or {prev_name, name} <= {"schedule", "run_command"}:
+                            union = len(words | prev_words)
+                            if union and len(words & prev_words) / union >= 0.5:
+                                similar += 1
+                    near = max(near, similar)
+                recent.append((name, words))
         elif kind == "GENERIC":
             content = str(rec.get("content") or "")
             if "running as a background task" in content:
                 waits_background += 1
             if "files changed" in content:
-                last_progress, polls = ts, 0
+                progress(ts)
     return {
         "tokens": tokens,
         "model_calls": calls,
@@ -167,6 +309,13 @@ def summarize(steps: list[dict[str, Any]], started_at: float) -> dict[str, Any]:
         "last_step": last_step,
         "polls_since_progress": polls,
         "background_waits": waits_background,
+        "ci_polls_since_progress": ci_polls,
+        "first_poll": first_poll,
+        "tokens_since_progress": tokens - tokens_at_progress,
+        "ci_polls_total": ci_total,
+        "timers_total": timers_total,
+        "repeated_calls": repeated,
+        "similar_calls": near,
     }
 
 
@@ -185,21 +334,41 @@ def evaluate(
     stall = {**DEFAULT_STALL, **(cfg.get("stall") or {})}
     elapsed = now - started_at
     tokens = int(summary.get("tokens") or 0)
+    if transcript_seen:
+        idle = now - float(summary.get("last_progress") or started_at)
+        polls = int(summary.get("polls_since_progress") or 0)
+        ci = int(summary.get("ci_polls_since_progress") or 0)
+        since = int(summary.get("tokens_since_progress") or 0)
+        ci_total = int(summary.get("ci_polls_total") or 0)
+        timers_total = int(summary.get("timers_total") or 0)
+        repeated = int(summary.get("repeated_calls") or 0)
+        similar = int(summary.get("similar_calls") or 0)
+        first_poll = summary.get("first_poll")
+        waited = now - float(first_poll) if first_poll else 0
+        rate = since / max(idle / 60.0, 0.25)
+        values = {
+            "tokens": tokens, "elapsed": elapsed, "idle": idle, "polls": polls, "ci": ci,
+            "since": since, "ci_total": ci_total, "timers_total": timers_total,
+            "repeated": repeated, "similar": similar, "waited": waited, "rate": rate,
+        }
+        for rule in stall.get("rules", STALL_RULES):
+            if rule.get("tiers") and tier not in rule["tiers"]:
+                continue
+            if all(values.get(k, 0) >= v for k, v in rule["min"].items()):
+                return {
+                    "reason": rule["reason"],
+                    "detail": (
+                        f"{rule['name']}: {polls} polls, {repeated} identical/{similar} similar calls, "
+                        f"{since} tokens ({int(rate)}/min) with no file or commit progress for {int(idle)}s"
+                    ),
+                }
+        silent = now - float(summary.get("last_step") or started_at)
+        if silent >= float(stall["silence_s"]):
+            return {"reason": "stall_silent", "detail": f"no new transcript step for {int(silent)}s"}
     if transcript_seen and tokens > ceil["tokens"]:
         return {"reason": "token_ceiling", "detail": f"tokens {tokens} > {tier} ceiling {int(ceil['tokens'])}"}
     if elapsed > ceil["seconds"]:
         return {"reason": "time_ceiling", "detail": f"elapsed {int(elapsed)}s > {tier} ceiling {int(ceil['seconds'])}s"}
-    if transcript_seen:
-        idle = now - float(summary.get("last_progress") or started_at)
-        polls = int(summary.get("polls_since_progress") or 0)
-        if polls >= int(stall["poll_repeats"]) and idle >= float(stall["poll_idle_s"]):
-            return {
-                "reason": "stall_polling",
-                "detail": f"{polls} scheduled/background waits and no file or commit progress for {int(idle)}s",
-            }
-        silent = now - float(summary.get("last_step") or started_at)
-        if silent >= float(stall["silence_s"]):
-            return {"reason": "stall_silent", "detail": f"no new transcript step for {int(silent)}s"}
     return None
 
 
