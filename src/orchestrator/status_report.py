@@ -276,6 +276,9 @@ def build_snapshot(
         if fb.endswith("-BA") and fb in famset:
             return fb
         f = family_of_card(card, famset)
+        # CBDC cards are stored on the shared ELMS board; trust the recorded CBDC family.
+        if fb == "CBDC" and fb in famset and f == "ELMS":
+            return fb
         if f:
             return f
         if fb == "LEND" and "ELMS" in famset and str(card or "").upper().startswith("ELMS-"):
@@ -620,6 +623,8 @@ def collect_feed_facts(families: list[str], schedules: set[str] | None) -> dict[
             fm = re.search(r"(?im)^Family:\s*(\S+)", t)
             prefix = card.partition("-")[0]
             fam = prefix if prefix in famset else _norm(fm.group(1) if fm else prefix)
+            if prefix == "ELMS" and fm and _norm(fm.group(1)) == "CBDC" and "CBDC" in famset:
+                fam = "CBDC"
             if fam not in stats:
                 continue
             sha = hashlib.sha256(raw).hexdigest().lower()

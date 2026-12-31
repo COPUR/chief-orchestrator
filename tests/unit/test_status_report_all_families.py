@@ -88,6 +88,44 @@ def test_card_prefix_and_ba_family_attribution_with_run_metadata():
     assert "model/efor: gemini-4-neon-high/high: 1" in text
 
 
+def test_cbdc_runs_on_shared_elms_board_are_reported_under_cbdc():
+    now = dt.datetime(2026, 12, 30, 13, 0, tzinfo=UTC)
+    at = (now - dt.timedelta(minutes=5)).isoformat()
+    ledger = [
+        {"dispatched_at": at, "family": "CBDC", "card_key": "ELMS-101", "role": "implementer",
+         "attempt_key": "ELMS-101:a", "tier": "T1"},
+        {"dispatched_at": at, "family": "LEND", "card_key": "ELMS-102", "role": "implementer",
+         "attempt_key": "ELMS-102:a", "tier": "T1"},
+    ]
+    disp = [{"attempt_key": "ELMS-101:a", "card_key": "ELMS-101", "family": "CBDC",
+             "status": "timeout", "timestamp_tsi": at}]
+    snap = _snap(
+        families=["CBDC", "ELMS", "LEND"], ledger_rows=ledger, dispatch_records=disp,
+        boards={"CBDC": {"queued": [], "running": [{"card_key": "ELMS-8"}]}},
+        gate_a_verdicts={"a": {"card_key": "ELMS-143", "family": "CBDC", "status": "NEEDS_REFINEMENT",
+                               "recorded_at": at}},
+    )
+    fam = {p["family"]: p for p in snap["families"]}
+    assert [r["card"] for r in fam["CBDC"]["runs"]] == ["ELMS-101"]
+    assert [r["card"] for r in fam["ELMS"]["runs"]] == ["ELMS-102"]
+    assert fam["CBDC"]["timeouts"] == 1 and fam["ELMS"]["timeouts"] == 0
+    assert fam["CBDC"]["running_now"] == ["ELMS-8"]
+    assert fam["CBDC"]["gate_a"]["negative"] == 1 and fam["ELMS"]["gate_a"]["negative"] == 0
+
+
+def test_cbdc_orders_on_shared_elms_board_are_counted_under_cbdc(tmp_path, monkeypatch):
+    orders = tmp_path / "orders"
+    orders.mkdir()
+    (orders / "cbdc.md").write_text("Card: ELMS-183\nFamily: CBDC\n", encoding="utf-8")
+    (orders / "elms.md").write_text("Card: ELMS-184\nFamily: ELMS\n", encoding="utf-8")
+    monkeypatch.setattr(SR._cfg, "chief_feed_env", lambda: {
+        "orders_dir": str(orders), "approvals_path": str(tmp_path / "approvals.json"),
+    })
+    facts = SR.collect_feed_facts(["CBDC", "ELMS", "LEND"], set())
+    assert facts["CBDC"]["gate_a_pending"] == 1
+    assert facts["ELMS"]["gate_a_pending"] == 1
+
+
 def test_missing_values_are_shown_as_missing_and_report_is_anonymized():
     snap = _snap(ledger_rows=None, kaneo_counts=None, debt_rows=None)
     text = "\n".join(SR.render_report(snap))
