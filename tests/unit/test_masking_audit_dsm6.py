@@ -442,3 +442,82 @@ def test_low_precision_without_leaks_recommends_fix_the_masker_and_tracks_recall
     assert res["recall"]["NAME"] == 1.0
     assert res["recommendation"] == "fix the masker"
 
+
+def test_scan_text_for_leaks_and_name_rules_patterns_and_non_person_values(tmp_path):
+    # Non-person sentinel values in first_name= are not over-masked or flagged as leaks
+    assert MA.mask_text_dsm6("first_name=anonymous status=ok") == "first_name=anonymous status=ok"
+    assert MA.scan_text_for_leaks("first_name=unknown loopback=127.0.0.1 zero=0.0.0.0") == {}
+
+    # Direct scan catches mask.py secrets, non-loopback IP, HOME_REL, HOST, PLATE, CARD, PHONE, and name_rules_patterns
+    pat_secret = "github_pat_" + "A" * 24
+    text = (
+        f"tok={pat_secret} ip=192.168.1.50 home=~/notes host=srv.internal "
+        "plate=06ZZ999 card=5111-2222-3333-4444 phone=+441234567890 owner=Nyxor"
+    )
+    leaks = MA.scan_text_for_leaks(text, name_rules=[r"\bnyxor\b"], name_rules_patterns=(r"\bnyxor\b",))
+    for expected_rule in ("MASK_SECRET", "TOKEN", "IP", "HOME_REL", "HOST", "PLATE", "CARD", "PHONE"):
+        assert leaks.get(expected_rule, 0) >= 1
+    assert any(k.startswith("NAME_RULE") for k in leaks)
+
+    # Artifact triple gate catches non-loopback IP, PLATE/CARD/PHONE, and name_rules_patterns
+    art = tmp_path / "out.txt"
+    art.write_text("ip=10.1.2.3 plate=34AA123 card=4000-1111-2222-3333 phone=+905551112233 Nyxor\n", encoding="utf-8")
+    g = MA.triple_gate_audit_json(art, gitleaks_fn=lambda _p: 0, name_rules_patterns=(r"\bnyxor\b",))
+    assert g["ok"] is False
+    assert g["name_rule_hits"] >= 1
+    assert {"IP", "PLATE", "CARD", "PHONE"} <= set(g["triggered_rules"])
+
+
+def test_cli_full_audit_and_error_exit_codes(tmp_path, capsys):
+    # Missing required args -> EXIT_INPUT
+    assert MA.main(["--skip-gitleaks"]) == MA.EXIT_INPUT
+    assert "AUDIT_INPUT_ERROR" in capsys.readouterr().err
+
+    raw_dir = tmp_path / "raw"
+    masked_dir = tmp_path / "masked"
+    audit_dir = tmp_path / "audit"
+    raw_dir.mkdir()
+    masked_dir.mkdir()
+    (raw_dir / "a.log").write_text("first_name=Taro plate=34AB123\n", encoding="utf-8")
+    (masked_dir / "a.log").write_text("first_name=<NAME> plate=<PLATE>\n", encoding="utf-8")
+    eval_file = tmp_path / "eval.jsonl"
+    eval_file.write_text('{"id":"e1"}\n', encoding="utf-8")
+    eval_sha = hashlib.sha256(eval_file.read_bytes()).hexdigest()
+
+    # Full audit success via CLI
+    rc = MA.main([
+        "--raw-dir", str(raw_dir),
+        "--masked-dir", str(masked_dir),
+        "--audit-dir", str(audit_dir),
+        "--eval-path", str(eval_file),
+        "--expected-eval-sha", eval_sha,
+        "--skip-gitleaks",
+    ])
+    out = capsys.readouterr().out
+    assert rc == MA.EXIT_OK
+    parsed = json.loads(out)
+    assert parsed["precision"]["NAME"] == 1.0
+    assert parsed["recall"]["NAME"] == 1.0
+
+    # Eval mismatch via CLI -> EXIT_EVAL
+    rc_eval = MA.main([
+        "--raw-dir", str(raw_dir),
+        "--masked-dir", str(masked_dir),
+        "--audit-dir", str(tmp_path / "audit_bad_eval"),
+        "--eval-path", str(eval_file),
+        "--expected-eval-sha", "0" * 64,
+        "--skip-gitleaks",
+    ])
+    assert rc_eval == MA.EXIT_EVAL
+    assert "LOCKED_EVAL_MISMATCH" in capsys.readouterr().err
+
+    # Missing name rules via CLI -> EXIT_INPUT
+    rc_bad_rules = MA.main([
+        "--scan-artifact", str(eval_file),
+        "--name-rules", str(tmp_path / "missing_rules.json"),
+        "--skip-gitleaks",
+    ])
+    assert rc_bad_rules == MA.EXIT_INPUT
+    assert "AUDIT_INPUT_ERROR" in capsys.readouterr().err
+
+
