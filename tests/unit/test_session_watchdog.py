@@ -53,8 +53,8 @@ def test_elms70_pattern_is_killed_before_print_timeout():
     hit = _replay()
     assert hit is not None, "ELMS-70 pattern must be killed"
     elapsed, tokens, decision = hit
-    assert elapsed < 45 * 60
-    assert decision["reason"] in {"stall_polling", "time_ceiling", "token_ceiling", "stall_silent"}
+    assert elapsed <= 32 * 60
+    assert decision["reason"] in {"stall_polling", "stall_repeated_tools", "stall_token_growth", "stall_token_rate"}
     # Must save a meaningful share of the 28.9M tokens burned by the runaway session.
     assert tokens < 0.9 * 28_903_182
     print("ELMS-70 kill", int(elapsed), tokens, decision)
@@ -70,14 +70,6 @@ def test_time_ceiling_kills_without_transcript():
     d = sw.evaluate({}, now=1000 + 1921, started_at=1000, tier="T1", transcript_seen=False)
     assert d and d["reason"] == "time_ceiling"
     assert sw.evaluate({}, now=1000 + 900, started_at=1000, tier="T2", transcript_seen=False) is None
-
-
-def test_stall_polling_needs_repeats_and_idle():
-    base = {"tokens": 1000, "last_step": 1990}
-    assert sw.evaluate({**base, "polls_since_progress": 2, "last_progress": 1000}, now=2000, started_at=1000, tier="T3") is None
-    assert sw.evaluate({**base, "polls_since_progress": 3, "last_progress": 1800}, now=2000, started_at=1000, tier="T3") is None
-    d = sw.evaluate({**base, "polls_since_progress": 3, "last_progress": 1500}, now=2000, started_at=1000, tier="T3")
-    assert d and d["reason"] == "stall_polling"
 
 
 def test_silent_session_killed():
@@ -144,3 +136,91 @@ def test_status_report_lists_kills(tmp_path):
     assert len(kills) == 1
     assert "ELMS-70" in lines[1] and "T1" in lines[1] and "gemini-4-carbon-low" in lines[1]
     assert "23151974" in lines[1] and "time_ceiling" in lines[1]
+
+
+def _cmd(n, name, text, tokens=1000, at=None):
+    return {
+        "_ts": 1000 + (n * 10 if at is None else at),
+        "type": "PLANNER_RESPONSE",
+        "input_tokens": tokens,
+        "tool_calls": [{"name": name, "args": {"CommandLine": json.dumps(text)} if name == "run_command" else {"Prompt": text, "Path": text}}],
+    }
+
+
+def _eval(steps, elapsed, tier="T1", cfg=None):
+    s = sw.summarize(steps, 1000)
+    now = 1000 + elapsed
+    # Keep the transcript alive so these tests isolate the polling and repetition rules.
+    s["last_step"] = now
+    limits = {"ceilings": {tier: {"tokens": 100_000_000, "seconds": 100_000}}}
+    if cfg:
+        limits["stall"] = cfg
+    return s, sw.evaluate(s, now=now, started_at=1000, tier=tier, cfg=limits)
+
+
+def test_ci_polling_commands_are_detected_and_reset_by_file_change():
+    steps = [_cmd(i, "schedule", "Check GitHub Actions CI status") for i in range(5)]
+    steps += [_cmd(5 + i, "run_command", "gh-app pr checks 80 || true") for i in range(5)]
+    steps[-1]["input_tokens"] = 20_000_000
+    s, d = _eval(steps, 400)
+    assert s["ci_polls_since_progress"] == 10
+    assert s["repeated_calls"] == 5
+    assert d and d["reason"].startswith("stall_")
+    steps.append(_cmd(11, "edit_file", "source.java"))
+    s, d = _eval(steps, 400)
+    assert s["polls_since_progress"] == 0 and s["tokens_since_progress"] == 0
+    assert d is None
+
+
+def test_direct_ci_polling_without_repeating_timers():
+    steps = [_cmd(i, "schedule", "wait for build") for i in range(5)]
+    steps.append(_cmd(6, "edit_file", "source.java"))
+    commands = [
+        "gh-app pr checks 80",
+        "gh-app pr view 80 --json statusCheckRollup",
+        "gh-app api repos/example/project/actions/jobs/1/logs",
+        "gh-app run view 2",
+        "gh-app run list",
+        "gh-app pr checks 81",
+    ]
+    steps += [_cmd(7 + i, "run_command", c) for i, c in enumerate(commands)]
+    steps[-1]["input_tokens"] = 20_000_000
+    s, d = _eval(steps, 400)
+    assert d and d["reason"] == "stall_polling"
+
+
+def test_near_identical_tool_calls_are_detected():
+    steps = [_cmd(i, "schedule", f"Re-check background build status for service {i}") for i in range(5)]
+    s, d = _eval(steps, 400)
+    assert s["similar_calls"] >= 4
+    assert d and d["reason"] == "stall_repeated_tools"
+
+
+def test_token_growth_without_workspace_change():
+    steps = [_cmd(1, "run_command", "inspect project", tokens=7_600_000)]
+    _, d = _eval(steps, 300, tier="T3")
+    assert d and d["reason"] == "stall_token_growth"
+    steps.append(_cmd(2, "write_file", "source.java", tokens=0))
+    _, d = _eval(steps, 300, tier="T3")
+    assert d is None
+
+
+def test_token_rate_without_workspace_change():
+    steps = [
+        _cmd(1, "run_command", "gh-app pr checks 80", tokens=100_000, at=0),
+        _cmd(2, "run_command", "gh-app run view 80", tokens=1_500_000, at=60),
+        _cmd(3, "run_command", "gh-app run list 80", tokens=1_500_000, at=100),
+    ]
+    _, d = _eval(steps, 120)
+    assert d and d["reason"] == "stall_token_rate"
+    slow = [dict(s) for s in steps]
+    for s in slow:
+        s["input_tokens"] = 50_000
+    _, d = _eval(slow, 120)
+    assert d is None
+
+
+def test_few_polls_do_not_kill_a_normal_session():
+    steps = [_cmd(1, "run_command", "gh-app pr checks 80"), _cmd(2, "schedule", "Check CI again")]
+    _, d = _eval(steps, 240, tier="T3")
+    assert d is None
