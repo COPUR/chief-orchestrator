@@ -278,6 +278,12 @@ class CardWorkflow:
 _MISSING_TIER_REFUSAL = "missing or unknown routed capability_tier"
 
 
+def _priority_order_name(card: dict) -> str | None:
+    """Intake filename of a prioritized stalled backlog order; pure, so replay is deterministic."""
+    name = str(card.get("order_path") or "").rsplit("/", 1)[-1]
+    return name if name.startswith("00-p0-stalled-") else None
+
+
 @workflow.defn
 class ChiefWorkflow:
     """Long-lived per-chief loop: WIP-capped child CardWorkflows; continue-as-new keeps history small."""
@@ -315,10 +321,22 @@ class ChiefWorkflow:
 
     @workflow.query
     def board(self) -> dict:
-        return {"queued": [c["card_key"] for c in self.queue], "running": self.running, "done": self.done,
-                "vm_dispatches": list(self.vm_dispatches), "recoveries": list(self.recoveries)}
+        waiting = list(getattr(self, "_priority_waiting", []))
+        queued = [c["card_key"] for c in waiting + list(self.queue)]
+        out = {"queued": queued, "running": self.running - len(waiting), "done": self.done,
+               "vm_dispatches": list(self.vm_dispatches), "recoveries": list(self.recoveries)}
+        if waiting:
+            out["priority_waiting"] = {
+                "card_key": waiting[0]["card_key"],
+                "tier": getattr(self, "_priority_waiting_tier", ""),
+            }
+        return out
+
+    def _active_running(self) -> int:
+        return self.running - len(getattr(self, "_priority_waiting", []))
 
     async def _run_card(self, c, chief):
+        original_card = dict(c)
         # self.running is incremented by the caller BEFORE this task is scheduled, so the WIP cap cannot race.
         use_recovery_v1 = workflow.patched("chief-workflow-failure-recovery-v1") if workflow.in_workflow() else True
         if workflow.in_workflow():
@@ -511,6 +529,37 @@ class ChiefWorkflow:
                         await workflow.sleep(timedelta(minutes=5))
                         self.queue.append({**c, "quota_waited_seconds": int(c.get("quota_waited_seconds") or 0) + 300})
                         return
+                    # Keep a prioritized stalled T1/T2 card at the front of this chief's queue
+                    # while the RED pace keeper refuses it. Every retry goes through the same
+                    # scored routing and quota governor.
+                    decision_now = c.get("routing_decision") if isinstance(c.get("routing_decision"), dict) else {}
+                    floored_now = bool(
+                        original_card.get("debt_ids")
+                        or decision_now.get("debt_escalation")
+                        or decision_now.get("escalated")
+                        or int(decision_now.get("rework_round") or 0) > 0
+                    )
+                    if (
+                        workflow.in_workflow()
+                        and _priority_order_name(original_card)
+                        and not floored_now
+                        and str(outcome.get("tier") or "").upper() in ("T1", "T2")
+                        and str(outcome.get("reason") or "").startswith("pace_")
+                        and not getattr(self, "_priority_waiting", [])
+                        and self._card_patch("chief-stalled-priority-retain-v1")
+                    ):
+                        waiting_now = {**original_card, "quota_waited_seconds": int(original_card.get("quota_waited_seconds") or 0) + 300}
+                        self._priority_waiting = [waiting_now]
+                        self._priority_waiting_tier = str(outcome.get("tier") or "").upper()
+                        try:
+                            await workflow.sleep(timedelta(minutes=5))
+                        finally:
+                            self._priority_waiting = []
+                            self._priority_waiting_tier = ""
+                        key = str(original_card.get("card_key") or "").upper()
+                        self.queue = [q for q in self.queue if str(q.get("card_key") or "").upper() != key]
+                        self.queue.insert(0, waiting_now)
+                        return
                     # Do not keep the floored card on the chief queue. The feed retries it
                     # later and, meanwhile, can feed non-floored T1/T2 work.
                     return
@@ -686,10 +735,23 @@ class ChiefWorkflow:
         workflow.upsert_search_attributes([CHIEF.value_set(chief), PROGRAM.value_set("chief-loop")])
         while not workflow.info().is_continue_as_new_suggested() and not self._rollover_to_stable_patches:
             await workflow.wait_condition(
-                lambda: self._rollover_to_stable_patches or (bool(self.queue) and self.running < wip)
+                lambda: self._rollover_to_stable_patches or (bool(self.queue) and self._active_running() < wip)
             )
             if self._rollover_to_stable_patches:
                 break
+            if (
+                (any(_priority_order_name(q) for q in self.queue) or getattr(self, "_priority_waiting", []))
+                and workflow.patched("chief-stalled-priority-queue-v1")
+            ):
+                self._priority_queue_enabled = True
+                waiting_keys = {
+                    str(q.get("card_key") or "").upper()
+                    for q in getattr(self, "_priority_waiting", [])
+                }
+                self.queue = [q for q in self.queue if str(q.get("card_key") or "").upper() not in waiting_keys]
+                self.queue.sort(key=lambda q: (0, _priority_order_name(q)) if _priority_order_name(q) else (1, ""))
+                if not self.queue:
+                    continue
             c = self.queue.pop(0)
             self.running += 1
             asyncio.ensure_future(self._run_card(c, chief))

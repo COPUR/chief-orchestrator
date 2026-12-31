@@ -217,6 +217,50 @@ def choose_idle_turn(rows: list[Mapping[str, Any]], *, tokens: float) -> str | N
     return str(pool[0].get("family") or "").upper() if pool else None
 
 
+PRIORITY_WAIT_MINUTES = 12  # two five-minute feed ticks plus slack
+
+
+def _priority_order_map() -> dict[str, str]:
+    """Prioritized stalled backlog cards and their intake order."""
+    import pathlib
+
+    cards = QB.prioritized_stalled_cards()
+    if not cards:
+        return {}
+    out = {c: c for c in cards}
+    try:
+        from . import config as _cfg
+
+        root = pathlib.Path(_cfg.chief_feed_env()["orders_dir"])
+        for path in sorted(root.glob(QB.STALLED_ORDER_PREFIX + "*.md")):
+            if path.name.endswith(".card.md"):
+                continue
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                key, sep, value = line.partition(":")
+                if sep and key.strip().lower() == "card":
+                    c = value.strip().upper()
+                    if c in out:
+                        out[c] = path.name
+                    break
+    except Exception:
+        pass
+    return out
+
+
+def choose_priority_wait(rows: list[Mapping[str, Any]], orders: Mapping[str, str]) -> Mapping[str, Any] | None:
+    candidates = [
+        r for r in rows
+        if str(r.get("card_key") or "").upper() in orders
+        and str(r.get("tier") or "").upper() in MINIMUM_PROGRESS_TIERS
+    ]
+    candidates.sort(key=lambda r: (
+        not str(orders[str(r["card_key"]).upper()]).startswith(QB.STALLED_ORDER_PREFIX),
+        str(orders[str(r["card_key"]).upper()]),
+        str(r["card_key"]).upper(),
+    ))
+    return candidates[0] if candidates else None
+
+
 class PgPaceStore:
 
     """Pace bucket and family turns in Postgres (agent_economics)."""
@@ -229,6 +273,60 @@ class PgPaceStore:
     @property
     def schema(self) -> str:
         return self.inner.schema
+
+    def priority_wait(self) -> Mapping[str, Any] | None:
+        """The prioritized stalled T1/T2 card that is still actively waiting for quota."""
+        import json as _json
+        import re
+
+        try:
+            orders = {c: n for c, n in _priority_order_map().items() if re.fullmatch(r"[A-Z][A-Z0-9]*-[0-9]+", c)}
+            if not orders:
+                return None
+            s = self.schema
+            names = ",".join("'" + c + "'" for c in sorted(orders))
+            sql = (
+                "SELECT COALESCE(json_agg(x), '[]'::json) FROM ("
+                "SELECT latest.family, latest.card_key, latest.tier FROM ("
+                f"SELECT DISTINCT ON (upper(e.card_key)) upper(e.card_key) AS card_key, upper(e.family) AS family, "
+                f"upper(e.tier) AS tier, e.admitted, e.ts FROM {s}.quota_pace_events e "
+                f"WHERE e.ts >= now() - interval '{int(PRIORITY_WAIT_MINUTES)} minutes' "
+                f"AND upper(e.card_key) IN ({names}) "
+                "ORDER BY upper(e.card_key), e.ts DESC, e.id DESC"
+                ") latest WHERE NOT latest.admitted AND NOT EXISTS ("
+                f"SELECT 1 FROM {s}.routing_ledger l WHERE upper(l.card_key) = latest.card_key "
+                "AND l.recorded_at > latest.ts AND l.status = 'dispatched')"
+                ") x;"
+            )
+            out = self.inner._psql(sql)
+            rows = next((ln.strip() for ln in out.splitlines() if ln.strip().startswith("[")), "[]")
+            return choose_priority_wait(_json.loads(rows), orders)
+        except Exception:
+            import logging
+
+            logging.getLogger(__name__).warning("prioritized stalled backlog lookup failed; using normal fairness")
+            return None
+
+    def record_priority_concurrency_wait(
+        self, *, decision: Mapping[str, Any], reason: str, cost: float,
+    ) -> None:
+        """Keep an actively retrying prioritized card visible while another session runs."""
+        try:
+            card = str(decision.get("card_key") or "").strip().upper()
+            tier = str(decision.get("tier") or "").upper()
+            if tier not in MINIMUM_PROGRESS_TIERS or card not in _priority_order_map():
+                return
+            family = str(decision.get("family") or "").upper().replace("'", "")
+            s = self.schema
+            self.inner._psql(
+                f"INSERT INTO {s}.quota_pace_events (family, card_key, tier, cost_pct, admitted, reason) "
+                f"VALUES ('{family}', '{card.replace(chr(39), '')}', '{tier}', {float(cost)}, false, "
+                f"'{str(reason).replace(chr(39), '')}');"
+            )
+        except Exception:
+            import logging
+
+            logging.getLogger(__name__).warning("could not record prioritized stalled concurrency wait")
 
     def admit(
         self,
@@ -307,6 +405,23 @@ class PgPaceStore:
             else:
                 borrowed = True
                 verdict = {"admit": True, "wait": False, "reason": "pace_minimum_progress"}
+        # The owner's prioritized stalled backlog takes the next turn. This changes only
+        # which card is considered first: bucket, concurrency and tier limits stay in force.
+        priority = self.priority_wait()
+        if priority:
+            priority_card = str(priority.get("card_key") or "").upper()
+            priority_family = str(priority.get("family") or "").upper()
+            current_card = str(card_key or "").strip().upper()
+            turn_family = priority_family or fam
+            if current_card == priority_card and tier_u in MINIMUM_PROGRESS_TIERS:
+                borrowed = False
+                verdict = decide(tokens=tokens, capacity=capacity, cost=cost, family=fam, turn_family=fam)
+                if minimum_progress and tokens >= 0.0 and not verdict["admit"]:
+                    borrowed = True
+                    verdict = {"admit": True, "wait": False, "reason": "pace_minimum_progress"}
+            else:
+                borrowed = False
+                verdict = {"admit": False, "wait": True, "reason": f"pace_priority_wait:{priority_card}"}
         if consume and verdict["admit"]:
             # The debit is conditional and atomic: concurrent families see the same idle host,
             # but only one may take the minimum-progress slot. A borrowed run records its full
@@ -440,6 +555,14 @@ def evaluate_pace(decision: Mapping[str, Any], *, consume: bool, store: Any = No
         return {"admit": True, "wait": False, "reason": "pace_target_unknown"}
     conc = concurrency_verdict()
     if conc is not None and conc.get("wait"):
+        if consume:
+            try:
+                st = store if store is not None else PgPaceStore()
+                record = getattr(st, "record_priority_concurrency_wait", None)
+                if record is not None:
+                    record(decision=decision, reason=str(conc.get("reason") or "pace_concurrency"), cost=cost)
+            except Exception:
+                pass
         return {**conc, "burn": burn, "pace": pace, "cost_pct": cost}
     try:
         st = store or PgPaceStore()

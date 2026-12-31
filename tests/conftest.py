@@ -18,3 +18,11 @@ def _isolate_chief_feed_runtime_hooks():
     CF.clear_chief_feed_runtime_hooks()
     yield
     CF.clear_chief_feed_runtime_hooks()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_priority_dispatch(monkeypatch):
+    """Unit and integration tests opt in to prioritized stalled backlog ordering explicitly."""
+    from orchestrator import quota_pace as QP
+
+    monkeypatch.setattr(QP, "_priority_order_map", lambda: {})
