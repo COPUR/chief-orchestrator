@@ -27,7 +27,9 @@ def snap(minutes, values, base=BASE):
             "pool": QG.QUOTA_POOL_GEMINI,
             "window": window,
             "remaining_pct": float(value),
-            "reset_at": at(151 * 60, base).isoformat(),
+            # 100 hours to reset: the time-proportional schedule is about 59.5%,
+            # so these weekly readings (80%) are on schedule and only burn decides.
+            "reset_at": at(100 * 60, base).isoformat(),
         }
         for window, value in (("weekly", weekly), ("five_hour", five))
     ]
@@ -103,9 +105,13 @@ def test_long_red_relaxes_only_after_fifteen_minutes_of_improved_snapshots():
     assert just_before["band"] == "RED"
 
     released = tick(store, 20, GREEN)
-    assert released["band"] == "GREEN"
-    assert released["hysteresis_held"] is False
+    # RED relaxes one step at a time: AMBER first.
+    assert released["band"] == "AMBER"
+    assert released["hysteresis_held"] is True  # raw GREEN is held at the AMBER ramp step
     assert released["transitioned"] is True
+    for minute in (25, 30):
+        assert tick(store, minute, GREEN)["band"] == "AMBER"
+    assert tick(store, 35, GREEN)["band"] == "GREEN"
 
 
 @pytest.mark.parametrize("initial", [GREEN, AMBER])
@@ -122,7 +128,10 @@ def test_tightening_to_red_is_immediate_and_restarts_recovery(initial):
     assert tick(store, 16, RED)["band"] == "RED"
     for minute in (21, 26, 31):
         assert tick(store, minute, GREEN)["band"] == "RED"
-    assert tick(store, 36, GREEN)["band"] == "GREEN"
+    assert tick(store, 36, GREEN)["band"] == "AMBER"
+    for minute in (41, 46):
+        assert tick(store, minute, GREEN)["band"] == "AMBER"
+    assert tick(store, 51, GREEN)["band"] == "GREEN"
     assert len(alerts) == 1
 
 
@@ -166,7 +175,10 @@ def test_missing_snapshots_break_recovery_continuity():
     assert tick(store, 20, GREEN)["band"] == "RED"
     assert tick(store, 25, GREEN)["band"] == "RED"
     assert tick(store, 30, GREEN)["band"] == "RED"
-    assert tick(store, 35, GREEN)["band"] == "GREEN"
+    assert tick(store, 35, GREEN)["band"] == "AMBER"
+    for minute in (40, 45):
+        assert tick(store, minute, GREEN)["band"] == "AMBER"
+    assert tick(store, 50, GREEN)["band"] == "GREEN"
 
 
 def test_dispatch_and_status_report_honor_the_same_hold(monkeypatch):
@@ -243,12 +255,14 @@ def test_recorded_noisy_weekly_readings_do_not_flap():
         )
 
     # The single noisy reading at 19:10 still looks GREEN, but must not relax RED.
-    assert results["19:10:00"]["raw_band"] == "GREEN"
+    assert results["19:10:00"]["raw_band"] == "RED"
     assert results["19:10:00"]["burn_rate_pct_per_hr"] == 0.0
     assert results["19:10:00"]["band"] == "RED"
     assert results["19:15:00"]["band"] == "RED"
     assert results["19:50:00"]["band"] == "RED"
-    # Improved readings were continuous from 19:40 through 19:55.
-    assert results["19:55:00"]["band"] == "GREEN"
-    assert [(t["prev_band"], t["band"]) for t in store.transitions[1:]] == [("RED", "GREEN")]
+    # Weekly remaining (~75%) is below the time-proportional schedule for the
+    # ~150 hours left until reset, so idle burn never lifts RED.
+    assert results["19:55:00"]["band"] == "RED"
+    assert "weekly_below_time_proportional_schedule" in results["19:55:00"]["reason"]
+    assert [(t["prev_band"], t["band"]) for t in store.transitions[1:]] == []
     assert alerts == []

@@ -160,15 +160,15 @@ def test_cap_and_floor_precedence_in_routing():
     assert d_green["quota_capped"] is False
     assert d_green["thinking_budget"] == 16384
 
-    # AMBER: S4 implementer without floor/security -> capped at T3, depth scaled 0.75
+    # AMBER: S4 implementer without floor/security -> capped at T2 (ramp step), depth scaled 0.75
     d_amber = MR.compute_routing_decision(
         card_key="PLT-901", family="PLT", role="implementer", band="S4", quota_band="AMBER"
     )
     assert d_amber["original_tier"] == "T4"
-    assert d_amber["tier"] == "T3"
-    assert d_amber["capped_tier"] == "T3"
+    assert d_amber["tier"] == "T2"
+    assert d_amber["capped_tier"] == "T2"
     assert d_amber["quota_capped"] is True
-    assert d_amber["thinking_budget"] == int(round(8192 * 0.75))
+    assert d_amber["thinking_budget"] == int(round(4096 * 0.75))
     assert "quota_band=AMBER" in d_amber["rationale"]
 
     # AMBER: security risk flag -> keeps T4
@@ -259,7 +259,7 @@ def test_quota_status_report_line():
     store.insert_snapshots(QG.parse_agy_usage(SAMPLE_USAGE, now_utc=now))
     line = mod.render_quota_window_status(window_minutes=15, store=store, now_utc=now)
     assert "Kota: Gemini haftalık %79, 5s %85" in line
-    assert "band=AMBER" in line  # single snapshot is insufficient history, never GREEN
+    assert "band=RED" in line  # weekly 79% is below the time-proportional schedule
     assert "tierler(15dk): T1=2 T2=4 T3=1 T4=0" in line
 
 
@@ -273,8 +273,9 @@ def test_insufficient_history_is_never_green():
     m = QG.compute_burn_and_pace(one, now_utc=now)
     assert m["insufficient_history"] is True
     band = QG.evaluate_quota_band(m, now_utc=now)
-    assert band["band"] == "AMBER"
-    assert "insufficient_history" in band["reason"]
+    # 78% weekly with about 146 hours to reset is below the time-proportional schedule.
+    assert band["band"] == "RED"
+    assert "weekly_below_time_proportional_schedule" in band["reason"]
 
     # Two snapshots spanning under 15 minutes are also insufficient.
     short = [

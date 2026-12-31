@@ -416,6 +416,12 @@ class PgPaceStore:
 def evaluate_pace(decision: Mapping[str, Any], *, consume: bool, store: Any = None) -> dict[str, Any]:
     """Pace verdict for a non-floored dispatch. Outside RED it always admits."""
     band = str(decision.get("quota_band") or "GREEN").upper()
+    if band == "AMBER":
+        # Ramp step after RED: non-floored work keeps the calibrated concurrency cap.
+        conc = concurrency_verdict()
+        if conc is not None and conc.get("wait"):
+            return {**conc, "reason": str(conc["reason"]).replace("pace_concurrency", "pace_ramp_concurrency", 1)}
+        return {"admit": True, "wait": False, "reason": "ramp_amber"}
     if band != "RED":
         return {"admit": True, "wait": False, "reason": "pace_not_red"}
     from . import quota_governor as QG
@@ -475,6 +481,11 @@ def charge_launch(
     except Exception as exc:
         return {"admit": True, "wait": False, "reason": f"pace_state_unavailable:{type(exc).__name__}"}
     band = str(state.get("band") or "GREEN").upper()
+    if band == "AMBER":
+        conc = concurrency_verdict()
+        if conc is not None and conc.get("wait"):
+            return {**conc, "reason": str(conc["reason"]).replace("pace_concurrency", "pace_ramp_concurrency", 1)}
+        return {"admit": True, "wait": False, "reason": "ramp_amber"}
     if band != "RED":
         return {"admit": True, "wait": False, "reason": "pace_not_red"}
     burn = float(state.get("burn_rate_pct_per_hr") or 0.0)
