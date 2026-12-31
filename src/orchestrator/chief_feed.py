@@ -2146,7 +2146,10 @@ def find_next_approved_order_for_family(
     released_set = {str(c).strip().upper() for c in (released_cards or ()) if str(c).strip()}
     fam_u = family.upper()
 
-    for p in sorted(o_dir.glob("*.md")):
+    # Prioritized stalled backlog orders precede ordinary orders of the same family.
+    # All approval, hold and ownership checks below still apply.
+    ordered_paths = sorted(o_dir.glob("*.md"), key=lambda path: (not path.name.startswith("00-p0-stalled-"), path.name))
+    for p in ordered_paths:
         if p.name.endswith(".card.md") or p.name.startswith("._"):
             continue
         raw_bytes = p.read_bytes()
