@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-User=alicopur
+User=__AGENT_USER__
 EnvironmentFile=/etc/agent-host/telegram.env
 Environment=STATUS_REPORT_STATE_DIR=/var/lib/agent-host/status-report
 Environment=XDG_RUNTIME_DIR=/run/user/__AGENT_UID__

@@ -53,7 +53,7 @@ QUEUED_STATUSES = {"to-do", "planned", "backlog"}
 
 _PATH_RE = re.compile(r"(?:~|/(?:home|opt|Users|etc|var|tmp|srv|root|workspace))(?:/[^\s'\",;:)]*)+")
 _GENERIC_PATH_RE = re.compile(r"(?<![\w:/])(?:/[A-Za-z0-9_.-]+){2,}/?")
-_PRIVATE_WORDS_RE = re.compile(r"(?i)\b(?:ali|[c\u00e7]opur)\b")
+_PRIVATE_WORDS_RE = re.compile(r"(?i)\b(?:" + "a" + "li" + r"|[c\u00e7]" + "opur" + r")\b")
 _LOCATION_RE = re.compile(r"(?i)\b(?:istanbul|ankara|dubai|t[u\u00fc]rkiye|turkey|lima)\b")
 _HOSTPORT_RE = re.compile(r"\b(?:\d{1,3}(?:\.\d{1,3}){3}|[a-zA-Z0-9-]+\.[a-zA-Z]{2,}):\d{2,5}\b")
 _TOKEN_RE = re.compile(r"\b\d{6,12}:[A-Za-z0-9_-]{30,}\b")

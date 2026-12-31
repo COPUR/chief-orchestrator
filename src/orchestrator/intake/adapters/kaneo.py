@@ -90,4 +90,4 @@ class KaneoSink(SinkPort):
         if c["kaneo"].get("writes_enabled") is True:
             raise SinkRefused("Kaneo write-back needs the card's task id")
         raise SinkRefused("Kaneo is assign-only for the orchestrator: commenting or creating a report card is not an allowlisted "
-                          "operation (needs Ali's approval to extend feature/kaneo-assign-only)")
+                          "operation (needs the owner's approval to extend feature/kaneo-assign-only)")
