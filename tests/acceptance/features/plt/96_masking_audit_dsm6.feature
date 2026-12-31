@@ -11,16 +11,16 @@ Feature: Local Deterministic DSM-6 Masking Quality Audit (Zero Egress, Counts On
     Then 2 pairs are returned and unpaired_raw_count is 1
 
   @UC-PLT-63 @PLT-FS-14 @PLT-F96 @p0 @sampling
-  Scenario: Deterministic seeded sampling stratifies by PLATE, CARD, PHONE plus random subset
-    Given paired synthetic logs with <PLATE>, <CARD>, <PHONE>, and unmasked records
+  Scenario: Deterministic seeded sampling stratifies by PLATE, CARD, PHONE, NAME plus random subset
+    Given paired synthetic logs with <PLATE>, <CARD>, <PHONE>, <NAME>, and unmasked records
     When sample_records runs twice with the same seed
     Then both runs produce identical sample counts and stratified breakdown
 
   @UC-PLT-63 @PLT-FS-14 @PLT-F96 @p0 @metrics
-  Scenario: Computes per-type precision, real PII leak count, and recommendation
+  Scenario: Computes per-type precision, recall, real PII leak count, and recommendation
     Given paired raw and masked records in memory
     When run_masking_audit evaluates them
-    Then audit.json contains per-type precision for PLATE, CARD, PHONE, real_pii_leak_count, and recommendation
+    Then audit.json contains per-type precision and recall for PLATE, CARD, PHONE, NAME, real_pii_leak_count, and recommendation
 
   @UC-PLT-63 @PLT-FS-14 @PLT-F96 @p0 @permissions
   Scenario: Output directory is created with chmod 700
@@ -47,8 +47,8 @@ Feature: Local Deterministic DSM-6 Masking Quality Audit (Zero Egress, Counts On
     Then clean output passes with 0 hits and any non-zero hit fails closed with counts only
 
   @UC-PLT-63 @PLT-FS-14 @PLT-F96 @p0 @locked-eval
-  Scenario: Locked eval v2 SHA-256 is verified before and after execution
-    Given locked eval v2 with expected SHA-256 af738183476df6cbfb1ad8fd22395697a9134e0006aaacd40b09b0c72bb9f78a
+  Scenario: Locked eval v2m SHA-256 is verified before and after execution
+    Given locked eval v2m with expected SHA-256 47c0ebdd5ea95a290222e6d092ea8c571f1e0de206409da629fcc2c97740fb45
     When the checksum mismatches
     Then run_masking_audit aborts fail-closed
 
