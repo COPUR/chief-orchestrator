@@ -19,6 +19,7 @@ ROLES = {
         "pipeline.shadow",
         "export.manifest",
         "export.upload",
+        "runtime.sovereignty.check",
     },
     "lead": {
         "read",
@@ -33,8 +34,9 @@ ROLES = {
         "export.manifest",
         "export.approve",
         "export.upload",
+        "runtime.sovereignty.check",
     },
-    "trainer": {"read", "training.run", "pipeline.train", "export.upload"},
+    "trainer": {"read", "training.run", "pipeline.train", "export.upload", "runtime.sovereignty.check"},
 }
 
 

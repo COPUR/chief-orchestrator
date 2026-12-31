@@ -7,7 +7,7 @@ import uuid
 
 from temporalio import activity
 
-from . import masking, mistake_memory, port, rbac, store, training
+from . import masking, mistake_memory, port, rbac, runtime_sovereignty, store, training
 
 
 def _now_iso() -> str:
@@ -97,10 +97,19 @@ def run_training_activity(
     actor: dict | None = None,
     job: training.TrainingJob | None = None,
     adapter: training.TrainingPort | None = None,
+    runtime_snapshot: dict | None = None,
 ) -> training.TrainingResult:
-    """Run training behind RBAC (`training.run`) and adapter selection from single config loader."""
+    """Run training behind RBAC (`training.run`), optional runtime sovereignty gate, and single-loader adapter."""
     rbac.require_role(actor, "training.run")
+    rs_cfg = cfg.get("runtime_sovereignty") or {}
     tr_cfg = cfg["training"]
+    if rs_cfg.get("enforce_on_training") or tr_cfg.get("adapter") == "colab_cli" or runtime_snapshot is not None:
+        runtime_sovereignty.verify_and_gate_runtime(
+            cfg,
+            runtime_snapshot=runtime_snapshot,
+            actor=actor,
+            run_id=job.run_id if job is not None else None,
+        )
     if adapter is None:
         if tr_cfg["adapter"] == "colab_cli":
             adapter = training.ColabCliAdapter(tr_cfg)
