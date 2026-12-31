@@ -21,9 +21,16 @@ def read_text(path: Any) -> str:
         return ""
 
 
-def header(text: str, name: str) -> str:
+def _top(text: str) -> str:
     top = str(text or "").replace("\r", "").split("\n\n", 1)[0]
-    m = re.search(r"(?im)^" + re.escape(name) + r":[ \t]*(\S+)", top)
+    first, sep, rest = top.partition("\n")
+    if first.startswith("ORDERS") and " | " in first:
+        first = first.replace(" | ", "\n")
+    return first + sep + rest
+
+
+def header(text: str, name: str) -> str:
+    m = re.search(r"(?im)^" + re.escape(name) + r":[ \t]*(\S+)", _top(text))
     return m.group(1).strip() if m else ""
 
 
@@ -178,7 +185,7 @@ class DebtScope:
         for n in prs:
             if self.repo:
                 self.prs.add((self.repo, int(n)))
-        top = str(text or "").replace("\r", "").split("\n\n", 1)[0]
+        top = _top(text)
         for m in re.finditer(r"(?im)^(?:ReworkPr|PR|PullRequest|PrUrl|PRUrl):[ \t]*(\S+)[ \t]*$", top):
             val = m.group(1)
             if val.isdigit() and self.repo:

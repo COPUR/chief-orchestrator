@@ -314,3 +314,10 @@ def test_persisted_dispatch_and_pr_links_feed_debt_scoping(tmp_path, monkeypatch
         (REPO.lower(), 10): {"ELMS-1"},
         (REPO.lower(), 11): {"ELMS-2"},
     }
+
+
+def test_legacy_pipe_separated_header_scopes_debt():
+    scope = DS.DebtScope(text=f"ORDERS v2 | Family: chief-plt | Repository: {REPO} | Card: ELMS-1")
+    assert scope.repo == REPO.lower()
+    assert scope.card == "ELMS-1"
+    assert scope.matches({"gate": "gate_b", "repo": REPO, "src_ref": "", "card_key": ""})
