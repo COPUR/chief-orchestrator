@@ -337,6 +337,7 @@ class ChiefWorkflow:
 
     async def _run_card(self, c, chief):
         original_card = dict(c)
+        priority_card_seq = getattr(self, "_card_sequence", 0) + 1
         # self.running is incremented by the caller BEFORE this task is scheduled, so the WIP cap cannot race.
         use_recovery_v1 = workflow.patched("chief-workflow-failure-recovery-v1") if workflow.in_workflow() else True
         if workflow.in_workflow():
@@ -546,7 +547,13 @@ class ChiefWorkflow:
                         and str(outcome.get("tier") or "").upper() in ("T1", "T2")
                         and str(outcome.get("reason") or "").startswith("pace_")
                         and not getattr(self, "_priority_waiting", [])
-                        and self._card_patch("chief-stalled-priority-retain-v1")
+                        and (
+                            self._card_patch("chief-stalled-priority-retain-v1")
+                            # Stable patch ids are memoized across the run. A long-lived chief
+                            # replays earlier priority attempts without that marker, so each
+                            # card gets a distinct id for the live transition.
+                            or workflow.patched(f"chief-stalled-priority-retain-v2-{priority_card_seq}")
+                        )
                     ):
                         waiting_now = {**original_card, "quota_waited_seconds": int(original_card.get("quota_waited_seconds") or 0) + 300}
                         self._priority_waiting = [waiting_now]
@@ -733,16 +740,24 @@ class ChiefWorkflow:
         if self._stable_patches:
             self._rollover_to_stable_patches = False
         workflow.upsert_search_attributes([CHIEF.value_set(chief), PROGRAM.value_set("chief-loop")])
+        priority_queue_seq = 0
         while not workflow.info().is_continue_as_new_suggested() and not self._rollover_to_stable_patches:
             await workflow.wait_condition(
                 lambda: self._rollover_to_stable_patches or (bool(self.queue) and self._active_running() < wip)
             )
             if self._rollover_to_stable_patches:
                 break
-            if (
-                (any(_priority_order_name(q) for q in self.queue) or getattr(self, "_priority_waiting", []))
-                and workflow.patched("chief-stalled-priority-queue-v1")
-            ):
+            priority_queue_now = False
+            if any(_priority_order_name(q) for q in self.queue) or getattr(self, "_priority_waiting", []):
+                priority_queue_seq += 1
+                priority_queue_now = (
+                    getattr(self, "_priority_queue_v2", False)
+                    or workflow.patched("chief-stalled-priority-queue-v1")
+                )
+                if not priority_queue_now and workflow.patched(f"chief-stalled-priority-queue-v2-{priority_queue_seq}"):
+                    self._priority_queue_v2 = True
+                    priority_queue_now = True
+            if priority_queue_now:
                 self._priority_queue_enabled = True
                 waiting_keys = {
                     str(q.get("card_key") or "").upper()
