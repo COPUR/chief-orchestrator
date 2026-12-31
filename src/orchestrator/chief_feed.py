@@ -1863,7 +1863,10 @@ def generate_ba_mvp_iteration(
     redraft_line = f"RedraftAttempt: {redraft_attempt}\n" if redraft_attempt else ""
     gaps_note = f"RefinedGaps: {','.join(redraft_gaps)}\n" if redraft_gaps else ""
 
-    open_debts: list[dict[str, Any]] = _read_open_debts(fam_u, repo, debt_store=debt_store)
+    from .debt_scope import DebtScope
+    open_debts: list[dict[str, Any]] = DebtScope(
+        repo=str(repo or ""), card=str(card_key or ""), order=inc or {}
+    ).filter(_read_open_debts(fam_u, repo, debt_store=debt_store))
     open_debts, _debt_sel = _select_dispatch_debt(open_debts)
     if family_floored_slot_busy(fam_u, str(card_key or "")):
         open_debts = [
@@ -2284,8 +2287,10 @@ def attach_open_debt_to_approved_order(
         declared = re.search(r"(?im)^Family:\s*(\S+)", read_order(order.get("order_path")))
         if declared:
             fam_u = declared.group(1).strip().upper()
+    from .debt_scope import DebtScope
+    scope = DebtScope(order=order)
     repo = str(order.get("repo") or "").strip() or None
-    open_debts = _read_open_debts(fam_u, repo, debt_store=debt_store)
+    open_debts = scope.filter(_read_open_debts(fam_u, repo, debt_store=debt_store))
     if _RUNTIME_HOOKS.get("recheck_dispatch_debt"):
         from . import debt_reconcile as _dr
         open_debts = _dr.active_dispatch_debt(open_debts)
@@ -3263,6 +3268,7 @@ def plan_cap_rework_intake(
     dispatched_cards: set[str] | None = None,
     gate_b_reasons: Mapping[str, list[str]] | None = None,
     family_has_open_debt: bool = False,
+    open_debts: list[Mapping[str, Any]] | None = None,
     kaneo_creator: Callable[..., dict[str, Any]] | None = None,
     debt_recorder: Callable[..., Any] | None = None,
     kaneo_project: str | None = None,
@@ -3464,6 +3470,11 @@ def plan_cap_rework_intake(
     branch = str(chosen.get("headRefName") or "")
     head = str(chosen.get("headRefOid") or "")
     num = int(chosen["number"])
+    if open_debts is not None:
+        from .debt_scope import DebtScope
+        family_has_open_debt = bool(DebtScope(
+            repo=str(repo), card=str(chosen.get("card_key") or ""), prs=[int(chosen["number"])]
+        ).filter(open_debts))
     if family_has_open_debt:
         band_line = _CAP_TIER_PREBUMP_BAND.get(target_tier, "S3")
     else:
@@ -3605,6 +3616,7 @@ def chief_feed_cap_rework_intake(payload: dict[str, Any]) -> dict[str, Any]:
         dispatched_cards=dispatched,
         gate_b_reasons=reasons,
         family_has_open_debt=bool(open_debts),
+        open_debts=open_debts,
         debt_recorder=store.record_debt,
         kaneo_project=str(fam_meta.get("kaneo_project") or fam_u.split("-", 1)[0]).strip().upper(),
         budget_ledger=ledger,

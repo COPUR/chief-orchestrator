@@ -8,6 +8,7 @@ Production is the only active mode (config paused=True -> paused, never dry-run)
 from __future__ import annotations
 
 import asyncio
+import datetime as _dt
 from datetime import datetime, timedelta, timezone
 import json
 import logging
@@ -899,6 +900,8 @@ def _collect_live_open_prs(
                 chief = str(entry.get("chief") or entry.get("slug") or "PLT").strip().upper()
                 lang = str(entry.get("language") or ("java" if chief in ("CON", "OPF", "MSF", "LEND", "CBDC") else "python")).strip().lower()
                 repo_meta[r] = (chief, lang)
+    from .debt_scope import infer_card, projects_of
+    link_projects = projects_of(orch_cfg)
     collected: list[dict[str, Any]] = []
     for repo in configured_scan_repos(orch_cfg):
         chief, lang = repo_meta.get(repo, ("PLT", "python"))
@@ -913,17 +916,19 @@ def _collect_live_open_prs(
             try:
                 for raw_pr in filter_scannable_prs([candidate]):
                     if "ci_status" in raw_pr and "audit" in raw_pr:
-                        collected.append(dict(raw_pr))
+                        item = dict(raw_pr)
                     else:
-                        collected.append(
-                            collect_pr_gate_inputs(
-                                repo,
-                                raw_pr,
-                                owning_chief=chief,
-                                repo_language=lang,
-                                trusted_auditors=env_cfg["trusted_auditors"],
-                            )
+                        item = collect_pr_gate_inputs(
+                            repo,
+                            raw_pr,
+                            owning_chief=chief,
+                            repo_language=lang,
+                            trusted_auditors=env_cfg["trusted_auditors"],
                         )
+                    linked_card = infer_card(raw_pr, link_projects)
+                    if linked_card:
+                        item["linked_card"] = linked_card
+                    collected.append(item)
             except Exception as exc:
                 if on_error is None:
                     raise
@@ -1028,6 +1033,34 @@ def gate_b_production_sweep_activity(payload: dict[str, Any]) -> dict[str, Any]:
         p0_router=p0_router,
         required_checks_fetcher=checks_fetcher,
     )
+    from . import test_isolation
+    sync_hook = _GATE_B_HOOKS.get("kaneo_merge_sync")
+    if "prs" not in payload and (sync_hook is not None or not test_isolation.under_test()):
+        try:
+            from . import debt_scope as _ds
+            from . import kaneo_merge_sync as _ks
+            linked = {
+                f"{str(item.get('repo') or '').lower()}#{int(item.get('pr_number') or 0)}": str(item["linked_card"])
+                for item in prs
+                if isinstance(item, Mapping) and item.get("linked_card") and item.get("repo")
+            }
+            if linked and sync_hook is None:
+                _ds.save_links(linked)
+            budget = 60.0
+            try:
+                info = activity.info()
+                if info.start_to_close_timeout is not None:
+                    elapsed = (_dt.datetime.now(_dt.timezone.utc) - info.started_time).total_seconds()
+                    budget = min(budget, info.start_to_close_timeout.total_seconds() - elapsed - 45.0)
+            except RuntimeError:
+                pass  # direct invocation outside a Temporal activity
+            if budget > 0:
+                fn = sync_hook or _ks.run_live_sync
+                out["kaneo_sync"] = fn(orch_cfg, ledger=ledger, gh_bin=gh_bin, time_budget_s=budget)
+        except Exception as exc:  # noqa: BLE001 - card sync must not undo or fail a merge sweep
+            _LOGGER.warning("Kaneo merge sync failed: %s", _mask(str(exc)))
+            out["kaneo_sync"] = {"moved": [], "errors": [_mask(f"{type(exc).__name__}: {exc}")[:300]]}
+
     if collection_transient:
         raise collection_transient[0]
     if collection_results:
