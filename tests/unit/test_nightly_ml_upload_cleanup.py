@@ -212,12 +212,38 @@ def test_remaining_leaks_in_rules_or_data_still_abort_upload(bundle_env, target)
         rule["thresholds"]["note"] = SYNTHETIC_NAME
     else:
         (env["data"] / "train_sft.jsonl").write_text(
-            json.dumps({"prompt": SYNTHETIC_NAME}) + "\n", encoding="utf-8"
+            json.dumps({"id": "t1", "prompt": "before " + SYNTHETIC_NAME + " after"}) + "\n"
+            + json.dumps({"id": SYNTHETIC_NAME, "prompt": "unsafe metadata"}) + "\n",
+            encoding="utf-8",
         )
     env["rule"].chmod(0o644)
     env["rule"].write_text(json.dumps(rule), encoding="utf-8")
 
+    if target == "data":
+        d = env["data"]
+        (d / "counts.json").write_text(json.dumps({"train_rows": 2}), encoding="utf-8")
+        (d / "SHA256SUMS").write_text(
+            "".join(hashlib.sha256((d / f).read_bytes()).hexdigest() + "  " + f + chr(10)
+                    for f in ("train_sft.jsonl", "dpo.jsonl", "counts.json")),
+            encoding="utf-8",
+        )
+
     result = env["build"]()
+    if target == "data":
+        staged = env["bundle"] / "nightly" / "data"
+        assert NML._verify_sha256sums(staged, staged / "SHA256SUMS")
+        assert NML._verify_sha256sums(env["data"], env["data"] / "SHA256SUMS")
+        assert json.loads((staged / "counts.json").read_text())["train_rows"] == 1
+        assert result["ok"] is True
+        data = env["bundle"] / "nightly" / "data" / "train_sft.jsonl"
+        rows = [json.loads(line) for line in data.read_text(encoding="utf-8").splitlines()]
+        assert rows == [{"id": "t1", "prompt": "before <REDACTED> after"}]
+        report_text = (env["bundle"].parent / "upload_leak_report.json").read_text(encoding="utf-8")
+        assert SYNTHETIC_NAME not in report_text
+        report = json.loads(report_text)
+        assert report["redacted"] >= 1 and report["dropped"] >= 1
+        assert env["scan"](env["bundle"] / "nightly")["pass"]
+        return
     assert result["ok"] is False
     assert result["code"] == "aborted_upload_leak"
     assert not (env["bundle"] / "in.tgz").exists()
