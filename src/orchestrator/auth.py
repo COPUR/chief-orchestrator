@@ -24,6 +24,8 @@ ROLES = {
         "runtime.teardown.verify",
         "sovereignty.audit.write",
         "sovereignty.audit.read",
+        "onprem.training.evaluate",
+        "onprem.training.propose",
     },
     "lead": {
         "read",
@@ -43,6 +45,9 @@ ROLES = {
         "runtime.teardown.verify",
         "sovereignty.audit.write",
         "sovereignty.audit.read",
+        "onprem.training.evaluate",
+        "onprem.training.propose",
+        "onprem.training.install",
     },
     "trainer": {
         "read",
@@ -54,6 +59,7 @@ ROLES = {
         "runtime.teardown.verify",
         "sovereignty.audit.write",
         "sovereignty.audit.read",
+        "onprem.training.evaluate",
     },
 }
 

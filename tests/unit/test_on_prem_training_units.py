@@ -17,8 +17,6 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 import yaml
-from temporalio import workflow
-from temporalio.common import RetryPolicy
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 
@@ -27,21 +25,6 @@ from orchestrator import auth, config as cfg_mod
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 FEATURE_PATH = ROOT / "features" / "backlog" / "orch_41.feature"
 STUDY_DOC_PATH = ROOT / "docs" / "adoption" / "dm-sov-07-on-premise-training-study.md"
-
-
-@workflow.defn
-class _OnPremStudyJourneyWorkflow:
-    @workflow.run
-    async def run(self, payload: dict) -> dict:
-        from datetime import timedelta
-        from orchestrator.decision_llm import on_prem_training as OPT
-
-        return await workflow.execute_activity(
-            OPT.evaluate_on_prem_training_activity,
-            payload,
-            start_to_close_timeout=timedelta(seconds=30),
-            retry_policy=RetryPolicy(maximum_attempts=1),
-        )
 
 
 def test_orch_41_gherkin_feature_parses_with_traceability():
@@ -172,12 +155,12 @@ def test_measured_formulas_temporal_journey_and_committed_study_doc(tmp_path):
                 async with Worker(
                     env.client,
                     task_queue=task_q,
-                    workflows=[_OnPremStudyJourneyWorkflow],
+                    workflows=[OPT.OnPremTrainingStudyWorkflow],
                     activities=[OPT.evaluate_on_prem_training_activity],
                     activity_executor=pool,
                 ):
                     return await env.client.execute_workflow(
-                        _OnPremStudyJourneyWorkflow.run,
+                        OPT.OnPremTrainingStudyWorkflow.run,
                         {
                             "on_prem_cfg": opt_cfg,
                             "study_id": "dm-sov-07-unified-slot",
@@ -305,7 +288,7 @@ def test_negative_unmeasured_figures_idempotency_and_study_conflict_fail_closed(
 
 
 def test_owner_approval_no_install_gate_rbac_and_io_budget(tmp_path):
-    from orchestrator.decision_llm import on_prem_training as OPT, rbac
+    from orchestrator.decision_llm import on_prem_training as OPT
 
     assert auth.can("lead", "onprem.training.propose")
     assert auth.can("orchestrator", "onprem.training.propose")
@@ -326,7 +309,7 @@ def test_owner_approval_no_install_gate_rbac_and_io_budget(tmp_path):
     base = OPT.repo_measured_baseline_candidates()["existing_unified_32gib_slot"]
 
     # Viewer and trainer cannot record an owner proposal
-    with pytest.raises(rbac.DecisionRbacError):
+    with pytest.raises(PermissionError):
         OPT.evaluate_and_record_proposal(
             opt_cfg,
             study_id="dm-sov-07-unauth",
@@ -335,7 +318,7 @@ def test_owner_approval_no_install_gate_rbac_and_io_budget(tmp_path):
             cost_inputs=base["cost_inputs"],
             actor=viewer,
         )
-    with pytest.raises(rbac.DecisionRbacError):
+    with pytest.raises(PermissionError):
         OPT.evaluate_and_record_proposal(
             opt_cfg,
             study_id="dm-sov-07-unauth2",
@@ -426,3 +409,88 @@ def test_owner_approval_no_install_gate_rbac_and_io_budget(tmp_path):
             actor=lead,
         )
     assert exc_budget.value.reason_code == "io_budget_exceeded"
+
+    # 5) Remaining fail-closed validation branches: figure shapes, non-GO install, missing proposal, audit tamper
+    with pytest.raises(OPT.OnPremTrainingError) as exc_shape:
+        OPT.validate_measured_figure("x", "not-a-dict")
+    assert exc_shape.value.reason_code == "invalid_figure_shape"
+
+    with pytest.raises(OPT.OnPremTrainingError) as exc_unit:
+        OPT.validate_measured_figure("x", {"value": 1.0, "unit": "", "source_type": "measured", "provenance": "repo:1"})
+    assert exc_unit.value.reason_code == "missing_unit"
+
+    with pytest.raises(OPT.OnPremTrainingError) as exc_bool:
+        OPT.validate_measured_figure("x", {"value": True, "unit": "u", "source_type": "measured", "provenance": "repo:1"})
+    assert exc_bool.value.reason_code == "invalid_figure_value"
+
+    with pytest.raises(OPT.OnPremTrainingError) as exc_bundle:
+        OPT.compute_vram_sizing("not-a-mapping")  # type: ignore[arg-type]
+    assert exc_bundle.value.reason_code == "invalid_figure_bundle"
+
+    with pytest.raises(OPT.OnPremTrainingError) as exc_miss:
+        OPT.compute_vram_sizing({})
+    assert exc_miss.value.reason_code == "missing_figure"
+
+    # OpEx >= rented cost yields breakeven_months is None
+    high_opex = copy.deepcopy(base["cost_inputs"])
+    high_opex["hardware_capex_usd"]["value"] = 1000.0
+    high_opex["maintenance_usd_per_month"]["value"] = 500.0
+    assert OPT.compute_tco_and_breakeven(high_opex)["breakeven_months"] is None
+
+    with pytest.raises(OPT.OnPremTrainingError) as exc_cand:
+        OPT.evaluate_and_record_proposal(
+            opt_cfg,
+            study_id="dm-sov-07-nocand",
+            candidate_name="  ",
+            workload=base["workload"],
+            cost_inputs=base["cost_inputs"],
+            actor=lead,
+        )
+    assert exc_cand.value.reason_code == "invalid_candidate"
+
+    with pytest.raises(OPT.OnPremTrainingError) as exc_noapp:
+        OPT.assert_install_authorized(approved_cfg, study_id="dm-sov-07-gate", owner_approval=None, actor=lead)
+    assert exc_noapp.value.reason_code == "owner_approval_required"
+
+    with pytest.raises(OPT.OnPremTrainingError) as exc_badsha:
+        OPT.assert_install_authorized(
+            approved_cfg,
+            study_id="dm-sov-07-gate",
+            owner_approval={**valid_owner_approval, "proposal_sha256": "short"},
+            actor=lead,
+        )
+    assert exc_badsha.value.reason_code == "invalid_proposal_hash"
+
+    with pytest.raises(OPT.OnPremTrainingError) as exc_missing_prop:
+        OPT.assert_install_authorized(
+            approved_cfg,
+            study_id="dm-sov-07-nonexistent",
+            owner_approval=valid_owner_approval,
+            actor=lead,
+        )
+    assert exc_missing_prop.value.reason_code == "proposal_missing"
+
+    no_go_cand = OPT.repo_measured_baseline_candidates()["dedicated_48gib_gpu_purchase"]
+    no_go_prop = OPT.evaluate_and_record_proposal(
+        opt_cfg,
+        study_id="dm-sov-07-nogo",
+        candidate_name="dedicated_48gib_gpu_purchase",
+        workload=no_go_cand["workload"],
+        cost_inputs=no_go_cand["cost_inputs"],
+        actor=lead,
+    )
+    with pytest.raises(OPT.OnPremTrainingError) as exc_notgo:
+        OPT.assert_install_authorized(
+            approved_cfg,
+            study_id="dm-sov-07-nogo",
+            owner_approval={**valid_owner_approval, "proposal_sha256": no_go_prop["proposal_sha256"]},
+            actor=lead,
+        )
+    assert exc_notgo.value.reason_code == "proposal_not_go"
+
+    # Tampered audit chain fails closed
+    audit_file = pathlib.Path(opt_cfg["audit_log"])
+    audit_file.write_text(audit_file.read_text(encoding="utf-8").replace("dm-sov-07-gate", "tampered-id"), encoding="utf-8")
+    with pytest.raises(OPT.OnPremTrainingError) as exc_tamper:
+        OPT.verify_audit_chain(opt_cfg, actor=lead)
+    assert exc_tamper.value.reason_code == "audit_chain_tampered"

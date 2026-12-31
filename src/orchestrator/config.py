@@ -435,6 +435,17 @@ DEFAULTS = {
         "required_steps": ["access", "upload", "download", "teardown"],
         "io_budget": {"max_reads": 8, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
     },
+    "on_prem_training": {
+        "enabled": True,
+        "allow_install": False,
+        "owner_approval_status": "pending_owner_decision",
+        "max_payback_months": 18.0,
+        "min_vram_headroom_gib": 2.0,
+        "study_doc": "docs/adoption/dm-sov-07-on-premise-training-study.md",
+        "proposals_dir": "var/decision-llm/on-prem-proposals",
+        "audit_log": "var/decision-llm/on-prem-training-audit.jsonl",
+        "io_budget": {"max_reads": 6, "max_writes": 3, "max_network_calls": 0, "max_latency_ms": 500},
+    },
     "subagent_sweep": {
         "enabled": False,
         "stall_minutes": 30,
@@ -578,6 +589,24 @@ def _apply_env(c, env):
         sa["retention_days"] = _int(env, "CHIEF_SOVEREIGNTY_AUDIT_RETENTION_DAYS", sa["retention_days"])
     if "CHIEF_SOVEREIGNTY_AUDIT_MAX_QUERY_LIMIT" in env:
         sa["max_query_limit"] = _int(env, "CHIEF_SOVEREIGNTY_AUDIT_MAX_QUERY_LIMIT", sa["max_query_limit"])
+    opt = c["on_prem_training"]
+    if env.get("CHIEF_ONPREM_TRAINING_PROPOSALS_DIR"):
+        opt["proposals_dir"] = str(env["CHIEF_ONPREM_TRAINING_PROPOSALS_DIR"]).strip()
+    if env.get("CHIEF_ONPREM_TRAINING_AUDIT_LOG"):
+        opt["audit_log"] = str(env["CHIEF_ONPREM_TRAINING_AUDIT_LOG"]).strip()
+    if "CHIEF_ONPREM_TRAINING_MAX_PAYBACK_MONTHS" in env:
+        try:
+            opt["max_payback_months"] = float(env["CHIEF_ONPREM_TRAINING_MAX_PAYBACK_MONTHS"])
+        except ValueError:
+            raise ConfigError("CHIEF_ONPREM_TRAINING_MAX_PAYBACK_MONTHS must be a float")
+    if "CHIEF_ONPREM_TRAINING_ALLOW_INSTALL" in env:
+        raw_inst = str(env["CHIEF_ONPREM_TRAINING_ALLOW_INSTALL"]).strip().lower()
+        if raw_inst in ("1", "true", "yes", "on"):
+            opt["allow_install"] = True
+        elif raw_inst in ("0", "false", "no", "off"):
+            opt["allow_install"] = False
+        else:
+            raise ConfigError("CHIEF_ONPREM_TRAINING_ALLOW_INSTALL must be a boolean")
 
 
 def _validate(c):
@@ -626,6 +655,7 @@ def _validate(c):
     _validate_runtime_sovereignty(c)
     _validate_runtime_teardown(c)
     _validate_sovereignty_audit(c)
+    _validate_on_prem_training(c)
     _validate_subagent_sweep(c)
     seen = set()
     for r in c["repos"]:
@@ -960,6 +990,40 @@ def _validate_sovereignty_audit(c):
          "sovereignty_audit.io_budget.max_network_calls must be 0")
 
 
+def _validate_on_prem_training(c):
+    opt = c["on_prem_training"]
+    _req(opt.get("enabled") is True, "on_prem_training.enabled must stay true for DM-SOV evaluation")
+    _req(isinstance(opt.get("allow_install"), bool), "on_prem_training.allow_install must be true or false")
+    status = opt.get("owner_approval_status")
+    _req(
+        status in ("pending_owner_decision", "approved_by_owner", "rejected_by_owner"),
+        "on_prem_training.owner_approval_status must be pending_owner_decision, approved_by_owner, or rejected_by_owner",
+    )
+    _req(
+        not opt["allow_install"] or status == "approved_by_owner",
+        "on_prem_training.allow_install requires owner_approval_status == 'approved_by_owner'",
+    )
+    mp = opt.get("max_payback_months")
+    _req(
+        type(mp) in (int, float) and 1.0 <= float(mp) <= 120.0,
+        "on_prem_training.max_payback_months must be a number in 1.0..120.0",
+    )
+    vh = opt.get("min_vram_headroom_gib")
+    _req(
+        type(vh) in (int, float) and 0.5 <= float(vh) <= 64.0,
+        "on_prem_training.min_vram_headroom_gib must be a number in 0.5..64.0",
+    )
+    for pk in ("study_doc", "proposals_dir", "audit_log"):
+        _req(isinstance(opt.get(pk), str) and bool(opt[pk].strip()), f"on_prem_training.{pk} must be a non-empty path string")
+    ib = opt["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(type(ib.get(k)) is int and ib[k] >= 1, f"on_prem_training.io_budget.{k} must be integer >= 1")
+    _req(
+        type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+        "on_prem_training.io_budget.max_network_calls must be 0",
+    )
+
+
 def _validate_subagent_sweep(c):
     sw = c["subagent_sweep"]
     _req(isinstance(sw.get("enabled"), bool), "subagent_sweep.enabled must be true or false")
@@ -1236,6 +1300,9 @@ def load(path=None, env=None) -> dict:
         rtd[k] = _abs(rtd[k])
     sa = c["sovereignty_audit"]
     sa["store_file"] = _abs(sa["store_file"])
+    opt = c["on_prem_training"]
+    for k in ("study_doc", "proposals_dir", "audit_log"):
+        opt[k] = _abs(opt[k])
     sw = c["subagent_sweep"]
     for k in ("state_file", "dataset_dir", "economy_file"):
         sw[k] = _abs(sw[k])
