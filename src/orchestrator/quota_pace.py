@@ -261,6 +261,41 @@ def choose_priority_wait(rows: list[Mapping[str, Any]], orders: Mapping[str, str
     return candidates[0] if candidates else None
 
 
+NEGATIVE_BUCKET_TRICKLE_MINUTES = 20  # one low-tier launch per interval while the RED bucket is negative
+
+
+def choose_trickle_turn(rows: list[Mapping[str, Any]], *, fam: str, tier: str) -> str:
+    """Fair turn among live T1/T2 families: the least recently admitted family goes first."""
+    live = [
+        dict(r) for r in rows
+        if float(r.get("seen_age_s") or 0.0) <= REQUEST_STALE_MINUTES * 60
+        and str(r.get("tier") or "").upper() in MINIMUM_PROGRESS_TIERS
+    ]
+    if not any(str(r.get("family") or "").upper() == fam for r in live):
+        own = next((dict(r) for r in rows if str(r.get("family") or "").upper() == fam), {"family": fam})
+        own["tier"] = tier
+        live.append(own)
+    live.sort(key=lambda r: (
+        r.get("admitted_rank") is not None,
+        float(r.get("admitted_rank") or 0.0),
+        float(r.get("requested_rank") or 0.0),
+        str(r.get("family") or ""),
+    ))
+    return str(live[0].get("family") or "").upper() if live else fam
+
+
+def trickle_cooldown_sql(s: str) -> str:
+    """SQL condition true while a recent low-tier launch already used the trickle slot."""
+    mins = int(NEGATIVE_BUCKET_TRICKLE_MINUTES)
+    return (
+        f"(EXISTS (SELECT 1 FROM {s}.quota_pace_turns "
+        f"WHERE admitted_at > clock_timestamp() - interval '{mins} minutes') "
+        f"OR EXISTS (SELECT 1 FROM {s}.quota_pace_events "
+        f"WHERE admitted AND upper(COALESCE(tier, '')) IN ('T1', 'T2') "
+        f"AND ts > clock_timestamp() - interval '{mins} minutes'))"
+    )
+
+
 class PgPaceStore:
 
     """Pace bucket and family turns in Postgres (agent_economics)."""
@@ -405,6 +440,37 @@ class PgPaceStore:
             else:
                 borrowed = True
                 verdict = {"admit": True, "wait": False, "reason": "pace_minimum_progress"}
+        # A negative bucket must not stop all low-tier work in RED. Keep a small trickle,
+        # only while the host is idle, and debit its full cost from the same bucket.
+        trickle_available = False
+        trickle = False
+        trickle_block = ""
+        trickle_cand = minimum_progress and tokens < 0.0
+        if trickle_cand:
+            try:
+                cool = self.inner._psql(
+                    f"SELECT 'trickle_cooldown=' || CASE WHEN {trickle_cooldown_sql(s)} THEN '1' ELSE '0' END;"
+                )
+                cool_lines = [ln.strip() for ln in cool.splitlines() if ln.strip().startswith("trickle_cooldown=")]
+                if cool_lines and cool_lines[-1] == "trickle_cooldown=0":
+                    trickle_available = True
+                else:
+                    trickle_block = f"pace_trickle_cooldown:{NEGATIVE_BUCKET_TRICKLE_MINUTES}m"
+            except Exception:
+                trickle_block = "pace_trickle_cooldown:unavailable"
+            for r in rows:
+                if str(r.get("family") or "").upper() == fam:
+                    r["tier"] = tier_u
+            trickle_turn = choose_trickle_turn(rows, fam=fam, tier=tier_u)
+            if not trickle_available:
+                verdict = {"admit": False, "wait": True, "reason": trickle_block}
+            elif trickle_turn != fam:
+                turn_family = trickle_turn
+                verdict = {"admit": False, "wait": True, "reason": f"pace_fairness_turn:{trickle_turn}"}
+            else:
+                turn_family = fam
+                trickle = True
+                verdict = {"admit": True, "wait": False, "reason": "pace_trickle"}
         # The owner's prioritized stalled backlog takes the next turn. This changes only
         # which card is considered first: bucket, concurrency and tier limits stay in force.
         priority = self.priority_wait()
@@ -415,12 +481,19 @@ class PgPaceStore:
             turn_family = priority_family or fam
             if current_card == priority_card and tier_u in MINIMUM_PROGRESS_TIERS:
                 borrowed = False
+                trickle = False
                 verdict = decide(tokens=tokens, capacity=capacity, cost=cost, family=fam, turn_family=fam)
                 if minimum_progress and tokens >= 0.0 and not verdict["admit"]:
                     borrowed = True
                     verdict = {"admit": True, "wait": False, "reason": "pace_minimum_progress"}
+                elif trickle_cand and trickle_available and not verdict["admit"]:
+                    trickle = True
+                    verdict = {"admit": True, "wait": False, "reason": "pace_trickle"}
+                elif trickle_cand and not verdict["admit"]:
+                    verdict = {"admit": False, "wait": True, "reason": trickle_block}
             else:
                 borrowed = False
+                trickle = False
                 verdict = {"admit": False, "wait": True, "reason": f"pace_priority_wait:{priority_card}"}
         if consume and verdict["admit"]:
             # The debit is conditional and atomic: concurrent families see the same idle host,
@@ -429,12 +502,17 @@ class PgPaceStore:
             # at the target rate.
             need = "0" if borrowed else repr(float(cost))
             reserve_s = int(STARTUP_RESERVATION_S)
+            budget_cond = (
+                f"AND NOT {trickle_cooldown_sql(s)} "
+                if trickle else f"AND tokens + 1e-9 >= {need} "
+            )
             out = self.inner._psql(
                 "BEGIN;"
                 f"SELECT pg_advisory_xact_lock(hashtext('{s}.quota_pace'));"
                 f"WITH debit AS ("
                 f"UPDATE {s}.quota_pace_bucket SET tokens = tokens - {float(cost)}, updated_at = now() "
-                f"WHERE id = 1 AND tokens + 1e-9 >= {need} "
+                f"WHERE id = 1 "
+                f"{budget_cond}"
                 + (
                     f"AND NOT EXISTS (SELECT 1 FROM {s}.quota_pace_turns "
                     f"WHERE admitted_at > clock_timestamp() - interval '{reserve_s} seconds') "
@@ -451,7 +529,7 @@ class PgPaceStore:
             result = [ln.strip() for ln in out.splitlines() if ln.strip()]
             if not result or result[-1] != "1":
                 verdict = {"admit": False, "wait": True, "reason": f"pace_concurrency:reservation:{float(tokens):.4f}"}
-        if consume and not verdict["admit"] and str(verdict["reason"]).startswith(("pace_bucket:", "hourly_")):
+        if consume and not verdict["admit"] and str(verdict["reason"]).startswith(("pace_bucket:", "pace_trickle_cooldown:", "hourly_")):
             try:
                 self.inner._psql(
                     f"UPDATE {s}.quota_pace_turns SET budget_refused = true WHERE family = '{fam}';"

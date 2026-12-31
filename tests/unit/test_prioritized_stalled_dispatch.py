@@ -79,7 +79,7 @@ def test_priority_does_not_bypass_negative_bucket(monkeypatch):
     st = make_store(monkeypatch, tokens=-0.01)
     v = admit(st)
     assert not v["admit"]
-    assert v["reason"].startswith("pace_bucket:")
+    assert v["reason"].startswith(("pace_bucket:", "pace_trickle_cooldown:"))
     assert not any("WITH debit" in sql for sql in st.inner.sql)
 
 

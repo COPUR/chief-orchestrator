@@ -34,6 +34,7 @@ MODEL_TIER_BY_NAME = {
 }
 TIERS = ("T1", "T2", "T3", "T4")
 CALIBRATION_LOOKBACK_H = 6.0  # rolling window of snapshots and generations
+CALIBRATION_EXTENDED_LOOKBACK_H = 24.0
 FINISHED_IDLE_S = 15 * 60  # a conversation with no generation for this long counts as finished
 MIN_FINISHED_RUNS_PER_TIER = 2
 SESSION_ACTIVE_GAP_S = 120  # gap between generations counted as active session time
@@ -390,7 +391,7 @@ class FileCalibrationStore:
             return None
         if not isinstance(data, dict):
             return None
-        if time.time() - float(data.get("written_at") or 0.0) > max_age_minutes * 60:
+        if max_age_minutes > 0 and time.time() - float(data.get("written_at") or 0.0) > max_age_minutes * 60:
             return None
         return data
 
@@ -430,7 +431,15 @@ def latest_calibration(*, store: Any = None, ttl_s: float = 60.0) -> dict[str, A
     if store is None and _CACHE["data"] is not None and now - float(_CACHE["ts"]) < ttl_s:
         return dict(_CACHE["data"])
     try:
-        data = (store or FileCalibrationStore()).latest()
+        target = store or FileCalibrationStore()
+        data = target.latest()
+        if data is None and isinstance(target, FileCalibrationStore):
+            # The default costs are tiny compared with a whole run, and losing calibration
+            # also removes the concurrency cap. Retain the last valid calibration instead.
+            previous = target.latest(max_age_minutes=0)
+            if previous and previous.get("weekly_pct_per_million") and previous.get("tier_cost_pct"):
+                data = dict(previous)
+                data["retained"] = True
     except Exception:
         data = None
     if store is None:
@@ -447,6 +456,19 @@ def recalibrate(*, pace_target: float, store: Any = None, now: float | None = No
     convs = load_conversations(cdir or conversations_dir(), since=now - 24 * 3600.0)
     data = compute_calibration(weekly=weekly, convs=convs, pace_target=pace_target, now=now)
     data["conversations"] = len(convs)
+    if not data.get("weekly_pct_per_million"):
+        # A quiet six-hour window may show no whole-point drop. Use a wider window before
+        # falling back to the previous calibration.
+        wide = st.weekly_series(hours=CALIBRATION_EXTENDED_LOOKBACK_H)
+        for hours in (12.0, CALIBRATION_EXTENDED_LOOKBACK_H):
+            candidate = compute_calibration(
+                weekly=wide, convs=convs, pace_target=pace_target, now=now, lookback_h=hours
+            )
+            if candidate.get("weekly_pct_per_million"):
+                candidate["conversations"] = len(convs)
+                candidate["lookback_h"] = hours
+                data = candidate
+                break
     if data.get("weekly_pct_per_million"):
         st.write(data)
         data["stored"] = True
