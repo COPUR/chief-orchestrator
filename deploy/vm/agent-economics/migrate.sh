@@ -191,3 +191,7 @@ psql_admin -d postgres -c "revoke all on database ${DB} from public; grant conne
 # 4. schema, table, triggers, grants
 printf '%s\n' "$DDL" | psql_admin -d "$DB" >/dev/null
 echo "schema agent_economics.routing_ledger: migrated"
+
+# Bounded chief conversation handoffs.
+psql_admin -d "$DB" < "$(dirname "$0")/conversation_rotation.sql" >/dev/null
+echo "schema agent_economics.chief_conversation_handoffs: migrated"

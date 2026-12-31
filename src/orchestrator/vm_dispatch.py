@@ -186,6 +186,30 @@ def ensure_isolated_dispatch_command(cmd: list[str]) -> list[str]:
     raise VmDispatchError("refusing dispatch: isolated agy dispatcher is not installed")
 
 
+def ensure_rotation_dispatch_command(cmd: list[str]) -> list[str]:
+    """Select a dispatcher that can pass a durable handoff into a fresh conversation."""
+    result = list(cmd)
+    marker = "# CHIEF_CONVERSATION_ROTATION_V1"
+    bundled = pathlib.Path(__file__).resolve().parents[2] / "deploy" / "vm" / "agy_dispatch.sh"
+    candidates = [pathlib.Path(result[0])]
+    if result[0] == "/opt/agent-host/bin/agy_dispatch.sh":
+        candidates.append(bundled)
+    for candidate in candidates:
+        try:
+            text = candidate.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if (
+            marker in text
+            and "# ISOLATED_AGY_DISPATCH_V1" in text
+            and (candidate.resolve().parent / "agy_isolated_workspace.py").is_file()
+            and os.access(candidate, os.X_OK)
+        ):
+            result[0] = str(candidate)
+            return result
+    raise VmDispatchError("refusing dispatch: conversation rotation dispatcher is not installed")
+
+
 def _default_runner(cmd: list[str], *, timeout: int, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, shell=False, text=True, capture_output=True, timeout=timeout, env=dict(env) if env is not None else None)
 
@@ -747,6 +771,8 @@ def dispatch_vm_chief_order(
 
     lcfg = cfg.get("locks") or {}
     kill_decision = None
+    rotation_service = None
+    rotation_plan = None
     try:
         with contextlib.ExitStack() as stack:
             if lcfg.get("enabled"):
@@ -767,6 +793,43 @@ def dispatch_vm_chief_order(
                 cmd[2] = _derived
             if runner is None:
                 cmd = ensure_isolated_dispatch_command(cmd)
+            rotation_cfg = vcfg.get("conversation_rotation") or {}
+            if runner is None and _default_runner is _ORIGINAL_DEFAULT_RUNNER and rotation_cfg.get("enabled", True):
+                from .conversation_rotation import RotationError
+                from .conversation_rotation_adapters import production_service
+
+                try:
+                    rotation_service = production_service(dispatch_env, rotation_cfg, secret=secret)
+                    rotation_wf = rotation_run = ""
+                    try:
+                        if activity.in_activity():
+                            _rotation_info = activity.info()
+                            rotation_wf, rotation_run = _rotation_info.workflow_id, _rotation_info.workflow_run_id
+                    except Exception:
+                        pass
+                    rotation_plan = rotation_service.prepare(
+                        fam,
+                        conversation_id=conversation_id,
+                        card_key=card_key,
+                        workflow_id=rotation_wf,
+                        run_id=rotation_run,
+                    )
+                    for _key in ("CHIEF_ROTATION_FRESH", "CHIEF_ROTATED_CONVERSATION", "CHIEF_HANDOFF_SUMMARY"):
+                        dispatch_env.pop(_key, None)
+                    if rotation_plan.fresh:
+                        cmd = list(cmd[:3])
+                        cmd = ensure_rotation_dispatch_command(cmd)
+                        dispatch_env.update({
+                            "CHIEF_ROTATION_FRESH": "1",
+                            "CHIEF_ROTATED_CONVERSATION": rotation_plan.old_conversation,
+                            "CHIEF_HANDOFF_SUMMARY": rotation_plan.summary,
+                        })
+                        LOG.info(
+                            "chief conversation rotated: family=%s card=%s previous_context_tokens=%s summary_chars=%s",
+                            fam, card_key, rotation_plan.context_tokens, len(rotation_plan.summary),
+                        )
+                except RotationError as exc:
+                    raise VmDispatchError(str(exc), {"action": "refused", "reason": "conversation_rotation_failed"}) from exc
             kill_decision = None
             wcfg = vcfg.get("session_watchdog") or {}
             if runner is None and _default_runner is _ORIGINAL_DEFAULT_RUNNER and wcfg.get("enabled", True):
@@ -837,6 +900,13 @@ def dispatch_vm_chief_order(
     quota_hit = (not ok) and _qg.is_quota_error_text(err_blob)
     final_status = "ok" if ok else ("agent_blocked" if blocked_reason else ("quota_backoff" if quota_hit else "failed"))
 
+    if rotation_plan is not None and rotation_plan.fresh:
+        try:
+            rotation_service.complete(fam, rotation_plan, parsed.get("conversation_id"))
+        except Exception as exc:
+            # The next dispatch reconciles the pending handoff from the saved family pointer.
+            LOG.warning("chief conversation handoff acknowledgement failed for %s: %s", fam, type(exc).__name__)
+
     outcome = _redact(
         {
             "mode": "vm_dispatch",
@@ -855,6 +925,17 @@ def dispatch_vm_chief_order(
             "capability_tier": norm_tier,
             "effort": resolved_effort,
             "routing_decision": _mr.build_routing_memo(routed) if routed is not None else None,
+            **(
+                {
+                    "conversation_rotation": {
+                        "previous_conversation_id": rotation_plan.old_conversation,
+                        "previous_context_tokens": rotation_plan.context_tokens,
+                        "summary": rotation_plan.summary,
+                    }
+                }
+                if rotation_plan is not None and rotation_plan.fresh
+                else {}
+            ),
         },
         secret,
     )
