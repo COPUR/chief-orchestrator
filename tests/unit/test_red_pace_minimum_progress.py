@@ -55,7 +55,7 @@ def test_idle_host_admits_one_low_tier_run_and_records_full_cost(monkeypatch, ti
     assert v["admit"] and v["reason"] == "pace_minimum_progress"
     assert v["refill_pct_per_hr"] == pytest.approx(0.44)
     debit = next(q for q in st.inner.sql if "WITH debit" in q)
-    assert "tokens = tokens - 0.26" in debit
+    assert "tokens = GREATEST(-0.22, tokens - 0.26)" in debit
     assert "GREATEST(0, tokens" not in debit
     assert "NOT EXISTS" in debit
 

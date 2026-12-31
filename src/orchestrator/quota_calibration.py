@@ -360,6 +360,278 @@ def compute_calibration(
     }
 
 
+# ---------------------------------------------------------------- rolling per-launch costs
+
+LAUNCH_COST_LOOKBACK_H = 12.0
+MIN_LAUNCH_COST_PCT = 0.005   # weekly percentage points
+MAX_LAUNCH_COST_PCT = 1.0
+COST_SANITY_RATIO = 0.20      # estimated total may exceed observed drop by 20% ...
+COST_SANITY_MIN_PCT = 1.0     # ... or one integer quota point, whichever is larger
+
+
+def load_dispatch_launches(path: pathlib.Path) -> list[dict[str, Any]]:
+    """Individual completed launches, including launches that resumed a shared conversation."""
+    from datetime import datetime
+
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(raw, dict):
+        return []
+    out = []
+    for v in raw.values():
+        if not isinstance(v, Mapping):
+            continue
+        try:
+            dt = datetime.fromisoformat(str(v.get("timestamp_tsi") or "").replace("Z", "+00:00"))
+            ts = dt.timestamp()
+        except (TypeError, ValueError, OverflowError):
+            continue
+        result = v.get("result") if isinstance(v.get("result"), Mapping) else {}
+        routing = v.get("routing_decision") if isinstance(v.get("routing_decision"), Mapping) else {}
+        cid = str(v.get("conversation_id") or result.get("conversation_id") or "")
+        if not cid:
+            continue
+        tier = str(routing.get("tier") or "").upper()
+        out.append({"ts": ts, "cid": cid, "tier": tier if tier in TIERS else ""})
+    return out
+
+
+def _dominant_tier(gens: Iterable[tuple[int, str, int]]) -> str:
+    by: dict[str, float] = {}
+    for _ts, tier, tok in gens:
+        if tier in TIERS and tok > 0:
+            by[tier] = by.get(tier, 0.0) + float(tok)
+    return max(by, key=by.get) if by else ""
+
+
+def launch_samples(
+    convs: Mapping[str, Mapping[str, Any]],
+    launches: list[Mapping[str, Any]],
+    *,
+    start: float,
+    end: float,
+) -> list[dict[str, Any]]:
+    """Tokens of each launch.
+
+    Chief conversations are reused for many launches over several days. Charging the whole
+    conversation to its dominant tier counts all of those launches as one. Each recorded
+    launch therefore gets only the generations up to the next launch of that conversation,
+    or until the conversation goes idle. Conversations without launch records are split into
+    sessions on idle gaps.
+    """
+    import bisect
+
+    by_cid: dict[str, list[Mapping[str, Any]]] = {}
+    for l in launches:
+        by_cid.setdefault(str(l.get("cid") or ""), []).append(l)
+    samples: list[dict[str, Any]] = []
+    recorded = any(start <= float(l["ts"]) <= end for l in launches)
+
+    def add(ts: float, tier: str, gens: list[tuple[int, str, int]]) -> None:
+        if not (start <= ts <= end):
+            return
+        within = [g for g in gens if g[0] <= end]
+        tok = float(sum(max(0, g[2] or 0) for g in within))
+        tier = tier or _dominant_tier(within)
+        if tier in TIERS:
+            samples.append({"ts": ts, "tier": tier, "tokens": tok})
+
+    for cid, conv in convs.items():
+        kind = conv.get("kind", "chief")
+        if kind == "gate_a":
+            continue
+        gens = sorted((g for g in conv.get("gens") or [] if g[0] <= end), key=lambda g: g[0])
+        if not gens:
+            continue
+        rs = sorted(by_cid.get(str(cid), []), key=lambda l: float(l["ts"]))
+        if rs:
+            times = [g[0] for g in gens]
+            for i, l in enumerate(rs):
+                t = float(l["ts"])
+                if not (start <= t <= end):
+                    continue
+                next_t = float(rs[i + 1]["ts"]) if i + 1 < len(rs) else math.inf
+                lo = bisect.bisect_left(times, t - 5.0 if i == 0 else t)
+                seg = []
+                last = t
+                for j in range(lo, len(gens)):
+                    g = gens[j]
+                    if g[0] >= next_t:
+                        break
+                    # A later, still-running launch is not in the completed-launch records yet.
+                    if seg and g[0] - last > FINISHED_IDLE_S:
+                        break
+                    if not seg and g[0] - t > FINISHED_IDLE_S:
+                        break
+                    seg.append(g)
+                    last = g[0]
+                add(t, str(l.get("tier") or ""), seg)
+        elif not recorded and kind == "chief":
+            seg = []
+            for g in gens:
+                if g[0] < start:
+                    continue
+                if seg and g[0] - seg[-1][0] > FINISHED_IDLE_S:
+                    add(float(seg[0][0]), "", seg)
+                    seg = []
+                seg.append(g)
+            if seg:
+                add(float(seg[0][0]), "", seg)
+    return sorted(samples, key=lambda x: x["ts"])
+
+
+def regression_pct_per_million(
+    weekly: list[tuple[float, float]],
+    gens: Iterable[tuple[int, str, int]],
+    *,
+    start: float,
+    end: float,
+) -> dict[str, Any]:
+    """Least-squares slope of cumulative quota consumption against cumulative tokens."""
+    cum = cumulative_drop(sorted((float(t), float(r)) for t, r in weekly if math.isfinite(float(t)) and math.isfinite(float(r))))
+    inside = [(t, c) for t, c in cum if start <= t <= end]
+    if len(inside) < 2:
+        return {"pct_per_million": None, "drop": 0.0, "tokens": 0}
+    t0, c0 = inside[0]
+    t1, c1 = inside[-1]
+    ordered = sorted((float(t), max(0.0, float(tok or 0))) for t, _tier, tok in gens if t0 <= t < t1)
+    points = []
+    idx = 0
+    total = 0.0
+    for t, c in inside:
+        while idx < len(ordered) and ordered[idx][0] <= t:
+            total += ordered[idx][1]
+            idx += 1
+        points.append((total / 1e6, c - c0))
+    all_tokens = sum(tok for _t, tok in ordered)
+    drop = max(0.0, c1 - c0)
+    out: dict[str, Any] = {"pct_per_million": None, "drop": drop, "tokens": int(all_tokens), "span_h": (t1 - t0) / 3600.0}
+    if all_tokens < MIN_TOKENS_FOR_RATIO or drop <= 0:
+        return out
+    aggregate = drop / (all_tokens / 1e6)
+    n = len(points)
+    mx = sum(x for x, _y in points) / n
+    my = sum(y for _x, y in points) / n
+    den = sum((x - mx) ** 2 for x, _y in points)
+    slope = (sum((x - mx) * (y - my) for x, y in points) / den) if den > 0 else aggregate
+    # Regression reduces the weight of the two integer endpoints; bound it by the aggregate.
+    bounded = min(max(slope, 0.5 * aggregate), 1.5 * aggregate)
+    out.update({"pct_per_million": bounded, "aggregate_pct_per_million": aggregate, "regression_pct_per_million": slope})
+    return out
+
+
+def _robust_mean(values: list[float]) -> float | None:
+    vals = [float(v) for v in values if v and math.isfinite(float(v)) and v > 0]
+    if not vals:
+        return None
+    med = float(_median(vals) or 0.0)
+    # Winsorize outliers on both sides while retaining the mean, which tracks total spend.
+    return sum(min(max(v, 0.25 * med), 3.0 * med) for v in vals) / len(vals)
+
+
+def estimate_launch_costs(
+    *,
+    weekly: list[tuple[float, float]],
+    convs: Mapping[str, Mapping[str, Any]],
+    launches: list[Mapping[str, Any]],
+    now: float,
+    lookback_h: float = LAUNCH_COST_LOOKBACK_H,
+) -> dict[str, Any] | None:
+    start = now - lookback_h * 3600.0
+    gens = [g for conv in convs.values() for g in conv.get("gens") or []]
+    ratio = regression_pct_per_million(weekly, gens, start=start, end=now)
+    ppm = ratio.get("pct_per_million")
+    samples = launch_samples(convs, launches, start=start, end=now)
+    if not ppm or not samples:
+        return None
+    drop = float(ratio["drop"])
+    per_tier: dict[str, list[float]] = {t: [] for t in TIERS}
+    for s in samples:
+        per_tier[s["tier"]].append(float(s["tokens"]))
+    overall = _robust_mean([float(s["tokens"]) for s in samples])
+    if not overall:
+        return None
+
+    wider: list[dict[str, Any]] | None = None
+    average = drop / len(samples)
+    lower = max(MIN_LAUNCH_COST_PCT, min(MAX_LAUNCH_COST_PCT, 0.15 * average))
+    upper = max(lower, min(MAX_LAUNCH_COST_PCT, 3.0 * (drop + COST_SANITY_MIN_PCT) / len(samples)))
+    costs: dict[str, float] = {}
+    tokens: dict[str, float] = {}
+    for t in TIERS:
+        vals = [v for v in per_tier[t] if v > 0]
+        if len(vals) < MIN_FINISHED_RUNS_PER_TIER and lookback_h < CALIBRATION_EXTENDED_LOOKBACK_H:
+            if wider is None:
+                wider = launch_samples(convs, launches, start=now - CALIBRATION_EXTENDED_LOOKBACK_H * 3600.0, end=now)
+            old = [float(s["tokens"]) for s in wider if s["tier"] == t and s["tokens"] > 0]
+            if len(old) >= MIN_FINISHED_RUNS_PER_TIER:
+                vals = old
+        tok = _robust_mean(vals) or overall
+        tokens[t] = tok
+        costs[t] = min(max(tok / 1e6 * float(ppm), lower), upper)
+
+    estimated = sum(costs[s["tier"]] for s in samples)
+    margin = max(COST_SANITY_MIN_PCT, COST_SANITY_RATIO * drop)
+    allowed = drop + margin
+    scale = 1.0
+    if estimated > allowed and estimated > 0:
+        scale = allowed / estimated
+        costs = {t: c * scale for t, c in costs.items()}
+    # Round down so rounding cannot push the checked sum over the limit.
+    costs = {t: math.floor(c * 1e6 + 1e-9) / 1e6 for t, c in costs.items()}
+
+    gate = []
+    for conv in convs.values():
+        if conv.get("kind") == "gate_a":
+            tok = sum(max(0, g[2] or 0) for g in conv.get("gens") or [] if start <= g[0] <= now)
+            if tok > 0:
+                gate.append(float(tok))
+    gate_mean = _robust_mean(gate)
+    if gate_mean:
+        costs["GATE_A"] = math.floor(min(max(gate_mean / 1e6 * float(ppm), MIN_LAUNCH_COST_PCT), MAX_LAUNCH_COST_PCT) * scale * 1e6) / 1e6
+
+    return {
+        "method": "regression",
+        "lookback_h": float(lookback_h),
+        "source": "dispatch_records" if any(start <= float(l["ts"]) <= now for l in launches) else "conversation_sessions",
+        "observed_drop": drop,
+        "pct_per_million": float(ppm),
+        "aggregate_pct_per_million": ratio.get("aggregate_pct_per_million"),
+        "regression_pct_per_million": ratio.get("regression_pct_per_million"),
+        "launches": {t: len(per_tier[t]) for t in TIERS},
+        "tokens_per_launch": tokens,
+        "tier_cost_pct": costs,
+        "estimated_sum_before": round(estimated, 6),
+        "estimated_sum": round(sum(costs[s["tier"]] for s in samples), 6),
+        "allowed_sum": round(allowed, 6),
+        "sanity_scale": scale,
+    }
+
+
+def rolling_launch_costs(
+    *,
+    weekly: list[tuple[float, float]],
+    convs: Mapping[str, Mapping[str, Any]],
+    launches: list[Mapping[str, Any]],
+    now: float,
+) -> dict[str, Any] | None:
+    first = estimate_launch_costs(weekly=weekly, convs=convs, launches=launches, now=now, lookback_h=LAUNCH_COST_LOOKBACK_H)
+    if first and first["observed_drop"] >= 2.0 and sum(first["launches"].values()) >= 3:
+        return first
+    wider = estimate_launch_costs(weekly=weekly, convs=convs, launches=launches, now=now, lookback_h=CALIBRATION_EXTENDED_LOOKBACK_H)
+    if wider and (first is None or wider["observed_drop"] >= first["observed_drop"]):
+        return wider
+    return first
+
+
+def _dispatch_path_for(store: Any) -> pathlib.Path | None:
+    if not isinstance(store, FileCalibrationStore):
+        return None
+    # Default calibration file: <root>/var/agent-economics/quota_pace_calibration.json
+    return pathlib.Path(store.path).parent.parent / "vm_dispatch" / "idempotency.json"
+
 # ---------------------------------------------------------------- Postgres
 
 
@@ -456,6 +728,7 @@ def recalibrate(*, pace_target: float, store: Any = None, now: float | None = No
     convs = load_conversations(cdir or conversations_dir(), since=now - 24 * 3600.0)
     data = compute_calibration(weekly=weekly, convs=convs, pace_target=pace_target, now=now)
     data["conversations"] = len(convs)
+    wide: list[tuple[float, float]] | None = None
     if not data.get("weekly_pct_per_million"):
         # A quiet six-hour window may show no whole-point drop. Use a wider window before
         # falling back to the previous calibration.
@@ -469,6 +742,46 @@ def recalibrate(*, pace_target: float, store: Any = None, now: float | None = No
                 candidate["lookback_h"] = hours
                 data = candidate
                 break
+
+    previous = None
+    try:
+        previous = st.latest(max_age_minutes=0) if isinstance(st, FileCalibrationStore) else st.latest()
+    except Exception:
+        previous = None
+
+    rolling = None
+    try:
+        if wide is None:
+            wide = st.weekly_series(hours=CALIBRATION_EXTENDED_LOOKBACK_H)
+        path = _dispatch_path_for(st)
+        launches = load_dispatch_launches(path) if path is not None else []
+        rolling = rolling_launch_costs(weekly=wide, convs=convs, launches=launches, now=now)
+    except Exception as exc:
+        import logging
+
+        logging.getLogger(__name__).warning("rolling launch cost estimation skipped: %s", type(exc).__name__)
+
+    # The session-based concurrency cap above keeps its original calculation.
+    if rolling:
+        if not data.get("weekly_pct_per_million"):
+            if previous and previous.get("weekly_pct_per_million") and previous.get("tier_cost_pct"):
+                data = dict(previous)
+                data.pop("written_at", None)
+                data.pop("retained", None)
+            else:
+                data["weekly_pct_per_million"] = rolling["pct_per_million"]
+        costs = dict(data.get("tier_cost_pct") or {})
+        costs.update(rolling["tier_cost_pct"])
+        data["tier_cost_pct"] = costs
+        data["launch_cost_estimation"] = rolling
+    elif previous and previous.get("launch_cost_estimation") and previous.get("tier_cost_pct"):
+        # Do not overwrite a corrected estimate with the legacy conversation-wide one.
+        costs = dict(data.get("tier_cost_pct") or {})
+        costs.update(previous["tier_cost_pct"])
+        data["tier_cost_pct"] = costs
+        data["launch_cost_estimation"] = dict(previous["launch_cost_estimation"])
+        data["launch_cost_estimation"]["retained"] = True
+
     if data.get("weekly_pct_per_million"):
         st.write(data)
         data["stored"] = True

@@ -2,9 +2,8 @@
 
 A Postgres token bucket refills at the weekly pace target (%/h). Each admitted
 non-floored dispatch spends the measured %/h cost of its tier: the observed
-60-minute burn divided across the tier-weighted dispatches of that hour. When the
-60-minute burn is above target the refill slows by target/burn, so the projected
-weekly burn converges back to target.
+rolling window of quota snapshots and individual launches. The bucket refills at the
+weekly target, remaining weekly quota divided by hours until the weekly reset.
 
 Families take turns: among families that asked in the last REQUEST_TTL_MINUTES and
 have not been admitted since, the one admitted least recently goes first. A family
@@ -45,21 +44,21 @@ def _current_calibration() -> Mapping[str, Any] | None:
         return None
 
 
-def refill_rate(pace_target: float, burn: float) -> float:
-    """%/h refill.
+MAX_DEBT_HOURS = 0.5  # recover from the maximum debt within 30 minutes at the target rate
 
-    With calibrated lifetime costs every admission already pays the expected weekly % of
-    its whole run, so the bucket refills at the pace target. Slowing it further would
-    penalise past burn twice and stall the families. Without calibration the refill slows
-    proportionally when the 60-minute burn is above target.
+
+def refill_rate(pace_target: float, burn: float) -> float:
+    """%/h refill at the target: remaining weekly quota divided by hours to reset.
+
+    Every admission already pays its estimated cost. Slowing the refill when a single
+    integer quota step raises the short-window burn would penalise usage twice.
     """
-    pace = max(0.0, float(pace_target or 0.0))
-    cal = _current_calibration()
-    if cal and cal.get("tier_cost_pct"):
-        return pace
-    if burn > pace > 0.0:
-        return pace * (pace / burn)
-    return pace
+    return max(0.0, float(pace_target or 0.0))
+
+
+def bucket_floor(pace: float) -> float:
+    """Lowest balance the bucket may hold; debt beyond it is discarded."""
+    return 0.0 - round(max(0.0, float(pace or 0.0)) * MAX_DEBT_HOURS, 6)
 
 
 def bucket_capacity(pace: float, cost: float) -> float:
@@ -388,7 +387,7 @@ class PgPaceStore:
             f"SELECT pg_advisory_xact_lock(hashtext('{s}.quota_pace'));"
             f"INSERT INTO {s}.quota_pace_bucket (id, tokens, updated_at) VALUES (1, {capacity}, now()) "
             "ON CONFLICT (id) DO UPDATE SET "
-            f"tokens = LEAST({capacity}, {s}.quota_pace_bucket.tokens + "
+            f"tokens = LEAST({capacity}, GREATEST({bucket_floor(pace)}, {s}.quota_pace_bucket.tokens) + "
             f"GREATEST(0, EXTRACT(EPOCH FROM (now() - {s}.quota_pace_bucket.updated_at)) / 3600.0 * {rate})), "
             "updated_at = now();"
             f"INSERT INTO {s}.quota_pace_turns (family, requested_at, last_seen_at, request_cost) "
@@ -510,7 +509,7 @@ class PgPaceStore:
                 "BEGIN;"
                 f"SELECT pg_advisory_xact_lock(hashtext('{s}.quota_pace'));"
                 f"WITH debit AS ("
-                f"UPDATE {s}.quota_pace_bucket SET tokens = tokens - {float(cost)}, updated_at = now() "
+                f"UPDATE {s}.quota_pace_bucket SET tokens = GREATEST({bucket_floor(pace)}, tokens - {float(cost)}), updated_at = now() "
                 f"WHERE id = 1 "
                 f"{budget_cond}"
                 + (
@@ -574,7 +573,7 @@ class PgPaceStore:
             f"SELECT pg_advisory_xact_lock(hashtext('{s}.quota_pace'));"
             f"INSERT INTO {s}.quota_pace_bucket (id, tokens, updated_at) VALUES (1, {capacity}, now()) "
             "ON CONFLICT (id) DO UPDATE SET "
-            f"tokens = LEAST({capacity}, {s}.quota_pace_bucket.tokens + "
+            f"tokens = LEAST({capacity}, GREATEST({bucket_floor(pace)}, {s}.quota_pace_bucket.tokens) + "
             f"GREATEST(0, EXTRACT(EPOCH FROM (now() - {s}.quota_pace_bucket.updated_at)) / 3600.0 * {rate})), "
             "updated_at = now();"
             f"SELECT tokens FROM {s}.quota_pace_bucket WHERE id = 1;"
@@ -587,7 +586,7 @@ class PgPaceStore:
             debited = self.inner._psql(
                 "BEGIN;"
                 f"SELECT pg_advisory_xact_lock(hashtext('{s}.quota_pace'));"
-                f"UPDATE {s}.quota_pace_bucket SET tokens = tokens - {float(cost)}, updated_at = now() "
+                f"UPDATE {s}.quota_pace_bucket SET tokens = GREATEST({bucket_floor(pace)}, tokens - {float(cost)}), updated_at = now() "
                 f"WHERE id = 1 AND tokens + 1e-9 >= {float(cost)} RETURNING 1;"
                 "COMMIT;"
             )

@@ -47,9 +47,9 @@ def test_tier_cost_uses_measured_burn_per_unit():
     assert cost_t2 == pytest.approx(0.08)
 
 
-def test_refill_slows_when_burn_above_target():
+def test_refill_stays_at_target_when_burn_above_target():
     assert QP.refill_rate(0.5, 0.4) == pytest.approx(0.5)
-    assert QP.refill_rate(0.5, 1.0) == pytest.approx(0.25)
+    assert QP.refill_rate(0.5, 1.0) == pytest.approx(0.5)
 
 
 def test_fairness_turn_and_bucket():
