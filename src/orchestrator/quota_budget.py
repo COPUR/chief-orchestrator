@@ -144,6 +144,52 @@ def lookup_debt_severities(debt_ids: list[str]) -> dict[str, dict[str, str]]:
     return out
 
 
+STALLED_ORDER_PREFIX = "00-p0-stalled-"
+
+
+def prioritized_stalled_cards(orders_dir: str | None = None) -> set[str]:
+    """Cards whose intake order is a prioritized stalled backlog item.
+
+    Identified by the 00-p0-stalled- intake filename prefix, or by a Priority line
+    that marks the order as stalled backlog. These items stay eligible for retry
+    until they actually run; the normal retry window does not expire them.
+    """
+    import pathlib
+    import re
+
+    if orders_dir is None:
+        try:
+            from . import config as _cfg
+
+            orders_dir = _cfg.chief_feed_env()["orders_dir"]
+        except Exception:
+            return set()
+    root = pathlib.Path(orders_dir)
+    cards: set[str] = set()
+    if not root.is_dir():
+        return cards
+    paths = list(root.glob("*.md"))
+    debt = root / ".debt-dispatched"
+    if debt.is_dir():
+        paths += list(debt.glob("*.md"))
+    for path in paths:
+        if path.name.endswith(".card.md"):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        stalled = path.name.startswith(STALLED_ORDER_PREFIX) or bool(
+            re.search(r"(?im)^(?:-\s*)?Priority:.*stalled backlog", text)
+        )
+        if not stalled:
+            continue
+        m = re.search(r"(?im)^Card:\s*(\S+)", text)
+        if m:
+            cards.add(m.group(1).strip().upper())
+    return cards
+
+
 class PgBudgetStore:
     def __init__(self) -> None:
         self.inner = QG.PgQuotaStore()
@@ -184,6 +230,17 @@ class PgBudgetStore:
             token = line.strip().upper()
             if re.fullmatch(r"[A-Z][A-Z0-9]*-[0-9]+", token):
                 cards.add(token)
+        # Prioritized stalled items do not expire: include them however old their last wait is.
+        stalled = prioritized_stalled_cards()
+        if stalled:
+            try:
+                out_all = self.inner._psql(sql, variables={"mins": str(365 * 24 * 60), "fam": fam})
+            except Exception:
+                out_all = ""
+            for line in out_all.splitlines():
+                token = line.strip().upper()
+                if token in stalled:
+                    cards.add(token)
         return cards
 
     def pace_waiting_cards(self, *, window_minutes: int = 180) -> set[str]:
@@ -214,6 +271,17 @@ class PgBudgetStore:
             token = line.strip().upper()
             if re.fullmatch(r"[A-Z][A-Z0-9]*-[0-9]+", token):
                 cards.add(token)
+        # Prioritized stalled items do not expire: include them however old their last wait is.
+        stalled = prioritized_stalled_cards()
+        if stalled:
+            try:
+                out_all = self.inner._psql(sql, variables={"mins": str(365 * 24 * 60)})
+            except Exception:
+                out_all = ""
+            for line in out_all.splitlines():
+                token = line.strip().upper()
+                if token in stalled:
+                    cards.add(token)
         return cards
 
     def count_waiting(self, *, window_minutes: int = 60) -> int:
@@ -279,7 +347,7 @@ def evaluate_admission(decision: Mapping[str, Any], *, consume_pace: bool = Fals
         units_used_hour=float(units.get(tier, 0.0)),
         hourly_budget=budget,
     )
-    if verdict.get("admit") and not floored and band == "RED":
+    if verdict.get("admit") and not floored and band in ("RED", "AMBER"):
         from . import quota_pace as _qp
 
         pace_verdict = _qp.evaluate_pace(decision, consume=consume_pace)

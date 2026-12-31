@@ -27,6 +27,8 @@ VALID_BANDS = frozenset({BAND_GREEN, BAND_AMBER, BAND_RED})
 STALE_SNAPSHOT_MINUTES = 20
 HYSTERESIS_MINUTES = 15
 BURN_WINDOW_MINUTES = 60
+WEEKLY_WINDOW_HOURS = 168.0  # Gemini weekly quota window
+SCHEDULE_TOLERANCE_PCT = 1.0  # one-point snapshot rounding
 
 AMBER_T1_ROLES = frozenset({
     "docs",
@@ -260,6 +262,15 @@ def compute_burn_and_pace(
 
     projected_hrs = (weekly_pct / burn_rate) if burn_rate > 0.0 else None
 
+    # Time-proportional schedule: the share of the weekly quota that should remain
+    # if it were spent evenly until the reset. Below it, the week is ahead of pace
+    # even when the last hour happened to be idle.
+    schedule_remaining = None
+    weekly_below_schedule = False
+    if hours_to_reset is not None:
+        schedule_remaining = 100.0 * min(1.0, float(hours_to_reset) / WEEKLY_WINDOW_HOURS)
+        weekly_below_schedule = weekly_pct + SCHEDULE_TOLERANCE_PCT < schedule_remaining
+
     return {
         "pool": pool,
         "stale": stale,
@@ -270,6 +281,8 @@ def compute_burn_and_pace(
         "pace_target_pct_per_hr": round(pace_target, 4),
         "hours_to_reset": round(hours_to_reset, 4) if hours_to_reset is not None else None,
         "projected_hours_to_exhaustion": round(projected_hrs, 4) if projected_hrs is not None else None,
+        "schedule_remaining_pct": round(schedule_remaining, 4) if schedule_remaining is not None else None,
+        "weekly_below_schedule": weekly_below_schedule,
         "latest_ts": latest_dt.isoformat(timespec="seconds"),
         "reset_at": reset_dt.isoformat(timespec="seconds") if reset_dt else None,
         "snapshot_count": snapshot_count,
@@ -324,6 +337,13 @@ def evaluate_quota_band(
             amber_reasons.append(f"weekly_below_50({weekly_f:.1f}%)")
         if five_hr_f < 40.0:
             amber_reasons.append(f"five_hour_below_40({five_hr_f:.1f}%)")
+
+        if bool(metrics.get("weekly_below_schedule")):
+            sched = metrics.get("schedule_remaining_pct")
+            red_reasons.append(
+                f"weekly_below_time_proportional_schedule({weekly_f:.1f}%<{float(sched):.1f}%)"
+                if sched is not None else "weekly_below_time_proportional_schedule"
+            )
 
         if red_reasons:
             raw_band = BAND_RED
@@ -463,6 +483,12 @@ def evaluate_quota_band_from_snapshots(
     if state["stale"]:
         return state
 
+    # Gradual ramp: RED relaxes at most one step, to AMBER. GREEN needs its own
+    # sustained recovery from AMBER, so leaving RED never opens full concurrency at once.
+    if prev_u == BAND_RED and effective == BAND_GREEN:
+        effective = BAND_AMBER
+        state["reason"] += "; ramp_one_step(RED->AMBER)"
+
     state["band"] = effective
     state["hysteresis_held"] = effective != raw
     state["transitioned"] = effective != prev_u
@@ -505,8 +531,9 @@ def apply_quota_cap(
             cap_tier = "T4"
             cap_reason = "amber_t4_allowed_floor_or_risk"
         else:
-            cap_tier = "T3"
-            cap_reason = "amber_cap_t3"
+            # Ramp step after RED: non-floored work stays on T1/T2 until GREEN.
+            cap_tier = "T2"
+            cap_reason = "amber_ramp_cap_t2"
     else:  # RED
         if has_floor:
             cap_tier = "T4"
