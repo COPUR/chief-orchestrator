@@ -485,3 +485,74 @@ def test_static_hygiene_no_fixed_model_no_default_effort_no_redis_no_direct_env(
     assert not re.search(r"gemini-4-(?:neon|carbon)-(?:low|medium|high|xhigh)", src)
     assert not re.search(r"--model\s+gemini-", src)
     assert not re.search(r"os\.environ|os\.getenv", src)
+
+
+def test_enabled_pr_repos_pending_classification_and_store_resilience(tmp_path):
+    from orchestrator import daily_pr_management as DPM
+
+    repos = DPM.enabled_pr_repos(
+        {
+            "repos": [
+                {"repo": "COPUR/SmartDock", "chief": "PLT", "enabled": True},
+                {"repo": "COPUR/DisabledRepo", "chief": "CON", "enabled": False},
+                {"repo": "COPUR/SmartDock", "chief": "PLT", "enabled": True},
+                {"repo": "COPUR/MasruFi_Framework", "chief": "MSF", "enabled": True},
+            ]
+        }
+    )
+    names = [r["repo"] for r in repos]
+    assert names == ["COPUR/chief-orchestrator", "COPUR/SmartDock", "COPUR/MasruFi_Framework"]
+
+    now = datetime(2026, 12, 31, 7, 0, 0, tzinfo=timezone.utc)
+    pending = DPM.classify_open_pr(
+        {
+            "repo": "COPUR/SmartDock",
+            "number": 15,
+            "headRefOid": "sha-pend",
+            "mergeable": "MERGEABLE",
+            "updatedAt": (now - timedelta(minutes=10)).isoformat(),
+            "statusCheckRollup": [{"status": "IN_PROGRESS", "conclusion": ""}],
+        },
+        now_utc=now,
+    )
+    assert pending["category"] == "pending"
+    assert pending["card_key"] == "PLT-PR-15"
+
+    # Corrupt store files fail safely without crashing
+    bad_store = tmp_path / "bad_handoffs.json"
+    bad_store.write_text("{corrupt", encoding="utf-8")
+    hs = DPM.DailyPrHandoffStore(bad_store)
+    assert hs.seen("COPUR/SmartDock", 1, "sha1") is False
+    assert hs.record("COPUR/SmartDock", 1, "sha1", {"ok": True}) is True
+    assert hs.seen("COPUR/SmartDock", 1, "sha1") is True
+
+    bad_ledger = tmp_path / "bad_ledger.jsonl"
+    bad_ledger.write_text("{bad json\n" + json.dumps({"action": "ok"}) + "\n", encoding="utf-8")
+    lg = DPM.DailyPrTriageLedger(bad_ledger)
+    assert lg.read_all() == [{"action": "ok"}]
+
+
+def test_default_pr_fetcher_and_schedule_non_duplicate_error_propagation(monkeypatch):
+    import subprocess
+    from orchestrator import daily_pr_management as DPM
+
+    class _Proc:
+        def __init__(self, rc: int, stdout: str = "", stderr: str = "") -> None:
+            self.returncode = rc
+            self.stdout = stdout
+            self.stderr = stderr
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: _Proc(0, '[{"number": 7}]'))
+    assert DPM._default_fetch_repo_prs("COPUR/SmartDock", gh_app_bin="gh-app") == [{"number": 7}]
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: _Proc(1, stderr="auth error"))
+    with pytest.raises(RuntimeError):
+        DPM._default_fetch_repo_prs("COPUR/SmartDock", gh_app_bin="gh-app")
+
+    class _FailingClient:
+        async def create_schedule(self, schedule_id: str, schedule: Any) -> None:
+            raise RuntimeError("connection refused")
+
+    with pytest.raises(RuntimeError, match="connection refused"):
+        asyncio.run(DPM.ensure_daily_pr_schedule(_FailingClient(), env_cfg=CFG.daily_pr_management_env({})))
+

@@ -1697,3 +1697,63 @@ def synthetic_data_gen_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "container_disk_limit_mb": disk_mb,
         "workspace_dir": workspace_dir,
     }
+
+
+def daily_pr_management_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for the daily cross-repo PR management Temporal schedule (PLT-754)."""
+    source = os.environ if env is None else env
+
+    schedule_id = source.get("DAILY_PR_SCHEDULE_ID", "").strip() or "daily-cross-repo-pr-management"
+    cron_expression = source.get("DAILY_PR_CRON", "").strip() or "0 7 * * *"
+    if len(cron_expression.split()) != 5:
+        raise ConfigError(f"invalid DAILY_PR_CRON (expected 5-field cron): {cron_expression!r}")
+
+    time_zone = source.get("DAILY_PR_TIMEZONE", "").strip() or "UTC"
+    overlap_policy = (source.get("DAILY_PR_OVERLAP_POLICY", "").strip() or "SKIP").upper()
+    if overlap_policy != "SKIP":
+        raise ConfigError(f"invalid DAILY_PR_OVERLAP_POLICY (must be SKIP): {overlap_policy!r}")
+
+    raw_paused = source.get("DAILY_PR_PAUSED", "").strip().lower()
+    if raw_paused in ("", "0", "false", "no", "off"):
+        paused = False
+    elif raw_paused in ("1", "true", "yes", "on"):
+        paused = True
+    else:
+        raise ConfigError(f"invalid DAILY_PR_PAUSED (expected boolean): {raw_paused!r}")
+
+    raw_stale = source.get("DAILY_PR_STALE_DAYS", "").strip() or "14"
+    try:
+        stale_days = int(raw_stale)
+    except ValueError as exc:
+        raise ConfigError(f"invalid DAILY_PR_STALE_DAYS: {raw_stale!r}") from exc
+    if stale_days < 1 or stale_days > 365:
+        raise ConfigError(f"DAILY_PR_STALE_DAYS out of bounds (1..365): {stale_days}")
+
+    raw_timeout = source.get("DAILY_PR_ACTIVITY_TIMEOUT_S", "").strip() or "300"
+    try:
+        activity_timeout_s = int(raw_timeout)
+    except ValueError as exc:
+        raise ConfigError(f"invalid DAILY_PR_ACTIVITY_TIMEOUT_S: {raw_timeout!r}") from exc
+    if activity_timeout_s < 30 or activity_timeout_s > 3600:
+        raise ConfigError(f"DAILY_PR_ACTIVITY_TIMEOUT_S out of bounds (30..3600): {activity_timeout_s}")
+
+    task_queue = source.get("DAILY_PR_TASK_QUEUE", "").strip() or "chief-plt"
+    namespace = source.get("TEMPORAL_NAMESPACE", "").strip() or "agentops"
+    gh_app_bin = source.get("DAILY_PR_GH_APP_BIN", "").strip() or "/opt/agent-host/bin/gh-app"
+    ledger_path = _abs(source.get("DAILY_PR_LEDGER_PATH", "").strip() or "var/daily-pr/triage-ledger.jsonl")
+    handoff_store_path = _abs(source.get("DAILY_PR_HANDOFF_STORE_PATH", "").strip() or "var/daily-pr/handoffs.json")
+
+    return {
+        "schedule_id": schedule_id,
+        "cron_expression": cron_expression,
+        "time_zone": time_zone,
+        "overlap_policy": overlap_policy,
+        "paused": paused,
+        "stale_days": stale_days,
+        "activity_timeout_s": activity_timeout_s,
+        "task_queue": task_queue,
+        "namespace": namespace,
+        "gh_app_bin": gh_app_bin,
+        "ledger_path": ledger_path,
+        "handoff_store_path": handoff_store_path,
+    }
