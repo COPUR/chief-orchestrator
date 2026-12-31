@@ -78,7 +78,7 @@ def feed(tmp_path, monkeypatch):
 
 
 def _debt(store):
-    return store.record_debt(family="LEND", repo="COPUR/example-loans", card_key="LEND-1",
+    return store.record_debt(family="LEND", repo="COPUR/example-loans", card_key="ELMS-187",
                              gate="gate_b", finding="gate_b:ci_failed", severity="major",
                              src_ref="COPUR/example-loans#39")["debt_id"]
 

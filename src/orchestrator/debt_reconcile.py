@@ -573,15 +573,17 @@ def recheck_routing_debt(payload: Mapping[str, Any], decision: Mapping[str, Any]
         rows.extend(store.open_debt_for(family=f))
     by_id = {str(d.get("debt_id") or ""): d for d in rows}
 
+    from .debt_scope import DebtScope
     repo = str(payload.get("repo") or "").strip()
-    attached = [by_id[i] for i in ids if i in by_id]
+    scope = DebtScope(repo=repo, card=str(payload.get("card_key") or out.get("card_key") or ""), order=payload)
+    attached = scope.filter(by_id[i] for i in ids if i in by_id)
     relevant = list(attached)
-    alternatives = [
+    alternatives = scope.filter([
         d for d in rows
         if str(d.get("family") or "").upper() == fam
         and (not repo or str(d.get("repo") or "") == repo)
         and str(d.get("debt_id") or "") not in ids
-    ]
+    ])
     current = {str(d["debt_id"]): d for d in active_dispatch_debt(relevant + alternatives)}
     lookup = CF._RUNTIME_HOOKS.get("pr_state_lookup") or CF._pr_state_lookup
 
