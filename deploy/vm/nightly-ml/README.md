@@ -46,3 +46,11 @@ Local value-free reports are written to `leak_report.json` (and, if needed, `upl
 outside the upload bundle. Findings also appear in the service log and the existing run notification.
 Scanner failures, locked-evaluation integrity failures, and findings in immutable upload files still prevent an upload.
 Locked evaluation data and keep-or-revert rules are not changed by this remediation.
+
+## L4 assignment retries
+Colab L4 assignment retries transient failures for up to 12 minutes, using exponential backoff with jitter.
+Each backoff is capped at 120 seconds. No other GPU or CPU runtime is requested.
+Retries preserve the Colab CLI notebook hash so an uncertain assignment can be reconciled.
+If the assignment budget expires, the run releases any runtime belonging to that assignment,
+does not start training, and sends a notification with the failure reason.
+Runtime and assignment exceptions are logged with the exception type and a redacted message.
