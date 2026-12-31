@@ -183,6 +183,40 @@ def concurrency_verdict(*, calibration: Mapping[str, Any] | None = None, running
     return {"admit": True, "wait": False, "reason": "pace_concurrency_ok", "concurrency_cap": cap, "running": int(running)}
 
 
+MINIMUM_PROGRESS_TIERS = ("T1", "T2")
+STARTUP_RESERVATION_S = 60  # an admitted run may not have started its agy process yet
+
+
+def _no_running_sessions() -> bool:
+    try:
+        return sum(int(v or 0) for v in QB.count_running_agy_by_tier().values()) == 0
+    except Exception:
+        return False
+
+
+def choose_idle_turn(rows: list[Mapping[str, Any]], *, tokens: float) -> str | None:
+    """Turn for the single minimum T1/T2 session while the host is idle and bucket >= 0.
+
+    Families whose run fits in the bucket go first, so the bucket does not borrow needlessly.
+    If none fits, the least recently admitted T1/T2 family may borrow. Earlier budget refusals
+    do not exclude a family here.
+    """
+    live = [
+        r for r in rows
+        if float(r.get("seen_age_s") or 0.0) <= REQUEST_STALE_MINUTES * 60
+        and str(r.get("tier") or "T1").upper() in MINIMUM_PROGRESS_TIERS
+    ]
+    live.sort(key=lambda r: (
+        r.get("admitted_rank") is not None,
+        float(r.get("admitted_rank") or 0.0),
+        float(r.get("requested_rank") or 0.0),
+        str(r.get("family") or ""),
+    ))
+    affordable = [r for r in live if tokens + 1e-9 >= float(r.get("cost") or 0.0)]
+    pool = affordable or live
+    return str(pool[0].get("family") or "").upper() if pool else None
+
+
 class PgPaceStore:
 
     """Pace bucket and family turns in Postgres (agent_economics)."""
@@ -213,6 +247,9 @@ class PgPaceStore:
         rate = refill_rate(pace, burn)
         capacity = bucket_capacity(pace, cost)
         ttl = int(REQUEST_TTL_MINUTES)
+        tier_u = str(tier or "").upper().replace("'", "")
+        minimum_progress = tier_u in MINIMUM_PROGRESS_TIERS and _no_running_sessions()
+        required = 0.0 if minimum_progress else float(cost)
         sql = (
             "BEGIN;"
             f"SELECT pg_advisory_xact_lock(hashtext('{s}.quota_pace'));"
@@ -230,8 +267,10 @@ class PgPaceStore:
             f"ELSE {s}.quota_pace_turns.requested_at END, "
             f"last_seen_at = now(), request_cost = {float(cost)}, "
             f"budget_refused = CASE WHEN {s}.quota_pace_turns.budget_refused AND "
-            f"(SELECT tokens FROM {s}.quota_pace_bucket WHERE id = 1) + 1e-9 < {float(cost)} THEN true ELSE false END;"
+            f"(SELECT tokens FROM {s}.quota_pace_bucket WHERE id = 1) + 1e-9 < {required} THEN true ELSE false END;"
             f"SELECT COALESCE(json_agg(json_build_object("
+            f"'tier', COALESCE((SELECT e.tier FROM {s}.quota_pace_events e "
+            f"WHERE e.family = {s}.quota_pace_turns.family ORDER BY e.ts DESC, e.id DESC LIMIT 1), ''), "
             "'family', family, "
             "'admitted_rank', EXTRACT(EPOCH FROM admitted_at), "
             "'requested_rank', EXTRACT(EPOCH FROM requested_at), "
@@ -255,14 +294,48 @@ class PgPaceStore:
                 r["admitted_rank"] = float(r["admitted_rank"])
         turn_family = choose_turn(rows, tokens=tokens, refill_per_hr=rate)
         verdict = decide(tokens=tokens, capacity=capacity, cost=cost, family=fam, turn_family=turn_family)
+        borrowed = False
+        if minimum_progress and tokens >= 0.0:
+            for r in rows:
+                if str(r.get("family") or "").upper() == fam:
+                    r["tier"] = tier_u
+            turn_family = choose_idle_turn(rows, tokens=tokens) or fam
+            if turn_family != fam:
+                verdict = {"admit": False, "wait": True, "reason": f"pace_fairness_turn:{turn_family}"}
+            elif tokens + 1e-9 >= float(cost):
+                verdict = {"admit": True, "wait": False, "reason": "pace_admitted"}
+            else:
+                borrowed = True
+                verdict = {"admit": True, "wait": False, "reason": "pace_minimum_progress"}
         if consume and verdict["admit"]:
-            self.inner._psql(
+            # The debit is conditional and atomic: concurrent families see the same idle host,
+            # but only one may take the minimum-progress slot. A borrowed run records its full
+            # lifetime cost, so the bucket goes negative and later runs wait while it refills
+            # at the target rate.
+            need = "0" if borrowed else repr(float(cost))
+            reserve_s = int(STARTUP_RESERVATION_S)
+            out = self.inner._psql(
                 "BEGIN;"
                 f"SELECT pg_advisory_xact_lock(hashtext('{s}.quota_pace'));"
-                f"UPDATE {s}.quota_pace_bucket SET tokens = GREATEST(0, tokens - {float(cost)}), updated_at = now() WHERE id = 1;"
-                f"UPDATE {s}.quota_pace_turns SET admitted_at = now() WHERE family = '{fam}';"
+                f"WITH debit AS ("
+                f"UPDATE {s}.quota_pace_bucket SET tokens = tokens - {float(cost)}, updated_at = now() "
+                f"WHERE id = 1 AND tokens + 1e-9 >= {need} "
+                + (
+                    f"AND NOT EXISTS (SELECT 1 FROM {s}.quota_pace_turns "
+                    f"WHERE admitted_at > clock_timestamp() - interval '{reserve_s} seconds') "
+                    f"AND NOT EXISTS (SELECT 1 FROM {s}.quota_pace_events "
+                    f"WHERE admitted AND ts > clock_timestamp() - interval '{reserve_s} seconds') "
+                    if minimum_progress else ""
+                )
+                + "RETURNING tokens), turn AS ("
+                f"UPDATE {s}.quota_pace_turns SET admitted_at = now(), budget_refused = false "
+                f"WHERE family = '{fam}' AND EXISTS (SELECT 1 FROM debit) RETURNING family) "
+                "SELECT count(*) FROM turn;"
                 "COMMIT;"
             )
+            result = [ln.strip() for ln in out.splitlines() if ln.strip()]
+            if not result or result[-1] != "1":
+                verdict = {"admit": False, "wait": True, "reason": f"pace_concurrency:reservation:{float(tokens):.4f}"}
         if consume and not verdict["admit"] and str(verdict["reason"]).startswith(("pace_bucket:", "hourly_")):
             try:
                 self.inner._psql(
@@ -318,12 +391,14 @@ class PgPaceStore:
         tokens = float(lines[-1])
         admit = tokens + 1e-9 >= float(cost)
         if admit:
-            self.inner._psql(
+            debited = self.inner._psql(
                 "BEGIN;"
                 f"SELECT pg_advisory_xact_lock(hashtext('{s}.quota_pace'));"
-                f"UPDATE {s}.quota_pace_bucket SET tokens = GREATEST(0, tokens - {float(cost)}), updated_at = now() WHERE id = 1;"
+                f"UPDATE {s}.quota_pace_bucket SET tokens = tokens - {float(cost)}, updated_at = now() "
+                f"WHERE id = 1 AND tokens + 1e-9 >= {float(cost)} RETURNING 1;"
                 "COMMIT;"
             )
+            admit = any(ln.strip() == "1" for ln in debited.splitlines())
         src = str(source or "launch").replace("'", "")
         reason = f"pace_admitted:{src}" if admit else f"pace_bucket:{tokens:.4f}<{float(cost):.4f}:{src}"
         card = str(card_key or "").replace("'", "")
