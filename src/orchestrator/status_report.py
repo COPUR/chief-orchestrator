@@ -778,6 +778,39 @@ def render_family(p: Mapping[str, Any], now: dt.datetime) -> list[str]:
     return lines
 
 
+
+def watchdog_kills(window_start: dt.datetime, now: dt.datetime, path: pathlib.Path | None = None) -> list[dict[str, Any]]:
+    """Session-watchdog kills inside the report window (var/session_watchdog/kills.jsonl)."""
+    p = path or (pathlib.Path(__file__).resolve().parents[2] / "var" / "session_watchdog" / "kills.jsonl")
+    out: list[dict[str, Any]] = []
+    try:
+        lines = p.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        ts = parse_ts(rec.get("ts"))
+        if ts is not None and window_start <= ts <= now:
+            out.append(rec)
+    return out
+
+
+def watchdog_kill_lines(kills: list[Mapping[str, Any]]) -> list[str]:
+    if not kills:
+        return []
+    lines = [f"Oturum bekçisi sonlandırma: {len(kills)}"]
+    for k in kills[:10]:
+        lines.append(
+            f" • {k.get('card_key') or k.get('family')} | {k.get('tier') or '?'} | {k.get('model') or '?'} | "
+            f"tok {k.get('tokens') if k.get('tokens') is not None else '?'} | neden {k.get('reason') or '?'}"
+            + (f" | {k.get('follow_up')}" if k.get("follow_up") else "")
+        )
+    return lines
+
+
 def render_report(snapshot: Mapping[str, Any], *, kind: str = "15dk", header_lines: Iterable[str] = ()) -> list[str]:
     now = snapshot["now"]
     ws = snapshot["window_start"]
@@ -792,6 +825,7 @@ def render_report(snapshot: Mapping[str, Any], *, kind: str = "15dk", header_lin
         head.append(f"Beslemeler duraklatıldı (dağıtım/drain): {len(paused)} ({', '.join(paused)})")
     if snapshot.get("sources_missing"):
         head.append("Kaynak eksik: " + ", ".join(snapshot["sources_missing"]))
+    head.extend(watchdog_kill_lines(list(snapshot.get("watchdog_kills") or [])))
 
     combos: dict[tuple[str, str], int] = {}
     total_runs = 0
@@ -1087,6 +1121,10 @@ async def collect_live(*, window_minutes: int, now: dt.datetime | None = None) -
     )
     if isinstance(snap, dict):
         snap["paused_feeds"] = sorted(paused_feeds) if schedules is not None else None
+        try:
+            snap["watchdog_kills"] = watchdog_kills(window_start, now)
+        except Exception:
+            snap["watchdog_kills"] = []
     return snap
 
 

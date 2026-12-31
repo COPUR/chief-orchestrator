@@ -190,6 +190,9 @@ def _default_runner(cmd: list[str], *, timeout: int, env: dict[str, str] | None 
     return subprocess.run(cmd, shell=False, text=True, capture_output=True, timeout=timeout, env=dict(env) if env is not None else None)
 
 
+_ORIGINAL_DEFAULT_RUNNER = _default_runner
+
+
 def _resolve_state_file(state_file: str | pathlib.Path) -> pathlib.Path:
     """Absolute path for the idempotency store; relative paths resolve against the runtime root, never cwd."""
     p = pathlib.Path(os.path.expanduser(str(state_file)))
@@ -369,6 +372,126 @@ def _record_kaneo(
         return False, f"refused:{exc}"
     ok = res.get("result") == "commented"
     return ok, str(res.get("result", "failed"))
+
+
+
+def _record_watchdog_kill(
+    cfg: dict,
+    vcfg: dict,
+    secret: str | None,
+    kill: dict,
+    *,
+    family: str,
+    order_path: str,
+    card_key: str,
+    idem_key: str,
+    state_file: Any,
+    ts_tsi: str,
+    task_id: str,
+    routed: dict | None,
+    kaneo_poster: Callable[..., dict] | None,
+    kaneo_transport: Callable[..., tuple[int, dict]] | None,
+    reauthor: bool,
+) -> dict:
+    """Record a watchdog kill: outcome, routing ledger row, family debt for the next job, kill log."""
+    reason = str(kill.get("reason") or "watchdog")
+    follow_up = "reauthor_order" if reauthor else "debt_escalate_more_capable_tier"
+    outcome = _redact(
+        {
+            "mode": "vm_dispatch",
+            "family": family,
+            "order": order_path,
+            "card_key": card_key,
+            "attempt_key": idem_key,
+            "exit_code": -15,
+            "status": "failed",
+            "reason": f"watchdog_kill:{reason}",
+            "watchdog": dict(kill),
+            "follow_up": follow_up,
+            "input_sound": not reauthor,
+            "timestamp_tsi": ts_tsi,
+            "idempotent_replay": False,
+            "routing_decision": routed,
+        },
+        secret,
+    )
+    # Routing outcome with the kill reason (append-only ledger).
+    try:
+        from . import agent_economics_ledger as _ael
+
+        rd = dict(routed or {})
+        _ael.production_ledger().append(
+            {
+                **rd,
+                "dispatch_key": f"watchdog|{idem_key}|{ts_tsi}",
+                "family": family,
+                "card_key": card_key or family,
+                "attempt_key": idem_key,
+                "event": "routing_decision" if rd else "routing_unrecorded",
+                "status": "killed",
+                "reason": f"watchdog_kill:{reason}: {kill.get('detail', '')}"[:300],
+                "tokens": int(kill.get("tokens") or 0) or None,
+                "backfilled": True,
+                "backfill_source": "session_watchdog",
+            }
+        )
+        outcome["ledger_recorded"] = True
+    except Exception as exc:  # recording must never hide the kill
+        outcome["ledger_recorded"] = False
+        LOG.warning("watchdog ledger write failed: %s", exc)
+    # Debt for the family's next job. Gate name is not gate_b, so debt scoping keeps it family-wide.
+    try:
+        from . import debt_escalation as _de
+
+        repo = ""
+        try:
+            m = re.search(r"(?im)^Repository:\s*(\S+)", pathlib.Path(os.path.expanduser(order_path)).read_text(errors="replace"))
+            repo = m.group(1) if m else ""
+        except OSError:
+            repo = ""
+        debt = _de.open_debt_store(cfg).record_debt(
+            family=family,
+            repo=repo,
+            card_key=card_key or family,
+            gate="session_watchdog",
+            finding=(
+                f"session watchdog killed {card_key or family} ({kill.get('tier')}, {int(kill.get('tokens') or 0)} tokens, "
+                f"{int(kill.get('elapsed_s') or 0)}s): {reason}; {kill.get('detail', '')}. "
+                + ("Input order caused the stall: re-author the order." if reauthor else "Handle with a more capable tier; do not wait on background CI inside the session.")
+            ),
+            severity="major",
+            src_ref=f"watchdog:{idem_key}",
+        )
+        outcome["debt_id"] = debt.get("debt_id")
+    except Exception as exc:
+        outcome["debt_id"] = None
+        LOG.warning("watchdog debt write failed: %s", exc)
+    # Kill log read by the 15-minute Telegram status report.
+    try:
+        log_path = _resolve_state_file(vcfg.get("watchdog_kill_log", "var/session_watchdog/kills.jsonl"))
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({
+                "ts": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                "family": family,
+                "card_key": card_key,
+                "tier": kill.get("tier"),
+                "model": (routed or {}).get("concrete_model") or (routed or {}).get("model"),
+                "tokens": int(kill.get("tokens") or 0),
+                "elapsed_s": int(kill.get("elapsed_s") or 0),
+                "reason": reason,
+                "detail": kill.get("detail"),
+                "follow_up": follow_up,
+                "debt_id": outcome.get("debt_id"),
+            }, sort_keys=True) + "\n")
+    except Exception as exc:
+        LOG.warning("watchdog kill log write failed: %s", exc)
+    _save_idempotency_record(state_file, idem_key, outcome)
+    comment = _redact(_format_kaneo_comment(family, order_path, f"killed:{reason}", "", ts_tsi), secret)
+    k_ok, k_st = _record_kaneo(cfg, vcfg, secret, card_key, task_id, comment, kaneo_poster, kaneo_transport)
+    outcome["kaneo_recorded"], outcome["kaneo_status"] = k_ok, k_st
+    LOG.warning("session watchdog killed family=%s card=%s reason=%s", family, card_key, reason)
+    return outcome
 
 
 @activity.defn
@@ -623,6 +746,7 @@ def dispatch_vm_chief_order(
             raise
 
     lcfg = cfg.get("locks") or {}
+    kill_decision = None
     try:
         with contextlib.ExitStack() as stack:
             if lcfg.get("enabled"):
@@ -643,7 +767,24 @@ def dispatch_vm_chief_order(
                 cmd[2] = _derived
             if runner is None:
                 cmd = ensure_isolated_dispatch_command(cmd)
-            if runner_accepts_env:
+            kill_decision = None
+            wcfg = vcfg.get("session_watchdog") or {}
+            if runner is None and _default_runner is _ORIGINAL_DEFAULT_RUNNER and wcfg.get("enabled", True):
+                from . import session_watchdog as _sw
+
+                proc, kill_decision = _sw.run_monitored(
+                    cmd,
+                    timeout=timeout_s,
+                    env=dispatch_env,
+                    tier=_sw.tier_for(
+                        (routed or {}).get("tier") or (routed or {}).get("routing_tier"),
+                        (routed or {}).get("concrete_model") or dispatch_env.get("AGY_MODEL"),
+                        resolved_effort or norm_tier,
+                    ),
+                    order_path=str(order_path),
+                    cfg=wcfg,
+                )
+            elif runner_accepts_env:
                 proc = exec_fn(cmd, timeout=timeout_s, env=dispatch_env)
             else:
                 proc = exec_fn(cmd, timeout=timeout_s)
@@ -669,6 +810,20 @@ def dispatch_vm_chief_order(
         outcome["kaneo_recorded"], outcome["kaneo_status"] = k_ok, k_st
         raise DispatchTimeoutError(f"VM dispatch timed out after {timeout_s}s", outcome=outcome) from exc
 
+    if kill_decision is not None:
+        from . import session_watchdog as _sw
+
+        outcome = _record_watchdog_kill(
+            cfg, vcfg, secret, kill_decision,
+            family=fam, order_path=str(order_path), card_key=card_key, idem_key=idem_key,
+            state_file=state_file, ts_tsi=ts_tsi, task_id=task_id, routed=routed,
+            kaneo_poster=kaneo_poster, kaneo_transport=kaneo_transport,
+            reauthor=_sw.order_caused_stall(str(order_path)),
+        )
+        raise VmDispatchFailure(
+            f"VM dispatch killed by session watchdog: family={fam} card={card_key} reason={kill_decision.get('reason')}",
+            outcome=outcome,
+        )
     result_path = _extract_result_path(proc.stdout)
     parsed = _parse_result_file(result_path)
     exit_code = int(parsed["exit_code"])
