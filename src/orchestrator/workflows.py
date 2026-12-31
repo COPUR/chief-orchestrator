@@ -2,6 +2,7 @@
 (card lifecycle), child programs (TDD gate, Security, Policy) and a Sweep for Schedules."""
 from __future__ import annotations
 import asyncio
+import json
 from datetime import timedelta
 from temporalio import workflow
 from temporalio.exceptions import ChildWorkflowError
@@ -284,6 +285,11 @@ def _priority_order_name(card: dict) -> str | None:
     return name if name.startswith("00-p0-stalled-") else None
 
 
+# Trigger rollover before TemporalChangeVersion reaches its 2048-byte limit,
+# leaving room for cards that are already running.
+CHIEF_PATCH_ROLLOVER_BYTES = 1536
+
+
 @workflow.defn
 class ChiefWorkflow:
     """Long-lived per-chief loop: WIP-capped child CardWorkflows; continue-as-new keeps history small."""
@@ -293,6 +299,8 @@ class ChiefWorkflow:
         self._routing: dict = {}
         self._stable_patches = False
         self._rollover_to_stable_patches = False
+        self._patch_ids: set[str] = set()
+        self._auto_rollover_checks = 0
 
     @workflow.signal
     def rollover_to_stable_patches(self) -> None:
@@ -308,8 +316,36 @@ class ChiefWorkflow:
         # Legacy runs keep the exact per-card checks their history recorded.
         # Stable runs record each patch once for the whole run.
         if getattr(self, "_stable_patches", False):
-            return workflow.patched(f"{prefix}-stable")
-        return workflow.patched(f"{prefix}-{getattr(self, '_card_sequence', 0)}")
+            return self._patched(f"{prefix}-stable")
+        return self._patched(f"{prefix}-{getattr(self, '_card_sequence', 0)}")
+
+    def _patched(self, patch_id: str) -> bool:
+        # Track only recorded patches; false means the marker was absent during replay.
+        result = workflow.patched(patch_id)
+        if result:
+            if not hasattr(self, "_patch_ids"):
+                self._patch_ids = set()
+            self._patch_ids.add(patch_id)
+        return result
+
+    def _legacy_patch_budget_reached(self) -> bool:
+        if getattr(self, "_stable_patches", False):
+            return False
+        ids = getattr(self, "_patch_ids", ())
+        # JSON array encoding matches the TemporalChangeVersion visibility attribute.
+        size = 2 + sum(len(json.dumps(p).encode("utf-8")) for p in ids) + max(0, len(ids) - 1)
+        return size >= CHIEF_PATCH_ROLLOVER_BYTES
+
+    def _maybe_auto_rollover(self) -> None:
+        if self._rollover_to_stable_patches or not self._legacy_patch_budget_reached():
+            return
+        # Historical runs may already have exceeded this budget before the upgrade.
+        # Distinct checks let such a run enable rollover when it reaches live execution.
+        # Only the check that enables rollover records a marker.
+        n = self._auto_rollover_checks
+        self._auto_rollover_checks = n + 1
+        if self._patched(f"chief-auto-rollover-v1-{n}"):
+            self._rollover_to_stable_patches = True
 
     @workflow.query
     def current_routing(self) -> dict:
@@ -339,7 +375,7 @@ class ChiefWorkflow:
         original_card = dict(c)
         priority_card_seq = getattr(self, "_card_sequence", 0) + 1
         # self.running is incremented by the caller BEFORE this task is scheduled, so the WIP cap cannot race.
-        use_recovery_v1 = workflow.patched("chief-workflow-failure-recovery-v1") if workflow.in_workflow() else True
+        use_recovery_v1 = self._patched("chief-workflow-failure-recovery-v1") if workflow.in_workflow() else True
         if workflow.in_workflow():
             # Temporal memoizes a patch id for the whole workflow. Long-lived chiefs whose first
             # card predates v1 therefore need a distinct patch id for each later card.
@@ -514,7 +550,7 @@ class ChiefWorkflow:
                 if (
                     isinstance(outcome, dict)
                     and str(outcome.get("status") or "").lower() == "quota_wait"
-                    and workflow.patched("quota-floor-wait-v1")
+                    and self._patched("quota-floor-wait-v1")
                 ):
                     self.recoveries.append({
                         "action": "quota_floor_wait",
@@ -552,7 +588,7 @@ class ChiefWorkflow:
                             # Stable patch ids are memoized across the run. A long-lived chief
                             # replays earlier priority attempts without that marker, so each
                             # card gets a distinct id for the live transition.
-                            or workflow.patched(f"chief-stalled-priority-retain-v2-{priority_card_seq}")
+                            or self._patched(f"chief-stalled-priority-retain-v2-{priority_card_seq}")
                         )
                     ):
                         waiting_now = {**original_card, "quota_waited_seconds": int(original_card.get("quota_waited_seconds") or 0) + 300}
@@ -591,7 +627,7 @@ class ChiefWorkflow:
             if (
                 vm_enabled
                 and workflow.in_workflow()
-                and workflow.patched("quota-backoff-v1")
+                and self._patched("quota-backoff-v1")
                 and any(
                     tok in (err_txt + cause_txt_q).lower()
                     for tok in ("quotaexceedederror", "quota_backoff", "resource_exhausted", "429")
@@ -735,26 +771,36 @@ class ChiefWorkflow:
         # Existing runs have no marker here and keep replaying their legacy per-card patches
         # until they continue as new. Every newly started or continued run uses stable ids.
         self._stable_patches = (
-            a.get("stable_patch_ids") is True or workflow.patched("chief-stable-patch-ids-v3")
+            a.get("stable_patch_ids") is True or self._patched("chief-stable-patch-ids-v3")
         )
         if self._stable_patches:
             self._rollover_to_stable_patches = False
         workflow.upsert_search_attributes([CHIEF.value_set(chief), PROGRAM.value_set("chief-loop")])
         priority_queue_seq = 0
         while not workflow.info().is_continue_as_new_suggested() and not self._rollover_to_stable_patches:
-            await workflow.wait_condition(
-                lambda: self._rollover_to_stable_patches or (bool(self.queue) and self._active_running() < wip)
-            )
+            self._maybe_auto_rollover()
             if self._rollover_to_stable_patches:
                 break
+            budget_checked = self._legacy_patch_budget_reached()
+            await workflow.wait_condition(
+                lambda: self._rollover_to_stable_patches
+                or (bool(self.queue) and self._active_running() < wip)
+                or (not budget_checked and self._legacy_patch_budget_reached())
+            )
+            self._maybe_auto_rollover()
+            if self._rollover_to_stable_patches:
+                break
+            if not self.queue:
+                # The budget was crossed while the main loop was idle.
+                continue
             priority_queue_now = False
             if any(_priority_order_name(q) for q in self.queue) or getattr(self, "_priority_waiting", []):
                 priority_queue_seq += 1
                 priority_queue_now = (
                     getattr(self, "_priority_queue_v2", False)
-                    or workflow.patched("chief-stalled-priority-queue-v1")
+                    or self._patched("chief-stalled-priority-queue-v1")
                 )
-                if not priority_queue_now and workflow.patched(f"chief-stalled-priority-queue-v2-{priority_queue_seq}"):
+                if not priority_queue_now and self._patched(f"chief-stalled-priority-queue-v2-{priority_queue_seq}"):
                     self._priority_queue_v2 = True
                     priority_queue_now = True
             if priority_queue_now:
