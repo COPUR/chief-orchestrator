@@ -27,7 +27,7 @@ from typing import Any, Mapping
 
 from .. import config as _cfg_mod
 from ..mask import mask as _mask
-from . import rbac
+from . import rbac, sovereignty_audit
 
 SCHEMA_VERSION = "runtime-sovereignty-attestation-v1"
 GENESIS_HASH = "0" * 64
@@ -239,6 +239,16 @@ def verify_and_gate_runtime(
                 "actor": actor_user,
             },
         )
+        sovereignty_audit.record_if_configured(
+            cfg,
+            run_id=resolved_run_id,
+            step="access",
+            actor=actor,
+            content_sha256=digest,
+            target=str(snap.get("project_id") or "rented-runtime"),
+            outcome="refused",
+            metadata={"reason_code": reason_code, "region": str(snap.get("region") or "")},
+        )
         raise RuntimeAccessBlockedError(reason_code, detail)
 
     prior_events = read_and_verify_audit_chain(audit_log)
@@ -268,6 +278,21 @@ def verify_and_gate_runtime(
             },
         )
         writes += 1
+
+    sovereignty_audit.record_if_configured(
+        cfg,
+        run_id=resolved_run_id,
+        step="access",
+        actor=actor,
+        content_sha256=digest,
+        target=str(snap["project_id"]),
+        outcome="authorized",
+        metadata={
+            "region": str(snap["region"]),
+            "sharing": str(snap["sharing"]),
+            "auth_method": str(snap["auth_method"]),
+        },
+    )
 
     latency_ms = (time.monotonic() - t0) * 1000.0
     io_usage = _enforce_io_budget(rs_cfg["io_budget"], reads=reads, writes=writes, latency_ms=latency_ms)

@@ -22,6 +22,8 @@ ROLES = {
         "runtime.sovereignty.check",
         "runtime.teardown",
         "runtime.teardown.verify",
+        "sovereignty.audit.write",
+        "sovereignty.audit.read",
     },
     "lead": {
         "read",
@@ -39,6 +41,8 @@ ROLES = {
         "runtime.sovereignty.check",
         "runtime.teardown",
         "runtime.teardown.verify",
+        "sovereignty.audit.write",
+        "sovereignty.audit.read",
     },
     "trainer": {
         "read",
@@ -48,6 +52,8 @@ ROLES = {
         "runtime.sovereignty.check",
         "runtime.teardown",
         "runtime.teardown.verify",
+        "sovereignty.audit.write",
+        "sovereignty.audit.read",
     },
 }
 

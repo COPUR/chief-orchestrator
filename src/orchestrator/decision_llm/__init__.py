@@ -2,7 +2,20 @@
 from temporalio import workflow
 
 with workflow.unsafe.imports_passed_through():
-    from . import activities, chain_collector, eval_harness, extractors, masking, port, rbac, runtime_sovereignty, store, training
+    from . import (
+        activities,
+        chain_collector,
+        eval_harness,
+        extractors,
+        masking,
+        port,
+        rbac,
+        runtime_sovereignty,
+        runtime_teardown,
+        sovereignty_audit,
+        store,
+        training,
+    )
 
 __all__ = [
     "activities",
@@ -13,6 +26,8 @@ __all__ = [
     "port",
     "rbac",
     "runtime_sovereignty",
+    "runtime_teardown",
+    "sovereignty_audit",
     "store",
     "training",
 ]

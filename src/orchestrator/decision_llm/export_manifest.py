@@ -21,7 +21,7 @@ import time
 from typing import Any, Mapping
 
 from ..mask import mask as _mask
-from . import anonymizer, rbac
+from . import anonymizer, rbac, sovereignty_audit
 
 SCHEMA_VERSION = "signed-export-manifest-v1"
 GENESIS_HASH = "0" * 64
@@ -401,6 +401,19 @@ def verify_and_gate_upload(
             },
         )
         writes += 1
+
+    if export_id:
+        sovereignty_audit.record_if_configured(
+            cfg,
+            run_id=export_id,
+            step="upload",
+            actor=actor,
+            content_sha256=expected_msha,
+            target=str(em_cfg["manifest_filename"]),
+            outcome="authorized",
+            byte_count=sum(int(f.get("size_bytes", 0)) for f in actual_files),
+            metadata={"file_count": len(listed_by_path), "four_eyes": len(seconds) >= 1},
+        )
 
     latency_ms = (time.monotonic() - t0) * 1000.0
     io_usage = _enforce_io_budget(em_cfg["io_budget"], reads=reads, writes=writes, latency_ms=latency_ms)
