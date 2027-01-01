@@ -2952,3 +2952,58 @@ def plt_main_commit_audit_env(env: dict[str, str] | None = None) -> dict[str, An
         "selected_option": selected_option,
         "workflow_id_pattern": workflow_id_pattern,
     }
+
+
+def local_env_inventory_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for [LOCAL-ENV] inventory and [DOCKER-REQ] safety gates (PLT-66)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_LOCAL_ENV_ENABLED", "").strip().lower()
+    if raw_enabled in ("", "1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_LOCAL_ENV_ENABLED (expected boolean): {raw_enabled!r}")
+
+    card_id = (source.get("CHIEF_LOCAL_ENV_CARD_ID") or "PLT-66").strip().upper()
+    if not re.fullmatch(r"[A-Z][A-Z0-9]*-[1-9][0-9]*", card_id):
+        raise ConfigError(f"invalid CHIEF_LOCAL_ENV_CARD_ID: {card_id!r}")
+
+    raw_max = source.get("CHIEF_LOCAL_ENV_MAX_CMDS", "").strip() or "5"
+    try:
+        max_commands = int(raw_max)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_LOCAL_ENV_MAX_CMDS: {raw_max!r}") from exc
+    if max_commands < 1 or max_commands > 5:
+        raise ConfigError(f"CHIEF_LOCAL_ENV_MAX_CMDS out of bounds (1..5): {max_commands}")
+
+    default_mem = (source.get("CHIEF_LOCAL_ENV_DEFAULT_MEM") or "512m").strip().lower()
+    m_mem = re.fullmatch(r"([1-9][0-9]*)(m|g)", default_mem)
+    if not m_mem:
+        raise ConfigError(f"invalid CHIEF_LOCAL_ENV_DEFAULT_MEM (expected <N>m or <N>g): {default_mem!r}")
+    mem_mb = int(m_mem.group(1)) * (1024 if m_mem.group(2) == "g" else 1)
+    if mem_mb < 64 or mem_mb > 4096:
+        raise ConfigError(f"CHIEF_LOCAL_ENV_DEFAULT_MEM out of bounds (64m..4096m): {default_mem}")
+
+    raw_cpus = source.get("CHIEF_LOCAL_ENV_DEFAULT_CPUS", "").strip() or "1"
+    try:
+        default_cpus = int(raw_cpus)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_LOCAL_ENV_DEFAULT_CPUS: {raw_cpus!r}") from exc
+    if default_cpus < 1 or default_cpus > 4:
+        raise ConfigError(f"CHIEF_LOCAL_ENV_DEFAULT_CPUS out of bounds (1..4): {default_cpus}")
+
+    raw_dec = source.get("CHIEF_LOCAL_ENV_DEC_BOARD")
+    dec_board = "DEC" if raw_dec is None else raw_dec.strip().upper()
+    if not dec_board or not re.fullmatch(r"[A-Z][A-Z0-9_-]{1,15}", dec_board):
+        raise ConfigError(f"invalid CHIEF_LOCAL_ENV_DEC_BOARD: {raw_dec!r}")
+
+    return {
+        "enabled": enabled,
+        "card_id": card_id,
+        "max_commands": max_commands,
+        "default_mem_limit": default_mem,
+        "default_cpus": default_cpus,
+        "dec_board": dec_board,
+    }
