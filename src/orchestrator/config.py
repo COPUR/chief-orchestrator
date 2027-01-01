@@ -532,6 +532,21 @@ DEFAULTS = {
         "audit_log": "var/decision-llm/article-polish-audit.jsonl",
         "io_budget": {"max_reads": 8, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
     },
+    "rex_stack_blueprint": {
+        "enabled": True,
+        "docs_only": True,
+        "allow_open_firewall_ports": False,
+        "require_owner_approval_for_install": True,
+        "allow_install_execution": False,
+        "install_loop_started": False,
+        "validation_slice_name": "Chatlon",
+        "validation_stack": "java25-springboot-postgresql",
+        "decisions_required": ["D1", "D2", "D3", "D4", "D5"],
+        "blueprint_dir": "docs/blueprints/rex-tailscale-agy",
+        "packs_dir": "var/blueprints/rex-tailscale-agy",
+        "audit_log": "var/blueprints/rex-tailscale-agy-audit.jsonl",
+        "io_budget": {"max_reads": 16, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
+    },
     "subagent_sweep": {
         "enabled": False,
         "stall_minutes": 30,
@@ -763,6 +778,25 @@ def _apply_env(c, env):
                 ap[cfg_key] = False
             else:
                 raise ConfigError(f"{env_key} must be a boolean")
+    rb = c["rex_stack_blueprint"]
+    if env.get("CHIEF_REX_BLUEPRINT_DIR"):
+        rb["blueprint_dir"] = str(env["CHIEF_REX_BLUEPRINT_DIR"]).strip()
+    if env.get("CHIEF_REX_BLUEPRINT_PACKS_DIR"):
+        rb["packs_dir"] = str(env["CHIEF_REX_BLUEPRINT_PACKS_DIR"]).strip()
+    if env.get("CHIEF_REX_BLUEPRINT_AUDIT_LOG"):
+        rb["audit_log"] = str(env["CHIEF_REX_BLUEPRINT_AUDIT_LOG"]).strip()
+    for env_key, cfg_key in (
+        ("CHIEF_REX_BLUEPRINT_REQUIRE_OWNER_APPROVAL", "require_owner_approval_for_install"),
+        ("CHIEF_REX_BLUEPRINT_ALLOW_INSTALL", "allow_install_execution"),
+    ):
+        if env_key in env:
+            raw_val = str(env[env_key]).strip().lower()
+            if raw_val in ("1", "true", "yes", "on"):
+                rb[cfg_key] = True
+            elif raw_val in ("0", "false", "no", "off"):
+                rb[cfg_key] = False
+            else:
+                raise ConfigError(f"{env_key} must be a boolean")
 
 
 def _validate(c):
@@ -817,6 +851,7 @@ def _validate(c):
     _validate_in_country_replication(c)
     _validate_federated_two_country_design(c)
     _validate_article_polish_gate(c)
+    _validate_rex_stack_blueprint(c)
     _validate_subagent_sweep(c)
     seen = set()
     for r in c["repos"]:
@@ -1503,6 +1538,55 @@ def _validate_article_polish_gate(c):
     )
 
 
+def _validate_rex_stack_blueprint(c):
+    rb = c["rex_stack_blueprint"]
+    _req(rb.get("enabled") is True, "rex_stack_blueprint.enabled must stay true for ORCH-79 governance")
+    _req(rb.get("docs_only") is True, "rex_stack_blueprint.docs_only must stay true")
+    _req(
+        rb.get("allow_open_firewall_ports") is False,
+        "rex_stack_blueprint.allow_open_firewall_ports must stay false (zero open firewall ports)",
+    )
+    _req(
+        rb.get("require_owner_approval_for_install") is True,
+        "rex_stack_blueprint.require_owner_approval_for_install must stay true",
+    )
+    _req(
+        isinstance(rb.get("allow_install_execution"), bool),
+        "rex_stack_blueprint.allow_install_execution must be true or false",
+    )
+    _req(
+        rb.get("install_loop_started") is False,
+        "rex_stack_blueprint.install_loop_started must stay false until owner approves D1-D5",
+    )
+    _req(
+        rb.get("validation_slice_name") == "Chatlon",
+        "rex_stack_blueprint.validation_slice_name must be 'Chatlon'",
+    )
+    _req(
+        rb.get("validation_stack") == "java25-springboot-postgresql",
+        "rex_stack_blueprint.validation_stack must be 'java25-springboot-postgresql'",
+    )
+    _req(
+        rb.get("decisions_required") == ["D1", "D2", "D3", "D4", "D5"],
+        "rex_stack_blueprint.decisions_required must be ['D1', 'D2', 'D3', 'D4', 'D5']",
+    )
+    for pk in ("blueprint_dir", "packs_dir", "audit_log"):
+        _req(
+            isinstance(rb.get(pk), str) and bool(rb[pk].strip()),
+            f"rex_stack_blueprint.{pk} must be a non-empty path string",
+        )
+    ib = rb["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(
+            type(ib.get(k)) is int and ib[k] >= 1,
+            f"rex_stack_blueprint.io_budget.{k} must be integer >= 1",
+        )
+    _req(
+        type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+        "rex_stack_blueprint.io_budget.max_network_calls must be 0",
+    )
+
+
 def _validate_subagent_sweep(c):
     sw = c["subagent_sweep"]
     _req(isinstance(sw.get("enabled"), bool), "subagent_sweep.enabled must be true or false")
@@ -1797,6 +1881,9 @@ def load(path=None, env=None) -> dict:
     ap = c["article_polish_gate"]
     for k in ("polish_doc", "reports_dir", "audit_log"):
         ap[k] = _abs(ap[k])
+    rb = c["rex_stack_blueprint"]
+    for k in ("blueprint_dir", "packs_dir", "audit_log"):
+        rb[k] = _abs(rb[k])
     sw = c["subagent_sweep"]
     for k in ("state_file", "dataset_dir", "economy_file"):
         sw[k] = _abs(sw[k])
