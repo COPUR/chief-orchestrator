@@ -26,6 +26,8 @@ ROLES = {
         "sovereignty.audit.read",
         "onprem.training.evaluate",
         "onprem.training.propose",
+        "cloud.evidence.record",
+        "cloud.evidence.read",
     },
     "lead": {
         "read",
@@ -48,6 +50,8 @@ ROLES = {
         "onprem.training.evaluate",
         "onprem.training.propose",
         "onprem.training.install",
+        "cloud.evidence.record",
+        "cloud.evidence.read",
     },
     "trainer": {
         "read",
@@ -60,6 +64,7 @@ ROLES = {
         "sovereignty.audit.write",
         "sovereignty.audit.read",
         "onprem.training.evaluate",
+        "cloud.evidence.read",
     },
 }
 

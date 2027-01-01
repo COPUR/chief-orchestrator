@@ -5,6 +5,7 @@ with workflow.unsafe.imports_passed_through():
     from . import (
         activities,
         chain_collector,
+        cloud_anonymization_evidence,
         eval_harness,
         extractors,
         masking,
@@ -21,6 +22,7 @@ with workflow.unsafe.imports_passed_through():
 __all__ = [
     "activities",
     "chain_collector",
+    "cloud_anonymization_evidence",
     "eval_harness",
     "extractors",
     "masking",
