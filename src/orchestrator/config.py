@@ -51,7 +51,23 @@ DEFAULTS = {
     "vm_dispatch": {
         "enabled": False,
         "script_path": "/opt/agent-host/bin/agy_dispatch.sh",
-        "families": ["DEN", "PLT", "CON", "MSF", "OPF", "CBDC", "LEND", "ELMS", "AGAP", "FBX", "XBF"],
+        "families": [
+            "ORCH",
+            "DEN",
+            "PLT",
+            "CON",
+            "MSF",
+            "OPF",
+            "CBDC",
+            "LEND",
+            "SMD",
+            "ELMS",
+            "AGAP",
+            "FBX",
+            "XBF",
+            "PLT-BA",
+            "BDAT-BA",
+        ],
         "timeout_s": 2700,
         "result_dir": "~/grok-handover/var/agy-results",
         "state_file": "var/vm_dispatch/idempotency.json",
@@ -570,6 +586,17 @@ DEFAULTS = {
         "audit_log": "var/namespace-migration/audit.jsonl",
         "io_budget": {"max_reads": 8, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
     },
+    "vm_dispatch_routing": {
+        "enabled": True,
+        "use_case_slug": "vm-chief-dispatch",
+        "feature_set_slug": "linux-agent-host",
+        "mvp_slug": "mvp-1",
+        "feature_slug": "agy-order-dispatch",
+        "version_slug": "v01",
+        "receipts_dir": "var/vm_dispatch/receipts",
+        "audit_log": "var/vm_dispatch/routing-audit.jsonl",
+        "io_budget": {"max_reads": 8, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
+    },
     "subagent_sweep": {
         "enabled": False,
         "stall_minutes": 30,
@@ -833,6 +860,11 @@ def _apply_env(c, env):
             nm["agentops_read_only_archive"] = False
         else:
             raise ConfigError("CHIEF_NS_MIGRATION_ARCHIVE_READ_ONLY must be a boolean")
+    vdr = c["vm_dispatch_routing"]
+    if env.get("CHIEF_VM_DISPATCH_RECEIPTS_DIR"):
+        vdr["receipts_dir"] = str(env["CHIEF_VM_DISPATCH_RECEIPTS_DIR"]).strip()
+    if env.get("CHIEF_VM_DISPATCH_AUDIT_LOG"):
+        vdr["audit_log"] = str(env["CHIEF_VM_DISPATCH_AUDIT_LOG"]).strip()
 
 
 def _validate(c):
@@ -889,6 +921,7 @@ def _validate(c):
     _validate_article_polish_gate(c)
     _validate_rex_stack_blueprint(c)
     _validate_namespace_routing_migration(c)
+    _validate_vm_dispatch_routing(c)
     _validate_subagent_sweep(c)
     seen = set()
     for r in c["repos"]:
@@ -1674,6 +1707,43 @@ def _validate_namespace_routing_migration(c):
     )
 
 
+def _validate_vm_dispatch_routing(c):
+    vdr = c["vm_dispatch_routing"]
+    _req(
+        vdr.get("enabled") is True,
+        "vm_dispatch_routing.enabled must stay true for ORCH-82 governance",
+    )
+    slug_re = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
+    for sk in ("use_case_slug", "feature_set_slug", "feature_slug"):
+        _req(
+            isinstance(vdr.get(sk), str) and bool(slug_re.match(vdr[sk])),
+            f"vm_dispatch_routing.{sk} must be a lowercase hyphenated business slug",
+        )
+    _req(
+        isinstance(vdr.get("mvp_slug"), str) and bool(re.match(r"^mvp-[1-9][0-9]*$", vdr["mvp_slug"])),
+        "vm_dispatch_routing.mvp_slug must match 'mvp-<N>'",
+    )
+    _req(
+        isinstance(vdr.get("version_slug"), str) and bool(re.match(r"^v[0-9]{2,3}$", vdr["version_slug"])),
+        "vm_dispatch_routing.version_slug must match 'vNN'",
+    )
+    for pk in ("receipts_dir", "audit_log"):
+        _req(
+            isinstance(vdr.get(pk), str) and bool(vdr[pk].strip()),
+            f"vm_dispatch_routing.{pk} must be a non-empty path string",
+        )
+    ib = vdr["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(
+            type(ib.get(k)) is int and ib[k] >= 1,
+            f"vm_dispatch_routing.io_budget.{k} must be integer >= 1",
+        )
+    _req(
+        type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+        "vm_dispatch_routing.io_budget.max_network_calls must be 0",
+    )
+
+
 def _validate_subagent_sweep(c):
     sw = c["subagent_sweep"]
     _req(isinstance(sw.get("enabled"), bool), "subagent_sweep.enabled must be true or false")
@@ -1974,6 +2044,9 @@ def load(path=None, env=None) -> dict:
     nm = c["namespace_routing_migration"]
     for k in ("ledger_dir", "audit_log"):
         nm[k] = _abs(nm[k])
+    vdr = c["vm_dispatch_routing"]
+    for k in ("receipts_dir", "audit_log"):
+        vdr[k] = _abs(vdr[k])
     sw = c["subagent_sweep"]
     for k in ("state_file", "dataset_dir", "economy_file"):
         sw[k] = _abs(sw[k])

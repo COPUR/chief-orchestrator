@@ -40,6 +40,8 @@ ROLES = {
         "blueprint.rex.read",
         "namespace.migration.route",
         "namespace.migration.read",
+        "vm.dispatch.execute",
+        "vm.dispatch.read",
     },
     "lead": {
         "read",
@@ -80,6 +82,8 @@ ROLES = {
         "namespace.migration.route",
         "namespace.migration.handoff",
         "namespace.migration.read",
+        "vm.dispatch.execute",
+        "vm.dispatch.read",
     },
     "trainer": {
         "read",
@@ -101,6 +105,7 @@ ROLES = {
         "article.polish.read",
         "blueprint.rex.read",
         "namespace.migration.read",
+        "vm.dispatch.read",
     },
 }
 
