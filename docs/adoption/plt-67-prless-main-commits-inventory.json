@@ -1,0 +1,973 @@
+{
+  "card_id": "PLT-67",
+  "dec_card_id": "DEC-41",
+  "use_case_id": "UC-PLT-42",
+  "feature_id": "PLT-F50",
+  "workflow_id_pattern": "/plt/legacy-commit-inventory/repo-ci-guardrails/mvp-1/unreviewed-main-commits/v01/inventory-legacy-commits",
+  "scan_date": "2026-12-03",
+  "preserve_history": true,
+  "repository_count": 20,
+  "commit_count": 96,
+  "commits": [
+    {
+      "repository": "COPUR/EV_PNC_docs",
+      "sha": "1529ef3e63291430e318f3dfbf56e9f3656f98d8",
+      "short_sha": "1529ef3",
+      "committed_at_utc3": "2026-12-02 06:37:37 UTC+3",
+      "author_role": "owner",
+      "subject": "chore(arch): enforce ADR-0021/0022/0023 guardrails and port docs/packaging validators to Go 1.27",
+      "url": "https://github.com/COPUR/EV_PNC_docs/commit/1529ef3e63291430e318f3dfbf56e9f3656f98d8",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_docs",
+      "sha": "bee0700515ede8618afea96f99f5330ca7116960",
+      "short_sha": "bee0700",
+      "committed_at_utc3": "2026-11-30 12:12:48 UTC+3",
+      "author_role": "owner",
+      "subject": "docs(architecture): render PlantUML SVGs, embed diagrams, and align ADR-0020/X-12 docs",
+      "url": "https://github.com/COPUR/EV_PNC_docs/commit/bee0700515ede8618afea96f99f5330ca7116960",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_docs",
+      "sha": "aea4d3fda04e90c43f89e70d86d7a4befba69b53",
+      "short_sha": "aea4d3f",
+      "committed_at_utc3": "2026-11-30 11:47:15 UTC+3",
+      "author_role": "owner",
+      "subject": "docs(governance): record ADR-0020 Turkiye dual-region Managed K8s baseline (P1-02)",
+      "url": "https://github.com/COPUR/EV_PNC_docs/commit/aea4d3fda04e90c43f89e70d86d7a4befba69b53",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_docs",
+      "sha": "d633960e31a1d85bc5b2b64f2571a9b114266a32",
+      "short_sha": "d633960",
+      "committed_at_utc3": "2026-11-30 11:11:08 UTC+3",
+      "author_role": "owner",
+      "subject": "docs(architecture): add 9-pillar sync/async PlantUML blueprint and RFC 8594 API versioning & sunset policy",
+      "url": "https://github.com/COPUR/EV_PNC_docs/commit/d633960e31a1d85bc5b2b64f2571a9b114266a32",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_docs",
+      "sha": "40ee49e07b25f3cc1ba14d00717aac2a5ed54e49",
+      "short_sha": "40ee49e",
+      "committed_at_utc3": "2026-11-30 01:55:36 UTC+3",
+      "author_role": "owner",
+      "subject": "docs(platform): add ADRs, vehicle integration, pilot specs, packaging check, and MkDocs setup",
+      "url": "https://github.com/COPUR/EV_PNC_docs/commit/40ee49e07b25f3cc1ba14d00717aac2a5ed54e49",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_docs",
+      "sha": "71b235c23329cf82d2c249be3ad9f6e97d3449ab",
+      "short_sha": "71b235c",
+      "committed_at_utc3": "2026-10-25 09:55:16 UTC+3",
+      "author_role": "owner",
+      "subject": "Add starter README",
+      "url": "https://github.com/COPUR/EV_PNC_docs/commit/71b235c23329cf82d2c249be3ad9f6e97d3449ab",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_docs",
+      "sha": "669b49fbe8040cedd03a1db01386d13b841a26d6",
+      "short_sha": "669b49f",
+      "committed_at_utc3": "2026-10-25 09:55:12 UTC+3",
+      "author_role": "owner",
+      "subject": "Initial commit",
+      "url": "https://github.com/COPUR/EV_PNC_docs/commit/669b49fbe8040cedd03a1db01386d13b841a26d6",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_infra",
+      "sha": "8d2b54ec4278f1082a0a7d38c7a8ea77d5674043",
+      "short_sha": "8d2b54e",
+      "committed_at_utc3": "2026-12-02 06:39:55 UTC+3",
+      "author_role": "owner",
+      "subject": "chore(arch): port platform infra validator to Go 1.27 (ADR-0021 zero-Python)",
+      "url": "https://github.com/COPUR/EV_PNC_infra/commit/8d2b54ec4278f1082a0a7d38c7a8ea77d5674043",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_infra",
+      "sha": "c6d19127dc56e9011920563d5629cab40899c932",
+      "short_sha": "c6d1912",
+      "committed_at_utc3": "2026-11-30 12:13:15 UTC+3",
+      "author_role": "owner",
+      "subject": "docs(readme): document ADR-0020 P1-02 dual-region baseline, TR-17 runbook, and infra checks",
+      "url": "https://github.com/COPUR/EV_PNC_infra/commit/c6d19127dc56e9011920563d5629cab40899c932",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_infra",
+      "sha": "6f03582fc8ad35b78ec1f8aff223edd9eb7b867f",
+      "short_sha": "6f03582",
+      "committed_at_utc3": "2026-11-30 11:47:19 UTC+3",
+      "author_role": "owner",
+      "subject": "docs(runbooks): record P1-02 dual-region baseline and TR-17 static egress onboarding",
+      "url": "https://github.com/COPUR/EV_PNC_infra/commit/6f03582fc8ad35b78ec1f8aff223edd9eb7b867f",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_infra",
+      "sha": "649f9986f792a7ae2e4ed841fd186f5f007deb73",
+      "short_sha": "649f998",
+      "committed_at_utc3": "2026-11-30 01:55:41 UTC+3",
+      "author_role": "owner",
+      "subject": "feat(infra): add Terraform envs, egress allowlist, Vault partitions, ArgoCD ApplicationSet, and SLO rules",
+      "url": "https://github.com/COPUR/EV_PNC_infra/commit/649f9986f792a7ae2e4ed841fd186f5f007deb73",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_infra",
+      "sha": "e1f8a2a934a0f051ae14a5a1c05c1f51df7dfdc7",
+      "short_sha": "e1f8a2a",
+      "committed_at_utc3": "2026-10-25 09:55:30 UTC+3",
+      "author_role": "owner",
+      "subject": "Add starter README",
+      "url": "https://github.com/COPUR/EV_PNC_infra/commit/e1f8a2a934a0f051ae14a5a1c05c1f51df7dfdc7",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_infra",
+      "sha": "52152194f43a01d4bf751bffd55fa965ba0a72dd",
+      "short_sha": "5215219",
+      "committed_at_utc3": "2026-10-25 09:55:27 UTC+3",
+      "author_role": "owner",
+      "subject": "Initial commit",
+      "url": "https://github.com/COPUR/EV_PNC_infra/commit/52152194f43a01d4bf751bffd55fa965ba0a72dd",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_infra-modules",
+      "sha": "f00e29f8dac1ac64220e071509e8bd3d220c6e66",
+      "short_sha": "f00e29f",
+      "committed_at_utc3": "2026-12-02 06:25:47 UTC+3",
+      "author_role": "owner",
+      "subject": "refactor(infra-modules): port governance CLIs to Go 1.27 and enforce zero-Python gate (ADR-0021)",
+      "url": "https://github.com/COPUR/EV_PNC_infra-modules/commit/f00e29f8dac1ac64220e071509e8bd3d220c6e66",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_infra-modules",
+      "sha": "118a0e3056e0168f7d966d8f8d56b46d752e48f9",
+      "short_sha": "118a0e3",
+      "committed_at_utc3": "2026-11-30 11:10:56 UTC+3",
+      "author_role": "owner",
+      "subject": "feat(observability): add shared OTel Collector Helm values and Grafana sync/async API gateway dashboard",
+      "url": "https://github.com/COPUR/EV_PNC_infra-modules/commit/118a0e3056e0168f7d966d8f8d56b46d752e48f9",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_infra-modules",
+      "sha": "cebbc745ef14507ed58454941e86cf067812a0b2",
+      "short_sha": "cebbc74",
+      "committed_at_utc3": "2026-11-29 20:46:51 UTC+3",
+      "author_role": "owner",
+      "subject": "feat(infra-modules): add Terraform/Helm modules, packaging checks, reusable CI workflows, and build-artifact audit guardrails",
+      "url": "https://github.com/COPUR/EV_PNC_infra-modules/commit/cebbc745ef14507ed58454941e86cf067812a0b2",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_infra-modules",
+      "sha": "eabc7349c71b494f961d81df16f8416de071075c",
+      "short_sha": "eabc734",
+      "committed_at_utc3": "2026-10-25 09:55:24 UTC+3",
+      "author_role": "owner",
+      "subject": "Add starter README",
+      "url": "https://github.com/COPUR/EV_PNC_infra-modules/commit/eabc7349c71b494f961d81df16f8416de071075c",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_infra-modules",
+      "sha": "be54a3e0ff8227e3043c7ae0ca1a655abe986b4e",
+      "short_sha": "be54a3e",
+      "committed_at_utc3": "2026-10-25 09:55:20 UTC+3",
+      "author_role": "owner",
+      "subject": "Initial commit",
+      "url": "https://github.com/COPUR/EV_PNC_infra-modules/commit/be54a3e0ff8227e3043c7ae0ca1a655abe986b4e",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_simulator",
+      "sha": "9c46fb9c0408cb901800b66577b52eab841dc7cb",
+      "short_sha": "9c46fb9",
+      "committed_at_utc3": "2026-12-02 07:08:25 UTC+3",
+      "author_role": "owner",
+      "subject": "feat(sim): migrate EV_PNC_simulator to Go 1.27 (ADR-0021 Zero-Python)",
+      "url": "https://github.com/COPUR/EV_PNC_simulator/commit/9c46fb9c0408cb901800b66577b52eab841dc7cb",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_simulator",
+      "sha": "0e5290dbf96ce2fc5494d175a9206f24121e1269",
+      "short_sha": "0e5290d",
+      "committed_at_utc3": "2026-11-30 02:03:39 UTC+3",
+      "author_role": "owner",
+      "subject": "feat(simulator): implement Hubject/GIREVE/CPO/vehicle mocks, TLS harness, tests, and CI",
+      "url": "https://github.com/COPUR/EV_PNC_simulator/commit/0e5290dbf96ce2fc5494d175a9206f24121e1269",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_simulator",
+      "sha": "074439842bfa11fba4ba14d19054294fe76ee779",
+      "short_sha": "0744398",
+      "committed_at_utc3": "2026-10-25 09:56:08 UTC+3",
+      "author_role": "owner",
+      "subject": "Add starter README",
+      "url": "https://github.com/COPUR/EV_PNC_simulator/commit/074439842bfa11fba4ba14d19054294fe76ee779",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_simulator",
+      "sha": "55f350f1283620c14aa2808e841f9bebfbd70f41",
+      "short_sha": "55f350f",
+      "committed_at_utc3": "2026-10-25 09:56:04 UTC+3",
+      "author_role": "owner",
+      "subject": "Initial commit",
+      "url": "https://github.com/COPUR/EV_PNC_simulator/commit/55f350f1283620c14aa2808e841f9bebfbd70f41",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_ocpi-model",
+      "sha": "4877a05213629099047b65e5aa1746366e4b6b7e",
+      "short_sha": "4877a05",
+      "committed_at_utc3": "2026-12-02 06:50:58 UTC+3",
+      "author_role": "owner",
+      "subject": "chore(arch): migrate OCPI schema/code generators to Go 1.27 and drop Python bindings (ADR-0021)",
+      "url": "https://github.com/COPUR/EV_PNC_ocpi-model/commit/4877a05213629099047b65e5aa1746366e4b6b7e",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_ocpi-model",
+      "sha": "12ed5ce91354f65068303d049206b528a2644546",
+      "short_sha": "12ed5ce",
+      "committed_at_utc3": "2026-12-01 20:53:25 UTC+3",
+      "author_role": "owner",
+      "subject": "fix(build): make tools/gen_python.sh sed replacement portable across macOS and Linux",
+      "url": "https://github.com/COPUR/EV_PNC_ocpi-model/commit/12ed5ce91354f65068303d049206b528a2644546",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_ocpi-model",
+      "sha": "ee262705c3a4ae2b443c476d0475fa730d527bac",
+      "short_sha": "ee26270",
+      "committed_at_utc3": "2026-11-30 12:13:01 UTC+3",
+      "author_role": "owner",
+      "subject": "docs(readme): document ADR-0012 rev 0.4 zero-Kotlin bindings and X-03 Avro roadmap",
+      "url": "https://github.com/COPUR/EV_PNC_ocpi-model/commit/ee262705c3a4ae2b443c476d0475fa730d527bac",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_ocpi-model",
+      "sha": "8ae5aafd6980b79ff482798b1d0ddc83d0b73466",
+      "short_sha": "8ae5aaf",
+      "committed_at_utc3": "2026-11-30 02:06:15 UTC+3",
+      "author_role": "owner",
+      "subject": "feat(ocpi-model): add OCPI 2.2.1/2.3 schemas, AsyncAPI contracts, Java/Python/Go codegen, and CI",
+      "url": "https://github.com/COPUR/EV_PNC_ocpi-model/commit/8ae5aafd6980b79ff482798b1d0ddc83d0b73466",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_ocpi-model",
+      "sha": "570f4c84b337e0a73867b3bf1366ebfc3db2d7d6",
+      "short_sha": "570f4c8",
+      "committed_at_utc3": "2026-10-25 09:55:38 UTC+3",
+      "author_role": "owner",
+      "subject": "Add starter README",
+      "url": "https://github.com/COPUR/EV_PNC_ocpi-model/commit/570f4c84b337e0a73867b3bf1366ebfc3db2d7d6",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_ocpi-model",
+      "sha": "296e1e31c666c015f3b51111e64ac92a400af0b9",
+      "short_sha": "296e1e3",
+      "committed_at_utc3": "2026-10-25 09:55:34 UTC+3",
+      "author_role": "owner",
+      "subject": "Initial commit",
+      "url": "https://github.com/COPUR/EV_PNC_ocpi-model/commit/296e1e31c666c015f3b51111e64ac92a400af0b9",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_ocpi-emsp",
+      "sha": "c96f957198e11d42495d431550a3e892e5269bd1",
+      "short_sha": "c96f957",
+      "committed_at_utc3": "2026-12-02 07:20:59 UTC+3",
+      "author_role": "owner",
+      "subject": "chore(ci): pin EV_PNC_infra-modules @f00e29f8 & enforce forbid-python=true",
+      "url": "https://github.com/COPUR/EV_PNC_ocpi-emsp/commit/c96f957198e11d42495d431550a3e892e5269bd1",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_ocpi-emsp",
+      "sha": "e75d04c40d3e63701aad82423cffba67833c5ef8",
+      "short_sha": "e75d04c",
+      "committed_at_utc3": "2026-11-30 12:13:04 UTC+3",
+      "author_role": "owner",
+      "subject": "docs(readme): note ADR-0012 rev 0.4 zero-Kotlin alignment and Apache-2.0 license",
+      "url": "https://github.com/COPUR/EV_PNC_ocpi-emsp/commit/e75d04c40d3e63701aad82423cffba67833c5ef8",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_ocpi-emsp",
+      "sha": "c0466f3973949653f3f1478ad81eef92c106e6fa",
+      "short_sha": "c0466f3",
+      "committed_at_utc3": "2026-11-30 02:04:40 UTC+3",
+      "author_role": "owner",
+      "subject": "feat(emsp): implement Spring Boot OCPI eMSP service, P1-P3 modules, tests, and CI",
+      "url": "https://github.com/COPUR/EV_PNC_ocpi-emsp/commit/c0466f3973949653f3f1478ad81eef92c106e6fa",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_ocpi-emsp",
+      "sha": "ba49504c3b9e688332cd21d10554bbb1bf7bd364",
+      "short_sha": "ba49504",
+      "committed_at_utc3": "2026-10-25 09:55:46 UTC+3",
+      "author_role": "owner",
+      "subject": "Add starter README",
+      "url": "https://github.com/COPUR/EV_PNC_ocpi-emsp/commit/ba49504c3b9e688332cd21d10554bbb1bf7bd364",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_ocpi-emsp",
+      "sha": "5f3edc4bcc0567c8f8d0394afd83dde1f09dd93e",
+      "short_sha": "5f3edc4",
+      "committed_at_utc3": "2026-10-25 09:55:42 UTC+3",
+      "author_role": "owner",
+      "subject": "Initial commit",
+      "url": "https://github.com/COPUR/EV_PNC_ocpi-emsp/commit/5f3edc4bcc0567c8f8d0394afd83dde1f09dd93e",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_hub-contracts",
+      "sha": "c0c42d9f2830f4e92dd4879219d4b3b8aeb1f2f8",
+      "short_sha": "c0c42d9",
+      "committed_at_utc3": "2026-12-02 06:45:55 UTC+3",
+      "author_role": "owner",
+      "subject": "chore(arch): migrate hub-contracts drift & profile validators to Go 1.27 (ADR-0021 zero-Python)",
+      "url": "https://github.com/COPUR/EV_PNC_hub-contracts/commit/c0c42d9f2830f4e92dd4879219d4b3b8aeb1f2f8",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_hub-contracts",
+      "sha": "faf145c4da73b04e43d334450fba14a727e3a6d4",
+      "short_sha": "faf145c",
+      "committed_at_utc3": "2026-11-30 02:06:18 UTC+3",
+      "author_role": "owner",
+      "subject": "feat(hub-contracts): add Hubject OICP/OPCP and GIREVE specs, profiles, BDD features, and drift CI",
+      "url": "https://github.com/COPUR/EV_PNC_hub-contracts/commit/faf145c4da73b04e43d334450fba14a727e3a6d4",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_hub-contracts",
+      "sha": "ffd46a3dd0cdc8026e0820bd955a034755f72cfe",
+      "short_sha": "ffd46a3",
+      "committed_at_utc3": "2026-10-25 09:55:52 UTC+3",
+      "author_role": "owner",
+      "subject": "Add starter README",
+      "url": "https://github.com/COPUR/EV_PNC_hub-contracts/commit/ffd46a3dd0cdc8026e0820bd955a034755f72cfe",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_hub-contracts",
+      "sha": "7307005f17fcd572be3a5da6bc6062cc1157d7a3",
+      "short_sha": "7307005",
+      "committed_at_utc3": "2026-10-25 09:55:49 UTC+3",
+      "author_role": "owner",
+      "subject": "Initial commit",
+      "url": "https://github.com/COPUR/EV_PNC_hub-contracts/commit/7307005f17fcd572be3a5da6bc6062cc1157d7a3",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_hub-gateway",
+      "sha": "c834fcebeb9b0f44a271cd11eb9c58edf195978b",
+      "short_sha": "c834fce",
+      "committed_at_utc3": "2026-12-02 07:20:41 UTC+3",
+      "author_role": "owner",
+      "subject": "chore(ci): pin EV_PNC_infra-modules @f00e29f8 & enforce forbid-python=true",
+      "url": "https://github.com/COPUR/EV_PNC_hub-gateway/commit/c834fcebeb9b0f44a271cd11eb9c58edf195978b",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_hub-gateway",
+      "sha": "bf2663489e903dad304f558677228089fdc06a92",
+      "short_sha": "bf26634",
+      "committed_at_utc3": "2026-11-30 02:06:21 UTC+3",
+      "author_role": "owner",
+      "subject": "feat(hub-gateway): implement Hubject/GIREVE/OCHP hub gateway adapters, outbox, tests, and CI",
+      "url": "https://github.com/COPUR/EV_PNC_hub-gateway/commit/bf2663489e903dad304f558677228089fdc06a92",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_hub-gateway",
+      "sha": "a713d4c6cefae60661faf00e6177b6ee18ca5cb9",
+      "short_sha": "a713d4c",
+      "committed_at_utc3": "2026-10-25 09:56:00 UTC+3",
+      "author_role": "owner",
+      "subject": "Add starter README",
+      "url": "https://github.com/COPUR/EV_PNC_hub-gateway/commit/a713d4c6cefae60661faf00e6177b6ee18ca5cb9",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_hub-gateway",
+      "sha": "3090e69728382971bd3f8978cca287b4391066f4",
+      "short_sha": "3090e69",
+      "committed_at_utc3": "2026-10-25 09:55:56 UTC+3",
+      "author_role": "owner",
+      "subject": "Initial commit",
+      "url": "https://github.com/COPUR/EV_PNC_hub-gateway/commit/3090e69728382971bd3f8978cca287b4391066f4",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_contracts",
+      "sha": "de3297d9ec11eac401019ef8c543e6101109abaa",
+      "short_sha": "de3297d",
+      "committed_at_utc3": "2026-12-02 06:43:37 UTC+3",
+      "author_role": "owner",
+      "subject": "chore(arch): migrate Consent contracts & Avro validator to Java 26 + Gradle (ADR-0021 zero-Python)",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_contracts/commit/de3297d9ec11eac401019ef8c543e6101109abaa",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_contracts",
+      "sha": "023a28b302089dcd322651dd9fcdb4a891cfee82",
+      "short_sha": "023a28b",
+      "committed_at_utc3": "2026-11-30 12:12:52 UTC+3",
+      "author_role": "owner",
+      "subject": "docs(readme): remove Kotlin per ADR-0012 rev 0.4 and document Avro BACKWARD_TRANSITIVE schemas",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_contracts/commit/023a28b302089dcd322651dd9fcdb4a891cfee82",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_contracts",
+      "sha": "a7fc130ba4adce27245ba574e84fa97c142460d8",
+      "short_sha": "a7fc130",
+      "committed_at_utc3": "2026-11-30 11:10:38 UTC+3",
+      "author_role": "owner",
+      "subject": "feat(avro): add Apicurio BACKWARD_TRANSITIVE Avro schemas and compatibility validator for consent topics",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_contracts/commit/a7fc130ba4adce27245ba574e84fa97c142460d8",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_contracts",
+      "sha": "b7a50cb514703941de4c111bda0018803bf38d9b",
+      "short_sha": "b7a50cb",
+      "committed_at_utc3": "2026-11-30 02:03:03 UTC+3",
+      "author_role": "owner",
+      "subject": "feat(contracts): align AsyncAPI events, contract validation, CI workflow, and governance metadata",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_contracts/commit/b7a50cb514703941de4c111bda0018803bf38d9b",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_contracts",
+      "sha": "7a83334eca36e35ffc9589d7bbecbebbb78ce560",
+      "short_sha": "7a83334",
+      "committed_at_utc3": "2026-11-17 23:56:47 UTC+3",
+      "author_role": "owner",
+      "subject": "feat(contracts): align OpenAPI and AsyncAPI contracts with notices, rights, and propagation",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_contracts/commit/7a83334eca36e35ffc9589d7bbecbebbb78ce560",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_contracts",
+      "sha": "37ba98a48797a691612095bad2124a4c10b45aba",
+      "short_sha": "37ba98a",
+      "committed_at_utc3": "2026-11-17 22:36:46 UTC+3",
+      "author_role": "owner",
+      "subject": "chore(contracts): add comprehensive .gitignore and remove cached pyc artifacts",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_contracts/commit/37ba98a48797a691612095bad2124a4c10b45aba",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_contracts",
+      "sha": "31f9ab29012bd84ab72c134dd4265c7d599f60dd",
+      "short_sha": "31f9ab2",
+      "committed_at_utc3": "2026-11-17 21:48:26 UTC+3",
+      "author_role": "owner",
+      "subject": "feat: implement Workstream 1 API contracts, async events, and JSON schemas",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_contracts/commit/31f9ab29012bd84ab72c134dd4265c7d599f60dd",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_contracts",
+      "sha": "42687ae84b106d036aedc16217f7b902056874c0",
+      "short_sha": "42687ae",
+      "committed_at_utc3": "2026-10-25 10:54:29 UTC+3",
+      "author_role": "owner",
+      "subject": "Add starter README",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_contracts/commit/42687ae84b106d036aedc16217f7b902056874c0",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_contracts",
+      "sha": "d22a374bf302f2849f008252ecbaeba52037a7fe",
+      "short_sha": "d22a374",
+      "committed_at_utc3": "2026-10-25 10:54:26 UTC+3",
+      "author_role": "owner",
+      "subject": "Initial commit",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_contracts/commit/d22a374bf302f2849f008252ecbaeba52037a7fe",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_registry",
+      "sha": "5d32cfd9e6bc6e8f786c0e52438faff974cb6b92",
+      "short_sha": "5d32cfd",
+      "committed_at_utc3": "2026-12-02 07:21:36 UTC+3",
+      "author_role": "owner",
+      "subject": "chore(ci): pin EV_PNC_infra-modules @f00e29f8 & enforce forbid-python=true",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_registry/commit/5d32cfd9e6bc6e8f786c0e52438faff974cb6b92",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_registry",
+      "sha": "418ea9d75d3f2479753e23376d0b1eff2f7b7819",
+      "short_sha": "418ea9d",
+      "committed_at_utc3": "2026-11-30 12:12:58 UTC+3",
+      "author_role": "owner",
+      "subject": "docs(readme): align Gradle/Checkstyle details and Apache-2.0 license status",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_registry/commit/418ea9d75d3f2479753e23376d0b1eff2f7b7819",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_registry",
+      "sha": "721977aac0e13c9965aaa2e3bf213791b319a469",
+      "short_sha": "721977a",
+      "committed_at_utc3": "2026-11-30 02:04:08 UTC+3",
+      "author_role": "owner",
+      "subject": "feat(registry): implement Spring Boot consent registry service, migrations, tests, and CI",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_registry/commit/721977aac0e13c9965aaa2e3bf213791b319a469",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_registry",
+      "sha": "7c105bf6bb432d539e9efa0a7bb471184cb87ceb",
+      "short_sha": "7c105bf",
+      "committed_at_utc3": "2026-10-25 10:54:37 UTC+3",
+      "author_role": "owner",
+      "subject": "Add starter README",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_registry/commit/7c105bf6bb432d539e9efa0a7bb471184cb87ceb",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_registry",
+      "sha": "66e17b479684c0e1f9f7d5a7f7b891857a85eb7b",
+      "short_sha": "66e17b4",
+      "committed_at_utc3": "2026-10-25 10:54:33 UTC+3",
+      "author_role": "owner",
+      "subject": "Initial commit",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_registry/commit/66e17b479684c0e1f9f7d5a7f7b891857a85eb7b",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_decision",
+      "sha": "fef9bf6dcc0da6325ac7f39c76e9dccd19b115d5",
+      "short_sha": "fef9bf6",
+      "committed_at_utc3": "2026-12-02 07:21:51 UTC+3",
+      "author_role": "owner",
+      "subject": "chore(ci): pin EV_PNC_infra-modules @f00e29f8 & enforce forbid-python=true",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_decision/commit/fef9bf6dcc0da6325ac7f39c76e9dccd19b115d5",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_decision",
+      "sha": "ed4f053230bade9b1e05a00fafef9c03ceda91ff",
+      "short_sha": "ed4f053",
+      "committed_at_utc3": "2026-11-30 12:12:56 UTC+3",
+      "author_role": "owner",
+      "subject": "docs(readme): document ApiObservabilityAndSunsetFilter RFC 8594 Sunset and correlation headers",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_decision/commit/ed4f053230bade9b1e05a00fafef9c03ceda91ff",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_decision",
+      "sha": "de13f8f33dcb5bcaaee235ba49a18ec5dafeb4a4",
+      "short_sha": "de13f8f",
+      "committed_at_utc3": "2026-11-30 11:10:43 UTC+3",
+      "author_role": "owner",
+      "subject": "feat(observability,sunset): add X-Request-ID/traceparent and RFC 8594 Deprecation/Sunset filter to PDP",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_decision/commit/de13f8f33dcb5bcaaee235ba49a18ec5dafeb4a4",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_decision",
+      "sha": "e6c731de67406a099bbf197542356a17b0fc0e74",
+      "short_sha": "e6c731d",
+      "committed_at_utc3": "2026-11-30 02:04:11 UTC+3",
+      "author_role": "owner",
+      "subject": "feat(decision): implement fail-closed consent PDP service, revocation consumer, tests, and CI",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_decision/commit/e6c731de67406a099bbf197542356a17b0fc0e74",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_decision",
+      "sha": "b317a485c938ab41df3b9bc6ad7f4fa76c58ffe1",
+      "short_sha": "b317a48",
+      "committed_at_utc3": "2026-10-25 10:54:45 UTC+3",
+      "author_role": "owner",
+      "subject": "Add starter README",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_decision/commit/b317a485c938ab41df3b9bc6ad7f4fa76c58ffe1",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_decision",
+      "sha": "02af02b7693176a449f7f9a1682fd63f685457e4",
+      "short_sha": "02af02b",
+      "committed_at_utc3": "2026-10-25 10:54:41 UTC+3",
+      "author_role": "owner",
+      "subject": "Initial commit",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_decision/commit/02af02b7693176a449f7f9a1682fd63f685457e4",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_docs",
+      "sha": "9e53d08f71eb79db399f5c1cc66206ab86d98da7",
+      "short_sha": "9e53d08",
+      "committed_at_utc3": "2026-12-02 06:39:51 UTC+3",
+      "author_role": "owner",
+      "subject": "chore(arch): port consent docs validator to Go 1.27 (ADR-0021 zero-Python)",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_docs/commit/9e53d08f71eb79db399f5c1cc66206ab86d98da7",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_docs",
+      "sha": "cc72c0abd0e2858a3fe6867143c0756dfcb4ab24",
+      "short_sha": "cc72c0a",
+      "committed_at_utc3": "2026-11-30 12:12:50 UTC+3",
+      "author_role": "owner",
+      "subject": "docs(consent): render PlantUML SVGs, embed diagrams, and align ADR-0012/Avro docs",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_docs/commit/cc72c0abd0e2858a3fe6867143c0756dfcb4ab24",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_docs",
+      "sha": "2f870de627952e1fb9eff98dd83857781786de98",
+      "short_sha": "2f870de",
+      "committed_at_utc3": "2026-11-30 11:47:17 UTC+3",
+      "author_role": "owner",
+      "subject": "docs(compliance): record TR-05 provisional engineering sign-off and DPO pre-prod gate",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_docs/commit/2f870de627952e1fb9eff98dd83857781786de98",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_docs",
+      "sha": "2ed07f4256235fdd85367eb58251fca1dd7a61e2",
+      "short_sha": "2ed07f4",
+      "committed_at_utc3": "2026-11-30 01:55:34 UTC+3",
+      "author_role": "owner",
+      "subject": "docs(consent): add ADRs, architecture diagrams, KVKK matrix, threat model, and CI validation",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_docs/commit/2ed07f4256235fdd85367eb58251fca1dd7a61e2",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_docs",
+      "sha": "4fcdd18b2e6332f44a2867e9bf00b04fae6685a4",
+      "short_sha": "4fcdd18",
+      "committed_at_utc3": "2026-10-25 10:54:23 UTC+3",
+      "author_role": "owner",
+      "subject": "Add starter README",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_docs/commit/4fcdd18b2e6332f44a2867e9bf00b04fae6685a4",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_docs",
+      "sha": "fa6cf8e1557f805e351befa3681cb77ae334ff8d",
+      "short_sha": "fa6cf8e",
+      "committed_at_utc3": "2026-10-25 10:54:20 UTC+3",
+      "author_role": "owner",
+      "subject": "Initial commit",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_docs/commit/fa6cf8e1557f805e351befa3681cb77ae334ff8d",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_testkit",
+      "sha": "66ffb590ad5f96b974bfd3011b2b8a0715c5e1b9",
+      "short_sha": "66ffb59",
+      "committed_at_utc3": "2026-12-02 07:21:59 UTC+3",
+      "author_role": "owner",
+      "subject": "chore(ci): pin EV_PNC_infra-modules @f00e29f8 & enforce forbid-python=true",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_testkit/commit/66ffb590ad5f96b974bfd3011b2b8a0715c5e1b9",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_testkit",
+      "sha": "41207b6ba36cbba78bf5596eb5f680e17a7aca31",
+      "short_sha": "41207b6",
+      "committed_at_utc3": "2026-11-30 02:04:14 UTC+3",
+      "author_role": "owner",
+      "subject": "feat(testkit): add Cucumber BDD consent lifecycle, rights, SLA, and decision gate suite",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_testkit/commit/41207b6ba36cbba78bf5596eb5f680e17a7aca31",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_testkit",
+      "sha": "2c13ed2c60ec12c101e7602545a2d0109761a322",
+      "short_sha": "2c13ed2",
+      "committed_at_utc3": "2026-10-25 10:54:59 UTC+3",
+      "author_role": "owner",
+      "subject": "Add starter README",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_testkit/commit/2c13ed2c60ec12c101e7602545a2d0109761a322",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_testkit",
+      "sha": "5bba153cf604619d4c7d3ddb409d6dd3d3a9dde2",
+      "short_sha": "5bba153",
+      "committed_at_utc3": "2026-10-25 10:54:55 UTC+3",
+      "author_role": "owner",
+      "subject": "Initial commit",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_testkit/commit/5bba153cf604619d4c7d3ddb409d6dd3d3a9dde2",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_infra",
+      "sha": "9eb3fba9daba1c95e52460334d6017460b27bdf1",
+      "short_sha": "9eb3fba",
+      "committed_at_utc3": "2026-12-02 06:40:00 UTC+3",
+      "author_role": "owner",
+      "subject": "chore(arch): port consent infra validator to Go 1.27 (ADR-0021 zero-Python)",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_infra/commit/9eb3fba9daba1c95e52460334d6017460b27bdf1",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_infra",
+      "sha": "e28faca85aef27bbffbf767fb369979e6fab59e3",
+      "short_sha": "e28faca",
+      "committed_at_utc3": "2026-11-30 12:13:18 UTC+3",
+      "author_role": "owner",
+      "subject": "docs(readme): document ADR-0020 P1-02 dual-DC DR runbook and infra checks",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_infra/commit/e28faca85aef27bbffbf767fb369979e6fab59e3",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_infra",
+      "sha": "495c049bfb3e2c9ffac1d9b38c758ac0eba2f14c",
+      "short_sha": "495c049",
+      "committed_at_utc3": "2026-11-30 01:55:39 UTC+3",
+      "author_role": "owner",
+      "subject": "feat(infra): add Terraform envs, ArgoCD ApplicationSet, Helm values, DR runbook, and CI validation",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_infra/commit/495c049bfb3e2c9ffac1d9b38c758ac0eba2f14c",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_infra",
+      "sha": "7b332c1c4fd854e14d371d6e3d295a0a5244e072",
+      "short_sha": "7b332c1",
+      "committed_at_utc3": "2026-10-25 10:54:51 UTC+3",
+      "author_role": "owner",
+      "subject": "Add starter README",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_infra/commit/7b332c1c4fd854e14d371d6e3d295a0a5244e072",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PnC_Consent_infra",
+      "sha": "db26510903f381c0e27f41be1828d5a342ad41a4",
+      "short_sha": "db26510",
+      "committed_at_utc3": "2026-10-25 10:54:48 UTC+3",
+      "author_role": "owner",
+      "subject": "Initial commit",
+      "url": "https://github.com/COPUR/EV_PnC_Consent_infra/commit/db26510903f381c0e27f41be1828d5a342ad41a4",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_telemetry",
+      "sha": "98e377082df31fef8acd9873bffad12ffebe0cc1",
+      "short_sha": "98e3770",
+      "committed_at_utc3": "2026-12-02 07:19:15 UTC+3",
+      "author_role": "owner",
+      "subject": "chore(ci): pin EV_PNC_infra-modules @f00e29f8 & enforce forbid-python=true",
+      "url": "https://github.com/COPUR/EV_PNC_telemetry/commit/98e377082df31fef8acd9873bffad12ffebe0cc1",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_telemetry",
+      "sha": "4b1e5889ca45084e7ffea1a6db6b58cf8732af21",
+      "short_sha": "4b1e588",
+      "committed_at_utc3": "2026-11-30 02:03:33 UTC+3",
+      "author_role": "owner",
+      "subject": "feat(telemetry): implement telemetryd, corridor-index, OCPP/OCPI ingest, tests, and CI",
+      "url": "https://github.com/COPUR/EV_PNC_telemetry/commit/4b1e5889ca45084e7ffea1a6db6b58cf8732af21",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_telemetry",
+      "sha": "bc7850cd4d7f25733325c2042de51b7b7cf4dd53",
+      "short_sha": "bc7850c",
+      "committed_at_utc3": "2026-10-25 09:56:16 UTC+3",
+      "author_role": "owner",
+      "subject": "Add starter README",
+      "url": "https://github.com/COPUR/EV_PNC_telemetry/commit/bc7850cd4d7f25733325c2042de51b7b7cf4dd53",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_telemetry",
+      "sha": "01bb625e1786dceb8fa24ca43f988522f100cf87",
+      "short_sha": "01bb625",
+      "committed_at_utc3": "2026-10-25 09:56:12 UTC+3",
+      "author_role": "owner",
+      "subject": "Initial commit",
+      "url": "https://github.com/COPUR/EV_PNC_telemetry/commit/01bb625e1786dceb8fa24ca43f988522f100cf87",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_pilot-analytics",
+      "sha": "ce31fe3cff8e67561e69c6ddbb25296ab008654e",
+      "short_sha": "ce31fe3",
+      "committed_at_utc3": "2026-12-02 06:56:13 UTC+3",
+      "author_role": "owner",
+      "subject": "chore(arch): migrate EV_PNC_pilot-analytics to Java 26 + Spring Boot 4.1.2 Hexagonal/DDD (ADR-0021)",
+      "url": "https://github.com/COPUR/EV_PNC_pilot-analytics/commit/ce31fe3cff8e67561e69c6ddbb25296ab008654e",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_pilot-analytics",
+      "sha": "b603fecedc0e763fd2a685ba817c162cf6aca489",
+      "short_sha": "b603fec",
+      "committed_at_utc3": "2026-11-30 02:03:36 UTC+3",
+      "author_role": "owner",
+      "subject": "feat(analytics): implement pilot KPI measurement, A/B assignment, evidence tooling, and CI",
+      "url": "https://github.com/COPUR/EV_PNC_pilot-analytics/commit/b603fecedc0e763fd2a685ba817c162cf6aca489",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_pilot-analytics",
+      "sha": "751c0da35f50ab5a707beaf47156905d262009e7",
+      "short_sha": "751c0da",
+      "committed_at_utc3": "2026-10-25 09:56:23 UTC+3",
+      "author_role": "owner",
+      "subject": "Add starter README",
+      "url": "https://github.com/COPUR/EV_PNC_pilot-analytics/commit/751c0da35f50ab5a707beaf47156905d262009e7",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_pilot-analytics",
+      "sha": "f99c491da764786033879f2ecbab0519f6811df5",
+      "short_sha": "f99c491",
+      "committed_at_utc3": "2026-10-25 09:56:19 UTC+3",
+      "author_role": "owner",
+      "subject": "Initial commit",
+      "url": "https://github.com/COPUR/EV_PNC_pilot-analytics/commit/f99c491da764786033879f2ecbab0519f6811df5",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_planner",
+      "sha": "a9d5b9b7da30bb1774ab3dace91833a432ce4b07",
+      "short_sha": "a9d5b9b",
+      "committed_at_utc3": "2026-12-02 07:10:11 UTC+3",
+      "author_role": "owner",
+      "subject": "chore(security): bump builder to golang:1.27.1-alpine & pin workflows (@f00e29f8)",
+      "url": "https://github.com/COPUR/EV_PNC_planner/commit/a9d5b9b7da30bb1774ab3dace91833a432ce4b07",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_planner",
+      "sha": "af5ceb921d1b97d1bd3d2f53a3c3ecc863fe47cd",
+      "short_sha": "af5ceb9",
+      "committed_at_utc3": "2026-11-30 12:13:07 UTC+3",
+      "author_role": "owner",
+      "subject": "docs(readme): document X-12 Wave 2 Go optimizer endpoints and ev.trip outbox",
+      "url": "https://github.com/COPUR/EV_PNC_planner/commit/af5ceb921d1b97d1bd3d2f53a3c3ecc863fe47cd",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_planner",
+      "sha": "1b19824b11d09816ef2f8e881a1db61d0f04e5e5",
+      "short_sha": "1b19824",
+      "committed_at_utc3": "2026-11-30 11:26:59 UTC+3",
+      "author_role": "owner",
+      "subject": "feat(x-12): initial production-grade EV_PNC_planner service with SDLC and DevSecOps guardrails",
+      "url": "https://github.com/COPUR/EV_PNC_planner/commit/1b19824b11d09816ef2f8e881a1db61d0f04e5e5",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_payments",
+      "sha": "1194bd0a7785137f587ef5617607fc504ef5bb3d",
+      "short_sha": "1194bd0",
+      "committed_at_utc3": "2026-12-02 07:21:07 UTC+3",
+      "author_role": "owner",
+      "subject": "chore(ci): pin EV_PNC_infra-modules @f00e29f8 & enforce forbid-python=true",
+      "url": "https://github.com/COPUR/EV_PNC_payments/commit/1194bd0a7785137f587ef5617607fc504ef5bb3d",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_payments",
+      "sha": "c2b8ce86be3cc40af5cb1e8d9381150856715a35",
+      "short_sha": "c2b8ce8",
+      "committed_at_utc3": "2026-11-30 12:13:09 UTC+3",
+      "author_role": "owner",
+      "subject": "docs(readme): document X-12 Wave 2 Java 26 / Spring Boot 4.1.2 status and Apache-2.0 license",
+      "url": "https://github.com/COPUR/EV_PNC_payments/commit/c2b8ce86be3cc40af5cb1e8d9381150856715a35",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_payments",
+      "sha": "d870b930ce6bc125016ff774b39eb598c650e880",
+      "short_sha": "d870b93",
+      "committed_at_utc3": "2026-11-30 11:27:10 UTC+3",
+      "author_role": "owner",
+      "subject": "feat(x-12): initial production-grade EV_PNC_payments service with SDLC and DevSecOps guardrails",
+      "url": "https://github.com/COPUR/EV_PNC_payments/commit/d870b930ce6bc125016ff774b39eb598c650e880",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_invoicing",
+      "sha": "b6bb6d1411597d12bcf27c18cb7c5a192aa4d38f",
+      "short_sha": "b6bb6d1",
+      "committed_at_utc3": "2026-12-02 07:21:21 UTC+3",
+      "author_role": "owner",
+      "subject": "chore(ci): pin EV_PNC_infra-modules @f00e29f8 & enforce forbid-python=true",
+      "url": "https://github.com/COPUR/EV_PNC_invoicing/commit/b6bb6d1411597d12bcf27c18cb7c5a192aa4d38f",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_invoicing",
+      "sha": "d5d6695ba1325511f16f6bd13f460786ef6f2dd5",
+      "short_sha": "d5d6695",
+      "committed_at_utc3": "2026-11-30 12:13:13 UTC+3",
+      "author_role": "owner",
+      "subject": "docs(readme): document X-12 Wave 2 Java 26 / Spring Boot 4.1.2 status and Apache-2.0 license",
+      "url": "https://github.com/COPUR/EV_PNC_invoicing/commit/d5d6695ba1325511f16f6bd13f460786ef6f2dd5",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_invoicing",
+      "sha": "b1925820f9b3ee63cc95ec2ea6cf11eb97716941",
+      "short_sha": "b192582",
+      "committed_at_utc3": "2026-11-30 11:27:33 UTC+3",
+      "author_role": "owner",
+      "subject": "feat(x-12): initial production-grade EV_PNC_invoicing service with SDLC and DevSecOps guardrails",
+      "url": "https://github.com/COPUR/EV_PNC_invoicing/commit/b1925820f9b3ee63cc95ec2ea6cf11eb97716941",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_loyalty",
+      "sha": "1ec7d58bc8785bfd46ba9debdf5b0e9cc1ecc79d",
+      "short_sha": "1ec7d58",
+      "committed_at_utc3": "2026-12-02 07:21:14 UTC+3",
+      "author_role": "owner",
+      "subject": "chore(ci): pin EV_PNC_infra-modules @f00e29f8 & enforce forbid-python=true",
+      "url": "https://github.com/COPUR/EV_PNC_loyalty/commit/1ec7d58bc8785bfd46ba9debdf5b0e9cc1ecc79d",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_loyalty",
+      "sha": "c818be2d450e40719855728e1cc5b7b0fa72027e",
+      "short_sha": "c818be2",
+      "committed_at_utc3": "2026-11-30 12:13:11 UTC+3",
+      "author_role": "owner",
+      "subject": "docs(readme): document X-12 Wave 2 Java 26 / Spring Boot 4.1.2 status and Apache-2.0 license",
+      "url": "https://github.com/COPUR/EV_PNC_loyalty/commit/c818be2d450e40719855728e1cc5b7b0fa72027e",
+      "verification": "verified"
+    },
+    {
+      "repository": "COPUR/EV_PNC_loyalty",
+      "sha": "bc3e0893924cdfde65f6106c45ea564d3a5f5ecc",
+      "short_sha": "bc3e089",
+      "committed_at_utc3": "2026-11-30 11:27:22 UTC+3",
+      "author_role": "owner",
+      "subject": "feat(x-12): initial production-grade EV_PNC_loyalty service with SDLC and DevSecOps guardrails",
+      "url": "https://github.com/COPUR/EV_PNC_loyalty/commit/bc3e0893924cdfde65f6106c45ea564d3a5f5ecc",
+      "verification": "verified"
+    }
+  ]
+}

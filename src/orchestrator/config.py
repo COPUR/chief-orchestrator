@@ -2952,3 +2952,50 @@ def plt_main_commit_audit_env(env: dict[str, str] | None = None) -> dict[str, An
         "selected_option": selected_option,
         "workflow_id_pattern": workflow_id_pattern,
     }
+
+
+def legacy_prless_inventory_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for the 20-repo / 96-commit legacy PR-less main commits inventory (PLT-67)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_PRLESS_INV_ENABLED", "").strip().lower()
+    if raw_enabled in ("", "1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_PRLESS_INV_ENABLED (expected boolean): {raw_enabled!r}")
+
+    card_id = (source.get("CHIEF_PRLESS_INV_CARD_ID") or "PLT-67").strip().upper()
+    if not re.fullmatch(r"[A-Z][A-Z0-9]*-[1-9][0-9]*", card_id):
+        raise ConfigError(f"invalid CHIEF_PRLESS_INV_CARD_ID: {card_id!r}")
+
+    dec_card_id = (source.get("CHIEF_PRLESS_INV_DEC_CARD") or "DEC-41").strip().upper()
+    if not re.fullmatch(r"DEC-[1-9][0-9]*", dec_card_id):
+        raise ConfigError(f"invalid CHIEF_PRLESS_INV_DEC_CARD (expected DEC-<n>): {dec_card_id!r}")
+
+    raw_preserve = source.get("CHIEF_PRLESS_INV_PRESERVE_HISTORY", "").strip().lower()
+    if raw_preserve in ("", "1", "true", "yes", "on"):
+        preserve_history = True
+    else:
+        raise ConfigError("CHIEF_PRLESS_INV_PRESERVE_HISTORY must remain true (owner 2026-12-03 non-deletion rule)")
+
+    default_wf_id = (
+        "/plt/legacy-commit-inventory/repo-ci-guardrails/mvp-1/unreviewed-main-commits/v01/inventory-legacy-commits"
+    )
+    workflow_id_pattern = (source.get("CHIEF_PRLESS_INV_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_PRLESS_INV_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": card_id,
+        "dec_card_id": dec_card_id,
+        "expected_repo_count": 20,
+        "expected_commit_count": 96,
+        "preserve_history": preserve_history,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
