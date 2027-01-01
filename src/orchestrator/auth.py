@@ -36,6 +36,8 @@ ROLES = {
         "federated.design.read",
         "article.polish.verify",
         "article.polish.read",
+        "blueprint.rex.verify",
+        "blueprint.rex.read",
     },
     "lead": {
         "read",
@@ -70,6 +72,9 @@ ROLES = {
         "article.polish.verify",
         "article.polish.read",
         "article.polish.publish_authorize",
+        "blueprint.rex.verify",
+        "blueprint.rex.read",
+        "blueprint.rex.install_authorize",
     },
     "trainer": {
         "read",
@@ -89,6 +94,7 @@ ROLES = {
         "replication.sovereignty.read",
         "federated.design.read",
         "article.polish.read",
+        "blueprint.rex.read",
     },
 }
 
