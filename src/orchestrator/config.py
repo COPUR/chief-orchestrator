@@ -516,6 +516,22 @@ DEFAULTS = {
         "audit_log": "var/decision-llm/federated-two-country-design-audit.jsonl",
         "io_budget": {"max_reads": 8, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
     },
+    "article_polish_gate": {
+        "enabled": True,
+        "forbid_dates_and_times": True,
+        "forbid_unproven_done_claims": True,
+        "require_bidirectional_companion_links": True,
+        "publication_stop_order_active": True,
+        "allow_live_publication": False,
+        "allow_chief_dispatch": False,
+        "max_caption_words": 25,
+        "max_caption_chars": 180,
+        "min_key_takeaways": 3,
+        "polish_doc": "docs/adoption/dm-sov-14-article-polish-followups.md",
+        "reports_dir": "var/decision-llm/article-polish-reports",
+        "audit_log": "var/decision-llm/article-polish-audit.jsonl",
+        "io_budget": {"max_reads": 8, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
+    },
     "subagent_sweep": {
         "enabled": False,
         "stall_minutes": 30,
@@ -729,6 +745,24 @@ def _apply_env(c, env):
             fd["allow_live_deployment"] = False
         else:
             raise ConfigError("CHIEF_FED_DESIGN_ALLOW_LIVE_DEPLOYMENT must be a boolean")
+    ap = c["article_polish_gate"]
+    if env.get("CHIEF_ARTICLE_POLISH_REPORTS_DIR"):
+        ap["reports_dir"] = str(env["CHIEF_ARTICLE_POLISH_REPORTS_DIR"]).strip()
+    if env.get("CHIEF_ARTICLE_POLISH_AUDIT_LOG"):
+        ap["audit_log"] = str(env["CHIEF_ARTICLE_POLISH_AUDIT_LOG"]).strip()
+    for env_key, cfg_key in (
+        ("CHIEF_ARTICLE_POLISH_STOP_ORDER_ACTIVE", "publication_stop_order_active"),
+        ("CHIEF_ARTICLE_POLISH_ALLOW_LIVE_PUBLICATION", "allow_live_publication"),
+        ("CHIEF_ARTICLE_POLISH_ALLOW_CHIEF_DISPATCH", "allow_chief_dispatch"),
+    ):
+        if env_key in env:
+            raw_val = str(env[env_key]).strip().lower()
+            if raw_val in ("1", "true", "yes", "on"):
+                ap[cfg_key] = True
+            elif raw_val in ("0", "false", "no", "off"):
+                ap[cfg_key] = False
+            else:
+                raise ConfigError(f"{env_key} must be a boolean")
 
 
 def _validate(c):
@@ -782,6 +816,7 @@ def _validate(c):
     _validate_federated_aggregation(c)
     _validate_in_country_replication(c)
     _validate_federated_two_country_design(c)
+    _validate_article_polish_gate(c)
     _validate_subagent_sweep(c)
     seen = set()
     for r in c["repos"]:
@@ -1411,6 +1446,63 @@ def _validate_federated_two_country_design(c):
     )
 
 
+def _validate_article_polish_gate(c):
+    ap = c["article_polish_gate"]
+    _req(
+        ap.get("enabled") is True,
+        "article_polish_gate.enabled must stay true for DM-SOV 14/14 governance",
+    )
+    _req(
+        ap.get("forbid_dates_and_times") is True,
+        "article_polish_gate.forbid_dates_and_times must stay true",
+    )
+    _req(
+        ap.get("forbid_unproven_done_claims") is True,
+        "article_polish_gate.forbid_unproven_done_claims must stay true",
+    )
+    _req(
+        ap.get("require_bidirectional_companion_links") is True,
+        "article_polish_gate.require_bidirectional_companion_links must stay true",
+    )
+    for bk in ("publication_stop_order_active", "allow_live_publication", "allow_chief_dispatch"):
+        _req(isinstance(ap.get(bk), bool), f"article_polish_gate.{bk} must be true or false")
+    _req(
+        not ap["allow_live_publication"] or ap["publication_stop_order_active"] is False,
+        "article_polish_gate.allow_live_publication cannot be true while publication_stop_order_active is true",
+    )
+    _req(
+        not ap["allow_chief_dispatch"] or ap["publication_stop_order_active"] is False,
+        "article_polish_gate.allow_chief_dispatch cannot be true while publication_stop_order_active is true",
+    )
+    _req(
+        type(ap.get("max_caption_words")) is int and 5 <= ap["max_caption_words"] <= 50,
+        "article_polish_gate.max_caption_words must be integer 5..50",
+    )
+    _req(
+        type(ap.get("max_caption_chars")) is int and 40 <= ap["max_caption_chars"] <= 300,
+        "article_polish_gate.max_caption_chars must be integer 40..300",
+    )
+    _req(
+        type(ap.get("min_key_takeaways")) is int and 1 <= ap["min_key_takeaways"] <= 10,
+        "article_polish_gate.min_key_takeaways must be integer 1..10",
+    )
+    for pk in ("polish_doc", "reports_dir", "audit_log"):
+        _req(
+            isinstance(ap.get(pk), str) and bool(ap[pk].strip()),
+            f"article_polish_gate.{pk} must be a non-empty path string",
+        )
+    ib = ap["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(
+            type(ib.get(k)) is int and ib[k] >= 1,
+            f"article_polish_gate.io_budget.{k} must be integer >= 1",
+        )
+    _req(
+        type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+        "article_polish_gate.io_budget.max_network_calls must be 0",
+    )
+
+
 def _validate_subagent_sweep(c):
     sw = c["subagent_sweep"]
     _req(isinstance(sw.get("enabled"), bool), "subagent_sweep.enabled must be true or false")
@@ -1702,6 +1794,9 @@ def load(path=None, env=None) -> dict:
     fd = c["federated_two_country_design"]
     for k in ("design_doc", "packs_dir", "audit_log"):
         fd[k] = _abs(fd[k])
+    ap = c["article_polish_gate"]
+    for k in ("polish_doc", "reports_dir", "audit_log"):
+        ap[k] = _abs(ap[k])
     sw = c["subagent_sweep"]
     for k in ("state_file", "dataset_dir", "economy_file"):
         sw[k] = _abs(sw[k])

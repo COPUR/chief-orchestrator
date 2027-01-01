@@ -34,6 +34,8 @@ ROLES = {
         "replication.sovereignty.read",
         "federated.design.evaluate",
         "federated.design.read",
+        "article.polish.verify",
+        "article.polish.read",
     },
     "lead": {
         "read",
@@ -65,6 +67,9 @@ ROLES = {
         "federated.design.evaluate",
         "federated.design.read",
         "federated.design.rollout_authorize",
+        "article.polish.verify",
+        "article.polish.read",
+        "article.polish.publish_authorize",
     },
     "trainer": {
         "read",
@@ -83,6 +88,7 @@ ROLES = {
         "replication.sovereignty.check",
         "replication.sovereignty.read",
         "federated.design.read",
+        "article.polish.read",
     },
 }
 
