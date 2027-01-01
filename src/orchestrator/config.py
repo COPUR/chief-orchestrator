@@ -2817,3 +2817,36 @@ def daily_pr_management_env(env: dict[str, str] | None = None) -> dict[str, Any]
         "ledger_path": ledger_path,
         "handoff_store_path": handoff_store_path,
     }
+
+
+def ops_rules_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for the EV PnC Tribe OPS-RULES policy engine (PLT-54)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_OPS_RULES_ENABLED", "").strip().lower()
+    if raw_enabled in ("", "1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_OPS_RULES_ENABLED (expected boolean): {raw_enabled!r}")
+
+    raw_wip = source.get("CHIEF_OPS_RULES_WIP_LIMIT", "").strip() or "2"
+    try:
+        wip_limit = int(raw_wip)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_OPS_RULES_WIP_LIMIT: {raw_wip!r}") from exc
+    if wip_limit < 1 or wip_limit > 10:
+        raise ConfigError(f"CHIEF_OPS_RULES_WIP_LIMIT out of bounds (1..10): {wip_limit}")
+
+    raw_dec = source.get("CHIEF_OPS_RULES_DEC_BOARD", "DEC")
+    dec_board = raw_dec.strip()
+    if not dec_board or not re.fullmatch(r"[A-Z][A-Z0-9_-]{1,15}", dec_board):
+        raise ConfigError(f"invalid CHIEF_OPS_RULES_DEC_BOARD: {raw_dec!r}")
+
+    return {
+        "enabled": enabled,
+        "wip_limit": wip_limit,
+        "dec_board": dec_board,
+        "done_roles": ("cicd-agent", "product-owner"),
+    }
