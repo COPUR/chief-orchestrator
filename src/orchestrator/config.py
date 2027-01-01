@@ -3126,3 +3126,59 @@ def asp_registry_repo_gov_env(env: dict[str, str] | None = None) -> dict[str, An
         "merger_login": merger,
         "workflow_id_pattern": workflow_id_pattern,
     }
+
+
+def asp_producer_sync_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for [EL-2.6] producer-to-registry sync on merge & release tag (PLT-75 / UC-PLT-46)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_ASP_SYNC_ENABLED", "").strip().lower()
+    if raw_enabled in ("", "1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_ASP_SYNC_ENABLED (expected boolean): {raw_enabled!r}")
+
+    raw_push = source.get("CHIEF_ASP_REPO_PUSH_APPROVED", "").strip().lower()
+    if raw_push in ("", "0", "false", "no", "off"):
+        owner_push_approved = False
+    elif raw_push in ("1", "true", "yes", "on"):
+        owner_push_approved = True
+    else:
+        raise ConfigError(f"invalid CHIEF_ASP_REPO_PUSH_APPROVED (expected boolean): {raw_push!r}")
+
+    raw_sla = source.get("CHIEF_ASP_SYNC_SLA_SECONDS", "").strip() or "300"
+    try:
+        max_sync_sla_seconds = int(raw_sla)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_ASP_SYNC_SLA_SECONDS: {raw_sla!r}") from exc
+    if not (30 <= max_sync_sla_seconds <= 300):
+        raise ConfigError(f"CHIEF_ASP_SYNC_SLA_SECONDS out of bounds (30..300): {max_sync_sla_seconds}")
+
+    raw_bot = source.get("CHIEF_ASP_SYNC_BOT_LOGIN")
+    sync_bot = "asp-registry-sync[bot]" if raw_bot is None else raw_bot.strip()
+    if not sync_bot:
+        raise ConfigError("CHIEF_ASP_SYNC_BOT_LOGIN must be non-empty")
+
+    registry_repo = (source.get("CHIEF_ASP_REPO_NAME") or ("COPUR/" + "Api-Souq-Plus")).strip()
+
+    default_wf_id = (
+        "/plt/asp-catalog-ingestion/api-souq-plus-registry/mvp-1/producer-merge-sync-pr/v01/sync-producer-on-merge"
+    )
+    workflow_id_pattern = (source.get("CHIEF_ASP_SYNC_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_ASP_SYNC_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-75",
+        "registry_repo": registry_repo,
+        "owner_push_approved": owner_push_approved,
+        "sync_bot_login": sync_bot,
+        "max_sync_sla_seconds": max_sync_sla_seconds,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
