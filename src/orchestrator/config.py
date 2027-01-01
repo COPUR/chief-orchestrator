@@ -3126,3 +3126,69 @@ def asp_registry_repo_gov_env(env: dict[str, str] | None = None) -> dict[str, An
         "merger_login": merger,
         "workflow_id_pattern": workflow_id_pattern,
     }
+
+
+def asp_kong_derivation_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for [EL-2.5] Kong declarative config derivation & policy gate (PLT-74 / UC-PLT-47)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_ASP_KONG_ENABLED", "").strip().lower()
+    if raw_enabled in ("", "1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_ASP_KONG_ENABLED (expected boolean): {raw_enabled!r}")
+
+    raw_push = source.get("CHIEF_ASP_REPO_PUSH_APPROVED", "").strip().lower()
+    if raw_push in ("", "0", "false", "no", "off"):
+        owner_push_approved = False
+    elif raw_push in ("1", "true", "yes", "on"):
+        owner_push_approved = True
+    else:
+        raise ConfigError(f"invalid CHIEF_ASP_REPO_PUSH_APPROVED (expected boolean): {raw_push!r}")
+
+    raw_envs = source.get("CHIEF_ASP_KONG_ENVIRONMENTS")
+    env_tokens = (
+        ["staging", "prod"]
+        if raw_envs is None
+        else [tok.strip().lower() for tok in raw_envs.split(",") if tok.strip()]
+    )
+    if not env_tokens or any(not re.fullmatch(r"[a-z][a-z0-9-]{1,15}", tok) for tok in env_tokens):
+        raise ConfigError(f"invalid CHIEF_ASP_KONG_ENVIRONMENTS: {raw_envs!r}")
+
+    deck_cli_version = (source.get("CHIEF_ASP_KONG_DECK_VERSION") or "1.7.0").strip()
+    if not re.fullmatch(r"1\.7\.[0-9]+", deck_cli_version):
+        raise ConfigError(f"CHIEF_ASP_KONG_DECK_VERSION must be decK v1.7.x: {deck_cli_version!r}")
+
+    raw_mb = source.get("CHIEF_ASP_KONG_MAX_PAYLOAD_MB", "").strip() or "2"
+    try:
+        default_max_payload_mb = int(raw_mb)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_ASP_KONG_MAX_PAYLOAD_MB: {raw_mb!r}") from exc
+    if not (1 <= default_max_payload_mb <= 32):
+        raise ConfigError(f"CHIEF_ASP_KONG_MAX_PAYLOAD_MB out of bounds (1..32): {default_max_payload_mb}")
+
+    registry_repo = (source.get("CHIEF_ASP_REPO_NAME") or ("COPUR/" + "Api-Souq-Plus")).strip()
+
+    default_wf_id = (
+        "/plt/asp-kong-derivation/api-souq-plus-registry/mvp-1/kong-fail-closed-policy-gate/v01/derive-kong-config"
+    )
+    workflow_id_pattern = (source.get("CHIEF_ASP_KONG_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_ASP_KONG_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-74",
+        "registry_repo": registry_repo,
+        "owner_push_approved": owner_push_approved,
+        "environments": tuple(env_tokens),
+        "deck_format_version": "3.0",
+        "deck_cli_version": deck_cli_version,
+        "default_max_payload_mb": default_max_payload_mb,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
