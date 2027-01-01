@@ -3007,3 +3007,62 @@ def local_env_inventory_env(env: dict[str, str] | None = None) -> dict[str, Any]
         "default_cpus": default_cpus,
         "dec_board": dec_board,
     }
+
+
+def api_souq_plus_epic_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for [EL-2 EPIC] Api-Souq-Plus governed registry orchestration (PLT-69)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_ASP_EPIC_ENABLED", "").strip().lower()
+    if raw_enabled in ("", "1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_ASP_EPIC_ENABLED (expected boolean): {raw_enabled!r}")
+
+    raw_push = source.get("CHIEF_ASP_OWNER_PUSH_APPROVED", "").strip().lower()
+    if raw_push in ("", "0", "false", "no", "off"):
+        owner_push_approved = False
+    elif raw_push in ("1", "true", "yes", "on"):
+        owner_push_approved = True
+    else:
+        raise ConfigError(f"invalid CHIEF_ASP_OWNER_PUSH_APPROVED (expected boolean): {raw_push!r}")
+
+    registry_repo = (source.get("CHIEF_ASP_REGISTRY_REPO") or "COPUR/Api-Souq-Plus").strip()
+    visibility = (source.get("CHIEF_ASP_REGISTRY_VISIBILITY") or "private").strip().lower()
+    if visibility != "private":
+        raise ConfigError(f"CHIEF_ASP_REGISTRY_VISIBILITY must be 'private' per owner 2026-12-04 decision: {visibility!r}")
+
+    portal_engine = (source.get("CHIEF_ASP_PORTAL_ENGINE") or "scalar").strip().lower()
+    if portal_engine != "scalar":
+        raise ConfigError(f"CHIEF_ASP_PORTAL_ENGINE must be 'scalar' (OpenAPI 3.1 static portal): {portal_engine!r}")
+
+    raw_pilot = source.get("CHIEF_ASP_MAX_PILOT_REPOS", "").strip() or "2"
+    try:
+        max_pilot_repos = int(raw_pilot)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_ASP_MAX_PILOT_REPOS: {raw_pilot!r}") from exc
+    if max_pilot_repos < 1 or max_pilot_repos > 2:
+        raise ConfigError(f"CHIEF_ASP_MAX_PILOT_REPOS must be 1..2 (no bulk 81-repo rollout): {max_pilot_repos}")
+
+    default_wf_id = (
+        "/plt/asp-registry-platform/api-souq-plus-registry/mvp-1/governed-registry-epic/v01/orchestrate-asp-registry"
+    )
+    workflow_id_pattern = (source.get("CHIEF_ASP_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_ASP_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-69",
+        "registry_repo": registry_repo,
+        "registry_visibility": visibility,
+        "portal_engine": portal_engine,
+        "owner_push_approved": owner_push_approved,
+        "max_pilot_repos": max_pilot_repos,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
