@@ -535,3 +535,133 @@ def test_rbac_safety_limits_io_budget_and_audit_tamper_detection(tmp_path):
     with pytest.raises(FA.FederatedAggregationError) as exc_tamper:
         FA.verify_audit_chain(fa_cfg, actor=lead)
     assert exc_tamper.value.reason_code == "audit_chain_tampered"
+
+    # Additional defensive fail-closed guard branches
+    disabled_cfg = copy.deepcopy(fa_cfg)
+    disabled_cfg["simulation_only"] = False
+    with pytest.raises(FA.FederatedAggregationError) as exc_dis:
+        FA.simulate_local_partition_lora_export(
+            disabled_cfg,
+            partition_dir=tmp_path / "dis",
+            run_id="sim-dis",
+            country_partition="AE",
+            synthetic_records=ae_records,
+            signing_key=TEST_SIGNING_KEY,
+            actor=lead,
+        )
+    assert exc_dis.value.reason_code == "simulation_policy_disabled"
+
+    with pytest.raises(FA.FederatedAggregationError):
+        FA.generate_synthetic_partition_records(country_partition="", count=0)
+
+    for bad_manifest, code in [
+        ("not-a-dict", "invalid_manifest_shape"),
+        ({"schema_version": "wrong"}, "invalid_manifest_schema"),
+        ({"schema_version": FA.MANIFEST_SCHEMA_VERSION, "simulation_only": False}, "non_synthetic_data_forbidden"),
+        (
+            {
+                "schema_version": FA.MANIFEST_SCHEMA_VERSION,
+                "simulation_only": True,
+                "data_origin": "synthetic_only",
+                "raw_records_included": True,
+            },
+            "raw_records_crossed_boundary",
+        ),
+        (
+            {
+                "schema_version": FA.MANIFEST_SCHEMA_VERSION,
+                "simulation_only": True,
+                "data_origin": "synthetic_only",
+                "raw_records_included": False,
+                "country_partition": "US",
+            },
+            "unapproved_country_partition",
+        ),
+        (
+            {
+                "schema_version": FA.MANIFEST_SCHEMA_VERSION,
+                "simulation_only": True,
+                "data_origin": "synthetic_only",
+                "raw_records_included": False,
+                "country_partition": "AE",
+                "signature": "bad",
+            },
+            "missing_manifest_signature",
+        ),
+    ]:
+        with pytest.raises(FA.FederatedAggregationError) as exc_m:
+            FA.verify_partition_manifest(
+                bad_manifest,  # type: ignore[arg-type]
+                weights_bytes=b"{}",
+                signing_key=TEST_SIGNING_KEY,
+                allowed_partitions=["AE", "TR"],
+            )
+        assert exc_m.value.reason_code == code
+
+    # Cross-partition record, tensor memory cap, missing/incomplete outbound dir, and non-numeric matrix entry
+    cross_rec = copy.deepcopy(ae_records)
+    cross_rec[0]["country_partition"] = "TR"
+    with pytest.raises(FA.FederatedAggregationError) as exc_cross:
+        FA.simulate_local_partition_lora_export(
+            fa_cfg,
+            partition_dir=tmp_path / "cross",
+            run_id="sim-cross",
+            country_partition="AE",
+            synthetic_records=cross_rec,
+            signing_key=TEST_SIGNING_KEY,
+            actor=lead,
+        )
+    assert exc_cross.value.reason_code == "cross_partition_record_rejected"
+
+    with pytest.raises(FA.FederatedAggregationError) as exc_elems:
+        FA.simulate_local_partition_lora_export(
+            fa_cfg,
+            partition_dir=tmp_path / "huge",
+            run_id="sim-huge",
+            country_partition="AE",
+            synthetic_records=ae_records,
+            signing_key=TEST_SIGNING_KEY,
+            actor=lead,
+            lora_rank=16,
+            in_features=4096,
+            out_features=4096,
+        )
+    assert exc_elems.value.reason_code == "safety_limit_exceeded"
+
+    with pytest.raises(FA.FederatedAggregationError) as exc_insuff:
+        FA.aggregate_partition_bundles(
+            fa_cfg,
+            run_id="sim-insuff",
+            outbound_dirs=[ae_exp["outbound_dir"]],
+            signing_key=TEST_SIGNING_KEY,
+            actor=lead,
+        )
+    assert exc_insuff.value.reason_code == "insufficient_partitions"
+
+    with pytest.raises(FA.FederatedAggregationError) as exc_miss:
+        FA.aggregate_partition_bundles(
+            fa_cfg,
+            run_id="sim-miss",
+            outbound_dirs=[str(tmp_path / "nonexistent"), tr_exp["outbound_dir"]],
+            signing_key=TEST_SIGNING_KEY,
+            actor=lead,
+        )
+    assert exc_miss.value.reason_code == "missing_outbound_dir"
+
+    incomp_dir = tmp_path / "incomp"
+    incomp_dir.mkdir()
+    (incomp_dir / "adapter_weights.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(FA.FederatedAggregationError) as exc_inc:
+        FA.aggregate_partition_bundles(
+            fa_cfg,
+            run_id="sim-inc",
+            outbound_dirs=[str(incomp_dir), tr_exp["outbound_dir"]],
+            signing_key=TEST_SIGNING_KEY,
+            actor=lead,
+        )
+    assert exc_inc.value.reason_code == "incomplete_outbound_bundle"
+
+    with pytest.raises(FA.FederatedAggregationError) as exc_nan:
+        FA._validate_matrix_2d([["nan_str"]], rows=1, cols=1, label="bad")
+    assert exc_nan.value.reason_code == "raw_records_crossed_boundary"
+

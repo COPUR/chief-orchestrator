@@ -462,6 +462,22 @@ DEFAULTS = {
         "audit_log": "var/decision-llm/cloud-evidence-audit.jsonl",
         "io_budget": {"max_reads": 6, "max_writes": 3, "max_network_calls": 0, "max_latency_ms": 500},
     },
+    "federated_aggregation": {
+        "enabled": True,
+        "simulation_only": True,
+        "synthetic_data_only": True,
+        "allowed_partitions": ["AE", "TR"],
+        "min_partitions": 2,
+        "max_partitions": 8,
+        "max_lora_rank": 32,
+        "max_tensor_elements": 65536,
+        "max_synthetic_records_per_partition": 500,
+        "max_memory_bytes": 16 * 1024 * 1024,
+        "study_doc": "docs/adoption/dm-sov-10-federated-aggregation-prototype.md",
+        "runs_dir": "var/decision-llm/federated-aggregation",
+        "audit_log": "var/decision-llm/federated-aggregation-audit.jsonl",
+        "io_budget": {"max_reads": 12, "max_writes": 8, "max_network_calls": 0, "max_latency_ms": 500},
+    },
     "subagent_sweep": {
         "enabled": False,
         "stall_minutes": 30,
@@ -628,6 +644,15 @@ def _apply_env(c, env):
         cae["packs_dir"] = str(env["CHIEF_CLOUD_EVIDENCE_PACKS_DIR"]).strip()
     if env.get("CHIEF_CLOUD_EVIDENCE_AUDIT_LOG"):
         cae["audit_log"] = str(env["CHIEF_CLOUD_EVIDENCE_AUDIT_LOG"]).strip()
+    fa = c["federated_aggregation"]
+    if env.get("CHIEF_FED_AGG_RUNS_DIR"):
+        fa["runs_dir"] = str(env["CHIEF_FED_AGG_RUNS_DIR"]).strip()
+    if env.get("CHIEF_FED_AGG_AUDIT_LOG"):
+        fa["audit_log"] = str(env["CHIEF_FED_AGG_AUDIT_LOG"]).strip()
+    if "CHIEF_FED_AGG_PARTITIONS" in env:
+        fa["allowed_partitions"] = [
+            tok.strip().upper() for tok in str(env["CHIEF_FED_AGG_PARTITIONS"]).split(",") if tok.strip()
+        ]
 
 
 def _validate(c):
@@ -678,6 +703,7 @@ def _validate(c):
     _validate_sovereignty_audit(c)
     _validate_on_prem_training(c)
     _validate_cloud_anonymization_evidence(c)
+    _validate_federated_aggregation(c)
     _validate_subagent_sweep(c)
     seen = set()
     for r in c["repos"]:
@@ -1088,6 +1114,71 @@ def _validate_cloud_anonymization_evidence(c):
     )
 
 
+_PARTITION_CODE_RE = re.compile(r"^[A-Z]{2,8}$")
+
+
+def _validate_federated_aggregation(c):
+    fa = c["federated_aggregation"]
+    _req(
+        fa.get("enabled") is True,
+        "federated_aggregation.enabled must stay true for DM-SOV 10/14 prototype governance",
+    )
+    _req(
+        fa.get("simulation_only") is True,
+        "federated_aggregation.simulation_only must stay true (simulation only)",
+    )
+    _req(
+        fa.get("synthetic_data_only") is True,
+        "federated_aggregation.synthetic_data_only must stay true (synthetic data only)",
+    )
+    parts = fa.get("allowed_partitions")
+    _req(
+        isinstance(parts, list)
+        and len(parts) >= 2
+        and len(set(parts)) == len(parts)
+        and all(isinstance(p, str) and bool(_PARTITION_CODE_RE.match(p)) for p in parts),
+        "federated_aggregation.allowed_partitions must contain >= 2 distinct uppercase partition codes",
+    )
+    min_p = fa.get("min_partitions")
+    max_p = fa.get("max_partitions")
+    _req(
+        type(min_p) is int and type(max_p) is int and 2 <= min_p <= len(parts) and min_p <= max_p <= 32,
+        "federated_aggregation.min_partitions must be 2..len(allowed_partitions) and <= max_partitions",
+    )
+    _req(
+        type(fa.get("max_lora_rank")) is int and 1 <= fa["max_lora_rank"] <= 64,
+        "federated_aggregation.max_lora_rank must be integer 1..64",
+    )
+    _req(
+        type(fa.get("max_tensor_elements")) is int and 1 <= fa["max_tensor_elements"] <= 1048576,
+        "federated_aggregation.max_tensor_elements must be integer 1..1048576",
+    )
+    _req(
+        type(fa.get("max_synthetic_records_per_partition")) is int
+        and 1 <= fa["max_synthetic_records_per_partition"] <= 10000,
+        "federated_aggregation.max_synthetic_records_per_partition must be integer 1..10000",
+    )
+    _req(
+        type(fa.get("max_memory_bytes")) is int and 65536 <= fa["max_memory_bytes"] <= 256 * 1024 * 1024,
+        "federated_aggregation.max_memory_bytes must be integer 65536..268435456",
+    )
+    for pk in ("study_doc", "runs_dir", "audit_log"):
+        _req(
+            isinstance(fa.get(pk), str) and bool(fa[pk].strip()),
+            f"federated_aggregation.{pk} must be a non-empty path string",
+        )
+    ib = fa["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(
+            type(ib.get(k)) is int and ib[k] >= 1,
+            f"federated_aggregation.io_budget.{k} must be integer >= 1",
+        )
+    _req(
+        type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+        "federated_aggregation.io_budget.max_network_calls must be 0",
+    )
+
+
 def _validate_subagent_sweep(c):
     sw = c["subagent_sweep"]
     _req(isinstance(sw.get("enabled"), bool), "subagent_sweep.enabled must be true or false")
@@ -1370,6 +1461,9 @@ def load(path=None, env=None) -> dict:
     cae = c["cloud_anonymization_evidence"]
     for k in ("evidence_doc", "packs_dir", "audit_log"):
         cae[k] = _abs(cae[k])
+    fa = c["federated_aggregation"]
+    for k in ("study_doc", "runs_dir", "audit_log"):
+        fa[k] = _abs(fa[k])
     sw = c["subagent_sweep"]
     for k in ("state_file", "dataset_dir", "economy_file"):
         sw[k] = _abs(sw[k])
