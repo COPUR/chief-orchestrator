@@ -503,6 +503,19 @@ DEFAULTS = {
         "audit_log": "var/decision-llm/in-country-replication-audit.jsonl",
         "io_budget": {"max_reads": 8, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
     },
+    "federated_two_country_design": {
+        "enabled": True,
+        "roadmap_only": True,
+        "forbid_running_claims": True,
+        "deployment_stop_order_active": True,
+        "allow_live_deployment": False,
+        "base_model_id": "Qwen/Qwen3.5-9B",
+        "countries": ["TR", "AE"],
+        "design_doc": "docs/adoption/dm-sov-09-federated-two-country-design.md",
+        "packs_dir": "var/decision-llm/federated-two-country-design",
+        "audit_log": "var/decision-llm/federated-two-country-design-audit.jsonl",
+        "io_budget": {"max_reads": 8, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
+    },
     "subagent_sweep": {
         "enabled": False,
         "stall_minutes": 30,
@@ -695,6 +708,27 @@ def _apply_env(c, env):
         if not isinstance(parsed_pairs, list):
             raise ConfigError("CHIEF_IN_COUNTRY_REP_TOPOLOGY_JSON must decode to a JSON list of country_pairs")
         icr["country_pairs"] = parsed_pairs
+    fd = c["federated_two_country_design"]
+    if env.get("CHIEF_FED_DESIGN_PACKS_DIR"):
+        fd["packs_dir"] = str(env["CHIEF_FED_DESIGN_PACKS_DIR"]).strip()
+    if env.get("CHIEF_FED_DESIGN_AUDIT_LOG"):
+        fd["audit_log"] = str(env["CHIEF_FED_DESIGN_AUDIT_LOG"]).strip()
+    if "CHIEF_FED_DESIGN_STOP_ORDER_ACTIVE" in env:
+        raw_so = str(env["CHIEF_FED_DESIGN_STOP_ORDER_ACTIVE"]).strip().lower()
+        if raw_so in ("1", "true", "yes", "on"):
+            fd["deployment_stop_order_active"] = True
+        elif raw_so in ("0", "false", "no", "off"):
+            fd["deployment_stop_order_active"] = False
+        else:
+            raise ConfigError("CHIEF_FED_DESIGN_STOP_ORDER_ACTIVE must be a boolean")
+    if "CHIEF_FED_DESIGN_ALLOW_LIVE_DEPLOYMENT" in env:
+        raw_ld = str(env["CHIEF_FED_DESIGN_ALLOW_LIVE_DEPLOYMENT"]).strip().lower()
+        if raw_ld in ("1", "true", "yes", "on"):
+            fd["allow_live_deployment"] = True
+        elif raw_ld in ("0", "false", "no", "off"):
+            fd["allow_live_deployment"] = False
+        else:
+            raise ConfigError("CHIEF_FED_DESIGN_ALLOW_LIVE_DEPLOYMENT must be a boolean")
 
 
 def _validate(c):
@@ -747,6 +781,7 @@ def _validate(c):
     _validate_cloud_anonymization_evidence(c)
     _validate_federated_aggregation(c)
     _validate_in_country_replication(c)
+    _validate_federated_two_country_design(c)
     _validate_subagent_sweep(c)
     seen = set()
     for r in c["repos"]:
@@ -1321,6 +1356,61 @@ def _validate_in_country_replication(c):
     )
 
 
+def _validate_federated_two_country_design(c):
+    fd = c["federated_two_country_design"]
+    _req(
+        fd.get("enabled") is True,
+        "federated_two_country_design.enabled must stay true for DM-SOV 9/14 governance",
+    )
+    _req(
+        fd.get("roadmap_only") is True,
+        "federated_two_country_design.roadmap_only must stay true (marked roadmap, nothing claimed as running)",
+    )
+    _req(
+        fd.get("forbid_running_claims") is True,
+        "federated_two_country_design.forbid_running_claims must stay true",
+    )
+    _req(
+        isinstance(fd.get("deployment_stop_order_active"), bool),
+        "federated_two_country_design.deployment_stop_order_active must be true or false",
+    )
+    _req(
+        isinstance(fd.get("allow_live_deployment"), bool),
+        "federated_two_country_design.allow_live_deployment must be true or false",
+    )
+    _req(
+        not fd["allow_live_deployment"] or fd["deployment_stop_order_active"] is False,
+        "federated_two_country_design.allow_live_deployment cannot be true while deployment_stop_order_active is true",
+    )
+    _req(
+        isinstance(fd.get("base_model_id"), str) and bool(fd["base_model_id"].strip()),
+        "federated_two_country_design.base_model_id must be a non-empty model identifier",
+    )
+    countries = fd.get("countries")
+    _req(
+        isinstance(countries, list)
+        and len(countries) >= 2
+        and len(set(countries)) == len(countries)
+        and all(isinstance(cc, str) and bool(_ISO_COUNTRY_RE.match(cc)) for cc in countries),
+        "federated_two_country_design.countries must contain >= 2 distinct 2-letter uppercase ISO country codes",
+    )
+    for pk in ("design_doc", "packs_dir", "audit_log"):
+        _req(
+            isinstance(fd.get(pk), str) and bool(fd[pk].strip()),
+            f"federated_two_country_design.{pk} must be a non-empty path string",
+        )
+    ib = fd["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(
+            type(ib.get(k)) is int and ib[k] >= 1,
+            f"federated_two_country_design.io_budget.{k} must be integer >= 1",
+        )
+    _req(
+        type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+        "federated_two_country_design.io_budget.max_network_calls must be 0",
+    )
+
+
 def _validate_subagent_sweep(c):
     sw = c["subagent_sweep"]
     _req(isinstance(sw.get("enabled"), bool), "subagent_sweep.enabled must be true or false")
@@ -1609,6 +1699,9 @@ def load(path=None, env=None) -> dict:
     icr = c["in_country_replication"]
     for k in ("study_doc", "evidence_dir", "audit_log"):
         icr[k] = _abs(icr[k])
+    fd = c["federated_two_country_design"]
+    for k in ("design_doc", "packs_dir", "audit_log"):
+        fd[k] = _abs(fd[k])
     sw = c["subagent_sweep"]
     for k in ("state_file", "dataset_dir", "economy_file"):
         sw[k] = _abs(sw[k])
