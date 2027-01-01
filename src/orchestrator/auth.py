@@ -30,6 +30,8 @@ ROLES = {
         "cloud.evidence.read",
         "federated.aggregate.run",
         "federated.aggregate.read",
+        "replication.sovereignty.check",
+        "replication.sovereignty.read",
     },
     "lead": {
         "read",
@@ -56,6 +58,8 @@ ROLES = {
         "cloud.evidence.read",
         "federated.aggregate.run",
         "federated.aggregate.read",
+        "replication.sovereignty.check",
+        "replication.sovereignty.read",
     },
     "trainer": {
         "read",
@@ -71,6 +75,8 @@ ROLES = {
         "cloud.evidence.read",
         "federated.aggregate.run",
         "federated.aggregate.read",
+        "replication.sovereignty.check",
+        "replication.sovereignty.read",
     },
 }
 

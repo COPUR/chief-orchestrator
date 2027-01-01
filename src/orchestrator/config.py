@@ -478,6 +478,31 @@ DEFAULTS = {
         "audit_log": "var/decision-llm/federated-aggregation-audit.jsonl",
         "io_budget": {"max_reads": 12, "max_writes": 8, "max_network_calls": 0, "max_latency_ms": 500},
     },
+    "in_country_replication": {
+        "enabled": True,
+        "require_synchronous_mode": True,
+        "forbid_cross_country_raw_replication": True,
+        "allowed_replication_modes": ["synchronous", "sync_quorum"],
+        "max_sync_lag_ms": 50,
+        "country_pairs": [
+            {
+                "country": "AE",
+                "site_a": {"node_id": "ae-dc1-primary", "country": "AE", "zone": "ae-north-1"},
+                "site_b": {"node_id": "ae-dc2-active", "country": "AE", "zone": "ae-south-1"},
+                "allowed_zones": ["ae-north-1", "ae-south-1"],
+            },
+            {
+                "country": "TR",
+                "site_a": {"node_id": "tr-dc1-primary", "country": "TR", "zone": "tr-west-1"},
+                "site_b": {"node_id": "tr-dc2-active", "country": "TR", "zone": "tr-central-1"},
+                "allowed_zones": ["tr-west-1", "tr-central-1"],
+            },
+        ],
+        "study_doc": "docs/adoption/dm-sov-11-in-country-replication-check.md",
+        "evidence_dir": "var/decision-llm/in-country-replication-evidence",
+        "audit_log": "var/decision-llm/in-country-replication-audit.jsonl",
+        "io_budget": {"max_reads": 8, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
+    },
     "subagent_sweep": {
         "enabled": False,
         "stall_minutes": 30,
@@ -653,6 +678,23 @@ def _apply_env(c, env):
         fa["allowed_partitions"] = [
             tok.strip().upper() for tok in str(env["CHIEF_FED_AGG_PARTITIONS"]).split(",") if tok.strip()
         ]
+    icr = c["in_country_replication"]
+    if env.get("CHIEF_IN_COUNTRY_REP_EVIDENCE_DIR"):
+        icr["evidence_dir"] = str(env["CHIEF_IN_COUNTRY_REP_EVIDENCE_DIR"]).strip()
+    if env.get("CHIEF_IN_COUNTRY_REP_AUDIT_LOG"):
+        icr["audit_log"] = str(env["CHIEF_IN_COUNTRY_REP_AUDIT_LOG"]).strip()
+    if "CHIEF_IN_COUNTRY_REP_MAX_SYNC_LAG_MS" in env:
+        icr["max_sync_lag_ms"] = _int(env, "CHIEF_IN_COUNTRY_REP_MAX_SYNC_LAG_MS", icr["max_sync_lag_ms"])
+    if "CHIEF_IN_COUNTRY_REP_TOPOLOGY_JSON" in env:
+        import json as _json
+
+        try:
+            parsed_pairs = _json.loads(str(env["CHIEF_IN_COUNTRY_REP_TOPOLOGY_JSON"]))
+        except _json.JSONDecodeError as exc:
+            raise ConfigError("CHIEF_IN_COUNTRY_REP_TOPOLOGY_JSON must be valid JSON") from exc
+        if not isinstance(parsed_pairs, list):
+            raise ConfigError("CHIEF_IN_COUNTRY_REP_TOPOLOGY_JSON must decode to a JSON list of country_pairs")
+        icr["country_pairs"] = parsed_pairs
 
 
 def _validate(c):
@@ -704,6 +746,7 @@ def _validate(c):
     _validate_on_prem_training(c)
     _validate_cloud_anonymization_evidence(c)
     _validate_federated_aggregation(c)
+    _validate_in_country_replication(c)
     _validate_subagent_sweep(c)
     seen = set()
     for r in c["repos"]:
@@ -1179,6 +1222,105 @@ def _validate_federated_aggregation(c):
     )
 
 
+_ISO_COUNTRY_RE = re.compile(r"^[A-Z]{2}$")
+_CANONICAL_SYNC_MODES = frozenset({"synchronous", "sync_quorum"})
+
+
+def _validate_in_country_replication(c):
+    icr = c["in_country_replication"]
+    _req(
+        icr.get("enabled") is True,
+        "in_country_replication.enabled must stay true for DM-SOV 11/14 governance",
+    )
+    _req(
+        icr.get("require_synchronous_mode") is True,
+        "in_country_replication.require_synchronous_mode must stay true",
+    )
+    _req(
+        icr.get("forbid_cross_country_raw_replication") is True,
+        "in_country_replication.forbid_cross_country_raw_replication must stay true",
+    )
+    modes = icr.get("allowed_replication_modes")
+    _req(
+        isinstance(modes, list)
+        and len(modes) >= 1
+        and all(isinstance(m, str) and m in _CANONICAL_SYNC_MODES for m in modes),
+        "in_country_replication.allowed_replication_modes must be a non-empty subset of synchronous modes",
+    )
+    _req(
+        type(icr.get("max_sync_lag_ms")) is int and 0 <= icr["max_sync_lag_ms"] <= 5000,
+        "in_country_replication.max_sync_lag_ms must be integer 0..5000",
+    )
+    pairs = icr.get("country_pairs")
+    _req(
+        isinstance(pairs, list) and len(pairs) >= 1,
+        "in_country_replication.country_pairs must be a non-empty list of active-active country pairs",
+    )
+    seen_countries: set[str] = set()
+    seen_nodes: set[str] = set()
+    seen_zones: set[str] = set()
+    for pair in pairs:
+        _req(isinstance(pair, dict), "in_country_replication.country_pairs entries must be mappings")
+        cc = str(pair.get("country") or "").strip()
+        _req(
+            bool(_ISO_COUNTRY_RE.match(cc)) and cc not in seen_countries,
+            "in_country_replication.country_pairs requires distinct 2-letter uppercase ISO country codes",
+        )
+        seen_countries.add(cc)
+        az = pair.get("allowed_zones")
+        _req(
+            isinstance(az, list)
+            and len(az) >= 2
+            and len(set(az)) == len(az)
+            and all(isinstance(z, str) and _REGION_ID_RE.match(z.strip()) is not None for z in az)
+            and seen_zones.isdisjoint(az),
+            f"in_country_replication.country_pairs[{cc}] allowed_zones must contain >= 2 distinct country-exclusive zones",
+        )
+        seen_zones.update(az)
+        sa = pair.get("site_a")
+        sb = pair.get("site_b")
+        _req(
+            isinstance(sa, dict) and isinstance(sb, dict),
+            f"in_country_replication.country_pairs[{cc}] requires site_a and site_b mappings",
+        )
+        for sk, site in (("site_a", sa), ("site_b", sb)):
+            nid = str(site.get("node_id") or "").strip()
+            sc = str(site.get("country") or "").strip()
+            sz = str(site.get("zone") or "").strip()
+            _req(
+                NAME_RE.match(nid) is not None and nid not in seen_nodes,
+                f"in_country_replication.country_pairs[{cc}].{sk}.node_id must be a unique safe identifier",
+            )
+            seen_nodes.add(nid)
+            _req(
+                sc == cc,
+                f"in_country_replication.country_pairs[{cc}].{sk}.country must stay inside country {cc!r}",
+            )
+            _req(
+                sz in az,
+                f"in_country_replication.country_pairs[{cc}].{sk}.zone must be in allowed_zones for {cc!r}",
+            )
+        _req(
+            str(sa["zone"]).strip() != str(sb["zone"]).strip(),
+            f"in_country_replication.country_pairs[{cc}] site_a and site_b must reside in distinct active-active zones",
+        )
+    for pk in ("study_doc", "evidence_dir", "audit_log"):
+        _req(
+            isinstance(icr.get(pk), str) and bool(icr[pk].strip()),
+            f"in_country_replication.{pk} must be a non-empty path string",
+        )
+    ib = icr["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(
+            type(ib.get(k)) is int and ib[k] >= 1,
+            f"in_country_replication.io_budget.{k} must be integer >= 1",
+        )
+    _req(
+        type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+        "in_country_replication.io_budget.max_network_calls must be 0",
+    )
+
+
 def _validate_subagent_sweep(c):
     sw = c["subagent_sweep"]
     _req(isinstance(sw.get("enabled"), bool), "subagent_sweep.enabled must be true or false")
@@ -1464,6 +1606,9 @@ def load(path=None, env=None) -> dict:
     fa = c["federated_aggregation"]
     for k in ("study_doc", "runs_dir", "audit_log"):
         fa[k] = _abs(fa[k])
+    icr = c["in_country_replication"]
+    for k in ("study_doc", "evidence_dir", "audit_log"):
+        icr[k] = _abs(icr[k])
     sw = c["subagent_sweep"]
     for k in ("state_file", "dataset_dir", "economy_file"):
         sw[k] = _abs(sw[k])
