@@ -3007,3 +3007,60 @@ def local_env_inventory_env(env: dict[str, str] | None = None) -> dict[str, Any]
         "default_cpus": default_cpus,
         "dec_board": dec_board,
     }
+
+
+def evpnc_pin_hygiene_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for EV PnC 20-repo dependency & pin hygiene (PLT-68 / UC-PLT-43)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_PIN_HYGIENE_ENABLED", "").strip().lower()
+    if raw_enabled in ("", "1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_PIN_HYGIENE_ENABLED (expected boolean): {raw_enabled!r}")
+
+    raw_signal = source.get("CHIEF_PIN_HYGIENE_CALLER_PR_EL_SIGNAL", "").strip().lower()
+    if raw_signal in ("", "0", "false", "no", "off"):
+        caller_pr_el_signal = False
+    elif raw_signal in ("1", "true", "yes", "on"):
+        caller_pr_el_signal = True
+    else:
+        raise ConfigError(
+            f"invalid CHIEF_PIN_HYGIENE_CALLER_PR_EL_SIGNAL (expected boolean): {raw_signal!r}"
+        )
+
+    raw_java = source.get("CHIEF_PIN_HYGIENE_JAVA_MAJOR", "").strip() or "25"
+    try:
+        java_major = int(raw_java)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_PIN_HYGIENE_JAVA_MAJOR: {raw_java!r}") from exc
+    if java_major != 25:
+        raise ConfigError(f"CHIEF_PIN_HYGIENE_JAVA_MAJOR must align to Java 25 LTS (got {java_major})")
+
+    go_minor = (source.get("CHIEF_PIN_HYGIENE_GO_MINOR") or "1.27").strip()
+    if go_minor != "1.27":
+        raise ConfigError(f"CHIEF_PIN_HYGIENE_GO_MINOR must align to Go 1.27 (got {go_minor!r})")
+
+    min_junit_bom = (source.get("CHIEF_PIN_HYGIENE_MIN_JUNIT_BOM") or "5.12.2").strip()
+
+    default_wf_id = (
+        "/plt/dependency-pin-hygiene/platform-security-resilience/mvp-1/dependabot-and-lock-pins/v01/enforce-dependency-pins"
+    )
+    workflow_id_pattern = (source.get("CHIEF_PIN_HYGIENE_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_PIN_HYGIENE_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-68",
+        "target_java_major": java_major,
+        "target_go_minor": go_minor,
+        "min_junit_bom": min_junit_bom,
+        "caller_pr_el_signal": caller_pr_el_signal,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
