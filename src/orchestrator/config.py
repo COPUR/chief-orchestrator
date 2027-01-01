@@ -3126,3 +3126,58 @@ def asp_registry_repo_gov_env(env: dict[str, str] | None = None) -> dict[str, An
         "merger_login": merger,
         "workflow_id_pattern": workflow_id_pattern,
     }
+
+
+def asp_catalog_ingester_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for [EL-2.4] deterministic shard catalog ingester (PLT-73 / UC-PLT-46)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_ASP_INGESTER_ENABLED", "").strip().lower()
+    if raw_enabled in ("", "1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_ASP_INGESTER_ENABLED (expected boolean): {raw_enabled!r}")
+
+    raw_push = source.get("CHIEF_ASP_REPO_PUSH_APPROVED", "").strip().lower()
+    if raw_push in ("", "0", "false", "no", "off"):
+        owner_push_approved = False
+    elif raw_push in ("1", "true", "yes", "on"):
+        owner_push_approved = True
+    else:
+        raise ConfigError(f"invalid CHIEF_ASP_REPO_PUSH_APPROVED (expected boolean): {raw_push!r}")
+
+    schema_version = (source.get("CHIEF_ASP_INGESTER_SCHEMA_VERSION") or "1.0.0").strip()
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", schema_version):
+        raise ConfigError(f"invalid CHIEF_ASP_INGESTER_SCHEMA_VERSION (expected SemVer): {schema_version!r}")
+
+    raw_edges = source.get("CHIEF_ASP_INGESTER_EXPECTED_EDGES", "").strip() or "329"
+    try:
+        expected_fleet_edges = int(raw_edges)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_ASP_INGESTER_EXPECTED_EDGES: {raw_edges!r}") from exc
+    if expected_fleet_edges < 1:
+        raise ConfigError(f"CHIEF_ASP_INGESTER_EXPECTED_EDGES must be >= 1: {expected_fleet_edges}")
+
+    registry_repo = (source.get("CHIEF_ASP_REPO_NAME") or ("COPUR/" + "Api-Souq-Plus")).strip()
+
+    default_wf_id = (
+        "/plt/asp-catalog-ingestion/api-souq-plus-registry/mvp-1/deterministic-shard-ingester/v01/ingest-service-shards"
+    )
+    workflow_id_pattern = (source.get("CHIEF_ASP_INGESTER_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_ASP_INGESTER_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-73",
+        "registry_repo": registry_repo,
+        "owner_push_approved": owner_push_approved,
+        "schema_version": schema_version,
+        "expected_fleet_edges": expected_fleet_edges,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
