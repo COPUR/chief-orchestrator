@@ -3182,3 +3182,54 @@ def asp_producer_sync_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "max_sync_sla_seconds": max_sync_sla_seconds,
         "workflow_id_pattern": workflow_id_pattern,
     }
+
+
+def daily_tribe_standup_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for daily tribe status standup coordination (PLT-128 / UC-PLT-50)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_TRIBE_STANDUP_ENABLED", "").strip().lower()
+    if raw_enabled in ("", "1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_TRIBE_STANDUP_ENABLED (expected boolean): {raw_enabled!r}")
+
+    raw_board = source.get("CHIEF_TRIBE_STANDUP_BOARD")
+    board = "PLT" if raw_board is None else raw_board.strip().upper()
+    if not board or not re.fullmatch(r"[A-Z][A-Z0-9_-]{1,15}", board):
+        raise ConfigError(f"invalid CHIEF_TRIBE_STANDUP_BOARD: {raw_board!r}")
+
+    raw_mcp = source.get("CHIEF_TRIBE_STANDUP_EXPECTED_MCP", "").strip() or "24"
+    try:
+        expected_mcp = int(raw_mcp)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_TRIBE_STANDUP_EXPECTED_MCP: {raw_mcp!r}") from exc
+    if expected_mcp < 1:
+        raise ConfigError(f"CHIEF_TRIBE_STANDUP_EXPECTED_MCP must be >= 1: {expected_mcp}")
+
+    raw_role = source.get("CHIEF_TRIBE_STANDUP_ASSIGN_ROLE")
+    assign_role = "orchestrator-assign" if raw_role is None else raw_role.strip()
+    if not assign_role:
+        raise ConfigError("CHIEF_TRIBE_STANDUP_ASSIGN_ROLE must be non-empty")
+
+    default_wf_id = (
+        "/plt/daily-tribe-standup/program-docs-governance/mvp-1/squad-status-ceremony/v01/record-daily-standup"
+    )
+    workflow_id_pattern = (source.get("CHIEF_TRIBE_STANDUP_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_TRIBE_STANDUP_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-128",
+        "board": board,
+        "expected_mcp_containers": expected_mcp,
+        "mcp_port_range": (7100, 7124),
+        "assign_role_name": assign_role,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
