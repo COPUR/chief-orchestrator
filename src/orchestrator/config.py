@@ -2817,3 +2817,47 @@ def daily_pr_management_env(env: dict[str, str] | None = None) -> dict[str, Any]
         "ledger_path": ledger_path,
         "handoff_store_path": handoff_store_path,
     }
+
+
+def tribe_standup_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for daily EV PnC Tribe standup coordination (PLT-55 / UC-PLT-50)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_STANDUP_ENABLED", "").strip().lower()
+    if raw_enabled in ("", "1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_STANDUP_ENABLED (expected boolean): {raw_enabled!r}")
+
+    standup_card_id = (source.get("CHIEF_STANDUP_CARD_ID") or "PLT-55").strip().upper()
+    if not re.match(r"^[A-Z][A-Z0-9]*-[1-9][0-9]*$", standup_card_id):
+        raise ConfigError(f"invalid CHIEF_STANDUP_CARD_ID: {standup_card_id!r}")
+
+    ceremony_date = (source.get("CHIEF_STANDUP_DATE") or "2026-12-03").strip()
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", ceremony_date):
+        raise ConfigError(f"invalid CHIEF_STANDUP_DATE (expected YYYY-MM-DD): {ceremony_date!r}")
+
+    raw_dec = source.get("CHIEF_STANDUP_DEC_BOARD")
+    dec_board = "DEC" if raw_dec is None else raw_dec.strip().upper()
+    if not dec_board or not re.match(r"^[A-Z][A-Z0-9]*$", dec_board):
+        raise ConfigError(f"invalid CHIEF_STANDUP_DEC_BOARD: {raw_dec!r}")
+
+    default_wf_id = (
+        "/plt/daily-tribe-standup/program-docs-governance/mvp-1/squad-status-ceremony/v01/record-daily-standup"
+    )
+    workflow_id_pattern = (source.get("CHIEF_STANDUP_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_STANDUP_WORKFLOW_ID (expected 7-segment business-readable path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "standup_card_id": standup_card_id,
+        "ceremony_date": ceremony_date,
+        "dec_board": dec_board,
+        "workflow_id_pattern": workflow_id_pattern,
+    }

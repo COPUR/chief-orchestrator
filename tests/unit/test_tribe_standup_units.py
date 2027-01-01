@@ -280,7 +280,11 @@ def test_standup_fails_closed_on_spoofing_wrong_target_missing_sha_done_and_bad_
     )
     assert not v_held_mismatch.allowed and "STANDUP_HELD_CARD_MISMATCH" in v_held_mismatch.violations
 
-    for malformed in ("tek satır", "1. Tuttuğum kart:\n2. Son standup'tan beri yaptığım: yok\n3. Sıradaki: x\n4. Engel: yok"):
+    for malformed in (
+        "tek satır",
+        "1. Tuttuğum kart:\n2. Son standup'tan beri yaptığım: yok\n3. Sıradaki: x\n4. Engel: yok",
+        "1. Wrong label: CON-3\n2. Wrong: yok\n3. Wrong: x\n4. Wrong: yok",
+    ):
         v_mal = tribe_standup.evaluate_standup_submission(
             tribe_standup.StandupSubmission("CON", "kaneo-consent", "CON-3", malformed),
             policy,
