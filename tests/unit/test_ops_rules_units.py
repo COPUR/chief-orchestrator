@@ -215,6 +215,24 @@ def test_ops_rules_fail_closed_on_all_six_rule_violations():
     )
     assert not bad_standup.allowed
 
+    incomplete_standup = ops_rules.validate_standup_reply(
+        held_card="",
+        since_last="yok",
+        next_step="",
+        blocker="",
+    )
+    assert not incomplete_standup.allowed
+    assert "STANDUP_HELD_CARD_REQUIRED" in incomplete_standup.violations
+    assert "STANDUP_FIELDS_INCOMPLETE" in incomplete_standup.violations
+
+    pr_sha_standup = ops_rules.validate_standup_reply(
+        held_card="PLT-54",
+        since_last="https://github.com/COPUR/chief-orchestrator/pull/288 @ 0123456789abcdef0123456789abcdef01234567",
+        next_step="await CI and review",
+        blocker="yok",
+    )
+    assert pr_sha_standup.allowed
+
     ok_standup = ops_rules.validate_standup_reply(
         held_card="PLT-54",
         since_last="bulunamadı",
@@ -222,6 +240,31 @@ def test_ops_rules_fail_closed_on_all_six_rule_violations():
         blocker="yok",
     )
     assert ok_standup.allowed
+
+    # Additional branch coverage: disabled policy fail-closed, missing PR title card tag, invalid agent status.
+    disabled_policy = ops_rules.OpsRulesPolicy.from_env(
+        config.ops_rules_env({"CHIEF_OPS_RULES_ENABLED": "false"})
+    )
+    v_disabled = ops_rules.evaluate_transition(ops_rules.TransitionRequest(**base), disabled_policy)
+    assert not v_disabled.allowed and v_disabled.violations == ("OPS_RULES_DISABLED_FAIL_CLOSED",)
+
+    v_no_pr_title_tag = ops_rules.evaluate_transition(
+        ops_rules.TransitionRequest(**{**base, "pr_title": "feat: untagged pr title"}), policy_wip1
+    )
+    assert not v_no_pr_title_tag.allowed and "RULE_1_CARD_TAG_MISSING" in v_no_pr_title_tag.violations
+
+    v_both_untagged = ops_rules.evaluate_transition(
+        ops_rules.TransitionRequest(
+            **{**base, "branch": "feat/untagged", "pr_title": "feat: untagged"}
+        ),
+        policy_wip1,
+    )
+    assert v_both_untagged.violations.count("RULE_1_CARD_TAG_MISSING") == 1
+
+    v_bad_status = ops_rules.evaluate_transition(
+        ops_rules.TransitionRequest(**{**base, "agent_status": "Paused"}), policy_wip1
+    )
+    assert not v_bad_status.allowed and "RULE_2_AGENT_STATUS_INVALID" in v_bad_status.violations
 
     # Markdown validator fails closed on missing rule headings or PII leak.
     assert ops_rules.validate_ops_rules_markdown("# Incomplete\n") != []
