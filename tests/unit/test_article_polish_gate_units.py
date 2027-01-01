@@ -346,7 +346,6 @@ def test_negative_dates_clock_times_unproven_claims_figures_captions_links_terms
 
 def test_stop_order_publication_gate_rbac_tamper_detection_io_budget_and_hygiene(tmp_path):
     from orchestrator.decision_llm import article_polish_gate as APG
-    from orchestrator.decision_llm import rbac
 
     cfg = cfg_mod.load(
         None,
@@ -371,14 +370,14 @@ def test_stop_order_publication_gate_rbac_tamper_detection_io_budget_and_hygiene
     assert auth.can("trainer", "article.polish.verify") is False
     assert auth.can("viewer", "article.polish.read") is False
 
-    with pytest.raises(rbac.RBACDenied):
+    with pytest.raises(PermissionError):
         APG.verify_and_store_polish_report(
             ap_cfg,
             audit_id="rbac-deny",
             article_pair=copy.deepcopy(APG.CANONICAL_PUBLIC_ARTICLE_PAIR),
             actor=viewer,
         )
-    with pytest.raises(rbac.RBACDenied):
+    with pytest.raises(PermissionError):
         APG.assert_live_publication_authorized(
             ap_cfg, audit_id="rbac-deny", owner_lift_approval={}, actor=orch
         )

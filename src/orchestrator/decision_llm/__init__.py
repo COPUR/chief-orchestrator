@@ -4,6 +4,7 @@ from temporalio import workflow
 with workflow.unsafe.imports_passed_through():
     from . import (
         activities,
+        article_polish_gate,
         chain_collector,
         cloud_anonymization_evidence,
         eval_harness,
@@ -24,6 +25,7 @@ with workflow.unsafe.imports_passed_through():
 
 __all__ = [
     "activities",
+    "article_polish_gate",
     "chain_collector",
     "cloud_anonymization_evidence",
     "eval_harness",
