@@ -2896,3 +2896,59 @@ def standup_template_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "allowed_creators": ("kai", "po-assistant", "product-owner"),
         "workflow_id_pattern": workflow_id_pattern,
     }
+
+
+def plt_main_commit_audit_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for DEC-governed PLT unreviewed main commits audit (PLT-60 / UC-PLT-42)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_FIX_MAIN_PLT_ENABLED", "").strip().lower()
+    if raw_enabled in ("", "1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_FIX_MAIN_PLT_ENABLED (expected boolean): {raw_enabled!r}")
+
+    card_id = (source.get("CHIEF_FIX_MAIN_PLT_CARD_ID") or "PLT-60").strip().upper()
+    if not re.fullmatch(r"[A-Z][A-Z0-9]*-[1-9][0-9]*", card_id):
+        raise ConfigError(f"invalid CHIEF_FIX_MAIN_PLT_CARD_ID: {card_id!r}")
+
+    dec_card_id = (source.get("CHIEF_FIX_MAIN_PLT_DEC_CARD") or "DEC-41").strip().upper()
+    if not re.fullmatch(r"DEC-[1-9][0-9]*", dec_card_id):
+        raise ConfigError(f"invalid CHIEF_FIX_MAIN_PLT_DEC_CARD (expected DEC-<n>): {dec_card_id!r}")
+
+    raw_status = (source.get("CHIEF_FIX_MAIN_PLT_DEC_STATUS") or "Proposed").strip()
+    status_map = {"proposed": "Proposed", "accepted": "Accepted", "rejected": "Rejected"}
+    if raw_status.lower() not in status_map:
+        raise ConfigError(
+            f"invalid CHIEF_FIX_MAIN_PLT_DEC_STATUS (expected Proposed|Accepted|Rejected): {raw_status!r}"
+        )
+    dec_status = status_map[raw_status.lower()]
+
+    selected_option = (source.get("CHIEF_FIX_MAIN_PLT_DEC_OPTION") or "none").strip().lower()
+    if selected_option not in ("none", "retro_review_pr", "revert_and_pr"):
+        raise ConfigError(
+            f"invalid CHIEF_FIX_MAIN_PLT_DEC_OPTION (expected none|retro_review_pr|revert_and_pr): {selected_option!r}"
+        )
+    if dec_status == "Accepted" and selected_option == "none":
+        raise ConfigError("CHIEF_FIX_MAIN_PLT_DEC_OPTION must be retro_review_pr or revert_and_pr when DEC is Accepted")
+
+    default_wf_id = (
+        "/plt/legacy-commit-inventory/repo-ci-guardrails/mvp-1/plt-retro-review-commits/v01/retro-review-main-commits"
+    )
+    workflow_id_pattern = (source.get("CHIEF_FIX_MAIN_PLT_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_FIX_MAIN_PLT_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": card_id,
+        "dec_card_id": dec_card_id,
+        "dec_status": dec_status,
+        "selected_option": selected_option,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
