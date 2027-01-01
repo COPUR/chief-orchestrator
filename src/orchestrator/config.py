@@ -597,6 +597,16 @@ DEFAULTS = {
         "audit_log": "var/vm_dispatch/routing-audit.jsonl",
         "io_budget": {"max_reads": 8, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
     },
+    "vm_task_intake": {
+        "enabled": False,
+        "require_el_approval": True,
+        "gemini_cli_path": "/opt/agent-host/bin/agy",
+        "drafts_dir": "var/vm_task_intake/drafts",
+        "orders_dir": "var/vm_task_intake/orders",
+        "audit_log": "var/vm_task_intake/audit.jsonl",
+        "approval_wait_timeout_s": 3600,
+        "io_budget": {"max_reads": 8, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
+    },
     "subagent_sweep": {
         "enabled": False,
         "stall_minutes": 30,
@@ -865,6 +875,21 @@ def _apply_env(c, env):
         vdr["receipts_dir"] = str(env["CHIEF_VM_DISPATCH_RECEIPTS_DIR"]).strip()
     if env.get("CHIEF_VM_DISPATCH_AUDIT_LOG"):
         vdr["audit_log"] = str(env["CHIEF_VM_DISPATCH_AUDIT_LOG"]).strip()
+    vti = c["vm_task_intake"]
+    if "CHIEF_VM_TASK_INTAKE_ENABLED" in env:
+        raw_vti = str(env["CHIEF_VM_TASK_INTAKE_ENABLED"]).strip().lower()
+        if raw_vti in ("1", "true", "yes", "on"):
+            vti["enabled"] = True
+        elif raw_vti in ("0", "false", "no", "off"):
+            vti["enabled"] = False
+        else:
+            raise ConfigError("CHIEF_VM_TASK_INTAKE_ENABLED must be a boolean")
+    if env.get("CHIEF_VM_TASK_INTAKE_DRAFTS_DIR"):
+        vti["drafts_dir"] = str(env["CHIEF_VM_TASK_INTAKE_DRAFTS_DIR"]).strip()
+    if env.get("CHIEF_VM_TASK_INTAKE_ORDERS_DIR"):
+        vti["orders_dir"] = str(env["CHIEF_VM_TASK_INTAKE_ORDERS_DIR"]).strip()
+    if env.get("CHIEF_VM_TASK_INTAKE_AUDIT_LOG"):
+        vti["audit_log"] = str(env["CHIEF_VM_TASK_INTAKE_AUDIT_LOG"]).strip()
 
 
 def _validate(c):
@@ -922,6 +947,7 @@ def _validate(c):
     _validate_rex_stack_blueprint(c)
     _validate_namespace_routing_migration(c)
     _validate_vm_dispatch_routing(c)
+    _validate_vm_task_intake(c)
     _validate_subagent_sweep(c)
     seen = set()
     for r in c["repos"]:
@@ -1744,6 +1770,45 @@ def _validate_vm_dispatch_routing(c):
     )
 
 
+def _validate_vm_task_intake(c):
+    vti = c["vm_task_intake"]
+    _req(
+        type(vti.get("enabled")) is bool,
+        "vm_task_intake.enabled must be a boolean",
+    )
+    _req(
+        vti.get("require_el_approval") is True,
+        "vm_task_intake.require_el_approval must stay true for ORCH-84 EL validation gate",
+    )
+    cli_path = vti.get("gemini_cli_path")
+    _req(
+        isinstance(cli_path, str)
+        and cli_path.startswith("/")
+        and " " not in cli_path.strip()
+        and not cli_path.startswith("/Users/"),
+        "vm_task_intake.gemini_cli_path must be an absolute Linux VM executable path without spaces",
+    )
+    for pk in ("drafts_dir", "orders_dir", "audit_log"):
+        _req(
+            isinstance(vti.get(pk), str) and bool(vti[pk].strip()),
+            f"vm_task_intake.{pk} must be a non-empty path string",
+        )
+    _req(
+        type(vti.get("approval_wait_timeout_s")) is int and vti["approval_wait_timeout_s"] >= 1,
+        "vm_task_intake.approval_wait_timeout_s must be integer >= 1",
+    )
+    ib = vti["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(
+            type(ib.get(k)) is int and ib[k] >= 1,
+            f"vm_task_intake.io_budget.{k} must be integer >= 1",
+        )
+    _req(
+        type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+        "vm_task_intake.io_budget.max_network_calls must be 0",
+    )
+
+
 def _validate_subagent_sweep(c):
     sw = c["subagent_sweep"]
     _req(isinstance(sw.get("enabled"), bool), "subagent_sweep.enabled must be true or false")
@@ -2047,6 +2112,9 @@ def load(path=None, env=None) -> dict:
     vdr = c["vm_dispatch_routing"]
     for k in ("receipts_dir", "audit_log"):
         vdr[k] = _abs(vdr[k])
+    vti = c["vm_task_intake"]
+    for k in ("drafts_dir", "orders_dir", "audit_log"):
+        vti[k] = _abs(vti[k])
     sw = c["subagent_sweep"]
     for k in ("state_file", "dataset_dir", "economy_file"):
         sw[k] = _abs(sw[k])
