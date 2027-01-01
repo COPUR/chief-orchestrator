@@ -3126,3 +3126,56 @@ def asp_registry_repo_gov_env(env: dict[str, str] | None = None) -> dict[str, An
         "merger_login": merger,
         "workflow_id_pattern": workflow_id_pattern,
     }
+
+
+def asp_consumer_impact_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for [EL-2.9] consumer-impact check & wave rollout plan (PLT-78 / UC-PLT-45)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_ASP_IMPACT_ENABLED", "").strip().lower()
+    if raw_enabled in ("", "1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_ASP_IMPACT_ENABLED (expected boolean): {raw_enabled!r}")
+
+    raw_push = source.get("CHIEF_ASP_REPO_PUSH_APPROVED", "").strip().lower()
+    if raw_push in ("", "0", "false", "no", "off"):
+        owner_push_approved = False
+    elif raw_push in ("1", "true", "yes", "on"):
+        owner_push_approved = True
+    else:
+        raise ConfigError(f"invalid CHIEF_ASP_REPO_PUSH_APPROVED (expected boolean): {raw_push!r}")
+
+    raw_max_wave = source.get("CHIEF_ASP_MAX_PRODUCTS_PER_WAVE", "").strip() or "4"
+    try:
+        max_products_per_wave = int(raw_max_wave)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_ASP_MAX_PRODUCTS_PER_WAVE: {raw_max_wave!r}") from exc
+    if not (1 <= max_products_per_wave <= 6):
+        raise ConfigError(f"CHIEF_ASP_MAX_PRODUCTS_PER_WAVE out of bounds (1..6, no bulk push): {max_products_per_wave}")
+
+    registry_repo = (source.get("CHIEF_ASP_REPO_NAME") or ("COPUR/" + "Api-Souq-Plus")).strip()
+
+    default_wf_id = (
+        "/plt/asp-contract-ci-gate/api-souq-plus-registry/mvp-1/consumer-impact-rollout/v01/check-consumer-impact"
+    )
+    workflow_id_pattern = (source.get("CHIEF_ASP_IMPACT_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_ASP_IMPACT_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-78",
+        "registry_repo": registry_repo,
+        "owner_push_approved": owner_push_approved,
+        "baseline_api_count": 771,
+        "baseline_integration_count": 329,
+        "baseline_mcp_count": 23,
+        "max_products_per_wave": max_products_per_wave,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
