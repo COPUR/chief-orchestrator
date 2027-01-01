@@ -3126,3 +3126,74 @@ def asp_registry_repo_gov_env(env: dict[str, str] | None = None) -> dict[str, An
         "merger_login": merger,
         "workflow_id_pattern": workflow_id_pattern,
     }
+
+
+def asp_two_repo_pilot_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for [EL-2.7] two-repo Api-Souq-Plus pilot (PLT-76 / UC-PLT-44)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_ASP_PILOT_ENABLED", "").strip().lower()
+    if raw_enabled in ("", "1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_ASP_PILOT_ENABLED (expected boolean): {raw_enabled!r}")
+
+    raw_push = source.get("CHIEF_ASP_REPO_PUSH_APPROVED", "").strip().lower()
+    if raw_push in ("", "0", "false", "no", "off"):
+        owner_push_approved = False
+    elif raw_push in ("1", "true", "yes", "on"):
+        owner_push_approved = True
+    else:
+        raise ConfigError(f"invalid CHIEF_ASP_REPO_PUSH_APPROVED (expected boolean): {raw_push!r}")
+
+    raw_repos = source.get("CHIEF_ASP_PILOT_REPOS")
+    if raw_repos is None:
+        pilot_repos = ("COPUR/EV_PnC_Consent_contracts", "COPUR/EV_PNC_payments")
+    else:
+        tokens = tuple(tok.strip() for tok in raw_repos.split(",") if tok.strip())
+        if len(tokens) != 2 or len(set(tokens)) != 2:
+            raise ConfigError(f"CHIEF_ASP_PILOT_REPOS must specify exactly 2 distinct pilot repos: {raw_repos!r}")
+        if "COPUR/EV_PnC_Consent_contracts" not in tokens:
+            raise ConfigError("CHIEF_ASP_PILOT_REPOS must include COPUR/EV_PnC_Consent_contracts")
+        pilot_repos = tokens
+
+    raw_fp = source.get("CHIEF_ASP_PILOT_MAX_FP_RATE_PCT", "").strip() or "5.0"
+    try:
+        max_fp = float(raw_fp)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_ASP_PILOT_MAX_FP_RATE_PCT: {raw_fp!r}") from exc
+    if not (0.0 <= max_fp <= 100.0):
+        raise ConfigError(f"CHIEF_ASP_PILOT_MAX_FP_RATE_PCT out of bounds (0..100): {max_fp}")
+
+    raw_sla = source.get("CHIEF_ASP_PILOT_MAX_SYNC_S", "").strip() or "300"
+    try:
+        max_sync_s = int(raw_sla)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_ASP_PILOT_MAX_SYNC_S: {raw_sla!r}") from exc
+    if not (30 <= max_sync_s <= 300):
+        raise ConfigError(f"CHIEF_ASP_PILOT_MAX_SYNC_S out of bounds (30..300): {max_sync_s}")
+
+    registry_repo = (source.get("CHIEF_ASP_REPO_NAME") or ("COPUR/" + "Api-Souq-Plus")).strip()
+
+    default_wf_id = (
+        "/plt/asp-registry-platform/api-souq-plus-registry/mvp-1/two-repo-asp-pilot/v01/verify-asp-pilot"
+    )
+    workflow_id_pattern = (source.get("CHIEF_ASP_PILOT_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_ASP_PILOT_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-76",
+        "registry_repo": registry_repo,
+        "owner_push_approved": owner_push_approved,
+        "pilot_repos": pilot_repos,
+        "max_sync_sla_seconds": max_sync_s,
+        "max_false_positive_rate_pct": max_fp,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
