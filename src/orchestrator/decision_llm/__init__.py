@@ -18,6 +18,7 @@ with workflow.unsafe.imports_passed_through():
         runtime_teardown,
         sovereignty_audit,
         store,
+        technical_figure_pairs,
         training,
     )
 
@@ -37,5 +38,6 @@ __all__ = [
     "runtime_teardown",
     "sovereignty_audit",
     "store",
+    "technical_figure_pairs",
     "training",
 ]

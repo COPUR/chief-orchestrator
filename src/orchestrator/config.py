@@ -503,6 +503,18 @@ DEFAULTS = {
         "audit_log": "var/decision-llm/in-country-replication-audit.jsonl",
         "io_budget": {"max_reads": 8, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
     },
+    "technical_figure_pairs": {
+        "enabled": True,
+        "default_decision": "retain_as_is_only",
+        "owner_approved_publication": False,
+        "max_caption_chars": 250,
+        "require_roadmap_marker_on_to_be": True,
+        "required_figure_topics": ["deployment", "training_pipeline", "promotion_gates"],
+        "study_doc": "docs/adoption/dm-sov-13-technical-figure-pairs.md",
+        "records_dir": "var/decision-llm/technical-figure-pairs",
+        "audit_log": "var/decision-llm/technical-figure-pairs-audit.jsonl",
+        "io_budget": {"max_reads": 8, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
+    },
     "subagent_sweep": {
         "enabled": False,
         "stall_minutes": 30,
@@ -695,6 +707,23 @@ def _apply_env(c, env):
         if not isinstance(parsed_pairs, list):
             raise ConfigError("CHIEF_IN_COUNTRY_REP_TOPOLOGY_JSON must decode to a JSON list of country_pairs")
         icr["country_pairs"] = parsed_pairs
+    tfp = c["technical_figure_pairs"]
+    if env.get("CHIEF_TECH_FIGURES_RECORDS_DIR"):
+        tfp["records_dir"] = str(env["CHIEF_TECH_FIGURES_RECORDS_DIR"]).strip()
+    if env.get("CHIEF_TECH_FIGURES_AUDIT_LOG"):
+        tfp["audit_log"] = str(env["CHIEF_TECH_FIGURES_AUDIT_LOG"]).strip()
+    if "CHIEF_TECH_FIGURES_MAX_CAPTION_CHARS" in env:
+        tfp["max_caption_chars"] = _int(env, "CHIEF_TECH_FIGURES_MAX_CAPTION_CHARS", tfp["max_caption_chars"])
+    if "CHIEF_TECH_FIGURES_OWNER_APPROVED" in env:
+        raw_app = str(env["CHIEF_TECH_FIGURES_OWNER_APPROVED"]).strip().lower()
+        if raw_app in ("1", "true", "yes", "on"):
+            tfp["owner_approved_publication"] = True
+        elif raw_app in ("0", "false", "no", "off"):
+            tfp["owner_approved_publication"] = False
+        else:
+            raise ConfigError("CHIEF_TECH_FIGURES_OWNER_APPROVED must be a boolean")
+    if env.get("CHIEF_TECH_FIGURES_DEFAULT_DECISION"):
+        tfp["default_decision"] = str(env["CHIEF_TECH_FIGURES_DEFAULT_DECISION"]).strip()
 
 
 def _validate(c):
@@ -747,6 +776,7 @@ def _validate(c):
     _validate_cloud_anonymization_evidence(c)
     _validate_federated_aggregation(c)
     _validate_in_country_replication(c)
+    _validate_technical_figure_pairs(c)
     _validate_subagent_sweep(c)
     seen = set()
     for r in c["repos"]:
@@ -1321,6 +1351,53 @@ def _validate_in_country_replication(c):
     )
 
 
+def _validate_technical_figure_pairs(c):
+    tfp = c["technical_figure_pairs"]
+    _req(
+        tfp.get("enabled") is True,
+        "technical_figure_pairs.enabled must stay true for DM-SOV 13/14 governance",
+    )
+    _req(
+        tfp.get("default_decision") in ("retain_as_is_only", "publish_as_is_to_be_pairs"),
+        "technical_figure_pairs.default_decision must be retain_as_is_only or publish_as_is_to_be_pairs",
+    )
+    _req(
+        isinstance(tfp.get("owner_approved_publication"), bool),
+        "technical_figure_pairs.owner_approved_publication must be true or false",
+    )
+    _req(
+        tfp["default_decision"] != "publish_as_is_to_be_pairs" or tfp["owner_approved_publication"] is True,
+        "technical_figure_pairs.owner_approved_publication must be true when default_decision publishes to-be pairs",
+    )
+    _req(
+        type(tfp.get("max_caption_chars")) is int and 1 <= tfp["max_caption_chars"] <= 250,
+        "technical_figure_pairs.max_caption_chars must be integer 1..250",
+    )
+    _req(
+        tfp.get("require_roadmap_marker_on_to_be") is True,
+        "technical_figure_pairs.require_roadmap_marker_on_to_be must stay true",
+    )
+    _req(
+        tfp.get("required_figure_topics") == ["deployment", "training_pipeline", "promotion_gates"],
+        "technical_figure_pairs.required_figure_topics must equal ['deployment', 'training_pipeline', 'promotion_gates']",
+    )
+    for pk in ("study_doc", "records_dir", "audit_log"):
+        _req(
+            isinstance(tfp.get(pk), str) and bool(tfp[pk].strip()),
+            f"technical_figure_pairs.{pk} must be a non-empty path string",
+        )
+    ib = tfp["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(
+            type(ib.get(k)) is int and ib[k] >= 1,
+            f"technical_figure_pairs.io_budget.{k} must be integer >= 1",
+        )
+    _req(
+        type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+        "technical_figure_pairs.io_budget.max_network_calls must be 0",
+    )
+
+
 def _validate_subagent_sweep(c):
     sw = c["subagent_sweep"]
     _req(isinstance(sw.get("enabled"), bool), "subagent_sweep.enabled must be true or false")
@@ -1609,6 +1686,9 @@ def load(path=None, env=None) -> dict:
     icr = c["in_country_replication"]
     for k in ("study_doc", "evidence_dir", "audit_log"):
         icr[k] = _abs(icr[k])
+    tfp = c["technical_figure_pairs"]
+    for k in ("study_doc", "records_dir", "audit_log"):
+        tfp[k] = _abs(tfp[k])
     sw = c["subagent_sweep"]
     for k in ("state_file", "dataset_dir", "economy_file"):
         sw[k] = _abs(sw[k])
