@@ -3126,3 +3126,65 @@ def asp_registry_repo_gov_env(env: dict[str, str] | None = None) -> dict[str, An
         "merger_login": merger,
         "workflow_id_pattern": workflow_id_pattern,
     }
+
+
+def asp_scalar_portal_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for [EL-2.8] static API-first Scalar portal (PLT-77 / UC-PLT-48)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_ASP_PORTAL_ENABLED", "").strip().lower()
+    if raw_enabled in ("", "1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_ASP_PORTAL_ENABLED (expected boolean): {raw_enabled!r}")
+
+    raw_push = source.get("CHIEF_ASP_REPO_PUSH_APPROVED", "").strip().lower()
+    if raw_push in ("", "0", "false", "no", "off"):
+        owner_push_approved = False
+    elif raw_push in ("1", "true", "yes", "on"):
+        owner_push_approved = True
+    else:
+        raise ConfigError(f"invalid CHIEF_ASP_REPO_PUSH_APPROVED (expected boolean): {raw_push!r}")
+
+    scalar_version = (source.get("CHIEF_ASP_PORTAL_SCALAR_VERSION") or "1.28.12").strip()
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", scalar_version):
+        raise ConfigError(f"CHIEF_ASP_PORTAL_SCALAR_VERSION must be exact SemVer: {scalar_version!r}")
+
+    raw_sla = source.get("CHIEF_ASP_PORTAL_MAX_BUILD_S", "").strip() or "300"
+    try:
+        max_build_s = int(raw_sla)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_ASP_PORTAL_MAX_BUILD_S: {raw_sla!r}") from exc
+    if not (30 <= max_build_s <= 300):
+        raise ConfigError(f"CHIEF_ASP_PORTAL_MAX_BUILD_S out of bounds (30..300): {max_build_s}")
+
+    raw_oidc = source.get("CHIEF_ASP_PORTAL_INTERNAL_OIDC", "").strip().lower()
+    if raw_oidc in ("", "1", "true", "yes", "on"):
+        internal_oidc_required = True
+    else:
+        raise ConfigError("CHIEF_ASP_PORTAL_INTERNAL_OIDC must remain true for internal portal security")
+
+    registry_repo = (source.get("CHIEF_ASP_REPO_NAME") or ("COPUR/" + "Api-Souq-Plus")).strip()
+
+    default_wf_id = (
+        "/plt/asp-scalar-portal/api-souq-plus-registry/mvp-1/static-openapi31-portal/v01/build-scalar-portal"
+    )
+    workflow_id_pattern = (source.get("CHIEF_ASP_PORTAL_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_ASP_PORTAL_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-77",
+        "registry_repo": registry_repo,
+        "owner_push_approved": owner_push_approved,
+        "scalar_version": scalar_version,
+        "max_build_sla_seconds": max_build_s,
+        "internal_oidc_required": internal_oidc_required,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
