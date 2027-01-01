@@ -446,6 +446,22 @@ DEFAULTS = {
         "audit_log": "var/decision-llm/on-prem-training-audit.jsonl",
         "io_budget": {"max_reads": 6, "max_writes": 3, "max_network_calls": 0, "max_latency_ms": 500},
     },
+    "cloud_anonymization_evidence": {
+        "enabled": True,
+        "allow_unproven_article_claims": False,
+        "required_controls": [
+            "secret_file_exclusion",
+            "exact_uploaded_file_list",
+            "transport_security",
+            "runtime_teardown",
+            "no_data_left_behind",
+            "owner_only_access",
+        ],
+        "evidence_doc": "docs/adoption/dm-sov-08-cloud-anonymization-evidence-pack.md",
+        "packs_dir": "var/decision-llm/cloud-evidence-packs",
+        "audit_log": "var/decision-llm/cloud-evidence-audit.jsonl",
+        "io_budget": {"max_reads": 6, "max_writes": 3, "max_network_calls": 0, "max_latency_ms": 500},
+    },
     "subagent_sweep": {
         "enabled": False,
         "stall_minutes": 30,
@@ -607,6 +623,11 @@ def _apply_env(c, env):
             opt["allow_install"] = False
         else:
             raise ConfigError("CHIEF_ONPREM_TRAINING_ALLOW_INSTALL must be a boolean")
+    cae = c["cloud_anonymization_evidence"]
+    if env.get("CHIEF_CLOUD_EVIDENCE_PACKS_DIR"):
+        cae["packs_dir"] = str(env["CHIEF_CLOUD_EVIDENCE_PACKS_DIR"]).strip()
+    if env.get("CHIEF_CLOUD_EVIDENCE_AUDIT_LOG"):
+        cae["audit_log"] = str(env["CHIEF_CLOUD_EVIDENCE_AUDIT_LOG"]).strip()
 
 
 def _validate(c):
@@ -656,6 +677,7 @@ def _validate(c):
     _validate_runtime_teardown(c)
     _validate_sovereignty_audit(c)
     _validate_on_prem_training(c)
+    _validate_cloud_anonymization_evidence(c)
     _validate_subagent_sweep(c)
     seen = set()
     for r in c["repos"]:
@@ -1024,6 +1046,48 @@ def _validate_on_prem_training(c):
     )
 
 
+_REQUIRED_CLOUD_EVIDENCE_CONTROLS = [
+    "secret_file_exclusion",
+    "exact_uploaded_file_list",
+    "transport_security",
+    "runtime_teardown",
+    "no_data_left_behind",
+    "owner_only_access",
+]
+
+
+def _validate_cloud_anonymization_evidence(c):
+    cae = c["cloud_anonymization_evidence"]
+    _req(
+        cae.get("enabled") is True,
+        "cloud_anonymization_evidence.enabled must stay true for DM-SOV evidence governance",
+    )
+    _req(
+        cae.get("allow_unproven_article_claims") is False,
+        "cloud_anonymization_evidence.allow_unproven_article_claims must stay false",
+    )
+    _req(
+        isinstance(cae.get("required_controls"), list)
+        and cae["required_controls"] == _REQUIRED_CLOUD_EVIDENCE_CONTROLS,
+        "cloud_anonymization_evidence.required_controls must equal the 6 canonical DM-SOV 8/14 controls",
+    )
+    for pk in ("evidence_doc", "packs_dir", "audit_log"):
+        _req(
+            isinstance(cae.get(pk), str) and bool(cae[pk].strip()),
+            f"cloud_anonymization_evidence.{pk} must be a non-empty path string",
+        )
+    ib = cae["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(
+            type(ib.get(k)) is int and ib[k] >= 1,
+            f"cloud_anonymization_evidence.io_budget.{k} must be integer >= 1",
+        )
+    _req(
+        type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+        "cloud_anonymization_evidence.io_budget.max_network_calls must be 0",
+    )
+
+
 def _validate_subagent_sweep(c):
     sw = c["subagent_sweep"]
     _req(isinstance(sw.get("enabled"), bool), "subagent_sweep.enabled must be true or false")
@@ -1303,6 +1367,9 @@ def load(path=None, env=None) -> dict:
     opt = c["on_prem_training"]
     for k in ("study_doc", "proposals_dir", "audit_log"):
         opt[k] = _abs(opt[k])
+    cae = c["cloud_anonymization_evidence"]
+    for k in ("evidence_doc", "packs_dir", "audit_log"):
+        cae[k] = _abs(cae[k])
     sw = c["subagent_sweep"]
     for k in ("state_file", "dataset_dir", "economy_file"):
         sw[k] = _abs(sw[k])
