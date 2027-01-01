@@ -42,6 +42,9 @@ ROLES = {
         "namespace.migration.read",
         "vm.dispatch.execute",
         "vm.dispatch.read",
+        "vm.intake.draft",
+        "vm.intake.dispatch",
+        "vm.intake.read",
     },
     "lead": {
         "read",
@@ -84,6 +87,10 @@ ROLES = {
         "namespace.migration.read",
         "vm.dispatch.execute",
         "vm.dispatch.read",
+        "vm.intake.draft",
+        "vm.intake.validate",
+        "vm.intake.dispatch",
+        "vm.intake.read",
     },
     "trainer": {
         "read",
@@ -106,6 +113,7 @@ ROLES = {
         "blueprint.rex.read",
         "namespace.migration.read",
         "vm.dispatch.read",
+        "vm.intake.read",
     },
 }
 
