@@ -547,6 +547,29 @@ DEFAULTS = {
         "audit_log": "var/blueprints/rex-tailscale-agy-audit.jsonl",
         "io_budget": {"max_reads": 16, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
     },
+    "namespace_routing_migration": {
+        "enabled": True,
+        "archive_namespace": "agentops",
+        "agentops_read_only_archive": True,
+        "enforce_readable_workflow_ids": True,
+        "family_namespaces": {
+            "ORCH": "orch",
+            "PLT": "fam-plt",
+            "DEN": "fam-den",
+            "CON": "fam-con",
+            "OPF": "fam-opf",
+            "MSF": "fam-msf",
+            "LEND": "fam-lend",
+            "CBDC": "fam-cbdc",
+            "SMD": "fam-smd",
+            "XBF": "fam-xbf",
+            "PLT-BA": "fam-plt-ba",
+            "BDAT-BA": "fam-bdat-ba",
+        },
+        "ledger_dir": "var/namespace-migration/handoffs",
+        "audit_log": "var/namespace-migration/audit.jsonl",
+        "io_budget": {"max_reads": 8, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
+    },
     "subagent_sweep": {
         "enabled": False,
         "stall_minutes": 30,
@@ -797,6 +820,19 @@ def _apply_env(c, env):
                 rb[cfg_key] = False
             else:
                 raise ConfigError(f"{env_key} must be a boolean")
+    nm = c["namespace_routing_migration"]
+    if env.get("CHIEF_NS_MIGRATION_LEDGER_DIR"):
+        nm["ledger_dir"] = str(env["CHIEF_NS_MIGRATION_LEDGER_DIR"]).strip()
+    if env.get("CHIEF_NS_MIGRATION_AUDIT_LOG"):
+        nm["audit_log"] = str(env["CHIEF_NS_MIGRATION_AUDIT_LOG"]).strip()
+    if "CHIEF_NS_MIGRATION_ARCHIVE_READ_ONLY" in env:
+        raw_ro = str(env["CHIEF_NS_MIGRATION_ARCHIVE_READ_ONLY"]).strip().lower()
+        if raw_ro in ("1", "true", "yes", "on"):
+            nm["agentops_read_only_archive"] = True
+        elif raw_ro in ("0", "false", "no", "off"):
+            nm["agentops_read_only_archive"] = False
+        else:
+            raise ConfigError("CHIEF_NS_MIGRATION_ARCHIVE_READ_ONLY must be a boolean")
 
 
 def _validate(c):
@@ -852,6 +888,7 @@ def _validate(c):
     _validate_federated_two_country_design(c)
     _validate_article_polish_gate(c)
     _validate_rex_stack_blueprint(c)
+    _validate_namespace_routing_migration(c)
     _validate_subagent_sweep(c)
     seen = set()
     for r in c["repos"]:
@@ -1587,6 +1624,56 @@ def _validate_rex_stack_blueprint(c):
     )
 
 
+def _validate_namespace_routing_migration(c):
+    nm = c["namespace_routing_migration"]
+    _req(
+        nm.get("enabled") is True,
+        "namespace_routing_migration.enabled must stay true for ORCH-81 (ADR-027)",
+    )
+    _req(
+        nm.get("agentops_read_only_archive") is True,
+        "namespace_routing_migration.agentops_read_only_archive must stay true (owner 24 Dec 07:53)",
+    )
+    _req(
+        nm.get("enforce_readable_workflow_ids") is True,
+        "namespace_routing_migration.enforce_readable_workflow_ids must stay true",
+    )
+    arch_ns = nm.get("archive_namespace")
+    _req(
+        isinstance(arch_ns, str) and bool(_VALID_TEMPORAL_NS_RE.match(arch_ns)),
+        "namespace_routing_migration.archive_namespace must be a valid Temporal namespace",
+    )
+    fam_ns = nm.get("family_namespaces")
+    _req(
+        isinstance(fam_ns, dict) and len(fam_ns) >= 2,
+        "namespace_routing_migration.family_namespaces must be a non-empty mapping",
+    )
+    for fam, target_ns in fam_ns.items():
+        _req(
+            isinstance(fam, str)
+            and bool(fam.strip())
+            and isinstance(target_ns, str)
+            and bool(_VALID_TEMPORAL_NS_RE.match(target_ns))
+            and target_ns != arch_ns,
+            f"namespace_routing_migration.family_namespaces[{fam!r}] must be a valid dedicated namespace distinct from archive_namespace",
+        )
+    for pk in ("ledger_dir", "audit_log"):
+        _req(
+            isinstance(nm.get(pk), str) and bool(nm[pk].strip()),
+            f"namespace_routing_migration.{pk} must be a non-empty path string",
+        )
+    ib = nm["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(
+            type(ib.get(k)) is int and ib[k] >= 1,
+            f"namespace_routing_migration.io_budget.{k} must be integer >= 1",
+        )
+    _req(
+        type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+        "namespace_routing_migration.io_budget.max_network_calls must be 0",
+    )
+
+
 def _validate_subagent_sweep(c):
     sw = c["subagent_sweep"]
     _req(isinstance(sw.get("enabled"), bool), "subagent_sweep.enabled must be true or false")
@@ -1884,6 +1971,9 @@ def load(path=None, env=None) -> dict:
     rb = c["rex_stack_blueprint"]
     for k in ("blueprint_dir", "packs_dir", "audit_log"):
         rb[k] = _abs(rb[k])
+    nm = c["namespace_routing_migration"]
+    for k in ("ledger_dir", "audit_log"):
+        nm[k] = _abs(nm[k])
     sw = c["subagent_sweep"]
     for k in ("state_file", "dataset_dir", "economy_file"):
         sw[k] = _abs(sw[k])

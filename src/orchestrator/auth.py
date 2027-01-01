@@ -38,6 +38,8 @@ ROLES = {
         "article.polish.read",
         "blueprint.rex.verify",
         "blueprint.rex.read",
+        "namespace.migration.route",
+        "namespace.migration.read",
     },
     "lead": {
         "read",
@@ -75,6 +77,9 @@ ROLES = {
         "blueprint.rex.verify",
         "blueprint.rex.read",
         "blueprint.rex.install_authorize",
+        "namespace.migration.route",
+        "namespace.migration.handoff",
+        "namespace.migration.read",
     },
     "trainer": {
         "read",
@@ -95,6 +100,7 @@ ROLES = {
         "federated.design.read",
         "article.polish.read",
         "blueprint.rex.read",
+        "namespace.migration.read",
     },
 }
 
