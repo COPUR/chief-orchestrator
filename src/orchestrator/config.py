@@ -478,6 +478,18 @@ DEFAULTS = {
         "audit_log": "var/decision-llm/federated-aggregation-audit.jsonl",
         "io_budget": {"max_reads": 12, "max_writes": 8, "max_network_calls": 0, "max_latency_ms": 500},
     },
+    "federated_raci": {
+        "enabled": True,
+        "forbid_model_accountable": True,
+        "require_single_human_accountable_per_row": True,
+        "owner_review_status": "pending_owner_review",
+        "allow_article_use": False,
+        "required_countries": ["AE", "TR"],
+        "raci_doc": "docs/adoption/dm-sov-12-federated-target-raci.md",
+        "packs_dir": "var/decision-llm/federated-raci-packs",
+        "audit_log": "var/decision-llm/federated-raci-audit.jsonl",
+        "io_budget": {"max_reads": 8, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
+    },
     "subagent_sweep": {
         "enabled": False,
         "stall_minutes": 30,
@@ -653,6 +665,25 @@ def _apply_env(c, env):
         fa["allowed_partitions"] = [
             tok.strip().upper() for tok in str(env["CHIEF_FED_AGG_PARTITIONS"]).split(",") if tok.strip()
         ]
+    fr = c["federated_raci"]
+    if env.get("CHIEF_FEDERATED_RACI_PACKS_DIR"):
+        fr["packs_dir"] = str(env["CHIEF_FEDERATED_RACI_PACKS_DIR"]).strip()
+    if env.get("CHIEF_FEDERATED_RACI_AUDIT_LOG"):
+        fr["audit_log"] = str(env["CHIEF_FEDERATED_RACI_AUDIT_LOG"]).strip()
+    if "CHIEF_FEDERATED_RACI_COUNTRIES" in env:
+        fr["required_countries"] = [
+            tok.strip().upper() for tok in str(env["CHIEF_FEDERATED_RACI_COUNTRIES"]).split(",") if tok.strip()
+        ]
+    if env.get("CHIEF_FEDERATED_RACI_OWNER_REVIEW_STATUS"):
+        fr["owner_review_status"] = str(env["CHIEF_FEDERATED_RACI_OWNER_REVIEW_STATUS"]).strip()
+    if "CHIEF_FEDERATED_RACI_ALLOW_ARTICLE_USE" in env:
+        raw_art = str(env["CHIEF_FEDERATED_RACI_ALLOW_ARTICLE_USE"]).strip().lower()
+        if raw_art in ("1", "true", "yes", "on"):
+            fr["allow_article_use"] = True
+        elif raw_art in ("0", "false", "no", "off"):
+            fr["allow_article_use"] = False
+        else:
+            raise ConfigError("CHIEF_FEDERATED_RACI_ALLOW_ARTICLE_USE must be a boolean")
 
 
 def _validate(c):
@@ -704,6 +735,7 @@ def _validate(c):
     _validate_on_prem_training(c)
     _validate_cloud_anonymization_evidence(c)
     _validate_federated_aggregation(c)
+    _validate_federated_raci(c)
     _validate_subagent_sweep(c)
     seen = set()
     for r in c["repos"]:
@@ -1179,6 +1211,61 @@ def _validate_federated_aggregation(c):
     )
 
 
+_ISO_COUNTRY_CODE_RE = re.compile(r"^[A-Z]{2}$")
+
+
+def _validate_federated_raci(c):
+    fr = c["federated_raci"]
+    _req(
+        fr.get("enabled") is True,
+        "federated_raci.enabled must stay true for DM-SOV 12/14 RACI governance",
+    )
+    _req(
+        fr.get("forbid_model_accountable") is True,
+        "federated_raci.forbid_model_accountable must stay true (model never Accountable)",
+    )
+    _req(
+        fr.get("require_single_human_accountable_per_row") is True,
+        "federated_raci.require_single_human_accountable_per_row must stay true",
+    )
+    status = fr.get("owner_review_status")
+    _req(
+        status in ("pending_owner_review", "reviewed_by_owner", "changes_requested_by_owner"),
+        "federated_raci.owner_review_status must be pending_owner_review, reviewed_by_owner, or changes_requested_by_owner",
+    )
+    _req(
+        isinstance(fr.get("allow_article_use"), bool),
+        "federated_raci.allow_article_use must be true or false",
+    )
+    _req(
+        not fr["allow_article_use"] or status == "reviewed_by_owner",
+        "federated_raci.allow_article_use requires owner_review_status == 'reviewed_by_owner'",
+    )
+    countries = fr.get("required_countries")
+    _req(
+        isinstance(countries, list)
+        and len(countries) >= 2
+        and len(set(countries)) == len(countries)
+        and all(isinstance(cc, str) and bool(_ISO_COUNTRY_CODE_RE.match(cc)) for cc in countries),
+        "federated_raci.required_countries must contain >= 2 distinct 2-letter uppercase ISO country codes",
+    )
+    for pk in ("raci_doc", "packs_dir", "audit_log"):
+        _req(
+            isinstance(fr.get(pk), str) and bool(fr[pk].strip()),
+            f"federated_raci.{pk} must be a non-empty path string",
+        )
+    ib = fr["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(
+            type(ib.get(k)) is int and ib[k] >= 1,
+            f"federated_raci.io_budget.{k} must be integer >= 1",
+        )
+    _req(
+        type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+        "federated_raci.io_budget.max_network_calls must be 0",
+    )
+
+
 def _validate_subagent_sweep(c):
     sw = c["subagent_sweep"]
     _req(isinstance(sw.get("enabled"), bool), "subagent_sweep.enabled must be true or false")
@@ -1464,6 +1551,9 @@ def load(path=None, env=None) -> dict:
     fa = c["federated_aggregation"]
     for k in ("study_doc", "runs_dir", "audit_log"):
         fa[k] = _abs(fa[k])
+    fr = c["federated_raci"]
+    for k in ("raci_doc", "packs_dir", "audit_log"):
+        fr[k] = _abs(fr[k])
     sw = c["subagent_sweep"]
     for k in ("state_file", "dataset_dir", "economy_file"):
         sw[k] = _abs(sw[k])

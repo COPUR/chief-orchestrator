@@ -30,6 +30,8 @@ ROLES = {
         "cloud.evidence.read",
         "federated.aggregate.run",
         "federated.aggregate.read",
+        "federated.raci.evaluate",
+        "federated.raci.read",
     },
     "lead": {
         "read",
@@ -56,6 +58,9 @@ ROLES = {
         "cloud.evidence.read",
         "federated.aggregate.run",
         "federated.aggregate.read",
+        "federated.raci.evaluate",
+        "federated.raci.read",
+        "federated.raci.article_use",
     },
     "trainer": {
         "read",
@@ -71,6 +76,7 @@ ROLES = {
         "cloud.evidence.read",
         "federated.aggregate.run",
         "federated.aggregate.read",
+        "federated.raci.read",
     },
 }
 
