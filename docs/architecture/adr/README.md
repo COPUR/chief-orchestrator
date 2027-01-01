@@ -1,8 +1,8 @@
 # Architecture decision index
 
-This repo has no separate ADR files yet. The decisions below are the ones recorded in code, config, commit messages and design
-docs; each row names its source so it can be checked. Dates are UTC+4 time, 9 Dec 2026. "Branch" means the decision is
-implemented only on that branch and is not on `main`.
+The index below tracks architectural decisions recorded in standalone ADR files and in code, config, commit messages, and design
+docs; each row names its source so it can be checked. "Branch" means the decision is implemented only on that branch and is not
+on `main`.
 
 | # | Decision | Status | Source |
 |---|---|---|---|
@@ -28,3 +28,4 @@ implemented only on that branch and is not on `main`.
 | 20 | Intake runs on its own Temporal queue `intake`; it refuses chief, CVE, release and janitor queues and only records the chief hand-off in Phase 0 | Accepted, branch `feature/multi-source-intake` | `config.check_intake_queue`, `tests/unit/test_intake_queue_guard.py` |
 | 21 | Chat and MCP intake: authenticated, RBAC per action (`intake.submit`, `intake.read`, `intake.admin`), hashed per-agent MCP tokens, explicit confirm before submit; stdlib MCP (JSON-RPC 2.0, stdio and streamable HTTP on loopback); deterministic template refiner, optional local Ollama, no paid API | Accepted, branch `feature/multi-source-intake` | `intake/chat.py`, `intake/mcp.py`, `intake/server.py` |
 | 22 | Reports are built only from records (no estimates: a missing source is null with a reason), per audience with RBAC; email is a local draft only and never sent | Accepted (the owner, 13:45), branch `feature/multi-source-intake` | `reports/model.py`, `intake/adapters/local.py` |
+| 23 | Scale and volume testing as a mandatory quality gate (four layers: PR static I/O & budgets, nightly/pre-release synthetic volume & fault injection, flag-gated 1%->10%->100% rollout with auto-rollback, read-only agent production access) | Accepted (2026-12-13), `main` | `docs/architecture/adr/ADR-0023-scale-and-volume-testing.md` (`ORCH-9`) |
