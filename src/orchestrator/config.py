@@ -2850,3 +2850,49 @@ def ops_rules_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "dec_board": dec_board,
         "done_roles": ("cicd-agent", "product-owner"),
     }
+
+
+def standup_template_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for weekday daily standup card template generation (PLT-56 / UC-PLT-50)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_STANDUP_TEMPLATE_ENABLED", "").strip().lower()
+    if raw_enabled in ("", "1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_STANDUP_TEMPLATE_ENABLED (expected boolean): {raw_enabled!r}")
+
+    raw_board = source.get("CHIEF_STANDUP_TEMPLATE_BOARD")
+    board = "PLT" if raw_board is None else raw_board.strip().upper()
+    if not board or not re.fullmatch(r"[A-Z][A-Z0-9_-]{1,15}", board):
+        raise ConfigError(f"invalid CHIEF_STANDUP_TEMPLATE_BOARD: {raw_board!r}")
+
+    schedule_time = (source.get("CHIEF_STANDUP_TEMPLATE_TIME_UTC3") or "09:00").strip()
+    m_time = re.fullmatch(r"(\d{2}):(\d{2})", schedule_time)
+    if not m_time or not (0 <= int(m_time.group(1)) <= 23 and 0 <= int(m_time.group(2)) <= 59):
+        raise ConfigError(f"invalid CHIEF_STANDUP_TEMPLATE_TIME_UTC3 (expected HH:MM): {schedule_time!r}")
+
+    priority = (source.get("CHIEF_STANDUP_TEMPLATE_PRIORITY") or "no-priority").strip().lower()
+    if priority != "no-priority":
+        raise ConfigError(f"invalid CHIEF_STANDUP_TEMPLATE_PRIORITY (must be 'no-priority'): {priority!r}")
+
+    default_wf_id = (
+        "/plt/daily-tribe-standup/program-docs-governance/mvp-1/standup-rule-template/v01/create-standup-from-template"
+    )
+    workflow_id_pattern = (source.get("CHIEF_STANDUP_TEMPLATE_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_STANDUP_TEMPLATE_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "board": board,
+        "schedule_time_utc3": schedule_time,
+        "priority": priority,
+        "allowed_creators": ("kai", "po-assistant", "product-owner"),
+        "workflow_id_pattern": workflow_id_pattern,
+    }
