@@ -3064,3 +3064,65 @@ def evpnc_pin_hygiene_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "caller_pr_el_signal": caller_pr_el_signal,
         "workflow_id_pattern": workflow_id_pattern,
     }
+
+
+def asp_registry_repo_gov_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for [EL-2.3] private registry repo governance (PLT-72 / UC-PLT-44)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_ASP_REPO_GOV_ENABLED", "").strip().lower()
+    if raw_enabled in ("", "1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_ASP_REPO_GOV_ENABLED (expected boolean): {raw_enabled!r}")
+
+    raw_push = source.get("CHIEF_ASP_REPO_PUSH_APPROVED", "").strip().lower()
+    if raw_push in ("", "0", "false", "no", "off"):
+        owner_push_approved = False
+    elif raw_push in ("1", "true", "yes", "on"):
+        owner_push_approved = True
+    else:
+        raise ConfigError(f"invalid CHIEF_ASP_REPO_PUSH_APPROVED (expected boolean): {raw_push!r}")
+
+    raw_plt80 = source.get("CHIEF_ASP_REPO_PLT80_SIGNED_OFF", "").strip().lower()
+    if raw_plt80 in ("", "1", "true", "yes", "on"):
+        plt80_signed_off = True
+    elif raw_plt80 in ("0", "false", "no", "off"):
+        plt80_signed_off = False
+    else:
+        raise ConfigError(f"invalid CHIEF_ASP_REPO_PLT80_SIGNED_OFF (expected boolean): {raw_plt80!r}")
+
+    visibility = (source.get("CHIEF_ASP_REPO_VISIBILITY") or "private").strip().lower()
+    if visibility != "private":
+        raise ConfigError(f"CHIEF_ASP_REPO_VISIBILITY must be 'private': {visibility!r}")
+
+    sync_bot = (source.get("CHIEF_ASP_SYNC_BOT_LOGIN") or "asp-registry-sync[bot]").strip()
+    merger = (source.get("CHIEF_ASP_MERGER_LOGIN") or "cicd-agent[bot]").strip()
+    if not sync_bot or not merger or sync_bot.lower() == merger.lower():
+        raise ConfigError("sync_bot_login and merger_login must be non-empty distinct identities")
+
+    registry_repo = (source.get("CHIEF_ASP_REPO_NAME") or ("COPUR/" + "Api-Souq-Plus")).strip()
+
+    default_wf_id = (
+        "/plt/asp-registry-platform/api-souq-plus-registry/mvp-1/registry-repo-ruleset-app/v01/configure-asp-repo"
+    )
+    workflow_id_pattern = (source.get("CHIEF_ASP_REPO_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_ASP_REPO_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-72",
+        "registry_repo": registry_repo,
+        "visibility": visibility,
+        "owner_push_approved": owner_push_approved,
+        "plt80_collision_signed_off": plt80_signed_off,
+        "sync_bot_login": sync_bot,
+        "merger_login": merger,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
