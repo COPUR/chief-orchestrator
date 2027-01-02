@@ -2,6 +2,7 @@
 # agy_dispatch.sh FAM ORDER_FILE [CONVERSATION_ID]
 # Portable Linux VM chief dispatcher supporting per-order Model and Effort settings (PLT-162 / UC-PLT-59).
 # ISOLATED_AGY_DISPATCH_V1
+# CHIEF_CONVERSATION_ROTATION_V1
 set -euo pipefail
 
 FAM="${1:?family, e.g. LEND}"
@@ -50,9 +51,18 @@ else
   PROMPT="$(cat "$ORDER")"
 fi
 
-if [[ -z "$CONV" && -s "$STATE_DIR/$FAM.conversation" ]]; then
+HANDOFF_SUMMARY="${CHIEF_HANDOFF_SUMMARY:-}"
+unset CHIEF_HANDOFF_SUMMARY
+if [[ "${CHIEF_ROTATION_FRESH:-}" == "1" ]]; then
+  CONV=""
+  ROTATED="${CHIEF_ROTATED_CONVERSATION:-}"
+  if [[ -n "$ROTATED" && -f "$STATE_DIR/$FAM.conversation" && "$(cat "$STATE_DIR/$FAM.conversation")" == "$ROTATED" ]]; then
+    rm -f "$STATE_DIR/$FAM.conversation"
+  fi
+elif [[ -z "$CONV" && -s "$STATE_DIR/$FAM.conversation" ]]; then
   CONV="$(cat "$STATE_DIR/$FAM.conversation")"
 fi
+unset CHIEF_ROTATION_FRESH CHIEF_ROTATED_CONVERSATION
 
 # A reused family conversation keeps the command working directory of the isolated workspace in which it
 # was created. Once that workspace has been cleaned up, later dispatches in the conversation fail
@@ -131,6 +141,9 @@ if [[ -n "$RECOVERED" ]]; then
   ISOLATION_NOTE="$ISOLATION_NOTE Previous unpublished work: $RECOVERED."
 fi
 ARGS[1]="$PROMPT"$'\n\n'"$ISOLATION_NOTE"
+if [[ -n "$HANDOFF_SUMMARY" ]]; then
+  ARGS[1]="${ARGS[1]}"$'\n\n'"$HANDOFF_SUMMARY"
+fi
 
 run_agy() {
   set +e
