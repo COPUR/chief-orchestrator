@@ -1,0 +1,10 @@
+# Golden Principles v4.0 golangci-lint CI Pack (RULE-DB-07, Go repositories only)
+version: "2"
+linters:
+  default: none
+  enable:
+    - sqlclosecheck
+    - rowserrcheck
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

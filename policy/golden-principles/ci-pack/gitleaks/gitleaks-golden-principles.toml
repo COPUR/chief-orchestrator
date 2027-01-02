@@ -1,0 +1,22 @@
+title = "Golden Principles v4.0 gitleaks config (RULE-SEC-01)"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "gp-rule-sec-01-authorization-header-log"
+description = "[BLOCKER][RULE-SEC-01] Authorization Bearer header logged"
+regex = '''(?i)log\.(?:info|debug|warn|error)\([^)]*Authorization:\s*Bearer\s+[A-Za-z0-9._-]{8,}'''
+tags = ["RULE-SEC-01", "golden-principles", "pii-log"]
+
+[[rules]]
+id = "gp-rule-sec-01-reset-url-token-log"
+description = "[BLOCKER][RULE-SEC-01] Password reset URL or token logged"
+regex = '''(?i)log\.(?:info|debug|warn|error)\([^)]*resetUrl=https?://[^"'\s]+token=[A-Za-z0-9._-]{8,}'''
+tags = ["RULE-SEC-01", "golden-principles", "pii-log"]
+
+[[rules]]
+id = "gp-rule-sec-01-pan-cvv-log"
+description = "[BLOCKER][RULE-SEC-01] Payment card PAN or CVV logged"
+regex = '''(?i)log\.(?:info|debug|warn|error)\([^)]*(?:\bcvv\s*[=:]\s*\d{3,4}\b|\bpan\s*[=:]\s*\d{13,19}\b)'''
+tags = ["RULE-SEC-01", "golden-principles", "pii-log"]

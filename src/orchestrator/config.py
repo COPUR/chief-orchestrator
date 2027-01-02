@@ -3442,3 +3442,57 @@ def eol_tracking_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "dry_run": dry_run,
         "workflow_id_pattern": workflow_id_pattern,
     }
+
+
+def golden_principles_ci_pack_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for PLT-172 / PLT-F112 Golden Principles CI Enforcement Pack."""
+    source = os.environ if env is None else env
+
+    def _parse_bool(var_name: str, default_val: bool) -> bool:
+        raw_val = source.get(var_name, "").strip().lower()
+        if raw_val == "":
+            return default_val
+        if raw_val in ("1", "true", "yes", "on"):
+            return True
+        if raw_val in ("0", "false", "no", "off"):
+            return False
+        raise ConfigError(f"invalid {var_name} (expected boolean): {raw_val!r}")
+
+    enabled = _parse_bool("CHIEF_GP_CI_PACK_ENABLED", True)
+    free_local_only = _parse_bool("CHIEF_GP_CI_PACK_FREE_LOCAL_ONLY", True)
+    if not free_local_only:
+        raise ConfigError("CHIEF_GP_CI_PACK_FREE_LOCAL_ONLY must be true (paid SaaS CI tools are forbidden)")
+
+    raw_java = source.get("CHIEF_GP_CI_PACK_JAVA_MAJOR", "").strip() or "25"
+    try:
+        required_java_major = int(raw_java)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_GP_CI_PACK_JAVA_MAJOR: {raw_java!r}") from exc
+    if required_java_major != 25:
+        raise ConfigError(
+            f"CHIEF_GP_CI_PACK_JAVA_MAJOR must be 25 (Java 25 LTS only, DEC-02; got {required_java_major})"
+        )
+
+    policy_dir = (source.get("CHIEF_GP_CI_PACK_POLICY_DIR") or str(ROOT / "policy" / "golden-principles")).strip()
+    if not policy_dir or "\x00" in policy_dir:
+        raise ConfigError(f"invalid CHIEF_GP_CI_PACK_POLICY_DIR: {policy_dir!r}")
+
+    default_wf_id = (
+        "/plt/golden-principles/production-ruleset-v4-governance/mvp-2/golden-principles-ci-pack/v01/run-archunit-rules"
+    )
+    workflow_id_pattern = (source.get("CHIEF_GP_CI_PACK_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_GP_CI_PACK_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-172",
+        "required_java_major": required_java_major,
+        "free_local_only": free_local_only,
+        "policy_dir": policy_dir,
+        "go_linters": ("sqlclosecheck", "rowserrcheck"),
+        "workflow_id_pattern": workflow_id_pattern,
+    }

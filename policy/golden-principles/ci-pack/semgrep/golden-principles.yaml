@@ -1,0 +1,47 @@
+rules:
+  - id: gp-rule-db-03-external-call-in-tx
+    languages: [java]
+    severity: ERROR
+    message: "[BLOCKER][RULE-DB-03] Synchronous external client call inside @Transactional boundary"
+    metadata:
+      rule_id: RULE-DB-03
+      gp_severity: BLOCKER
+      aliases: ["RULE-DB-04"]
+    pattern-inside: |
+      @Transactional(...)
+      $RET $METHOD(...) {
+        ...
+      }
+    pattern: $CLIENT.$CALL(...)
+
+  - id: gp-rule-auth-01-unverified-jwt
+    languages: [java, python, typescript]
+    severity: ERROR
+    message: "[BLOCKER][RULE-AUTH-01] Unverified JWT parsing or signature bypass detected"
+    metadata:
+      rule_id: RULE-AUTH-01
+      gp_severity: BLOCKER
+      aliases: ["RULE-SEC-03"]
+    pattern-either:
+      - pattern: '$PARSER.parseClaimsJwt(...)'
+      - pattern: 'jwt.decode(..., options={"verify_signature": False})'
+
+  - id: gp-rule-sec-01-sensitive-log-or-secret
+    languages: [java, python, typescript, go]
+    severity: ERROR
+    message: "[BLOCKER][RULE-SEC-01] Hardcoded secret or sensitive auth/resetUrl/PII logged"
+    metadata:
+      rule_id: RULE-SEC-01
+      gp_severity: BLOCKER
+      aliases: ["RULE-SEC-02"]
+    pattern-regex: '(?i)(?:log\.(?:info|debug|warn|error)\([^)]*(?:authorization|password|token|secret|resetUrl|cvv)|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9_]{12,})'
+
+  - id: gp-rule-db-14-unsafe-rls-or-role
+    languages: [java, sql, python]
+    severity: ERROR
+    message: "[BLOCKER][RULE-DB-14] Unsafe SET LOCAL app.current_tenant string or BYPASSRLS/SUPERUSER runtime role"
+    metadata:
+      rule_id: RULE-DB-14
+      gp_severity: BLOCKER
+      aliases: []
+    pattern-regex: '(?i)(?:SET\s+LOCAL\s+app\.current_tenant|\bBYPASSRLS\b|\bSUPERUSER\b)'
