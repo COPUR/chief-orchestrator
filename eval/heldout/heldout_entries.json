@@ -1,0 +1,50 @@
+[
+  {
+    "family": "CON",
+    "use_case_id": "UC-CON-01",
+    "use_case_title": "Consent Lifecycle Revocation and Audit Trail",
+    "feature_set_id": "CON-FS-01",
+    "feature_id": "CON-F01",
+    "feature_title": "Revoke Active Consent and Emit Audit Event",
+    "gherkin_ref": "con/01_consent_revocation.feature",
+    "workflow_id": "/con/consent-revocation/consent-core/mvp-1/revoke-consent/v01/revoke-active-consent",
+    "summary": "Revoke an active consent and emit an immutable audit trail event.",
+    "project_type": "consent-service"
+  },
+  {
+    "family": "MSF",
+    "use_case_id": "UC-MSF-01",
+    "use_case_title": "Merchant Settlement Fee Calculation and Payout",
+    "feature_set_id": "MSF-FS-01",
+    "feature_id": "MSF-F01",
+    "feature_title": "Deterministic Fee Schedule Calculation",
+    "gherkin_ref": "msf/01_fee_calculation.feature",
+    "workflow_id": "/msf/fee-calculation/settlement-fees/mvp-1/compute-fees/v01/calculate-merchant-fee",
+    "summary": "Compute merchant settlement fees deterministically from the versioned fee schedule.",
+    "project_type": "payments-msf"
+  },
+  {
+    "family": "ELMS",
+    "use_case_id": "UC-ELMS-01",
+    "use_case_title": "Enterprise License Allocation and Expiry Alerting",
+    "feature_set_id": "ELMS-FS-01",
+    "feature_id": "ELMS-F01",
+    "feature_title": "License Seat Allocation and Expiry Notification",
+    "gherkin_ref": "elms/01_license_allocation.feature",
+    "workflow_id": "/elms/license-allocation/license-core/mvp-1/allocate-seat/v01/allocate-license-seat",
+    "summary": "Allocate enterprise license seats and trigger expiry alerts before renewal.",
+    "project_type": "enterprise-licensing"
+  },
+  {
+    "family": "AGAP",
+    "use_case_id": "UC-AGAP-01",
+    "use_case_title": "Agentic Gap Analysis and Remediation Backlog Generation",
+    "feature_set_id": "AGAP-FS-01",
+    "feature_id": "AGAP-F01",
+    "feature_title": "Automated Gap Detection and Draft Remediation Card",
+    "gherkin_ref": "agap/01_gap_analysis.feature",
+    "workflow_id": "/agap/gap-analysis/remediation-core/mvp-1/detect-gaps/v01/generate-gap-report",
+    "summary": "Detect architecture gaps and draft remediation cards for review.",
+    "project_type": "governance-agap"
+  }
+]

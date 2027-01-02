@@ -42,6 +42,10 @@ DEFAULTS = {
         "connect": {"initial_s": 2, "factor": 2.0, "max_s": 60, "max_wait_s": 0},
         "log": {"file": None, "max_bytes": 10 * 1024 * 1024, "keep": 3, "check_s": 30},
     },
+    "gemini_intake": {
+        "enabled": False,
+        "orders_dir": "~/grok-handover/orders",
+    },
     "vm_github": {
         "token_helper": "/opt/agent-host/bin/gh-app-token.sh",
         "credential_helper": "/opt/agent-host/bin/git-credential-ghapp",
