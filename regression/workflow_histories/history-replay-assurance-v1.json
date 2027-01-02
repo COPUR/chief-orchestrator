@@ -1,0 +1,207 @@
+{
+  "active_patches": [],
+  "fixture_id": "history-replay-assurance-v1",
+  "history": {
+    "events": [
+      {
+        "eventId": "1",
+        "eventTime": "2027-01-02T07:55:20.744Z",
+        "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_STARTED",
+        "workflowExecutionStartedEventAttributes": {
+          "attempt": 1,
+          "firstExecutionRunId": "fc912719-50cd-41d4-9f25-060ae89d8dc5",
+          "firstWorkflowTaskBackoff": "0s",
+          "identity": "0@anonymized-worker",
+          "input": {
+            "payloads": [
+              {
+                "data": "eyJyZXF1aXJlX2Z1bGxfaW52ZW50b3J5Ijp0cnVlfQ==",
+                "metadata": {
+                  "encoding": "anNvbi9wbGFpbg=="
+                }
+              }
+            ]
+          },
+          "originalExecutionRunId": "fc912719-50cd-41d4-9f25-060ae89d8dc5",
+          "priority": {},
+          "taskQueue": {
+            "name": "capture-q-af2fb831"
+          },
+          "workflowExecutionTimeout": "315360000s",
+          "workflowRunTimeout": "315360000s",
+          "workflowTaskTimeout": "10s",
+          "workflowType": {
+            "name": "HistoryReplayAssuranceWorkflow"
+          }
+        }
+      },
+      {
+        "eventId": "2",
+        "eventTime": "2027-01-02T07:55:20.744Z",
+        "eventType": "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED",
+        "workflowTaskScheduledEventAttributes": {
+          "attempt": 1,
+          "startToCloseTimeout": "10s",
+          "taskQueue": {
+            "name": "capture-q-af2fb831"
+          }
+        }
+      },
+      {
+        "eventId": "3",
+        "eventTime": "2027-01-02T07:55:20.744Z",
+        "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
+        "workflowTaskStartedEventAttributes": {
+          "historySizeBytes": "316",
+          "identity": "0@anonymized-worker",
+          "scheduledEventId": "2"
+        }
+      },
+      {
+        "eventId": "4",
+        "eventTime": "2027-01-02T07:55:20.752Z",
+        "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
+        "workflowTaskCompletedEventAttributes": {
+          "binaryChecksum": "b6ee5e70edec43ecddd261d65d4f814c",
+          "identity": "0@anonymized-worker",
+          "meteringMetadata": {},
+          "scheduledEventId": "2",
+          "sdkMetadata": {
+            "coreUsedFlags": [
+              3,
+              2,
+              4,
+              1
+            ],
+            "sdkName": "temporal-python",
+            "sdkVersion": "1.37.0"
+          }
+        }
+      },
+      {
+        "activityTaskScheduledEventAttributes": {
+          "activityId": "1",
+          "activityType": {
+            "name": "run_corpus_replayer"
+          },
+          "header": {},
+          "heartbeatTimeout": "0s",
+          "input": {
+            "payloads": [
+              {
+                "data": "eyJyZXF1aXJlX2Z1bGxfaW52ZW50b3J5Ijp0cnVlfQ==",
+                "metadata": {
+                  "encoding": "anNvbi9wbGFpbg=="
+                }
+              }
+            ]
+          },
+          "priority": {},
+          "retryPolicy": {
+            "backoffCoefficient": 2.0,
+            "initialInterval": "1s",
+            "maximumAttempts": 3,
+            "maximumInterval": "30s"
+          },
+          "scheduleToCloseTimeout": "315360000s",
+          "scheduleToStartTimeout": "315360000s",
+          "startToCloseTimeout": "30s",
+          "taskQueue": {
+            "kind": "TASK_QUEUE_KIND_NORMAL",
+            "name": "capture-q-af2fb831"
+          },
+          "workflowTaskCompletedEventId": "3"
+        },
+        "eventId": "5",
+        "eventTime": "2027-01-02T07:55:20.752Z",
+        "eventType": "EVENT_TYPE_ACTIVITY_TASK_SCHEDULED"
+      },
+      {
+        "activityTaskStartedEventAttributes": {
+          "attempt": 1,
+          "identity": "0@anonymized-worker",
+          "scheduledEventId": "5"
+        },
+        "eventId": "6",
+        "eventTime": "2027-01-02T07:55:20.752Z",
+        "eventType": "EVENT_TYPE_ACTIVITY_TASK_STARTED"
+      },
+      {
+        "activityTaskCompletedEventAttributes": {
+          "identity": "0@anonymized-worker",
+          "result": {
+            "payloads": [
+              {
+                "data": "eyJmYWlsdXJlcyI6W10sIm9rIjp0cnVlLCJyZXBsYXllZF9jb3VudCI6MiwidmlvbGF0aW9ucyI6W119",
+                "metadata": {
+                  "encoding": "anNvbi9wbGFpbg=="
+                }
+              }
+            ]
+          },
+          "scheduledEventId": "5",
+          "startedEventId": "6"
+        },
+        "eventId": "7",
+        "eventTime": "2027-01-02T07:55:20.753Z",
+        "eventType": "EVENT_TYPE_ACTIVITY_TASK_COMPLETED"
+      },
+      {
+        "eventId": "8",
+        "eventTime": "2027-01-02T07:55:20.753Z",
+        "eventType": "EVENT_TYPE_WORKFLOW_TASK_SCHEDULED",
+        "workflowTaskScheduledEventAttributes": {
+          "attempt": 1,
+          "startToCloseTimeout": "10s",
+          "taskQueue": {
+            "name": "capture-q-af2fb831"
+          }
+        }
+      },
+      {
+        "eventId": "9",
+        "eventTime": "2027-01-02T07:55:20.753Z",
+        "eventType": "EVENT_TYPE_WORKFLOW_TASK_STARTED",
+        "workflowTaskStartedEventAttributes": {
+          "historySizeBytes": "897",
+          "identity": "0@anonymized-worker",
+          "scheduledEventId": "8"
+        }
+      },
+      {
+        "eventId": "10",
+        "eventTime": "2027-01-02T07:55:20.755Z",
+        "eventType": "EVENT_TYPE_WORKFLOW_TASK_COMPLETED",
+        "workflowTaskCompletedEventAttributes": {
+          "binaryChecksum": "b6ee5e70edec43ecddd261d65d4f814c",
+          "identity": "0@anonymized-worker",
+          "meteringMetadata": {},
+          "scheduledEventId": "8",
+          "sdkMetadata": {}
+        }
+      },
+      {
+        "eventId": "11",
+        "eventTime": "2027-01-02T07:55:20.755Z",
+        "eventType": "EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED",
+        "workflowExecutionCompletedEventAttributes": {
+          "result": {
+            "payloads": [
+              {
+                "data": "eyJmYWlsdXJlcyI6W10sIm9rIjp0cnVlLCJyZXBsYXllZF9jb3VudCI6MiwidmlvbGF0aW9ucyI6W119",
+                "metadata": {
+                  "encoding": "anNvbi9wbGFpbg=="
+                }
+              }
+            ]
+          },
+          "workflowTaskCompletedEventId": "9"
+        }
+      }
+    ]
+  },
+  "namespace": "fam-plt",
+  "version_tag": "v1",
+  "workflow_id": "capture-history-replay-assurance-v1-7ab6fd52",
+  "workflow_name": "HistoryReplayAssuranceWorkflow"
+}
