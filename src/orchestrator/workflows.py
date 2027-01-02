@@ -549,6 +549,21 @@ class ChiefWorkflow:
                     )
                 if (
                     isinstance(outcome, dict)
+                    and str(outcome.get("status") or "").lower() == "disk_hold_wait"
+                    and workflow.in_workflow()
+                    and self._patched("tier3-disk-hold-wait-v1")
+                ):
+                    self.recoveries.append(
+                        {
+                            "action": "disk_hold_wait",
+                            "family": chief,
+                            "card_key": c.get("card_key", ""),
+                            "reason": outcome.get("reason", "tier3_disk_emergency_hold"),
+                        }
+                    )
+                    return
+                if (
+                    isinstance(outcome, dict)
                     and str(outcome.get("status") or "").lower() == "quota_wait"
                     and self._patched("quota-floor-wait-v1")
                 ):

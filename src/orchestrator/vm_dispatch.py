@@ -536,6 +536,28 @@ def dispatch_vm_chief_order(
     if existing is not None:
         return {**existing, "idempotent_replay": True}
 
+    disk_adm_cfg = vcfg.get("disk_admission")
+    disk_pct_probe = vcfg.get("disk_used_pct_probe")
+    if disk_adm_cfg is not None or disk_pct_probe is not None or runner is None:
+        from . import disk_emergency_admission as _dea
+
+        disk_verdict = _dea.evaluate_disk_dispatch_admission(
+            disk_adm_cfg,
+            disk_used_pct_probe=disk_pct_probe,
+        )
+        if not disk_verdict.admitted:
+            return {
+                "mode": "vm_dispatch",
+                "family": fam,
+                "order": str(order_path),
+                "card_key": card_key,
+                "attempt_key": idem_key,
+                "status": "disk_hold_wait",
+                "reason": disk_verdict.reason,
+                "used_pct": disk_verdict.used_pct,
+                "resume_below_pct": disk_verdict.resume_below_pct,
+            }
+
     context_dispatch_text = None
     if fam == "CON" and order_path:
         from . import ev_pnc_registry as _ev
@@ -574,6 +596,9 @@ def dispatch_vm_chief_order(
     routed: dict[str, Any] | None = None
     norm_tier = str(capability_tier or "").strip().lower()
     resolved_effort = ""
+
+    if runner is None:
+        dispatch_env.setdefault("AGY_DISK_HOLD_FILE", "/var/lib/agent-host-gc/dispatch-hold")
 
     effective_routing = routing_decision if routing_decision is not None else vcfg.get("routing_decision")
     if effective_routing is not None:

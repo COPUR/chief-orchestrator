@@ -30,8 +30,11 @@ from temporalio import activity, workflow
 from temporalio.common import RetryPolicy
 
 PROTECTED_NAME_RE = re.compile(
-    r"backup|export|restore|temporal|kaneo|agent-work|chief-orch-runtime|chief-orch-live",
+    r"backup|export|restore|temporal(?!-test-server)|kaneo|agent-work|chief-orch-runtime|chief-orch-live|^el206$|^el209d$",
     re.I,
+)
+RECLAIMABLE_TEMP_DIR_RE = re.compile(
+    r"^(?:plt[0-9]+-venv|trivy-[0-9]+|tsx-[0-9]+|npm-[A-Za-z0-9._-]+|temporal-test-server-[A-Za-z0-9._-]+|pytest-of-[A-Za-z0-9._-]+|agy-intake-[A-Za-z0-9._-]+)$"
 )
 REGENERABLE_CACHE_DIRS: frozenset[str] = frozenset(
     {
@@ -180,7 +183,7 @@ class DiskEmergencyGcEngine:
         audit_log_path: pathlib.Path,
         disk_pct_probe: Callable[[], float],
         open_paths_probe: Callable[[], set[str]],
-        workspace_saved_probe: Callable[[pathlib.Path], bool],
+        workspace_saved_probe: Callable[[pathlib.Path], bool] | None = None,
         notice_sink: Callable[[str], None] | None = None,
     ) -> None:
         self._policy = policy
@@ -191,7 +194,7 @@ class DiskEmergencyGcEngine:
         self._audit_log_path = pathlib.Path(audit_log_path)
         self._disk_pct_probe = disk_pct_probe
         self._open_paths_probe = open_paths_probe
-        self._workspace_saved_probe = workspace_saved_probe
+        self._workspace_saved_probe = workspace_saved_probe if workspace_saved_probe is not None else (lambda _p: False)
         self._notice_sink = notice_sink
 
     @property
@@ -383,6 +386,45 @@ class DiskEmergencyGcEngine:
                             freed.get("cli_system_logs_reclaimed", 0) + fbytes
                         )
 
+    def _reclaim_stale_temp_artifacts(
+        self,
+        *,
+        now: float,
+        min_age_seconds: float,
+        open_paths: set[str],
+        dry_run: bool,
+        freed: dict[str, int],
+        skipped: dict[str, int],
+    ) -> None:
+        if not self._temp_root.is_dir() or self._temp_root.is_symlink():
+            return
+        for entry in sorted(self._temp_root.iterdir()):
+            if entry.is_symlink() or not _within_root(entry, self._temp_root):
+                skipped["unsafe_symlink_or_escape"] = skipped.get("unsafe_symlink_or_escape", 0) + 1
+                continue
+            if PROTECTED_NAME_RE.search(entry.name):
+                skipped["protected_name"] = skipped.get("protected_name", 0) + 1
+                continue
+            if not RECLAIMABLE_TEMP_DIR_RE.match(entry.name):
+                continue
+            if _is_in_use(entry, open_paths):
+                skipped["temp_artifact_in_use"] = skipped.get("temp_artifact_in_use", 0) + 1
+                continue
+            try:
+                if (now - _newest_mtime(entry)) < min_age_seconds:
+                    skipped["temp_artifact_too_recent"] = skipped.get("temp_artifact_too_recent", 0) + 1
+                    continue
+            except OSError:
+                skipped["stat_error"] = skipped.get("stat_error", 0) + 1
+                continue
+            nbytes = _tree_bytes(entry)
+            if not dry_run:
+                if entry.is_dir():
+                    shutil.rmtree(entry, ignore_errors=True)
+                else:
+                    entry.unlink(missing_ok=True)
+            freed["temp_artifacts_reclaimed"] = freed.get("temp_artifacts_reclaimed", 0) + nbytes
+
     def run_sweep(self, *, dry_run: bool = False) -> DiskEmergencySweepResult:
         before_pct = round(float(self._disk_pct_probe()), 1)
         if not self._policy.enabled:
@@ -436,6 +478,14 @@ class DiskEmergencyGcEngine:
             self._reclaim_cli_step_logs(
                 now=now,
                 min_age_seconds=log_age,
+                open_paths=open_paths,
+                dry_run=dry_run,
+                freed=freed,
+                skipped=skipped,
+            )
+            self._reclaim_stale_temp_artifacts(
+                now=now,
+                min_age_seconds=ws_age,
                 open_paths=open_paths,
                 dry_run=dry_run,
                 freed=freed,

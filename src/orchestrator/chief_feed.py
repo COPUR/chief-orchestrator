@@ -585,10 +585,21 @@ def inspect_chief_board(
     *,
     board_querier: Any = None,
     hold_dir: str | pathlib.Path | None = None,
+    disk_admission_cfg: Mapping[str, Any] | None = None,
+    disk_used_pct_probe: Callable[[], float] | None = None,
 ) -> dict[str, Any]:
     """Query real chief-<FAMILY> ChiefWorkflow board; idle iff running==0, queued==0, not held; fail closed if unreadable."""
+    from . import disk_emergency_admission as _dea
+
     fam_u = str(family or "").strip().upper()
     held = _is_family_held(pathlib.Path(hold_dir), fam_u) if hold_dir is not None else False
+    disk_verdict = (
+        _dea.evaluate_disk_dispatch_admission(disk_admission_cfg, disk_used_pct_probe=disk_used_pct_probe)
+        if (disk_admission_cfg is not None or disk_used_pct_probe is not None)
+        else None
+    )
+    if disk_verdict is not None and not disk_verdict.admitted:
+        held = True
     qfn = board_querier or _RUNTIME_HOOKS.get("board_querier") or _default_board_querier
     wf_id = f"chief-{fam_u}"
     try:
@@ -610,7 +621,10 @@ def inspect_chief_board(
         out = _normalize_board_response(fam_u, None, held=held)
         out["reason"] = "board_unreadable"
         return out
-    return _normalize_board_response(fam_u, board, held=held)
+    res = _normalize_board_response(fam_u, board, held=held)
+    if disk_verdict is not None and not disk_verdict.admitted:
+        res["reason"] = disk_verdict.reason
+    return res
 
 
 async def inspect_chief_board_async(
@@ -618,10 +632,21 @@ async def inspect_chief_board_async(
     *,
     board_querier: Any = None,
     hold_dir: str | pathlib.Path | None = None,
+    disk_admission_cfg: Mapping[str, Any] | None = None,
+    disk_used_pct_probe: Callable[[], float] | None = None,
 ) -> dict[str, Any]:
     """Async variant of inspect_chief_board for Temporal async activities (same event loop as client)."""
+    from . import disk_emergency_admission as _dea
+
     fam_u = str(family or "").strip().upper()
     held = _is_family_held(pathlib.Path(hold_dir), fam_u) if hold_dir is not None else False
+    disk_verdict = (
+        _dea.evaluate_disk_dispatch_admission(disk_admission_cfg, disk_used_pct_probe=disk_used_pct_probe)
+        if (disk_admission_cfg is not None or disk_used_pct_probe is not None)
+        else None
+    )
+    if disk_verdict is not None and not disk_verdict.admitted:
+        held = True
     qfn = board_querier or _RUNTIME_HOOKS.get("board_querier") or _async_board_querier
     wf_id = f"chief-{fam_u}"
     try:
@@ -644,7 +669,10 @@ async def inspect_chief_board_async(
         out = _normalize_board_response(fam_u, None, held=held)
         out["reason"] = "board_unreadable"
         return out
-    return _normalize_board_response(fam_u, board, held=held)
+    norm = _normalize_board_response(fam_u, board, held=held)
+    if disk_verdict is not None and not disk_verdict.admitted:
+        norm["reason"] = disk_verdict.reason
+    return norm
 
 
 def _build_enqueue_payload(order: dict[str, Any]) -> dict[str, Any]:
@@ -2367,11 +2395,19 @@ async def chief_feed_inspect_board(family: str) -> dict[str, Any]:
 
     fam_u = str(family or "").strip().upper()
     host = _kb.host_chief(fam_u)
-    board = await inspect_chief_board_async(host, hold_dir=env_cfg["hold_dir"])
+    board = await inspect_chief_board_async(
+        host,
+        hold_dir=env_cfg["hold_dir"],
+        disk_admission_cfg=_cfg_mod.disk_emergency_admission_env(),
+    )
     if host == "CBDC" and board.get("chief_not_running"):
         started = await _ensure_chief_workflow("CBDC", "chief-cbdc")
         if started:
-            board = await inspect_chief_board_async(host, hold_dir=env_cfg["hold_dir"])
+            board = await inspect_chief_board_async(
+                host,
+                hold_dir=env_cfg["hold_dir"],
+                disk_admission_cfg=_cfg_mod.disk_emergency_admission_env(),
+            )
     if host != fam_u and isinstance(board, dict):
         board = {**board, "family": fam_u, "host_chief": host}
         queued_raw = board.get("queued")

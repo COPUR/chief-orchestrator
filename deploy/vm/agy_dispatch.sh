@@ -20,6 +20,12 @@ mkdir -p "$RESULT_DIR" "$STATE_DIR"
 
 [[ -f "$ORDER" ]] || { echo "order file not found: $ORDER" >&2; exit 2; }
 
+DISK_HOLD_FILE="${AGY_DISK_HOLD_FILE:-$GH_DIR/locks/dispatch-hold}"
+if [[ -n "$DISK_HOLD_FILE" && -f "$DISK_HOLD_FILE" ]]; then
+  echo "refusing isolated dispatch: Tier 3 disk emergency dispatch-hold is active ($DISK_HOLD_FILE)" >&2
+  exit 75
+fi
+
 # Read optional per-order Model / Effort metadata if not overridden by env
 if [[ -z "$EFFORT" ]]; then
   EFFORT="$(grep -im1 -E '^Effort:' "$ORDER" | sed -E 's/^Effort:[[:space:]]*//i' | tr -d '\r' | xargs || true)"

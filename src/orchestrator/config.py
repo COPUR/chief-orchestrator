@@ -3964,3 +3964,52 @@ def agent_host_disk_emergency_env(env: dict[str, str] | None = None) -> dict[str
         "stale_workspace_hours": stale_workspace_hours,
         "stale_steplog_hours": stale_steplog_hours,
     }
+
+
+def disk_emergency_admission_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for Tier 3 disk-emergency dispatch admission circuit-breaker (PLT-806)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_DISK_ADMISSION_ENABLED", "").strip().lower()
+    if raw_enabled == "":
+        enabled = True
+    elif raw_enabled in ("1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_DISK_ADMISSION_ENABLED (expected boolean): {raw_enabled!r}")
+
+    def _bounded_float(var_name: str, default_str: str, low: float, high: float) -> float:
+        raw = source.get(var_name, "").strip() or default_str
+        try:
+            val = float(raw)
+        except ValueError as exc:
+            raise ConfigError(f"invalid {var_name} (expected float): {raw!r}") from exc
+        if not (low <= val <= high):
+            raise ConfigError(f"{var_name} out of bounds ({low}..{high}): {val}")
+        return round(val, 2)
+
+    block_at_used_pct = _bounded_float("CHIEF_DISK_ADMISSION_BLOCK_PCT", "95.0", 60.0, 99.9)
+    resume_below_pct = _bounded_float("CHIEF_DISK_ADMISSION_RESUME_BELOW_PCT", "90.0", 40.0, 99.0)
+    if resume_below_pct >= block_at_used_pct:
+        raise ConfigError(
+            f"CHIEF_DISK_ADMISSION_RESUME_BELOW_PCT ({resume_below_pct}) must be < CHIEF_DISK_ADMISSION_BLOCK_PCT ({block_at_used_pct})"
+        )
+
+    hold_paths = _parse_csv_tokens(
+        source.get("CHIEF_DISK_ADMISSION_HOLD_PATHS", ""),
+        ("/var/lib/agent-host-gc/dispatch-hold", "/var/lib/agent-host-gc/tier3-pause"),
+    )
+    mount_path = source.get("CHIEF_DISK_ADMISSION_MOUNT", "").strip() or "/"
+    latch_path = source.get("CHIEF_DISK_ADMISSION_LATCH_PATH", "").strip()
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-806",
+        "block_at_used_pct": block_at_used_pct,
+        "resume_below_pct": resume_below_pct,
+        "hold_marker_paths": hold_paths,
+        "mount_path": mount_path,
+        "latch_path": latch_path,
+    }
