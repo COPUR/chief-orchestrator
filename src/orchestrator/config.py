@@ -2363,6 +2363,41 @@ def chief_feed_env(env: dict[str, str] | None = None) -> dict[str, Any]:
     }
 
 
+def kaneo_backlog_emergency_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for Kaneo backlog disk-emergency hold & coalescing (PLT-295)."""
+    source = os.environ if env is None else env
+
+    def _strict_bool(var_name: str, default: bool) -> bool:
+        raw = source.get(var_name, "").strip().lower()
+        if raw == "":
+            return default
+        if raw in ("1", "true", "yes", "on"):
+            return True
+        if raw in ("0", "false", "no", "off"):
+            return False
+        raise ConfigError(f"invalid {var_name} (expected boolean): {raw!r}")
+
+    coalesce_disk_notices = _strict_bool("CHIEF_BACKLOG_COALESCE_DISK_NOTICES", True)
+    respect_disk_hold = _strict_bool("CHIEF_BACKLOG_RESPECT_DISK_HOLD", True)
+    disk_hold_path = source.get("CHIEF_BACKLOG_DISK_HOLD_PATH", "").strip()
+
+    raw_resume = source.get("CHIEF_BACKLOG_RESUME_BELOW_PCT", "").strip() or "90.0"
+    try:
+        resume_below_pct = round(float(raw_resume), 2)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_BACKLOG_RESUME_BELOW_PCT (expected float): {raw_resume!r}") from exc
+    if not (40.0 <= resume_below_pct <= 99.0):
+        raise ConfigError(f"CHIEF_BACKLOG_RESUME_BELOW_PCT out of bounds (40.0..99.0): {resume_below_pct}")
+
+    return {
+        "card_id": "PLT-295",
+        "coalesce_disk_notices": coalesce_disk_notices,
+        "respect_disk_hold": respect_disk_hold,
+        "disk_hold_path": disk_hold_path,
+        "resume_below_pct": resume_below_pct,
+    }
+
+
 def model_routing_env(env: dict[str, str] | None = None) -> dict[str, Any]:
     """Return Twelve-Factor RULE-GOV-05 model & effort routing settings via single config loader."""
     source = os.environ if env is None else env

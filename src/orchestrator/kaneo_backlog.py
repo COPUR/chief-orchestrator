@@ -14,9 +14,102 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import pathlib
 import re
 from typing import Any, Callable, Mapping
+
+DISK_EMERGENCY_TITLE = "agent-host disk emergency: tier 3 cleanup ran"
+_DISK_EMERGENCY_DESC_RE = re.compile(
+    r"disk\s+used\s+([0-9]+(?:\.[0-9]+)?)%\s+before,\s*([0-9]+(?:\.[0-9]+)?)%\s+after\."
+    r"(?:.*?below\s+([0-9]+(?:\.[0-9]+)?)%)?",
+    re.I | re.S,
+)
+_EMAIL_LEAK_RE = re.compile(r"[A-Za-z0-9._%+-]+@(?:gmail|yahoo|hotmail|outlook)\.[A-Za-z]{2,}", re.I)
+_SECRET_RE = re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{10,}\b|\bsk-[A-Za-z0-9]{16,}\b")
+
+
+class DiskEmergencyNoticeError(ValueError):
+    """Raised when an automated Tier 3 disk-emergency notice carries invalid telemetry."""
+
+
+def is_disk_emergency_notice_card(card: Mapping[str, Any]) -> bool:
+    """Return True if `card` is an automated agent-host Tier 3 disk emergency notice."""
+    title = str(card.get("title") or "").strip().lower()
+    return title == DISK_EMERGENCY_TITLE or DISK_EMERGENCY_TITLE in title
+
+
+def parse_disk_emergency_notice(card: Mapping[str, Any]) -> dict[str, Any]:
+    """Parse `before_pct`, `after_pct`, and `resume_below_pct` from a Tier 3 disk emergency card."""
+    desc = str(card.get("description") or "").strip()
+    m = _DISK_EMERGENCY_DESC_RE.search(desc)
+    if not m:
+        raise DiskEmergencyNoticeError(f"missing before/after disk percentages in emergency notice: {desc[:120]!r}")
+    before_pct = round(float(m.group(1)), 2)
+    after_pct = round(float(m.group(2)), 2)
+    resume_pct = round(float(m.group(3) or 90.0), 2)
+    for label, val in (("before_pct", before_pct), ("after_pct", after_pct), ("resume_below_pct", resume_pct)):
+        if not (0.0 <= val <= 100.0):
+            raise DiskEmergencyNoticeError(f"out-of-range {label}={val} in disk emergency notice")
+    return {
+        "before_pct": before_pct,
+        "after_pct": after_pct,
+        "resume_below_pct": resume_pct,
+        "still_paused": after_pct >= resume_pct,
+    }
+
+
+def _existing_disk_emergency_primary(orders_dir: pathlib.Path) -> str | None:
+    """Find the earliest existing intake/dispatched/quarantined order for a Tier 3 disk emergency."""
+    dirs = [orders_dir, orders_dir / ".debt-dispatched", orders_dir.parent / "intake-quarantine"]
+    candidates: list[tuple[int, str]] = []
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for p in sorted(d.rglob("*.md")):
+            if p.name.startswith("._") or p.name.endswith(".card.md"):
+                continue
+            try:
+                text = p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if DISK_EMERGENCY_TITLE not in text.lower():
+                continue
+            m = re.search(r"(?im)^\s*Card:\s*([A-Za-z][A-Za-z0-9]*-(\d+))", text)
+            if m:
+                candidates.append((int(m.group(2)), m.group(1).upper()))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    return candidates[0][1]
+
+
+def _record_coalesced_disk_notice(
+    orders_dir: pathlib.Path,
+    *,
+    primary_card: str,
+    suppressed_card: str,
+    telemetry: Mapping[str, Any],
+) -> None:
+    """Atomically record a suppressed duplicate Tier 3 disk-emergency card onto `disk-emergency-coalesced.json`."""
+    orders_dir.mkdir(parents=True, exist_ok=True)
+    ledger_path = orders_dir / "disk-emergency-coalesced.json"
+    existing: dict[str, Any] = {}
+    if ledger_path.is_file():
+        try:
+            existing = json.loads(ledger_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            existing = {}
+    coalesced = dict(existing.get("coalesced") or {})
+    if suppressed_card not in coalesced:
+        coalesced[suppressed_card] = dict(telemetry)
+    payload = {
+        "primary_card": primary_card,
+        "coalesced": coalesced,
+    }
+    tmp = ledger_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, ledger_path)
 
 # Card family -> chief that dispatches it.
 FEED_HOST_CHIEF: dict[str, str] = {
@@ -360,8 +453,10 @@ def convert_backlog_cards(
     seen_card_keys: set[str] | None = None,
     limit: int = MAX_CONVERSIONS_PER_TICK,
     quota_band: str | None = None,
+    emergency_cfg: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Write Gate A order drafts for queued Kaneo cards of this family that have no order yet."""
+    from . import config as _cfg_mod
     from . import model_routing as _mr
 
     fam = str(family or "").strip().upper()
@@ -370,6 +465,16 @@ def convert_backlog_cards(
     repo = FAMILY_DEFAULT_REPO.get(fam)
     if not repo:
         return {"status": "no_repo_mapping", "family": fam, "converted": []}
+    em_cfg = dict(emergency_cfg) if emergency_cfg is not None else _cfg_mod.kaneo_backlog_emergency_env()
+    hold_path = str(em_cfg.get("disk_hold_path") or "").strip()
+    if bool(em_cfg.get("respect_disk_hold", True)) and hold_path and pathlib.Path(hold_path).is_file():
+        return {
+            "status": "paused_disk_emergency",
+            "family": fam,
+            "converted": [],
+            "coalesced_duplicates": [],
+            "queued_cards": len(cards) if cards is not None else 0,
+        }
     if cards is None:
         cards = list_family_queued_cards(fam)
     pending = _pending_family_drafts(od, fam, ap)
@@ -380,13 +485,45 @@ def convert_backlog_cards(
         pending += _approved_undispatched_family_drafts(od, fam, ap, seen_card_keys)
     if pending >= MAX_PENDING_GATE_A_PER_FAMILY:
         return {"status": "gate_a_backlog_pending", "family": fam, "pending": pending, "converted": [], "queued_cards": len(cards)}
-    have = _existing_order_cards(od) | _approved_cards(ap) | {str(c).upper() for c in (seen_card_keys or set())}
+
+    coalesce_notices = bool(em_cfg.get("coalesce_disk_notices", True))
+    primary_emergency_card = _existing_disk_emergency_primary(od) if coalesce_notices else None
+    coalesced_ledger_cards: set[str] = set()
+    ledger_file = od / "disk-emergency-coalesced.json"
+    if coalesce_notices and ledger_file.is_file():
+        try:
+            loaded_ledger = json.loads(ledger_file.read_text(encoding="utf-8"))
+            coalesced_ledger_cards = {str(k).upper() for k in (loaded_ledger.get("coalesced") or {}).keys()}
+        except (OSError, ValueError):
+            coalesced_ledger_cards = set()
+
+    have = (
+        _existing_order_cards(od)
+        | _approved_cards(ap)
+        | {str(c).upper() for c in (seen_card_keys or set())}
+        | coalesced_ledger_cards
+    )
     converted: list[str] = []
+    coalesced_duplicates: list[str] = []
     unconverted = 0
     for card in cards:
         ck = str(card["card_key"]).upper()
         if ck in have:
             continue
+        if coalesce_notices and is_disk_emergency_notice_card(card):
+            telemetry = parse_disk_emergency_notice(card)
+            if primary_emergency_card is not None and primary_emergency_card != ck:
+                _record_coalesced_disk_notice(
+                    od,
+                    primary_card=primary_emergency_card,
+                    suppressed_card=ck,
+                    telemetry=telemetry,
+                )
+                coalesced_duplicates.append(ck)
+                have.add(ck)
+                continue
+            primary_emergency_card = ck
+
         unconverted += 1
         if len(converted) >= max(0, min(limit, MAX_PENDING_GATE_A_PER_FAMILY - pending)):
             continue
@@ -404,9 +541,38 @@ def convert_backlog_cards(
         converted.append(ck)
         have.add(ck)
     return {
-        "status": "converted" if converted else "nothing_to_convert",
+        "status": "converted" if converted else ("coalesced_only" if coalesced_duplicates else "nothing_to_convert"),
         "family": fam,
         "converted": converted,
+        "coalesced_duplicates": coalesced_duplicates,
         "queued_cards": len(cards),
         "unconverted_remaining": max(0, unconverted - len(converted)),
     }
+
+
+REQUIRED_EMERGENCY_DOSSIER_MARKERS = (
+    "PLT-295",
+    "97.9%",
+    "97.6%",
+    "90%",
+    "kaneo_backlog.py",
+    "kaneo_backlog_emergency_env",
+    "paused_disk_emergency",
+    "disk-emergency-coalesced.json",
+    "parse_disk_emergency_notice",
+)
+
+
+def validate_backlog_emergency_dossier_markdown(markdown_text: str) -> list[str]:
+    """Validate canonical PLT-295 dossier completeness and strict anonymity."""
+    errors: list[str] = []
+    for marker in REQUIRED_EMERGENCY_DOSSIER_MARKERS:
+        if marker not in markdown_text:
+            errors.append(f"missing required dossier marker: {marker}")
+    if _EMAIL_LEAK_RE.search(markdown_text):
+        errors.append("strict anonymity violation: personal email detected")
+    if "/Users/" in markdown_text or "/home/" in markdown_text:
+        errors.append("strict anonymity violation: host path detected")
+    if _SECRET_RE.search(markdown_text):
+        errors.append("secret leak violation: token-like pattern detected")
+    return errors
