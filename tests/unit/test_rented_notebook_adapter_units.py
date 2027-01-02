@@ -200,3 +200,63 @@ def test_rented_notebook_adapter_feature_parses_scenarios():
     assert "@PLT-317" in text and "@ORCH-55" in text
     scenarios = [line.strip() for line in text.splitlines() if line.strip().startswith("Scenario:")]
     assert len(scenarios) == 3
+
+
+def test_rented_notebook_adapter_architect_hardening_invariants(tmp_path, monkeypatch):
+    import subprocess
+    from orchestrator.decision_llm.training_port import RuntimeHandle, RuntimeLost, TrainingPortError
+
+    _, _, eval_sha = _bundle(tmp_path)
+    cfg = cfg_mod.load(None, env={})
+
+    # 1. fetch_artifacts rejects unsafe handle.run_id before creating work_root subdirectory
+    runner = _FakeColabRunner(eval_sha=eval_sha)
+    adapter = RentedNotebookGpuAdapter(cfg, run=runner, work_root=tmp_path / "hardening-work")
+    h = adapter.provision(RuntimeSpec(run_id="r-safe", capability_class="gpu", tier_preference=("gpu_24g",), budget_ref="neutral:5"))
+    bad_handle = RuntimeHandle(
+        run_id="../escape-run",
+        adapter_id=h.adapter_id,
+        session_id=h.session_id,
+        tier_class=h.tier_class,
+        billing_class=h.billing_class,
+        workdir=h.workdir,
+    )
+    with pytest.raises(ValueError):
+        adapter.fetch_artifacts(bad_handle, ("metrics.json",))
+
+    # 2. cost_snapshot at point="after" keeps wall_seconds/accelerator_seconds as None when unmeasured
+    snap_after = adapter.cost_snapshot(h, "after")
+    assert snap_after.measured is True
+    assert snap_after.wall_seconds is None
+    assert snap_after.accelerator_seconds is None
+    adapter.release(h)
+
+    # 3. release fails closed when stop exits non-zero (does not mark released or zero billing_rate)
+    def _failing_stop_runner(cmd: list[str], timeout: int = 120) -> tuple[int, str, str]:
+        if len(cmd) > 1 and cmd[1] == "stop":
+            return 1, "", "stop rpc failed"
+        return runner(cmd, timeout=timeout)
+
+    fail_stop_adapter = RentedNotebookGpuAdapter(cfg, run=_failing_stop_runner, work_root=tmp_path / "hardening-stop")
+    hs = fail_stop_adapter.provision(RuntimeSpec(run_id="r-stop", capability_class="gpu", tier_preference=("gpu_24g",), budget_ref="neutral:5"))
+    rel_res = fail_stop_adapter.release(hs)
+    assert rel_res["released"] is False
+    assert hs.released is False
+    vr = fail_stop_adapter.verify_released(hs)
+    assert vr["released"] is False
+    assert vr["billing_rate"] > 0.0
+
+    # 4. _default_run maps subprocess.TimeoutExpired -> RuntimeLost and OSError -> TrainingPortError
+    def _raise_timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=["colab-cli"], timeout=5)
+
+    monkeypatch.setattr(subprocess, "run", _raise_timeout)
+    with pytest.raises(RuntimeLost):
+        RentedNotebookGpuAdapter._default_run(["colab-cli", "status"], timeout=5)
+
+    def _raise_oserror(*args, **kwargs):
+        raise OSError("binary missing")
+
+    monkeypatch.setattr(subprocess, "run", _raise_oserror)
+    with pytest.raises(TrainingPortError):
+        RentedNotebookGpuAdapter._default_run(["colab-cli", "status"], timeout=5)
