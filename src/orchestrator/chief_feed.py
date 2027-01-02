@@ -2189,6 +2189,26 @@ def find_next_approved_order_for_family(
                 continue
             if _card_in_held_list(card_key, held_cards or ()):
                 continue
+            from . import disk_emergency_order_coalescer as _deo
+
+            if _deo.is_disk_emergency_order_text(text):
+                try:
+                    _coalescer = _deo.DiskEmergencyOrderCoalescer(
+                        policy=_deo.DispatchCoalescerPolicy.from_env(
+                            _cfg_mod.disk_emergency_dispatch_coalescer_env()
+                        )
+                    )
+                    _suppressed, _ = _coalescer.should_suppress_order(
+                        p,
+                        text,
+                        orders_dir=o_dir,
+                        seen_card_keys=seen_cards,
+                        released_cards=released_set,
+                    )
+                    if _suppressed:
+                        continue
+                except _deo.DiskEmergencyOrderError:
+                    continue
 
         tier_m = re.search(r"(?im)^(?:CapabilityTier|Tier):\s*(\S+)", text)
         effort_m = re.search(r"(?im)^Effort:\s*(\S+)", text)
