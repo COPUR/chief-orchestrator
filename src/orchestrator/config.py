@@ -1365,3 +1365,85 @@ def agent_economics_pg_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "backend": source.get("AGENT_ECONOMICS_LEDGER_BACKEND", "").strip().lower(),
         "under_pytest": bool(source.get("PYTEST_CURRENT_TEST")),
     }
+
+
+def review_comment_triage_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for pull request review comment triage against the code (PLT-211 / UC-PLT-95)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_REVIEW_TRIAGE_ENABLED", "").strip().lower()
+    if raw_enabled == "":
+        enabled = True
+    elif raw_enabled in ("1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_REVIEW_TRIAGE_ENABLED (expected boolean): {raw_enabled!r}")
+
+    allowed_pool = {"OWNER", "MEMBER", "COLLABORATOR"}
+    raw_assoc = source.get("CHIEF_REVIEW_TRIAGE_ALLOWED_ASSOCIATIONS", "").strip()
+    if raw_assoc == "":
+        allowed_associations = ("OWNER", "MEMBER", "COLLABORATOR")
+    else:
+        tokens = [tok.strip().upper() for tok in raw_assoc.split(",") if tok.strip()]
+        if not tokens:
+            raise ConfigError("CHIEF_REVIEW_TRIAGE_ALLOWED_ASSOCIATIONS must not be empty")
+        invalid = [tok for tok in tokens if tok not in allowed_pool]
+        if invalid:
+            raise ConfigError(
+                f"invalid CHIEF_REVIEW_TRIAGE_ALLOWED_ASSOCIATIONS entries {invalid!r}; "
+                f"allowed subset is {sorted(allowed_pool)}"
+            )
+        deduped_assoc: list[str] = []
+        for tok in tokens:
+            if tok not in deduped_assoc:
+                deduped_assoc.append(tok)
+        allowed_associations = tuple(deduped_assoc)
+
+    raw_reviewers = source.get("CHIEF_REVIEW_TRIAGE_TRUSTED_REVIEWERS", "").strip()
+    if raw_reviewers == "":
+        trusted_reviewer_identities = ("independent-reviewer", "engineering-lead", "owner")
+    else:
+        rev_tokens = [tok.strip() for tok in raw_reviewers.split(",") if tok.strip()]
+        if not rev_tokens:
+            raise ConfigError("CHIEF_REVIEW_TRIAGE_TRUSTED_REVIEWERS must not be empty")
+        deduped_rev: list[str] = []
+        for tok in rev_tokens:
+            if tok not in deduped_rev:
+                deduped_rev.append(tok)
+        trusted_reviewer_identities = tuple(deduped_rev)
+
+    def _bounded_int(var_name: str, default_str: str, low: int, high: int) -> int:
+        raw = source.get(var_name, "").strip() or default_str
+        try:
+            val = int(raw)
+        except ValueError as exc:
+            raise ConfigError(f"invalid {var_name} (expected integer): {raw!r}") from exc
+        if not (low <= val <= high):
+            raise ConfigError(f"{var_name} out of bounds ({low}..{high}): {val}")
+        return val
+
+    max_batches_per_head = _bounded_int("CHIEF_REVIEW_TRIAGE_MAX_BATCHES", "2", 1, 5)
+    max_comments_per_batch = _bounded_int("CHIEF_REVIEW_TRIAGE_MAX_BATCH_SIZE", "5", 1, 10)
+
+    default_wf_id = (
+        "/plt/pull-request-review-handling/review-comment-triage/"
+        "mvp-1/triage-review-comments/v01/evaluate-and-apply-review"
+    )
+    workflow_id_pattern = (source.get("CHIEF_REVIEW_TRIAGE_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_REVIEW_TRIAGE_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-211",
+        "allowed_associations": allowed_associations,
+        "trusted_reviewer_identities": trusted_reviewer_identities,
+        "max_batches_per_head": max_batches_per_head,
+        "max_comments_per_batch": max_comments_per_batch,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
