@@ -3624,3 +3624,64 @@ def function_targeted_fix_env(env: dict[str, str] | None = None) -> dict[str, An
         "comment_marker_prefix": marker_prefix,
         "workflow_id_pattern": workflow_id_pattern,
     }
+
+
+def evpnc_loyalty_invoicing_tc_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for [TEST-P1-12] EV_PNC_loyalty & EV_PNC_invoicing Testcontainers Kafka+Postgres gate (PLT-94 / UC-PLT-52)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_EVPNC_TC_ENABLED", "").strip().lower()
+    if raw_enabled == "":
+        enabled = True
+    elif raw_enabled in ("1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_EVPNC_TC_ENABLED (expected boolean): {raw_enabled!r}")
+
+    raw_java = source.get("CHIEF_EVPNC_TC_JAVA_MAJOR", "").strip() or "25"
+    try:
+        target_java_major = int(raw_java)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_EVPNC_TC_JAVA_MAJOR: {raw_java!r}") from exc
+    if target_java_major != 25:
+        raise ConfigError(f"CHIEF_EVPNC_TC_JAVA_MAJOR must be Java 25 LTS: {target_java_major}")
+
+    def _pinned_image(var_name: str, default_img: str) -> str:
+        img = (source.get(var_name) or default_img).strip()
+        if not img or ":" not in img or img.endswith(":latest"):
+            raise ConfigError(f"invalid {var_name} (must pin explicit non-latest version tag): {img!r}")
+        return img
+
+    postgres_image = _pinned_image("CHIEF_EVPNC_TC_POSTGRES_IMAGE", "postgres:17-alpine")
+    kafka_image = _pinned_image("CHIEF_EVPNC_TC_KAFKA_IMAGE", "apache/kafka-native:3.9.0")
+
+    raw_await = source.get("CHIEF_EVPNC_TC_AWAIT_TIMEOUT_S", "").strip() or "15"
+    try:
+        await_timeout_seconds = int(raw_await)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_EVPNC_TC_AWAIT_TIMEOUT_S: {raw_await!r}") from exc
+    if not (1 <= await_timeout_seconds <= 120):
+        raise ConfigError(f"CHIEF_EVPNC_TC_AWAIT_TIMEOUT_S out of bounds (1..120): {await_timeout_seconds}")
+
+    default_wf_id = (
+        "/plt/testcontainers-integration-gate/platform-walking-skeletons/"
+        "mvp-1/loyalty-invoicing-testcontainers/v01/enforce-container-integration"
+    )
+    workflow_id_pattern = (source.get("CHIEF_EVPNC_TC_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_EVPNC_TC_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-94",
+        "target_java_major": target_java_major,
+        "postgres_image": postgres_image,
+        "kafka_image": kafka_image,
+        "await_timeout_seconds": await_timeout_seconds,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
