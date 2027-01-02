@@ -1,13 +1,13 @@
 # 6. Security
 
-Rules in force (Ali): authN plus RBAC in every project; all configuration through one loader; no credential ever reaches
+Rules in force (the owner): authN plus RBAC in every project; all configuration through one loader; no credential ever reaches
 GitHub; tokens are masked in every log; the audit trail is append-only and hash-chained.
 
 ## 6.1 Identities and what each may do
 
 | Identity | Authenticates with | May do | Status |
 |---|---|---|---|
-| Ali, web GUI user | PBKDF2-SHA256 hash in the keychain (`auth.mode: local`), or OIDC Authorization Code + PKCE (S256) against the ELMS Keycloak realm (`auth.mode: oidc`, realm not running yet) | role `viewer`: read; role `release-manager`: read and plan | `main` |
+| the owner, web GUI user | PBKDF2-SHA256 hash in the keychain (`auth.mode: local`), or OIDC Authorization Code + PKCE (S256) against the ELMS Keycloak realm (`auth.mode: oidc`, realm not running yet) | role `viewer`: read; role `release-manager`: read and plan | `main` |
 | Chief GitHub identity | Fine-grained PAT per chief in the keychain (`chief.<slug>.github-pat`), falls back to the gh login for read-only check reads | read-only `gh` calls in Phase 0 | `main` |
 | Orchestrator on Kaneo | Own Kaneo account and key, held by its MCP container; **assign-only** | `GET /api/task/{id}` and `PUT /api/task/assignee/{id}`; assignee must be the owner the config expects; unassign refused | `feature/kaneo-assign-only` |
 | Each agent on Kaneo | Own Kaneo account behind its own MCP server (ports 7100 to 7124) | Only what that agent's role allows | outside this repo |
@@ -56,7 +56,7 @@ flowchart LR
 
 ## 6.5 Supply chain and CI
 
-Free-only: self-hosted runners only, no hosted-runner workflow, no paid API. Gates before any push: full local measurement
+Free-only: standard GitHub-hosted Linux runners when public, self-hosted runners when private, no paid API. Gates before any push: full local measurement
 (`bin/measure.sh`), gitleaks over history, osv-scanner on lockfiles, trivy fs for critical findings. The CI workflow adds the
 host-independent subset on the self-hosted runner.
 
@@ -79,6 +79,6 @@ Every entry point authenticates and every action is authorised; the default is d
 * **No deletes, no paid APIs:** the HTTP client refuses every method except GET, POST and PUT; adapters never delete. No
   Vertex, no Gemini key; the optional chat model is a local Ollama on loopback, off by default.
 * **Kaneo stays assign-only:** creating cards or posting comments is not on the allowlist, so the intake records
-  `would_create_card` and the Kaneo sink refuses live writes until Ali extends the allowlist.
+  `would_create_card` and the Kaneo sink refuses live writes until the owner extends the allowlist.
 * **Queue guard:** the intake worker refuses `chief-*`, `security-cve`, `release` and `janitor` (`config.check_intake_queue`),
   and a static test proves intake code starts nothing on them; the chief hand-off is a recorded `would_start_card_workflow`.

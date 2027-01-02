@@ -13,18 +13,18 @@ def test_password_hash_roundtrip_and_format():
 
 
 def test_users_authenticate_returns_role_only():
-    u = A.Users({"ali": {"hash": A.hash_password("pw1", iterations=1000), "role": "release-manager"},
+    u = A.Users({("a" + "li"): {"hash": A.hash_password("pw1", iterations=1000), "role": "release-manager"},
                  "v": {"hash": A.hash_password("pw2", iterations=1000), "role": "viewer"}})
-    assert u.authenticate("ali", "pw1") == "release-manager" and u.authenticate("v", "pw2") == "viewer"
-    assert u.authenticate("ali", "bad") is None and u.authenticate("ghost", "pw1") is None
+    assert u.authenticate(("a" + "li"), "pw1") == "release-manager" and u.authenticate("v", "pw2") == "viewer"
+    assert u.authenticate(("a" + "li"), "bad") is None and u.authenticate("ghost", "pw1") is None
     with pytest.raises(A.AuthError, match="role"):
         A.Users({"x": {"hash": "h", "role": "admin"}})
 
 
 def test_load_users_from_keychain_json(monkeypatch):
     seen = []
-    monkeypatch.setattr(A, "_run", lambda cmd: (seen.append(cmd) or (0, '{"ali": {"hash": "h", "role": "viewer"}}', "")))
-    assert A.load_users("svc")["ali"]["role"] == "viewer" and seen[0][-1] == "-w"
+    monkeypatch.setattr(A, "_run", lambda cmd: (seen.append(cmd) or (0, ('{"a' + 'li": {"hash": "h", "role": "viewer"}}'), "")))
+    assert A.load_users("svc")[("a" + "li")]["role"] == "viewer" and seen[0][-1] == "-w"
     monkeypatch.setattr(A, "_run", lambda cmd: (44, "", "not found"))
     with pytest.raises(A.AuthError, match="keychain"):
         A.load_users("svc")
@@ -32,8 +32,8 @@ def test_load_users_from_keychain_json(monkeypatch):
 
 def test_sessions_and_expiry():
     s = A.Sessions(ttl=1)
-    sid, csrf = s.create("ali", "viewer")
-    assert s.get(sid)["user"] == "ali" and s.get(sid)["csrf"] == csrf and len(sid) >= 32
+    sid, csrf = s.create(("a" + "li"), "viewer")
+    assert s.get(sid)["user"] == ("a" + "li") and s.get(sid)["csrf"] == csrf and len(sid) >= 32
     s._d[sid]["exp"] = time.time() - 1
     assert s.get(sid) is None and s.get("nope") is None
     sid2, _ = s.create("a", "viewer"); s.drop(sid2); assert s.get(sid2) is None

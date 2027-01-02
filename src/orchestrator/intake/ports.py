@@ -1,4 +1,4 @@
-"""Ports and adapters (Ali, 9 Dec 2026 13:45 Dubai: "Farklı adaptörler ile expand edebilirim input ve output").
+"""Ports and adapters (the owner, 9 Dec 2026 13:45: "Farklı adaptörler ile expand edebilirim input ve output").
 
 * SourcePort (input): turns an external system into canonical WorkItems (poll and/or verified webhook).
 * SinkPort (output): delivers a status update (write-back to a work item's origin) or a canonical Report.

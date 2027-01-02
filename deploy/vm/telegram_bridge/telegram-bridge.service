@@ -1,0 +1,25 @@
+[Unit]
+Description=Telegram human-in-the-loop bridge (long polling, outbound only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agent-host
+Group=agent-host
+WorkingDirectory=/opt/agent-host/telegram_bridge
+Environment=HOME=%h
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=AGENT_STATUS_DIR=%h/.local/state/agent-bridge/chiefs
+EnvironmentFile=/etc/agent-host/telegram.env
+ExecStart=/opt/agent-host/chief-orch-runtime/.venv/bin/python /opt/agent-host/telegram_bridge/telegram_bridge.py run
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=%h/.local/state %h/.config/colab-cli
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

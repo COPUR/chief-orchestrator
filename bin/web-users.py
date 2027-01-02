@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Create/rotate Chief Arena local users in the macOS keychain. Never prints a password.
   chief.orch.web-users / local : JSON {user: {hash: pbkdf2..., role}}   (read by the web app)
-  chief.orch.web-login / <user> : the plaintext password for Ali to read in Keychain Access
+  chief.orch.web-login / <user> : the plaintext password for the owner to read in Keychain Access
 Values go to `security -i` on stdin, never on argv."""
-import json, pathlib, secrets, subprocess, sys
+import json, os, pathlib, secrets, subprocess, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 from orchestrator import auth as A, config as C
 
-USERS = {"ali": "release-manager", "viewer": "viewer"}
+# The owner signs in with a role-based login name; override with CHIEF_WEB_OWNER_USER if needed.
+USERS = {os.environ.get("CHIEF_WEB_OWNER_USER", "owner"): "release-manager", "viewer": "viewer"}
 
 
 def put(service, account, value):

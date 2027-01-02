@@ -1,4 +1,4 @@
-"""The live merge gates (Ali, 9 Dec 2026 15:31 Dubai). A DEN pull request is merged only when ALL of these are true:
+"""The live merge gates (the owner, 9 Dec 2026 15:31). A DEN pull request is merged only when ALL of these are true:
 CI green; coverage strictly above 85 % with no exclusions (no coverage-config gaming, no added ignore pragmas); the
 cumulative regression manifest passes with no test deleted, skipped, weakened or missing; an architect approval exists
 on the current head (evaluate_approvals only counts reviews on the exact head SHA). TDD, security and policy programs
@@ -11,15 +11,44 @@ MANIFEST_CODES = frozenset({"inherited_missing", "inherited_weakened", "manifest
 ORDER = ("ci_green", "coverage_gt_85_no_exclusions", "cumulative_manifest_pass", "architect_approval_on_head", "tdd", "security", "policy")
 
 
-def merge_gates(ci: dict, ap: dict, tdd: dict, sec: dict, pol: dict, threshold: float = THRESHOLD) -> dict:
+def merge_gates(ci: dict, ap: dict, tdd: dict, sec: dict, pol: dict, threshold: float = THRESHOLD, *, dependency_adoption_ok: bool = True) -> dict:
     m = tdd.get("metrics") or {}
     codes = {v.get("code") for v in tdd.get("violations") or []}
     cov = m.get("coverage_lines")
     cov_ok = cov is not None and float(cov) > threshold and "coverage_gaming" not in codes and int(m.get("ignore_pragmas_added") or 0) == 0
     manifest_ok = not (codes & MANIFEST_CODES) and int(m.get("inherited_missing") or 0) == 0
-    return {"ci_green": bool(ci.get("ok")), "coverage_gt_85_no_exclusions": bool(cov_ok), "cumulative_manifest_pass": bool(manifest_ok),
-            "architect_approval_on_head": bool(ap.get("ok")), "tdd": bool(tdd.get("ok")), "security": bool(sec.get("ok")),
-            "policy": bool(pol.get("ok"))}
+    out = {"ci_green": bool(ci.get("ok")), "coverage_gt_85_no_exclusions": bool(cov_ok), "cumulative_manifest_pass": bool(manifest_ok),
+           "architect_approval_on_head": bool(ap.get("ok")), "tdd": bool(tdd.get("ok")), "security": bool(sec.get("ok")),
+           "policy": bool(pol.get("ok"))}
+    if not dependency_adoption_ok:
+        out["dependency_adoption_gate"] = False
+    return out
+
+
+def gate_b_automerge_gates(ci: dict, tdd: dict, sec: dict, pol: dict, *, mergeable: bool = True, threshold: float = THRESHOLD) -> dict:
+    """Autonomous Gate B evaluation (UC-PLT-59): >= 85% bundle AND per-module coverage, no human/Telegram approval wait."""
+    m = tdd.get("metrics") or {}
+    codes = {v.get("code") for v in tdd.get("violations") or []}
+    bundle_cov = m.get("coverage_lines")
+    min_mod_cov = m.get("min_module_coverage")
+    cov_ok = (
+        bundle_cov is not None
+        and float(bundle_cov) >= threshold
+        and min_mod_cov is not None
+        and float(min_mod_cov) >= threshold
+        and "coverage_gaming" not in codes
+        and int(m.get("ignore_pragmas_added") or 0) == 0
+    )
+    manifest_ok = not (codes & MANIFEST_CODES) and int(m.get("inherited_missing") or 0) == 0
+    return {
+        "ci_green": bool(ci.get("ok")),
+        "coverage_ge_85_bundle_and_modules": bool(cov_ok),
+        "cumulative_manifest_pass": bool(manifest_ok),
+        "mergeable": bool(mergeable),
+        "tdd": bool(tdd.get("ok")),
+        "security": bool(sec.get("ok")),
+        "policy": bool(pol.get("ok")),
+    }
 
 
 def blocking(gates: dict) -> list:

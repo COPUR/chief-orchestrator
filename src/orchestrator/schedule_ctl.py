@@ -1,6 +1,6 @@
 """Phase 1 entry point for the den-sweep schedule.
 
-Rule (Ali, 9 Dec 2026 05:53 / 07:08): den-sweep is paused IF AND ONLY IF the DEN PAT keychain entry is missing.
+Rule (the owner, 9 Dec 2026 05:53 / 07:08): den-sweep is paused IF AND ONLY IF the DEN PAT keychain entry is missing.
 Unpausing additionally requires the PAT to be VALID (GET /repos/COPUR/daily-ev-news-agent == 200).
 The token is read from the keychain into memory only, passed to curl through a stdin config (-K -), never argv, never printed,
 and never returned in any result."""
@@ -57,7 +57,7 @@ async def reconcile(client) -> dict:
     paused = (await h.describe()).schedule.state.paused
     if p["status"] == "ok":
         if paused:
-            await h.unpause(note="DEN Phase 1: PAT present and valid (Ali 9 Dec 07:08)")
+            await h.unpause(note="DEN Phase 1: PAT present and valid (owner 9 Dec 07:08)")
             return {"action": "unpaused", "pat": p, "paused": False}
         return {"action": "already_unpaused", "pat": p, "paused": False}
     if not paused:

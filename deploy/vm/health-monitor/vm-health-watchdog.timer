@@ -1,0 +1,12 @@
+[Unit]
+Description=Run independent VM watchdog every 10 minutes
+
+[Timer]
+OnBootSec=2min
+OnCalendar=*:0/10
+AccuracySec=10s
+Persistent=true
+Unit=vm-health-watchdog.service
+
+[Install]
+WantedBy=timers.target

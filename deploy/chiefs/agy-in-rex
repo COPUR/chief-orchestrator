@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# agy-in-rex - run the agy CLI inside the family's named Rex session (chief-<family>), so the owner can attach
+# from the Rex app (Mac/iPhone over Tailscale, agent-host.tail2fc9d0.ts.net:7297), watch the live agy run
+# and step in. Called by /opt/agent-host/bin/agy_dispatch.sh in place of agy, with agy's own arguments.
+#
+# EL-127 (the owner, 24 Dec 2026 14:32 TSI: "agy seflere buradan baglansin").
+#
+# Contract with the caller (same as agy):
+#   - stdin is passed to agy (some callers pipe the prompt)
+#   - agy's stdout (the JSON result) goes to this wrapper's stdout, unchanged; agy's stderr to stderr
+#   - agy's exit code is returned
+#   - if Rex is unavailable or cannot start the run, agy runs directly (dispatch never breaks)
+#
+# Family: CHIEF_FAMILY, else CHIEF_QUEUE without its "chief-" prefix, else "adhoc".
+# Session label: chief-<family lower case>.
+# Knobs: AGY_IN_REX=0 disables Rex; AGY_REAL overrides the agy binary; REX_BIN overrides rex;
+#        AGY_IN_REX_KEEP = finished run tabs kept per session (default 8).
+set -uo pipefail
+
+REAL_AGY="${AGY_REAL:-}"
+if [ -z "$REAL_AGY" ]; then
+  for c in "$HOME/.local/bin/agy" /usr/local/bin/agy; do [ -x "$c" ] && { REAL_AGY="$c"; break; }; done
+  [ -z "$REAL_AGY" ] && REAL_AGY="$(command -v agy 2>/dev/null || true)"
+fi
+[ -n "$REAL_AGY" ] || { echo "agy-in-rex: agy not found" >&2; exit 127; }
+
+direct() { exec "$REAL_AGY" "$@" < "$RUN/stdin"; }
+
+[ "${AGY_IN_REX:-1}" = 0 ] && exec "$REAL_AGY" "$@"
+REX="${REX_BIN:-$(command -v rex 2>/dev/null || echo "$HOME/.local/bin/rex")}"
+[ -x "$REX" ] || exec "$REAL_AGY" "$@"
+timeout 10 "$REX" --timeout 5s server status >/dev/null 2>&1 || exec "$REAL_AGY" "$@"
+
+fam="${CHIEF_FAMILY:-}"
+[ -z "$fam" ] && fam="${CHIEF_QUEUE:-}" && fam="${fam#chief-}"
+[ -z "$fam" ] && fam="adhoc"
+fam="$(printf '%s' "$fam" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_-' '-')"
+SESSION="chief-$fam"
+
+RUNROOT="${AGY_IN_REX_RUNDIR:-${XDG_RUNTIME_DIR:-/tmp}/agy-in-rex-$(id -u)}"
+mkdir -p "$RUNROOT" && chmod 700 "$RUNROOT" || exec "$REAL_AGY" "$@"
+RUN="$(mktemp -d "$RUNROOT/run.XXXXXX")" || exec "$REAL_AGY" "$@"
+
+cat > "$RUN/stdin"
+printf '%s\0' "$@" > "$RUN/argv"
+printf '%s' "$PWD" > "$RUN/cwd"
+printf '%s' "$REAL_AGY" > "$RUN/agy"
+printf '%s' "$SESSION" > "$RUN/session"
+
+# Environment for the Rex terminal. Rex starts terminals with the login-shell environment, which does not
+# carry the worker's SSH_CONNECTION (agy needs it) or CHIEF_* variables. Secret-looking names are never
+# passed: Rex saves --env values with the terminal.
+ENVARGS=()
+while IFS= read -r name; do
+  case "$name" in
+    *KEY*|*TOKEN*|*SECRET*|*PASSWORD*|*PASSWD*|*CREDENTIAL*) continue ;;
+    SSH_*|CHIEF_*|AGY_*|GROK_HANDOVER|LANG|LC_*) ENVARGS+=(--env "$name=${!name}") ;;
+  esac
+done < <(compgen -e)
+ENVARGS+=(--env "PATH=$PATH")
+
+find_session() {
+  timeout 10 "$REX" --timeout 5s ls --json 2>/dev/null | python3 -c '
+import json, sys
+want = sys.argv[1]
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+for s in d.get("sessions") or []:
+    if s.get("label") == want:
+        print(s.get("session_id")); break
+' "$SESSION"
+}
+
+exec 8>"$RUNROOT/$SESSION.lock"
+flock -w 20 8 || true
+SID="$(find_session)"
+if [ -z "$SID" ]; then
+  timeout 15 "$REX" --timeout 5s new "$SESSION" --json >/dev/null 2>&1 || true
+  SID="$(find_session)"
+fi
+flock -u 8 || true
+[ -n "$SID" ] || { echo "agy-in-rex: Rex session $SESSION unavailable, running agy directly" >&2; direct "$@"; }
+
+cat > "$RUN/inner.sh" <<'INNER'
+#!/usr/bin/env bash
+RUN="$1"
+mapfile -d '' -t ARGS < "$RUN/argv"
+if [ -n "$CHIEF_DISPATCH_WORKSPACE" ]; then
+  cd "$CHIEF_DISPATCH_WORKSPACE" || exit 2
+else
+  cd "$(cat "$RUN/cwd")" 2>/dev/null || cd "$HOME"
+fi
+AGY="$(cat "$RUN/agy")"
+touch "$RUN/started"
+printf '\033[1m[agy-in-rex]\033[0m %s  family=%s  session=%s\n' "$(date '+%Y-%m-%d %H:%M:%S %Z')" "${CHIEF_FAMILY:-?}" "${SESSION_LABEL:-?}"
+printf '[agy-in-rex] cwd=%s  args:' "$PWD"; for a in "${ARGS[@]}"; do printf ' %q' "$a"; done; printf '\n\n'
+"$AGY" "${ARGS[@]}" < "$RUN/stdin" > >(tee "$RUN/stdout") 2> >(tee "$RUN/stderr" >&2)
+rc=$?
+printf '%s' "$rc" > "$RUN/rc"
+printf '\n[agy-in-rex] agy exited rc=%s at %s. This tab is now an interactive shell.\n' "$rc" "$(date '+%H:%M:%S')"
+exec bash -i
+INNER
+chmod 700 "$RUN/inner.sh"
+
+LABEL="agy $(date '+%H%M%S')"
+CREATED="$(timeout 20 "$REX" --timeout 10s run -s "$SID" --keep-open --focus=false --label "$LABEL" \
+  --env "SESSION_LABEL=$SESSION" "${ENVARGS[@]}" --json -- bash "$RUN/inner.sh" "$RUN" 2>"$RUN/rex.err")"
+BLOCK="$(printf '%s' "$CREATED" | python3 -c 'import json,sys
+try: print(json.load(sys.stdin)["block_ids"][0])
+except Exception: pass' 2>/dev/null)"
+
+if [ -z "$BLOCK" ] && [ ! -e "$RUN/started" ]; then
+  echo "agy-in-rex: Rex could not start the run, running agy directly: $(head -c 300 "$RUN/rex.err")" >&2
+  direct "$@"
+fi
+
+# Wait for agy to finish inside Rex; give up if the Rex block disappears without an exit code.
+gone=0
+while [ ! -f "$RUN/rc" ]; do
+  if [ -n "$BLOCK" ] && ! timeout 10 "$REX" --timeout 5s block inspect "$BLOCK" >/dev/null 2>&1; then
+    gone=$((gone + 1))
+    if [ "$gone" -ge 3 ]; then
+      sleep 1
+      [ -f "$RUN/rc" ] || { echo "agy-in-rex: Rex block disappeared before agy finished" >&2; break; }
+    fi
+  else
+    gone=0
+  fi
+  sleep 1
+done
+
+cat "$RUN/stdout" 2>/dev/null
+cat "$RUN/stderr" >&2 2>/dev/null
+RC=1
+[ -f "$RUN/rc" ] && RC="$(cat "$RUN/rc")"
+[ -n "$BLOCK" ] && printf '%s' "$BLOCK" > "$RUN/block"
+printf '%s' "$SESSION" > "$RUN/session"
+
+# Prune old finished run tabs of this family (never a running tab, never the shell tab).
+KEEP="${AGY_IN_REX_KEEP:-8}"
+python3 - "$RUNROOT" "$KEEP" "$SESSION" > "$RUN/prune" 2>/dev/null <<'PY' || true
+import os, sys, glob
+root, keep, sess = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+runs = []
+for d in glob.glob(os.path.join(root, "run.*")):
+    b, s = os.path.join(d, "block"), os.path.join(d, "session")
+    if os.path.exists(b) and os.path.exists(os.path.join(d, "rc")) and not os.path.exists(os.path.join(d, "pruned")) \
+            and os.path.exists(s) and open(s).read().strip() == sess:
+        runs.append((os.path.getmtime(b), d, open(b).read().strip()))
+runs.sort()
+for _, d, blk in runs[: max(0, len(runs) - keep)]:
+    if blk:
+        print(blk)
+    open(os.path.join(d, "pruned"), "w").close()
+PY
+while IFS= read -r blk; do
+  [ -n "$blk" ] && timeout 10 "$REX" --timeout 5s block close "$blk" >/dev/null 2>&1
+done < "$RUN/prune"
+
+exit "$RC"

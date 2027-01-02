@@ -1,10 +1,59 @@
-# Chief registry (Phase 0: DEN only). No secrets here; tokens live in the macOS keychain.
+# Chief registry (multi-family live mode, ORCH-83 / UC-PLT-05).
+# No secrets here; GitHub auth uses the Linux VM GitHub App (linux-agent-host-pilot, installation 196848969).
 chiefs:
   DEN:
     task_queue: chief-den
     repos: [COPUR/daily-ev-news-agent]
-    keychain_service: chief.den.github-pat   # fine-grained PAT, created by Ali
-    wip_limit: 2                             # max concurrent CardWorkflows
-    activities_per_second: 2                 # worker rate limit on the queue
+    github_app: linux-agent-host-pilot
+    wip_limit: 2
+    activities_per_second: 2
+    stall_seconds: 1800
+    max_nudges: 3
+  PLT:
+    task_queue: chief-plt
+    repos: [COPUR/chief-orchestrator]
+    github_app: linux-agent-host-pilot
+    wip_limit: 2
+    activities_per_second: 2
+    stall_seconds: 1800
+    max_nudges: 3
+  CON:
+    task_queue: chief-con
+    repos: [COPUR/consent-management-service]
+    github_app: linux-agent-host-pilot
+    wip_limit: 2
+    activities_per_second: 2
+    stall_seconds: 1800
+    max_nudges: 3
+  OPF:
+    task_queue: chief-opf
+    repos: [COPUR/open-finance-platform]
+    github_app: linux-agent-host-pilot
+    wip_limit: 2
+    activities_per_second: 2
+    stall_seconds: 1800
+    max_nudges: 3
+  MSF:
+    task_queue: chief-msf
+    repos: [COPUR/merchant-settlement-fees]
+    github_app: linux-agent-host-pilot
+    wip_limit: 2
+    activities_per_second: 2
+    stall_seconds: 1800
+    max_nudges: 3
+  LEND:
+    task_queue: chief-lend
+    repos: [COPUR/p2p-lending-platform]
+    github_app: linux-agent-host-pilot
+    wip_limit: 2
+    activities_per_second: 2
+    stall_seconds: 1800
+    max_nudges: 3
+  CBDC:
+    task_queue: chief-cbdc
+    repos: [COPUR/enterprise-loan-management-system]  # Gap 3: unchanged pending EL/owner decision
+    github_app: linux-agent-host-pilot
+    wip_limit: 2
+    activities_per_second: 2
     stall_seconds: 1800
     max_nudges: 3

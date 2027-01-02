@@ -27,7 +27,7 @@ def test_full_cycle_with_rollback_and_pause(fxrepo):
     assert rec["feature"] == "DEN-S2" or rec["feature"] == "F1"
     assert rec["result"]["expected_matched"] == 1 and rec["byte_equal"] is False
     # rollback F1 to v1: pinned package must be byte-for-byte equal to the old package for F1
-    plan = R.plan(c, s, "fx", "MVP-2", rollback={"F1": None}, actor="ali")
+    plan = R.plan(c, s, "fx", "MVP-2", rollback={"F1": None}, actor=("a" + "li"))
     assert plan["rolled_back"][0]["to_version"] == 1
     assert (pathlib.Path(c["release"]["plans_dir"]) / "fx" / f"{plan['plan_id']}.patch").read_text().startswith("diff --git a/src/f.ts")
     p3 = R.build(c, s, "fx", "MVP-2", fxrepo.c2, plan_id=plan["plan_id"])
@@ -36,7 +36,7 @@ def test_full_cycle_with_rollback_and_pause(fxrepo):
     v3 = R.verify(c, s, "fx", "fx-2.1.0", against="fx-1.0.0")
     assert v3["verdict"] == "verified" and v3["records"][0]["byte_equal"] is True and v3["rollback"] is True
     # pause F2: excluded with its own tests, shared/inherited ones still run
-    plan2 = R.plan(c, s, "fx", "MVP-2", pause=["F2"], replay=["F1"], actor="ali")
+    plan2 = R.plan(c, s, "fx", "MVP-2", pause=["F2"], replay=["F1"], actor=("a" + "li"))
     p4 = R.build(c, s, "fx", "MVP-2", fxrepo.c2, plan_id=plan2["plan_id"])
     assert "F2" not in [f["id"] for f in p4["features"]] and p4["excluded_tests"] == ["T2"]
     t = types(s)

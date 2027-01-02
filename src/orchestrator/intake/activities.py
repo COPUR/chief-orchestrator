@@ -154,7 +154,7 @@ def intake_handoff(item: dict, card: dict, mode: str) -> dict:
 
 @activity.defn
 def intake_start_card(item: dict, card: dict) -> dict:
-    """Hand-off mode `start` (Ali, 9 Dec 2026 15:31 Dubai): a ready card of a LIVE family starts (or signals) its one
+    """Hand-off mode `start` (the owner, 9 Dec 2026 15:31): a ready card of a LIVE family starts (or signals) its one
     CardWorkflow on the family's chief queue; a dry family is recorded exactly like mode `record`."""
     c = ctx().config
     fam = ctx().intake["families"].get(item.get("family") or "", {})

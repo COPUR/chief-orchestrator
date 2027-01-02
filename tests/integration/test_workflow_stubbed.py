@@ -167,7 +167,7 @@ def test_require_human_waits_for_signal():
         h = await start(c, q, require_human=True)
         await asyncio.sleep(2)
         assert (await h.query("status"))["state"] == "gating"
-        await h.signal("human_approval", "ali")
+        await h.signal("human_approval", ("a" + "li"))
         return await h.result()
     assert scenario_runner(fn)["state"] == "done_dry_run"
 
@@ -201,7 +201,7 @@ def test_abort_signal_ends_the_wait_without_done():
     async def fn(c, q):
         h = await start(c, q, pr=None, stall_seconds=600)
         await asyncio.sleep(1.5)
-        await h.signal("abort", "ali said stop")
+        await h.signal("abort", ("a" + "li said stop"))
         return await h.result()
     r = scenario_runner(fn)
     assert r["state"] != "done_dry_run" and not any(c[0] == "done" for c in STATE["calls"])

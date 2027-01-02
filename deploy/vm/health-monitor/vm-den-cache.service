@@ -1,0 +1,15 @@
+[Unit]
+Description=Limit the DEN CI runner Docker cache
+After=docker.service
+
+[Service]
+Type=oneshot
+User=SERVICE_USER
+Environment=HOME=SERVICE_HOME
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -I /opt/agent-host/vm-health-watchdog/health_monitor.py --den-cache
+TimeoutStartSec=240
+NoNewPrivileges=yes
+MemoryMax=128M
+Nice=10

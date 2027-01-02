@@ -1,4 +1,4 @@
-# The acceptance tests' OWN Temporal (Ali, 9 Dec 2026 11:16 Dubai): a separate compose project with its own Postgres volume
+# The acceptance tests' OWN Temporal (the owner, 9 Dec 2026 11:16): a separate compose project with its own Postgres volume
 # and its own network, published on loopback only. The acceptance test A2 restarts ONLY this server. The live
 # chief-orch-temporal (compose.yml, project chief-orch) is never touched by any test.
 # Every name and the port come from the single config loader: `python -m orchestrator.acctemporal env` prints them

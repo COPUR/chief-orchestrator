@@ -1,4 +1,4 @@
-"""Chief registry (Ali, 9 Dec 2026 15:34 Dubai): chiefs onboard themselves instead of a static list. Unit level: register,
+"""Chief registry (the owner, 9 Dec 2026 15:34): chiefs onboard themselves instead of a static list. Unit level: register,
 heartbeat, deregister, list, health by TTL, selection of a healthy chief, the per-chief work outbox (next_work), the
 hash-chained audit and input validation. Nothing is ever deleted: deregistered chiefs and finished work stay on record."""
 import pathlib, sys

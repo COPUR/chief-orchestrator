@@ -1,5 +1,5 @@
 {
-  "_comment": "Chief after-turn hook (EL-45 plan; Ali 9 Dec 2026 15:35 Dubai). Copy to <repo>/.agents/hooks.json and replace __FAMILY__ (e.g. DEN) and __RUNTIME__ (the chief-orchestrator runtime worktree). The token is never here: CHIEF_GATEWAY_TOKEN_SECRET names the chief's vault entry.",
+  "_comment": "Chief after-turn hook (EL-45 plan; the owner 9 Dec 2026 15:35). Copy to <repo>/.agents/hooks.json and replace __FAMILY__ (e.g. DEN) and __RUNTIME__ (the chief-orchestrator runtime worktree). The token is never here: CHIEF_GATEWAY_TOKEN_SECRET names the chief's vault entry.",
   "hooks": {
     "Stop": [
       {

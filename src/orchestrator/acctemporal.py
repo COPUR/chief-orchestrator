@@ -1,4 +1,4 @@
-"""The acceptance tests' OWN Temporal server (Ali approved 9 Dec 2026 11:16 Dubai).
+"""The acceptance tests' OWN Temporal server (the owner approved 9 Dec 2026 11:16).
 
 compose.acceptance.yml is a separate compose project (own containers, own network, own Postgres volume, loopback port
 7243 by default). Every name, port and path comes from the single config loader (config.acceptance_temporal). A2 restarts

@@ -1,9 +1,9 @@
-# Intake services (Ali 9 Dec 2026 13:38/13:45): sources Kaneo, Jira, Figma, chat, MCP -> intake workflow on its own
+# Intake services (the owner 9 Dec 2026 13:38/13:45): sources Kaneo, Jira, Figma, chat, MCP -> intake workflow on its own
 # Temporal queue `intake`; reports out through sinks. Platform independent: containers + Temporal only, no launchd.
 # Opt-in profile `intake`; nothing here starts by default. Follows the platform-services pattern (x-service hardening,
 # uid 10001, cap_drop ALL, no-new-privileges, external network agent-squads_default, secrets from the host's secret source
 # passed as CHIEF_SECRET_* environment). The HTTP/MCP listener is published on 127.0.0.1 of the host only.
-# Every adapter stays disabled until its config + secrets exist; intake.dry_run stays true (Phase 0) until Ali says so.
+# Every adapter stays disabled until its config + secrets exist; intake.dry_run stays true (Phase 0) until the owner says so.
 name: chief-orch-intake
 x-service: &service
   image: ${CHIEF_INTAKE_IMAGE:-chief-orch-intake:local}

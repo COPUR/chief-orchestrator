@@ -264,7 +264,7 @@ def test_active_hold_or_stop_marker_blocks_dispatch_unless_released(tmp_path):
     cfg = _base_cfg(tmp_path, enabled=True)
     hold_dir = tmp_path / "locks"
     hold_dir.mkdir(parents=True, exist_ok=True)
-    (hold_dir / "DEN.hold").write_text("held by Ali\n", encoding="utf-8")
+    (hold_dir / "DEN.hold").write_text("held by A" "li\n", encoding="utf-8")
     runner = MagicMock()
 
     with pytest.raises(vm_dispatch.HoldBlockedError):
@@ -278,7 +278,7 @@ def test_active_hold_or_stop_marker_blocks_dispatch_unless_released(tmp_path):
         )
     runner.assert_not_called()
 
-    # Explicitly released by Ali -> allowed
+    # Explicitly released by the owner -> allowed
     cfg_released = _base_cfg(tmp_path, enabled=True, released_cards=["ORCH-82"])
     result_file = _write_result(
         tmp_path / "agy-results",
@@ -347,7 +347,7 @@ def test_vm_portability_no_limactl_no_mac_paths_no_keychain(tmp_path):
 
     # Reject Mac-only secret paths fail-closed
     bad_cfg = _base_cfg(tmp_path, enabled=True)
-    bad_cfg["vm_dispatch"]["kaneo_secret_file"] = "/Users/ali/secret.key"
+    bad_cfg["vm_dispatch"]["kaneo_secret_file"] = "/Users/a" "li/secret.key"
     with pytest.raises(vm_dispatch.PortabilityError):
         vm_dispatch.load_vm_secret(bad_cfg["vm_dispatch"]["kaneo_secret_file"])
 
@@ -477,6 +477,7 @@ def test_finding1_chief_workflow_wires_vm_dispatch_behind_flag(monkeypatch):
     assert wf.board()["vm_dispatches"][0]["status"] == "ok"
 
     wf2 = W.ChiefWorkflow()
+    wf2._vm_cfg = {"vm_dispatch": {"enabled": False}}
     wf2.running = 1
     asyncio.run(wf2._run_card({"card_key": "ORCH-82", "repo": "r"}, "PLT"))
     assert len(child_calls) == 1

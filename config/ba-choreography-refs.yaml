@@ -1,0 +1,549 @@
+version: 1
+workflow_stage_chain:
+- use-case
+- feature-set
+- feature
+- gherkin
+- kaneo-card
+- gate-a-order
+gate_a_policy:
+  self_approval_allowed: false
+  max_pending_per_family: 1
+  sizing_standard: COSMIC / ISO 19761
+families:
+  PLT:
+    repo: COPUR/chief-orchestrator
+    workspace_rel: PLT/chief-orchestrator
+    kaneo_project: PLT
+    repo_language: python
+    family_namespace: fam-plt
+    ba_role: business-architect
+    feature_dir: tests/acceptance/features/plt
+    choreography_ref: docs/architecture/README.md
+    mandate_ref: Platform orchestrator reliability, governance, and native Temporal
+      automation
+    mvp_track: Chief orchestrator operational resilience and Gate A/B automation
+    increments:
+    - slug: feed_schedule_audit_visibility
+      title: Per-family feed schedule audit visibility and bounded redraft telemetry
+      use_case_id: UC-PLT-139
+      feature_set_id: PLT-FS-90
+      feature_id: PLT-F189
+      happy_scenario: Per-family feed schedule status reports active interval, overlap
+        policy, and last tick outcome
+      negative_scenario: Missing chief workflow loop reports chief_workflow_not_running
+        without failing the schedule
+      cosmic_fps:
+      - name: Schedule status snapshot
+        e: 1
+        r: 2
+        w: 0
+        x: 1
+      - name: Missing loop guard reporting
+        e: 1
+        r: 1
+        w: 1
+        x: 1
+      band: S2
+      story_points: 3
+    - slug: debt_escalated_t4_rework_routing
+      title: Debt-escalated T4 rework routing with Gemini neon xhigh verification
+      use_case_id: UC-PLT-139
+      feature_set_id: PLT-FS-90
+      feature_id: PLT-F189
+      happy_scenario: Family work item carrying open Gate B debt escalates to T4 gemini-4-neon-xhigh
+        with xhigh effort
+      negative_scenario: Unscored legacy order without band or routing decision is
+        skipped fail-closed without blocking the feed
+      cosmic_fps:
+      - name: Debt-escalated T4 routing
+        e: 1
+        r: 2
+        w: 1
+        x: 1
+      - name: Fail-closed unscored order skip
+        e: 1
+        r: 1
+        w: 0
+        x: 1
+      band: S3
+      story_points: 5
+  DEN:
+    repo: COPUR/daily-ev-news-agent
+    workspace_rel: DEN/daily-ev-news-agent
+    kaneo_project: DEN
+    repo_language: typescript
+    family_namespace: fam-den
+    ba_role: business-architect
+    feature_dir: nodejs/tests/features/den
+    choreography_ref: docs/README.md
+    mandate_ref: Daily EV news ingestion, curation, guardrails, and publishing choreography
+    mvp_track: Automated EV news pipeline quality and safe publishing
+    increments:
+    - slug: ev_news_source_dedup_guard
+      title: EV news source deduplication and guardrail citation check
+      use_case_id: UC-NEWS-02
+      feature_set_id: DEN-FS-02
+      feature_id: DEN-F02
+      happy_scenario: Curated EV news digest publishes unique articles with verified
+        source URLs
+      negative_scenario: Duplicate or unverified source URL is quarantined before
+        publishing
+      cosmic_fps:
+      - name: Source URL deduplication
+        e: 1
+        r: 2
+        w: 1
+        x: 1
+      - name: Citation guardrail quarantine
+        e: 1
+        r: 1
+        w: 1
+        x: 1
+      band: S2
+      story_points: 3
+    - slug: ev_news_feed_freshness_sla_guard
+      title: EV news feed freshness SLA check and stale-article suppression
+      use_case_id: UC-NEWS-02
+      feature_set_id: DEN-FS-02
+      feature_id: DEN-F02
+      happy_scenario: Daily EV news digest selects only articles within the configured
+        freshness window with verified timestamps
+      negative_scenario: Stale or missing-timestamp EV news article is suppressed
+        with structured audit telemetry
+      cosmic_fps:
+      - name: Article freshness window filter
+        e: 1
+        r: 2
+        w: 1
+        x: 1
+      - name: Stale article suppression telemetry
+        e: 1
+        r: 1
+        w: 1
+        x: 1
+      band: S2
+      story_points: 3
+  CON:
+    repo: COPUR/EV_PnC_Consent_decision
+    workspace_rel: CON/EV_PnC_Consent_decision
+    kaneo_project: CON
+    repo_language: java
+    family_namespace: fam-con
+    ba_role: business-architect
+    feature_dir: e2e
+    choreography_ref: README.md
+    mandate_ref: Plug-and-Charge consent decision lifecycle, auditability, and policy
+      enforcement
+    mvp_track: Consent decision compliance and revocation safety
+    increments:
+    - slug: pnc_consent_revocation_audit
+      title: PnC consent revocation idempotency and immutable audit trail
+      use_case_id: UC-EV-04
+      feature_set_id: CON-FS-04
+      feature_id: CON-F12
+      happy_scenario: Driver revokes active PnC consent and downstream charging authorization
+        stops immediately
+      negative_scenario: Revocation request for an already revoked consent returns
+        idempotent rejection without corrupting audit ledger
+      cosmic_fps:
+      - name: Consent revocation command
+        e: 1
+        r: 2
+        w: 2
+        x: 1
+      - name: Idempotent revocation rejection
+        e: 1
+        r: 1
+        w: 0
+        x: 1
+      band: S2
+      story_points: 3
+    - slug: pnc_consent_expiry_enforcement_audit
+      title: PnC consent expiry boundary enforcement and charging denial audit
+      use_case_id: UC-EV-04
+      feature_set_id: CON-FS-04
+      feature_id: CON-F12
+      happy_scenario: Active PnC consent within validity window authorizes Plug-and-Charge
+        session and records audit entry
+      negative_scenario: Expired PnC consent denies charging authorization fail-closed
+        and writes immutable audit record
+      cosmic_fps:
+      - name: Consent expiry boundary evaluation
+        e: 1
+        r: 2
+        w: 1
+        x: 1
+      - name: Expired consent denial audit
+        e: 1
+        r: 1
+        w: 1
+        x: 1
+      band: S2
+      story_points: 3
+  OPF:
+    repo: COPUR/OPF_Agentive_Platform_V4
+    workspace_rel: OPF/OPF_Agentive_Platform_V4
+    kaneo_project: OPF
+    repo_language: java
+    family_namespace: fam-opf
+    ba_role: business-architect
+    feature_dir: opf
+    choreography_ref: docs/system_architecture_v4.md
+    mandate_ref: Open Finance agentive platform consent, account, and payment journeys
+    mvp_track: Open Finance BIAN-aligned service domain delivery
+    increments:
+    - slug: opf_consent_scope_enforcement
+      title: Open Finance consent scope validation and fail-closed token enforcement
+      use_case_id: UC-OPF-03
+      feature_set_id: OPF-FS-03
+      feature_id: OPF-F11
+      happy_scenario: Authorized TPP reads account balances within granted consent
+        scope and validity window
+      negative_scenario: Request exceeding granted consent scope or expired consent
+        is rejected with HTTP 403 and audited
+      cosmic_fps:
+      - name: Consent scope authorization check
+        e: 1
+        r: 2
+        w: 1
+        x: 1
+      - name: Out-of-scope rejection and audit
+        e: 1
+        r: 1
+        w: 1
+        x: 1
+      band: S3
+      story_points: 3
+    - slug: opf_payment_initiation_consent_binding
+      title: Open Finance payment initiation consent binding and replay protection
+      use_case_id: UC-OPF-03
+      feature_set_id: OPF-FS-03
+      feature_id: OPF-F11
+      happy_scenario: Authorized payment initiation binds to active single-use consent
+        and records idempotent payment receipt
+      negative_scenario: Replayed or mismatched payment initiation consent is rejected
+        fail-closed with HTTP 403 and audit trail
+      cosmic_fps:
+      - name: Payment consent binding verification
+        e: 1
+        r: 2
+        w: 1
+        x: 1
+      - name: Consent replay rejection and audit
+        e: 1
+        r: 1
+        w: 1
+        x: 1
+      band: S3
+      story_points: 5
+  MSF:
+    repo: COPUR/MasruFi_Framework
+    workspace_rel: MSF/MasruFi_Framework
+    kaneo_project: MSF
+    repo_language: java
+    family_namespace: fam-msf
+    ba_role: business-architect
+    feature_dir: src/test/resources/features/msf
+    choreography_ref: docs/architecture/README.md
+    mandate_ref: Islamic finance framework core domain contracts and compliance workflows
+    mvp_track: Sharia-compliant financial product orchestration
+    increments:
+    - slug: murabaha_profit_rate_disclosure
+      title: Murabaha contract profit-rate disclosure and Sharia compliance gate
+      use_case_id: UC-MSF-07
+      feature_set_id: MSF-FS-07
+      feature_id: MSF-F08
+      happy_scenario: Murabaha contract records cost, markup, and total price immutably
+        before customer acceptance
+      negative_scenario: Contract with mutable post-acceptance markup or missing asset
+        ownership fails Sharia compliance validation
+      cosmic_fps:
+      - name: Murabaha pricing disclosure persistence
+        e: 1
+        r: 1
+        w: 2
+        x: 1
+      - name: Sharia compliance violation rejection
+        e: 1
+        r: 1
+        w: 1
+        x: 1
+      band: S2
+      story_points: 3
+    - slug: murabaha_asset_ownership_verification_gate
+      title: Murabaha pre-sale asset ownership verification and Sharia audit log
+      use_case_id: UC-MSF-07
+      feature_set_id: MSF-FS-07
+      feature_id: MSF-F08
+      happy_scenario: Murabaha sale executes only after institution asset ownership
+        receipt is verified and persisted
+      negative_scenario: Sale attempt without verified prior ownership receipt is
+        rejected fail-closed by Sharia compliance gate
+      cosmic_fps:
+      - name: Asset ownership receipt check
+        e: 1
+        r: 2
+        w: 1
+        x: 1
+      - name: Unowned asset sale rejection
+        e: 1
+        r: 1
+        w: 1
+        x: 1
+      band: S2
+      story_points: 3
+  LEND:
+    repo: COPUR/enhanced-loan-management
+    workspace_rel: LEND/enhanced-loan-management
+    kaneo_project: ELMS
+    repo_language: java
+    family_namespace: fam-lend
+    ba_role: business-architect
+    feature_dir: src/test/resources/features/lend
+    choreography_ref: docs/architecture/README.md
+    mandate_ref: Lending origination, underwriting, disbursement, and servicing choreography
+    mvp_track: Enhanced loan management MVP domain increments
+    increments:
+    - slug: loan_disbursement_idempotency_guard
+      title: Loan disbursement idempotency guard and ledger reconciliation
+      use_case_id: UC-LN-01
+      feature_set_id: LEND-FS-01
+      feature_id: LEND-F08
+      happy_scenario: Approved loan disburses principal once with idempotency key
+        and balanced double-entry ledger posting
+      negative_scenario: Duplicate disbursement request with same idempotency key
+        returns original receipt without double payout
+      cosmic_fps:
+      - name: Idempotent disbursement execution
+        e: 1
+        r: 2
+        w: 2
+        x: 1
+      - name: Duplicate disbursement replay guard
+        e: 1
+        r: 1
+        w: 0
+        x: 1
+      band: S2
+      story_points: 3
+    - slug: loan_repayment_schedule_reconciliation_guard
+      title: Loan repayment schedule reconciliation and principal-interest balance
+        check
+      use_case_id: UC-LN-01
+      feature_set_id: LEND-FS-01
+      feature_id: LEND-F08
+      happy_scenario: Repayment allocation splits principal and interest accurately
+        and reconciles remaining loan balance
+      negative_scenario: Overpayment or negative balance drift triggers fail-closed
+        reconciliation rejection without mutating ledger
+      cosmic_fps:
+      - name: Repayment principal-interest split
+        e: 1
+        r: 2
+        w: 2
+        x: 1
+      - name: Balance drift reconciliation guard
+        e: 1
+        r: 1
+        w: 0
+        x: 1
+      band: S2
+      story_points: 3
+  CBDC:
+    repo: COPUR/enterprise-loan-management-system
+    workspace_rel: LEND/enterprise-loan-management-system
+    kaneo_project: ELMS
+    repo_language: java
+    family_namespace: fam-cbdc
+    ba_role: business-architect
+    feature_dir: amanahfi-platform/cbdc-journeys/src/test/resources/features
+    choreography_ref: docs/architecture/README.md
+    mandate_ref: Digital currency settlement, escrow sweep-back, and liquidity controls
+    mvp_track: CBDC settlement and compliance orchestration
+    increments:
+    - slug: cbdc_settlement_sweep_back
+      title: CBDC settlement timeout sweep-back and reconciliation
+      use_case_id: UC-CB-03
+      spec_status: spec_missing
+      spec_missing_reason: >-
+        UC-CB-03 has no feature specification defining its feature set and feature IDs.
+        ELMS-FS-23 and ELMS-F23 belong to UC-ELMS-23 and must not be used for this use case.
+      feature_set_id: null
+      feature_id: null
+      happy_scenario: Cross-border CBDC settlement finalizes atomically within liquidity
+        window and records settlement receipt
+      negative_scenario: Timed-out settlement triggers compensating sweep-back to
+        origin wallet without balance drift
+      cosmic_fps:
+      - name: Atomic CBDC settlement posting
+        e: 1
+        r: 2
+        w: 2
+        x: 1
+      - name: Timeout sweep-back compensation
+        e: 1
+        r: 1
+        w: 2
+        x: 1
+      band: S3
+      story_points: 5
+  PLT-BA:
+    repo: COPUR/fintechbankx-platform-observability-sre-operations
+    workspace_rel: PLT/fbx-obs-sre
+    kaneo_project: PLT
+    repo_language: python
+    family_namespace: fam-plt-ba
+    ba_role: business-architect
+    feature_dir: tests/features/plt-ba
+    choreography_ref: docs/README.md
+    mandate_ref: Platform business architecture, service objectives, and operational recovery
+    mvp_track: Platform architecture reliability and service ownership
+    spec_source: orchestrator
+    spec_source_path: docs/architecture/ba-backlog/plt-ba.feature
+    continuous_backlog: true
+    stage_generated_specs: true
+    increments:
+    - slug: plt_ba_service_slo_ownership
+      title: Platform service objective ownership and recovery documentation
+      use_case_id: UC-BA-01
+      feature_set_id: BA-FS-01
+      feature_id: BA-F01
+      happy_scenario: Each platform service objective identifies its owning role, measurement, and recovery
+        runbook
+      negative_scenario: A service objective without an owner or recovery runbook is reported as an architecture
+        gap
+      cosmic_fps:
+      - name: Read and record architecture evidence
+        e: 1
+        r: 2
+        w: 1
+        x: 1
+      - name: Report missing architecture evidence
+        e: 1
+        r: 1
+        w: 0
+        x: 1
+      band: S2
+      story_points: 3
+    - slug: plt_ba_platform_failure_modes
+      title: Platform failure mode and business continuity architecture review
+      use_case_id: UC-BA-01
+      feature_set_id: BA-FS-01
+      feature_id: BA-F01
+      happy_scenario: Platform failure modes are linked to business impact, detection signals, and recovery
+        procedures
+      negative_scenario: A failure mode without detection or recovery evidence is recorded as an architecture
+        gap
+      cosmic_fps:
+      - name: Read and record architecture evidence
+        e: 1
+        r: 2
+        w: 1
+        x: 1
+      - name: Report missing architecture evidence
+        e: 1
+        r: 1
+        w: 0
+        x: 1
+      band: S2
+      story_points: 3
+    - slug: plt_ba_observability_traceability
+      title: Platform observability requirements traceability
+      use_case_id: UC-BA-01
+      feature_set_id: BA-FS-01
+      feature_id: BA-F01
+      happy_scenario: Observability requirements trace from business capability to service indicators and
+        alerts
+      negative_scenario: An observability requirement without a source or indicator is reported as incomplete
+      cosmic_fps:
+      - name: Read and record architecture evidence
+        e: 1
+        r: 2
+        w: 1
+        x: 1
+      - name: Report missing architecture evidence
+        e: 1
+        r: 1
+        w: 0
+        x: 1
+      band: S2
+      story_points: 3
+  BDAT-BA:
+    repo: COPUR/fintechbankx-governance-architecture-enablement-enterprise-architecture
+    workspace_rel: PLT/fbx-ea
+    kaneo_project: PLT
+    repo_language: python
+    family_namespace: fam-bdat-ba
+    ba_role: business-architect
+    feature_dir: tests/features/bdat-ba
+    choreography_ref: docs/README.md
+    mandate_ref: Business, Data, Application and Technology architecture alignment across banking capabilities
+    mvp_track: Cross-domain banking business architecture
+    spec_source: orchestrator
+    spec_source_path: docs/architecture/ba-backlog/bdat-ba.feature
+    continuous_backlog: true
+    stage_generated_specs: true
+    increments:
+    - slug: bdat_ba_capability_service_traceability
+      title: Banking capability to service catalog traceability
+      use_case_id: UC-BDAT-01
+      feature_set_id: BDAT-FS-01
+      feature_id: BDAT-F01
+      happy_scenario: Each banking business capability is linked to its supporting services and owning domain
+      negative_scenario: A banking capability without a supporting service or owner is reported as a traceability
+        gap
+      cosmic_fps:
+      - name: Read and record architecture evidence
+        e: 1
+        r: 2
+        w: 1
+        x: 1
+      - name: Report missing architecture evidence
+        e: 1
+        r: 1
+        w: 0
+        x: 1
+      band: S2
+      story_points: 3
+    - slug: bdat_ba_business_data_ownership
+      title: Banking business entity and data ownership alignment
+      use_case_id: UC-BDAT-01
+      feature_set_id: BDAT-FS-01
+      feature_id: BDAT-F01
+      happy_scenario: Each business entity has one authoritative data owner and documented consuming domains
+      negative_scenario: Conflicting or missing data ownership is reported with the affected business entity
+      cosmic_fps:
+      - name: Read and record architecture evidence
+        e: 1
+        r: 2
+        w: 1
+        x: 1
+      - name: Report missing architecture evidence
+        e: 1
+        r: 1
+        w: 0
+        x: 1
+      band: S2
+      story_points: 3
+    - slug: bdat_ba_service_continuity_catalog
+      title: Banking service continuity requirements catalog
+      use_case_id: UC-BDAT-01
+      feature_set_id: BDAT-FS-01
+      feature_id: BDAT-F01
+      happy_scenario: Critical banking services document business continuity requirements and dependencies
+      negative_scenario: A critical banking service without continuity requirements is reported as an architecture
+        gap
+      cosmic_fps:
+      - name: Read and record architecture evidence
+        e: 1
+        r: 2
+        w: 1
+        x: 1
+      - name: Report missing architecture evidence
+        e: 1
+        r: 1
+        w: 0
+        x: 1
+      band: S2
+      story_points: 3

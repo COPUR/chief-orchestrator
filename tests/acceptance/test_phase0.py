@@ -71,7 +71,7 @@ def test_a2_resume_after_worker_kill_and_temporal_restart(worker):
     wid, run_id = asyncio.run(start())
     time.sleep(5)
     accworker.kill_tracked(ACC_PIDFILE)
-    acctemporal.restart()   # the acceptance container only; refuses the live one (Ali approved 9 Dec 2026 11:16 Dubai)
+    acctemporal.restart()   # the acceptance container only; refuses the live one (the owner approved 9 Dec 2026 11:16)
     time.sleep(20)  # stall timer fires while nobody is polling
     accworker.start()
 

@@ -1,4 +1,4 @@
-"""Functional (9 Dec 2026, Ali's decision 3): the 'command' runner really re-runs the inherited suite in a worktree of the
+"""Functional (9 Dec 2026, the owner's decision 3): the 'command' runner really re-runs the inherited suite in a worktree of the
 package source SHA, through the global slot limiter, waiting while mac_guard defers. It is the default for verification;
 the manifest runner is only a labelled pre-check."""
 import json, pathlib, sys, time

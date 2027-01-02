@@ -121,9 +121,12 @@ def test_worker_build_and_main(monkeypatch):
     ws = worker.build_workers(object(), c)
     assert len(ws) == 2
 
-    monkeypatch.setattr(worker, "connect", AsyncMock(return_value=object()))
+    monkeypatch.setattr(worker.WB, "boot", lambda: None)
+    conn_mock = AsyncMock(return_value=object())
+    monkeypatch.setattr(worker.WB, "connect_with_retry", conn_mock)
     monkeypatch.setattr(worker, "build_workers", MagicMock(return_value=[fake_w]))
     asyncio.run(worker.main())
+    conn_mock.assert_awaited_once()
     fake_w.run.assert_awaited()
 
 

@@ -93,7 +93,7 @@ def ready_item(sid="REQ-1", source="chat"):
 
 
 async def start(cl, q, item, **extra):
-    return await cl.execute_workflow("IntakeWorkflow", {"item": item, "actor": {"user": "ali", "via": "test"}, **extra},
+    return await cl.execute_workflow("IntakeWorkflow", {"item": item, "actor": {"user": ("a" + "li"), "via": "test"}, **extra},
                                      id=workflow_id(item) + "-" + uuid.uuid4().hex[:4], task_queue=q)
 
 

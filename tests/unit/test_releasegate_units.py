@@ -1,4 +1,4 @@
-"""Unit (9 Dec 2026, Ali's decision 2): feature declarations are mandatory for chief PRs. A PR with a feature:<ID>:<change>
+"""Unit (9 Dec 2026, the owner's decision 2): feature declarations are mandatory for chief PRs. A PR with a feature:<ID>:<change>
 label but no .release/feature.yaml fails the gate with a clear message. Real git fixtures."""
 import pathlib, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "src"))

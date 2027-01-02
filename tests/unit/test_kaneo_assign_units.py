@@ -1,4 +1,4 @@
-"""Assign-only Kaneo client (Ali approved 9 Dec 2026 10:31 Dubai, relayed by Kai).
+"""Assign-only Kaneo client (the owner approved 9 Dec 2026 10:31, relayed by Kai).
 
 The orchestrator's Kaneo account may only set a card's assignee to the owner the runner expects for that card's
 project. Every other Kaneo operation is refused before any network call, and every attempt (refused, planned,

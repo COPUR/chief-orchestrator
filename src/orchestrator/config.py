@@ -1,4 +1,4 @@
-"""The ONE configuration loader (Ali's standing rule): defaults, the YAML file, CHIEF_* env overrides and validation
+"""The ONE configuration loader (the owner's standing rule): defaults, the YAML file, CHIEF_* env overrides and validation
 all live here. Every other module reads configuration through `cfg()` / `load()` only."""
 from __future__ import annotations
 import copy, os, pathlib, re
@@ -37,15 +37,41 @@ DEFAULTS = {
         "github_limit": 20,
         "io_budget": {"max_reads": 6, "max_writes": 0, "max_network_calls": 32, "max_latency_ms": 5000},
     },
-    "worker": {"queue": None},
+    "worker": {
+        "queue": None,
+        "connect": {"initial_s": 2, "factor": 2.0, "max_s": 60, "max_wait_s": 0},
+        "log": {"file": None, "max_bytes": 10 * 1024 * 1024, "keep": 3, "check_s": 30},
+    },
     "gemini_intake": {
         "enabled": False,
         "orders_dir": "~/grok-handover/orders",
     },
+    "vm_github": {
+        "token_helper": "/opt/agent-host/bin/gh-app-token.sh",
+        "credential_helper": "/opt/agent-host/bin/git-credential-ghapp",
+        "app_name": "linux-agent-host-pilot",
+        "installation_id": "196848969",
+    },
     "vm_dispatch": {
         "enabled": False,
         "script_path": "/opt/agent-host/bin/agy_dispatch.sh",
-        "families": ["DEN", "PLT", "CON", "MSF", "OPF", "CBDC", "LEND", "ELMS", "AGAP", "FBX", "XBF"],
+        "families": [
+            "ORCH",
+            "DEN",
+            "PLT",
+            "CON",
+            "MSF",
+            "OPF",
+            "CBDC",
+            "LEND",
+            "SMD",
+            "ELMS",
+            "AGAP",
+            "FBX",
+            "XBF",
+            "PLT-BA",
+            "BDAT-BA",
+        ],
         "timeout_s": 2700,
         "result_dir": "~/grok-handover/var/agy-results",
         "state_file": "var/vm_dispatch/idempotency.json",
@@ -70,8 +96,8 @@ DEFAULTS = {
                                 "compose_file": "compose.acceptance.yml", "startup_wait_s": 240,
                                 "lock_file": "~/grok-handover/locks/acceptance-temporal.lock", "lock_wait_s": 3600}},
     "repos": [],
-    # Multi-source intake (Ali, 9 Dec 2026 13:38 and 13:45 Dubai): ports and adapters for inputs (sources) and outputs
-    # (status write-back and report sinks). Every external adapter is OFF until Ali provides its credentials.
+    # Multi-source intake (the owner, 9 Dec 2026 13:38 and 13:45): ports and adapters for inputs (sources) and outputs
+    # (status write-back and report sinks). Every external adapter is OFF until the owner provides its credentials.
     "intake": {
         "queue": "intake", "dry_run": True, "store_dir": "var/intake",
         # Run the intake worker inside the worker process serving this queue (an approved launchd worker), instead of a
@@ -129,7 +155,7 @@ DEFAULTS = {
                                    "stakeholder_weekly": "report.stakeholder"},
                 # Roles of the local operator running `python -m orchestrator.intake.service report` on the host shell.
                 "local_operator_roles": ["report.engineering", "report.po", "report.stakeholder"]},
-    # Assign-only Kaneo client (Ali approved 9 Dec 2026 10:31 Dubai): the orchestrator account may only set a card's
+    # Assign-only Kaneo client (the owner approved 9 Dec 2026 10:31): the orchestrator account may only set a card's
     # assignee to the owner the runner expects for the card's project. Operations allowlist + owner check are enforced
     # in src/orchestrator/kaneo_assign.py. No API key here: it is read at call time from the orchestrator MCP container.
     "kaneo": {
@@ -140,7 +166,7 @@ DEFAULTS = {
             {"method": "GET", "path": "/api/task/{taskId}"},
             {"method": "PUT", "path": "/api/task/assignee/{taskId}"},
         ],
-        # Widened by Ali, 9 Dec 2026 15:31 Dubai (step C): list a configured project's cards, create cards, post comments and
+        # Widened by the owner, 9 Dec 2026 15:31 (step C): list a configured project's cards, create cards, post comments and
         # move a card's status. Active only with writes_enabled (off by default); configured projects only; every call audited.
         "writes_enabled": False,
         "list_page_limit": 100,     # Kaneo caps a list at 50 by default and at 100 per page
@@ -163,7 +189,7 @@ DEFAULTS = {
             "u1opi2ouhqw9sotunoks4yvy": {"project": "ORCH", "user_id": "Tq3D24XnERkORX6qhAVbgyasIDVzN4jq", "agent": "orchestrator-agent"},
         },
     },
-    # Chief registry + gateway (Ali, 9 Dec 2026 15:34 Dubai): chiefs onboard themselves; dispatch only to registered, healthy
+    # Chief registry + gateway (the owner, 9 Dec 2026 15:34): chiefs onboard themselves; dispatch only to registered, healthy
     # chiefs. A chief missing heartbeats for heartbeat_ttl_s is unhealthy: its card returns to the queue with an escalation.
     # Tokens: per-chief, SHA-256 hash only, in the vault secret named token_registry_secret.
     "chiefs": {
@@ -352,7 +378,7 @@ DEFAULTS = {
             "io_budget": {"max_reads": 2, "max_writes": 1, "max_network_calls": 0, "max_latency_ms": 200},
         },
         "stratified_eval": {
-            # Per-area regression threshold is TO BE DECIDED by Ali / Lead (None = fail-closed 0% regression until set)
+            # Per-area regression threshold is TO BE DECIDED by the owner / Lead (None = fail-closed 0% regression until set)
             "per_area_regression_threshold_pct": None,
             "min_gain_pct": 2.0,
             "min_change_request_recall": 0.6,
@@ -386,6 +412,205 @@ DEFAULTS = {
         "wipe_log": "var/decision-llm/wipe-audit.jsonl",
         "io_budget": {"max_reads": 10, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
     },
+    "export_manifest": {
+        "enabled": True,
+        "require_second_approver": False,
+        "signing_key_ref": "env:EXPORT_MANIFEST_SIGNING_KEY",
+        "key_version": "v1",
+        "audit_log": "var/decision-llm/export-manifest-audit.jsonl",
+        "manifest_filename": "export-manifest.signed.json",
+        "io_budget": {"max_reads": 32, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
+    },
+    "runtime_sovereignty": {
+        "enabled": True,
+        "enforce_on_training": False,
+        "require_dedicated_runtime": True,
+        "dedicated_project_id": "dm-sov-dedicated-prod",
+        "approved_regions": ["eu-west-1", "eu-central-1", "me-central-1"],
+        "required_sharing": "owner_only",
+        "allowed_owner_principals": ["owner-principal"],
+        "require_mfa": True,
+        "allowed_auth_methods": ["oauth2_mfa", "hardware_key_mfa", "oidc_pkce_mfa"],
+        "max_principals": 1,
+        "attestation_file": "var/decision-llm/runtime-attestation.json",
+        "audit_log": "var/decision-llm/runtime-sovereignty-audit.jsonl",
+        "io_budget": {"max_reads": 4, "max_writes": 2, "max_network_calls": 0, "max_latency_ms": 250},
+    },
+    "runtime_teardown": {
+        "enabled": True,
+        "require_zero_remaining_files": True,
+        "overwrite_passes": 1,
+        "activity_timeout_s": 120,
+        "retry_max_attempts": 3,
+        "staging_root": "var/decision-llm/ephemeral-staging",
+        "evidence_dir": "var/decision-llm/teardown-evidence",
+        "audit_log": "var/decision-llm/runtime-teardown-audit.jsonl",
+        "io_budget": {"max_reads": 8, "max_writes": 16, "max_network_calls": 0, "max_latency_ms": 500},
+    },
+    "sovereignty_audit": {
+        "enabled": True,
+        "store_file": "var/decision-llm/sovereignty-aaa-audit.jsonl",
+        "retention_days": 365,
+        "max_query_limit": 200,
+        "required_steps": ["access", "upload", "download", "teardown"],
+        "io_budget": {"max_reads": 8, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
+    },
+    "on_prem_training": {
+        "enabled": True,
+        "allow_install": False,
+        "owner_approval_status": "pending_owner_decision",
+        "max_payback_months": 18.0,
+        "min_vram_headroom_gib": 2.0,
+        "study_doc": "docs/adoption/dm-sov-07-on-premise-training-study.md",
+        "proposals_dir": "var/decision-llm/on-prem-proposals",
+        "audit_log": "var/decision-llm/on-prem-training-audit.jsonl",
+        "io_budget": {"max_reads": 6, "max_writes": 3, "max_network_calls": 0, "max_latency_ms": 500},
+    },
+    "cloud_anonymization_evidence": {
+        "enabled": True,
+        "allow_unproven_article_claims": False,
+        "required_controls": [
+            "secret_file_exclusion",
+            "exact_uploaded_file_list",
+            "transport_security",
+            "runtime_teardown",
+            "no_data_left_behind",
+            "owner_only_access",
+        ],
+        "evidence_doc": "docs/adoption/dm-sov-08-cloud-anonymization-evidence-pack.md",
+        "packs_dir": "var/decision-llm/cloud-evidence-packs",
+        "audit_log": "var/decision-llm/cloud-evidence-audit.jsonl",
+        "io_budget": {"max_reads": 6, "max_writes": 3, "max_network_calls": 0, "max_latency_ms": 500},
+    },
+    "federated_aggregation": {
+        "enabled": True,
+        "simulation_only": True,
+        "synthetic_data_only": True,
+        "allowed_partitions": ["AE", "TR"],
+        "min_partitions": 2,
+        "max_partitions": 8,
+        "max_lora_rank": 32,
+        "max_tensor_elements": 65536,
+        "max_synthetic_records_per_partition": 500,
+        "max_memory_bytes": 16 * 1024 * 1024,
+        "study_doc": "docs/adoption/dm-sov-10-federated-aggregation-prototype.md",
+        "runs_dir": "var/decision-llm/federated-aggregation",
+        "audit_log": "var/decision-llm/federated-aggregation-audit.jsonl",
+        "io_budget": {"max_reads": 12, "max_writes": 8, "max_network_calls": 0, "max_latency_ms": 500},
+    },
+    "in_country_replication": {
+        "enabled": True,
+        "require_synchronous_mode": True,
+        "forbid_cross_country_raw_replication": True,
+        "allowed_replication_modes": ["synchronous", "sync_quorum"],
+        "max_sync_lag_ms": 50,
+        "country_pairs": [
+            {
+                "country": "AE",
+                "site_a": {"node_id": "ae-dc1-primary", "country": "AE", "zone": "ae-north-1"},
+                "site_b": {"node_id": "ae-dc2-active", "country": "AE", "zone": "ae-south-1"},
+                "allowed_zones": ["ae-north-1", "ae-south-1"],
+            },
+            {
+                "country": "TR",
+                "site_a": {"node_id": "tr-dc1-primary", "country": "TR", "zone": "tr-west-1"},
+                "site_b": {"node_id": "tr-dc2-active", "country": "TR", "zone": "tr-central-1"},
+                "allowed_zones": ["tr-west-1", "tr-central-1"],
+            },
+        ],
+        "study_doc": "docs/adoption/dm-sov-11-in-country-replication-check.md",
+        "evidence_dir": "var/decision-llm/in-country-replication-evidence",
+        "audit_log": "var/decision-llm/in-country-replication-audit.jsonl",
+        "io_budget": {"max_reads": 8, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
+    },
+    "federated_two_country_design": {
+        "enabled": True,
+        "roadmap_only": True,
+        "forbid_running_claims": True,
+        "deployment_stop_order_active": True,
+        "allow_live_deployment": False,
+        "base_model_id": "Qwen/Qwen3.5-9B",
+        "countries": ["TR", "AE"],
+        "design_doc": "docs/adoption/dm-sov-09-federated-two-country-design.md",
+        "packs_dir": "var/decision-llm/federated-two-country-design",
+        "audit_log": "var/decision-llm/federated-two-country-design-audit.jsonl",
+        "io_budget": {"max_reads": 8, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
+    },
+    "article_polish_gate": {
+        "enabled": True,
+        "forbid_dates_and_times": True,
+        "forbid_unproven_done_claims": True,
+        "require_bidirectional_companion_links": True,
+        "publication_stop_order_active": True,
+        "allow_live_publication": False,
+        "allow_chief_dispatch": False,
+        "max_caption_words": 25,
+        "max_caption_chars": 180,
+        "min_key_takeaways": 3,
+        "polish_doc": "docs/adoption/dm-sov-14-article-polish-followups.md",
+        "reports_dir": "var/decision-llm/article-polish-reports",
+        "audit_log": "var/decision-llm/article-polish-audit.jsonl",
+        "io_budget": {"max_reads": 8, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
+    },
+    "rex_stack_blueprint": {
+        "enabled": True,
+        "docs_only": True,
+        "allow_open_firewall_ports": False,
+        "require_owner_approval_for_install": True,
+        "allow_install_execution": False,
+        "install_loop_started": False,
+        "validation_slice_name": "Chatlon",
+        "validation_stack": "java25-springboot-postgresql",
+        "decisions_required": ["D1", "D2", "D3", "D4", "D5"],
+        "blueprint_dir": "docs/blueprints/rex-tailscale-agy",
+        "packs_dir": "var/blueprints/rex-tailscale-agy",
+        "audit_log": "var/blueprints/rex-tailscale-agy-audit.jsonl",
+        "io_budget": {"max_reads": 16, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
+    },
+    "namespace_routing_migration": {
+        "enabled": True,
+        "archive_namespace": "agentops",
+        "agentops_read_only_archive": True,
+        "enforce_readable_workflow_ids": True,
+        "family_namespaces": {
+            "ORCH": "orch",
+            "PLT": "fam-plt",
+            "DEN": "fam-den",
+            "CON": "fam-con",
+            "OPF": "fam-opf",
+            "MSF": "fam-msf",
+            "LEND": "fam-lend",
+            "CBDC": "fam-cbdc",
+            "SMD": "fam-smd",
+            "XBF": "fam-xbf",
+            "PLT-BA": "fam-plt-ba",
+            "BDAT-BA": "fam-bdat-ba",
+        },
+        "ledger_dir": "var/namespace-migration/handoffs",
+        "audit_log": "var/namespace-migration/audit.jsonl",
+        "io_budget": {"max_reads": 8, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
+    },
+    "vm_dispatch_routing": {
+        "enabled": True,
+        "use_case_slug": "vm-chief-dispatch",
+        "feature_set_slug": "linux-agent-host",
+        "mvp_slug": "mvp-1",
+        "feature_slug": "agy-order-dispatch",
+        "version_slug": "v01",
+        "receipts_dir": "var/vm_dispatch/receipts",
+        "audit_log": "var/vm_dispatch/routing-audit.jsonl",
+        "io_budget": {"max_reads": 8, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
+    },
+    "vm_task_intake": {
+        "enabled": False,
+        "require_el_approval": True,
+        "gemini_cli_path": "/opt/agent-host/bin/agy",
+        "drafts_dir": "var/vm_task_intake/drafts",
+        "orders_dir": "var/vm_task_intake/orders",
+        "audit_log": "var/vm_task_intake/audit.jsonl",
+        "approval_wait_timeout_s": 3600,
+        "io_budget": {"max_reads": 8, "max_writes": 4, "max_network_calls": 0, "max_latency_ms": 500},
+    },
     "subagent_sweep": {
         "enabled": False,
         "stall_minutes": 30,
@@ -402,7 +627,7 @@ DEFAULTS = {
         "io_budget": {"max_reads": 200, "max_writes": 6, "max_network_calls": 0, "max_latency_ms": 2000},
     },
 }
-# Queues the intake worker may never use (Ali, 9 Dec 2026): the chiefs', the CVE rescan's, the release lanes', the steward's.
+# Queues the intake worker may never use (the owner, 9 Dec 2026): the chiefs', the CVE rescan's, the release lanes', the steward's.
 INTAKE_FORBIDDEN_QUEUES = ("security-cve", "release", "janitor")
 INTAKE_FORBIDDEN_PREFIXES = ("chief-",)
 AUDIENCES = ("engineering_daily", "po_weekly", "stakeholder_weekly")
@@ -448,8 +673,16 @@ def _apply_env(c, env):
     r = c["release"]
     r["store"] = env.get("CHIEF_RELEASE_STORE", r["store"]); r["file_dir"] = env.get("CHIEF_RELEASE_FILE_DIR", r["file_dir"])
     r["schema"] = env.get("CHIEF_RELEASE_SCHEMA", r["schema"]); r["var_dir"] = env.get("CHIEF_RELEASE_VAR_DIR", r["var_dir"])
+    if env.get("CHIEF_PG_CONTAINER"):
+        r["pg_container"] = env["CHIEF_PG_CONTAINER"]
+    if env.get("CHIEF_PG_DB"):
+        r["pg_db"] = env["CHIEF_PG_DB"]
+    if env.get("CHIEF_PG_USER"):
+        r["pg_user"] = env["CHIEF_PG_USER"]
     if env.get("CHIEF_QUEUE"):
         c["worker"]["queue"] = env["CHIEF_QUEUE"]
+    if env.get("CHIEF_LOG_FILE"):
+        c["worker"]["log"]["file"] = env["CHIEF_LOG_FILE"]
     if env.get("CHIEF_ACCEPTANCE_QUEUE"):
         c["acceptance"]["queue"] = env["CHIEF_ACCEPTANCE_QUEUE"]
     at = c["acceptance"]["temporal"]
@@ -492,9 +725,184 @@ def _apply_env(c, env):
                 c["decision_pipeline"]["stratified_eval"]["per_area_regression_threshold_pct"] = float(raw_thr)
             except ValueError:
                 raise ConfigError("CHIEF_EVAL_AREA_REGRESSION_PCT must be a float")
+    rs = c["runtime_sovereignty"]
+    if "CHIEF_RUNTIME_SOV_APPROVED_REGIONS" in env:
+        rs["approved_regions"] = [
+            tok.strip() for tok in str(env["CHIEF_RUNTIME_SOV_APPROVED_REGIONS"]).split(",") if tok.strip()
+        ]
+    if env.get("CHIEF_RUNTIME_SOV_PROJECT_ID"):
+        rs["dedicated_project_id"] = str(env["CHIEF_RUNTIME_SOV_PROJECT_ID"]).strip()
+    if "CHIEF_RUNTIME_SOV_OWNER_PRINCIPALS" in env:
+        rs["allowed_owner_principals"] = [
+            tok.strip() for tok in str(env["CHIEF_RUNTIME_SOV_OWNER_PRINCIPALS"]).split(",") if tok.strip()
+        ]
+    if env.get("CHIEF_RUNTIME_SOV_ATTESTATION_FILE"):
+        rs["attestation_file"] = str(env["CHIEF_RUNTIME_SOV_ATTESTATION_FILE"]).strip()
+    if env.get("CHIEF_RUNTIME_SOV_AUDIT_LOG"):
+        rs["audit_log"] = str(env["CHIEF_RUNTIME_SOV_AUDIT_LOG"]).strip()
+    rtd = c["runtime_teardown"]
+    if env.get("CHIEF_RUNTIME_TEARDOWN_STAGING_ROOT"):
+        rtd["staging_root"] = str(env["CHIEF_RUNTIME_TEARDOWN_STAGING_ROOT"]).strip()
+    if env.get("CHIEF_RUNTIME_TEARDOWN_EVIDENCE_DIR"):
+        rtd["evidence_dir"] = str(env["CHIEF_RUNTIME_TEARDOWN_EVIDENCE_DIR"]).strip()
+    if env.get("CHIEF_RUNTIME_TEARDOWN_AUDIT_LOG"):
+        rtd["audit_log"] = str(env["CHIEF_RUNTIME_TEARDOWN_AUDIT_LOG"]).strip()
+    sa = c["sovereignty_audit"]
+    if env.get("CHIEF_SOVEREIGNTY_AUDIT_STORE_FILE"):
+        sa["store_file"] = str(env["CHIEF_SOVEREIGNTY_AUDIT_STORE_FILE"]).strip()
+    if "CHIEF_SOVEREIGNTY_AUDIT_RETENTION_DAYS" in env:
+        sa["retention_days"] = _int(env, "CHIEF_SOVEREIGNTY_AUDIT_RETENTION_DAYS", sa["retention_days"])
+    if "CHIEF_SOVEREIGNTY_AUDIT_MAX_QUERY_LIMIT" in env:
+        sa["max_query_limit"] = _int(env, "CHIEF_SOVEREIGNTY_AUDIT_MAX_QUERY_LIMIT", sa["max_query_limit"])
+    opt = c["on_prem_training"]
+    if env.get("CHIEF_ONPREM_TRAINING_PROPOSALS_DIR"):
+        opt["proposals_dir"] = str(env["CHIEF_ONPREM_TRAINING_PROPOSALS_DIR"]).strip()
+    if env.get("CHIEF_ONPREM_TRAINING_AUDIT_LOG"):
+        opt["audit_log"] = str(env["CHIEF_ONPREM_TRAINING_AUDIT_LOG"]).strip()
+    if "CHIEF_ONPREM_TRAINING_MAX_PAYBACK_MONTHS" in env:
+        try:
+            opt["max_payback_months"] = float(env["CHIEF_ONPREM_TRAINING_MAX_PAYBACK_MONTHS"])
+        except ValueError:
+            raise ConfigError("CHIEF_ONPREM_TRAINING_MAX_PAYBACK_MONTHS must be a float")
+    if "CHIEF_ONPREM_TRAINING_ALLOW_INSTALL" in env:
+        raw_inst = str(env["CHIEF_ONPREM_TRAINING_ALLOW_INSTALL"]).strip().lower()
+        if raw_inst in ("1", "true", "yes", "on"):
+            opt["allow_install"] = True
+        elif raw_inst in ("0", "false", "no", "off"):
+            opt["allow_install"] = False
+        else:
+            raise ConfigError("CHIEF_ONPREM_TRAINING_ALLOW_INSTALL must be a boolean")
+    cae = c["cloud_anonymization_evidence"]
+    if env.get("CHIEF_CLOUD_EVIDENCE_PACKS_DIR"):
+        cae["packs_dir"] = str(env["CHIEF_CLOUD_EVIDENCE_PACKS_DIR"]).strip()
+    if env.get("CHIEF_CLOUD_EVIDENCE_AUDIT_LOG"):
+        cae["audit_log"] = str(env["CHIEF_CLOUD_EVIDENCE_AUDIT_LOG"]).strip()
+    fa = c["federated_aggregation"]
+    if env.get("CHIEF_FED_AGG_RUNS_DIR"):
+        fa["runs_dir"] = str(env["CHIEF_FED_AGG_RUNS_DIR"]).strip()
+    if env.get("CHIEF_FED_AGG_AUDIT_LOG"):
+        fa["audit_log"] = str(env["CHIEF_FED_AGG_AUDIT_LOG"]).strip()
+    if "CHIEF_FED_AGG_PARTITIONS" in env:
+        fa["allowed_partitions"] = [
+            tok.strip().upper() for tok in str(env["CHIEF_FED_AGG_PARTITIONS"]).split(",") if tok.strip()
+        ]
+    icr = c["in_country_replication"]
+    if env.get("CHIEF_IN_COUNTRY_REP_EVIDENCE_DIR"):
+        icr["evidence_dir"] = str(env["CHIEF_IN_COUNTRY_REP_EVIDENCE_DIR"]).strip()
+    if env.get("CHIEF_IN_COUNTRY_REP_AUDIT_LOG"):
+        icr["audit_log"] = str(env["CHIEF_IN_COUNTRY_REP_AUDIT_LOG"]).strip()
+    if "CHIEF_IN_COUNTRY_REP_MAX_SYNC_LAG_MS" in env:
+        icr["max_sync_lag_ms"] = _int(env, "CHIEF_IN_COUNTRY_REP_MAX_SYNC_LAG_MS", icr["max_sync_lag_ms"])
+    if "CHIEF_IN_COUNTRY_REP_TOPOLOGY_JSON" in env:
+        import json as _json
+
+        try:
+            parsed_pairs = _json.loads(str(env["CHIEF_IN_COUNTRY_REP_TOPOLOGY_JSON"]))
+        except _json.JSONDecodeError as exc:
+            raise ConfigError("CHIEF_IN_COUNTRY_REP_TOPOLOGY_JSON must be valid JSON") from exc
+        if not isinstance(parsed_pairs, list):
+            raise ConfigError("CHIEF_IN_COUNTRY_REP_TOPOLOGY_JSON must decode to a JSON list of country_pairs")
+        icr["country_pairs"] = parsed_pairs
+    fd = c["federated_two_country_design"]
+    if env.get("CHIEF_FED_DESIGN_PACKS_DIR"):
+        fd["packs_dir"] = str(env["CHIEF_FED_DESIGN_PACKS_DIR"]).strip()
+    if env.get("CHIEF_FED_DESIGN_AUDIT_LOG"):
+        fd["audit_log"] = str(env["CHIEF_FED_DESIGN_AUDIT_LOG"]).strip()
+    if "CHIEF_FED_DESIGN_STOP_ORDER_ACTIVE" in env:
+        raw_so = str(env["CHIEF_FED_DESIGN_STOP_ORDER_ACTIVE"]).strip().lower()
+        if raw_so in ("1", "true", "yes", "on"):
+            fd["deployment_stop_order_active"] = True
+        elif raw_so in ("0", "false", "no", "off"):
+            fd["deployment_stop_order_active"] = False
+        else:
+            raise ConfigError("CHIEF_FED_DESIGN_STOP_ORDER_ACTIVE must be a boolean")
+    if "CHIEF_FED_DESIGN_ALLOW_LIVE_DEPLOYMENT" in env:
+        raw_ld = str(env["CHIEF_FED_DESIGN_ALLOW_LIVE_DEPLOYMENT"]).strip().lower()
+        if raw_ld in ("1", "true", "yes", "on"):
+            fd["allow_live_deployment"] = True
+        elif raw_ld in ("0", "false", "no", "off"):
+            fd["allow_live_deployment"] = False
+        else:
+            raise ConfigError("CHIEF_FED_DESIGN_ALLOW_LIVE_DEPLOYMENT must be a boolean")
+    ap = c["article_polish_gate"]
+    if env.get("CHIEF_ARTICLE_POLISH_REPORTS_DIR"):
+        ap["reports_dir"] = str(env["CHIEF_ARTICLE_POLISH_REPORTS_DIR"]).strip()
+    if env.get("CHIEF_ARTICLE_POLISH_AUDIT_LOG"):
+        ap["audit_log"] = str(env["CHIEF_ARTICLE_POLISH_AUDIT_LOG"]).strip()
+    for env_key, cfg_key in (
+        ("CHIEF_ARTICLE_POLISH_STOP_ORDER_ACTIVE", "publication_stop_order_active"),
+        ("CHIEF_ARTICLE_POLISH_ALLOW_LIVE_PUBLICATION", "allow_live_publication"),
+        ("CHIEF_ARTICLE_POLISH_ALLOW_CHIEF_DISPATCH", "allow_chief_dispatch"),
+    ):
+        if env_key in env:
+            raw_val = str(env[env_key]).strip().lower()
+            if raw_val in ("1", "true", "yes", "on"):
+                ap[cfg_key] = True
+            elif raw_val in ("0", "false", "no", "off"):
+                ap[cfg_key] = False
+            else:
+                raise ConfigError(f"{env_key} must be a boolean")
+    rb = c["rex_stack_blueprint"]
+    if env.get("CHIEF_REX_BLUEPRINT_DIR"):
+        rb["blueprint_dir"] = str(env["CHIEF_REX_BLUEPRINT_DIR"]).strip()
+    if env.get("CHIEF_REX_BLUEPRINT_PACKS_DIR"):
+        rb["packs_dir"] = str(env["CHIEF_REX_BLUEPRINT_PACKS_DIR"]).strip()
+    if env.get("CHIEF_REX_BLUEPRINT_AUDIT_LOG"):
+        rb["audit_log"] = str(env["CHIEF_REX_BLUEPRINT_AUDIT_LOG"]).strip()
+    for env_key, cfg_key in (
+        ("CHIEF_REX_BLUEPRINT_REQUIRE_OWNER_APPROVAL", "require_owner_approval_for_install"),
+        ("CHIEF_REX_BLUEPRINT_ALLOW_INSTALL", "allow_install_execution"),
+    ):
+        if env_key in env:
+            raw_val = str(env[env_key]).strip().lower()
+            if raw_val in ("1", "true", "yes", "on"):
+                rb[cfg_key] = True
+            elif raw_val in ("0", "false", "no", "off"):
+                rb[cfg_key] = False
+            else:
+                raise ConfigError(f"{env_key} must be a boolean")
+    nm = c["namespace_routing_migration"]
+    if env.get("CHIEF_NS_MIGRATION_LEDGER_DIR"):
+        nm["ledger_dir"] = str(env["CHIEF_NS_MIGRATION_LEDGER_DIR"]).strip()
+    if env.get("CHIEF_NS_MIGRATION_AUDIT_LOG"):
+        nm["audit_log"] = str(env["CHIEF_NS_MIGRATION_AUDIT_LOG"]).strip()
+    if "CHIEF_NS_MIGRATION_ARCHIVE_READ_ONLY" in env:
+        raw_ro = str(env["CHIEF_NS_MIGRATION_ARCHIVE_READ_ONLY"]).strip().lower()
+        if raw_ro in ("1", "true", "yes", "on"):
+            nm["agentops_read_only_archive"] = True
+        elif raw_ro in ("0", "false", "no", "off"):
+            nm["agentops_read_only_archive"] = False
+        else:
+            raise ConfigError("CHIEF_NS_MIGRATION_ARCHIVE_READ_ONLY must be a boolean")
+    vdr = c["vm_dispatch_routing"]
+    if env.get("CHIEF_VM_DISPATCH_RECEIPTS_DIR"):
+        vdr["receipts_dir"] = str(env["CHIEF_VM_DISPATCH_RECEIPTS_DIR"]).strip()
+    if env.get("CHIEF_VM_DISPATCH_AUDIT_LOG"):
+        vdr["audit_log"] = str(env["CHIEF_VM_DISPATCH_AUDIT_LOG"]).strip()
+    vti = c["vm_task_intake"]
+    if "CHIEF_VM_TASK_INTAKE_ENABLED" in env:
+        raw_vti = str(env["CHIEF_VM_TASK_INTAKE_ENABLED"]).strip().lower()
+        if raw_vti in ("1", "true", "yes", "on"):
+            vti["enabled"] = True
+        elif raw_vti in ("0", "false", "no", "off"):
+            vti["enabled"] = False
+        else:
+            raise ConfigError("CHIEF_VM_TASK_INTAKE_ENABLED must be a boolean")
+    if env.get("CHIEF_VM_TASK_INTAKE_DRAFTS_DIR"):
+        vti["drafts_dir"] = str(env["CHIEF_VM_TASK_INTAKE_DRAFTS_DIR"]).strip()
+    if env.get("CHIEF_VM_TASK_INTAKE_ORDERS_DIR"):
+        vti["orders_dir"] = str(env["CHIEF_VM_TASK_INTAKE_ORDERS_DIR"]).strip()
+    if env.get("CHIEF_VM_TASK_INTAKE_AUDIT_LOG"):
+        vti["audit_log"] = str(env["CHIEF_VM_TASK_INTAKE_AUDIT_LOG"]).strip()
 
 
 def _validate(c):
+    if "ev_pnc" in c:
+        from .ev_pnc_registry import registry_errors
+
+        problems = registry_errors(c)
+        if problems:
+            raise ConfigError("ev_pnc registry: " + "; ".join(problems))
     w = c["web"]
     if w["host"] not in LOOPBACK:
         raise ConfigError("web.host must be a loopback address")
@@ -514,6 +922,12 @@ def _validate(c):
         raise ConfigError("release.export_file must be a relative path inside the repo")
     if c["limiter"]["wait_s"] < 0 or c["limiter"]["poll_s"] < 1:
         raise ConfigError("limiter.wait_s must be >= 0 and limiter.poll_s >= 1")
+    wc = c["worker"]["connect"]
+    if wc["initial_s"] <= 0 or wc["factor"] < 1.0 or wc["max_s"] < wc["initial_s"] or wc["max_wait_s"] < 0:
+        raise ConfigError("worker.connect settings are unsafe")
+    wl = c["worker"]["log"]
+    if wl["max_bytes"] < 1024 or wl["keep"] < 0 or wl["check_s"] <= 0:
+        raise ConfigError("worker.log settings are unsafe")
     _validate_acceptance_temporal(c)
     _validate_intake(c)
     _validate_live(c)
@@ -524,6 +938,20 @@ def _validate(c):
     _validate_decision_pipeline(c)
     _validate_arena(c)
     _validate_anonymization(c)
+    _validate_export_manifest(c)
+    _validate_runtime_sovereignty(c)
+    _validate_runtime_teardown(c)
+    _validate_sovereignty_audit(c)
+    _validate_on_prem_training(c)
+    _validate_cloud_anonymization_evidence(c)
+    _validate_federated_aggregation(c)
+    _validate_in_country_replication(c)
+    _validate_federated_two_country_design(c)
+    _validate_article_polish_gate(c)
+    _validate_rex_stack_blueprint(c)
+    _validate_namespace_routing_migration(c)
+    _validate_vm_dispatch_routing(c)
+    _validate_vm_task_intake(c)
     _validate_subagent_sweep(c)
     seen = set()
     for r in c["repos"]:
@@ -569,7 +997,7 @@ def _validate_acceptance_temporal(c):
 
 
 def _validate_live(c):
-    """Per-family live flag (Ali, 9 Dec 2026 15:31 Dubai): only an enabled repo may be live; chiefs + Kaneo writes sane."""
+    """Per-family live flag (the owner, 9 Dec 2026 15:31): only an enabled repo may be live; chiefs + Kaneo writes sane."""
     for r in c["repos"]:
         _req(isinstance(r.get("live", False), bool), f"repos.{r.get('slug')}.live must be true or false")
         _req(not r.get("live") or r.get("enabled") is True, f"repos.{r.get('slug')}: live needs enabled")
@@ -763,6 +1191,628 @@ def _validate_anonymization(c):
          "anonymization.io_budget.max_network_calls must be 0")
 
 
+def _validate_export_manifest(c):
+    em = c["export_manifest"]
+    _req(isinstance(em.get("enabled"), bool), "export_manifest.enabled must be true or false")
+    _req(isinstance(em.get("require_second_approver"), bool),
+         "export_manifest.require_second_approver must be true or false")
+    _req(isinstance(em.get("key_version"), str) and bool(em["key_version"].strip()),
+         "export_manifest.key_version must be non-empty string")
+    _req(isinstance(em.get("manifest_filename"), str) and bool(em["manifest_filename"].strip())
+         and "/" not in em["manifest_filename"],
+         "export_manifest.manifest_filename must be a bare filename")
+    ib = em["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(type(ib.get(k)) is int and ib[k] >= 1, f"export_manifest.io_budget.{k} must be integer >= 1")
+    _req(type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+         "export_manifest.io_budget.max_network_calls must be 0")
+
+
+_STRONG_RUNTIME_AUTH_METHODS = frozenset({"oauth2_mfa", "hardware_key_mfa", "oidc_pkce_mfa", "webauthn_mfa"})
+_REGION_ID_RE = re.compile(r"^[a-z]{2,6}-[a-z0-9-]+-[0-9]{1,2}$")
+
+
+def _validate_runtime_sovereignty(c):
+    rs = c["runtime_sovereignty"]
+    _req(isinstance(rs.get("enabled"), bool), "runtime_sovereignty.enabled must be true or false")
+    _req(isinstance(rs.get("enforce_on_training"), bool),
+         "runtime_sovereignty.enforce_on_training must be true or false")
+    _req(rs.get("require_dedicated_runtime") is True,
+         "runtime_sovereignty.require_dedicated_runtime must stay true")
+    _req(isinstance(rs.get("dedicated_project_id"), str)
+         and NAME_RE.match(rs["dedicated_project_id"].strip()) is not None,
+         "runtime_sovereignty.dedicated_project_id must be a safe non-empty project identifier")
+    regs = rs.get("approved_regions")
+    _req(isinstance(regs, list) and len(regs) >= 1
+         and all(isinstance(r, str) and _REGION_ID_RE.match(r.strip()) is not None for r in regs),
+         "runtime_sovereignty.approved_regions must be a non-empty list of valid region identifiers")
+    _req(rs.get("required_sharing") == "owner_only",
+         "runtime_sovereignty.required_sharing must be owner_only")
+    owners = rs.get("allowed_owner_principals")
+    _req(isinstance(owners, list) and len(owners) >= 1
+         and all(isinstance(p, str) and NAME_RE.match(p.strip()) is not None for p in owners),
+         "runtime_sovereignty.allowed_owner_principals must be a non-empty list of safe principal identifiers")
+    _req(rs.get("require_mfa") is True, "runtime_sovereignty.require_mfa must stay true")
+    methods = rs.get("allowed_auth_methods")
+    _req(isinstance(methods, list) and len(methods) >= 1
+         and all(isinstance(m, str) and m in _STRONG_RUNTIME_AUTH_METHODS for m in methods),
+         "runtime_sovereignty.allowed_auth_methods must contain only strong MFA authentication methods")
+    _req(type(rs.get("max_principals")) is int and rs["max_principals"] == 1,
+         "runtime_sovereignty.max_principals must be 1 for owner-only access")
+    ib = rs["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(type(ib.get(k)) is int and ib[k] >= 1, f"runtime_sovereignty.io_budget.{k} must be integer >= 1")
+    _req(type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+         "runtime_sovereignty.io_budget.max_network_calls must be 0")
+
+
+def _validate_runtime_teardown(c):
+    rt = c["runtime_teardown"]
+    _req(isinstance(rt.get("enabled"), bool), "runtime_teardown.enabled must be true or false")
+    _req(rt.get("require_zero_remaining_files") is True,
+         "runtime_teardown.require_zero_remaining_files must stay true")
+    _req(type(rt.get("overwrite_passes")) is int and 1 <= rt["overwrite_passes"] <= 5,
+         "runtime_teardown.overwrite_passes must be integer 1..5")
+    _req(type(rt.get("activity_timeout_s")) is int and 10 <= rt["activity_timeout_s"] <= 3600,
+         "runtime_teardown.activity_timeout_s must be integer 10..3600")
+    _req(type(rt.get("retry_max_attempts")) is int and 1 <= rt["retry_max_attempts"] <= 10,
+         "runtime_teardown.retry_max_attempts must be integer 1..10")
+    for pk in ("staging_root", "evidence_dir", "audit_log"):
+        _req(isinstance(rt.get(pk), str) and bool(rt[pk].strip()),
+             f"runtime_teardown.{pk} must be a non-empty path string")
+    ib = rt["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(type(ib.get(k)) is int and ib[k] >= 1, f"runtime_teardown.io_budget.{k} must be integer >= 1")
+    _req(type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+         "runtime_teardown.io_budget.max_network_calls must be 0")
+
+
+def _validate_sovereignty_audit(c):
+    sa = c["sovereignty_audit"]
+    _req(sa.get("enabled") is True, "sovereignty_audit.enabled must stay true for AAA data sovereignty")
+    _req(isinstance(sa.get("store_file"), str) and bool(sa["store_file"].strip()),
+         "sovereignty_audit.store_file must be a non-empty path string")
+    _req(type(sa.get("retention_days")) is int and 30 <= sa["retention_days"] <= 3650,
+         "sovereignty_audit.retention_days must be integer 30..3650")
+    _req(type(sa.get("max_query_limit")) is int and 1 <= sa["max_query_limit"] <= 1000,
+         "sovereignty_audit.max_query_limit must be integer 1..1000")
+    req_steps = sa.get("required_steps")
+    _req(isinstance(req_steps, list) and req_steps == ["access", "upload", "download", "teardown"],
+         "sovereignty_audit.required_steps must equal ['access', 'upload', 'download', 'teardown']")
+    ib = sa["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(type(ib.get(k)) is int and ib[k] >= 1, f"sovereignty_audit.io_budget.{k} must be integer >= 1")
+    _req(type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+         "sovereignty_audit.io_budget.max_network_calls must be 0")
+
+
+def _validate_on_prem_training(c):
+    opt = c["on_prem_training"]
+    _req(opt.get("enabled") is True, "on_prem_training.enabled must stay true for DM-SOV evaluation")
+    _req(isinstance(opt.get("allow_install"), bool), "on_prem_training.allow_install must be true or false")
+    status = opt.get("owner_approval_status")
+    _req(
+        status in ("pending_owner_decision", "approved_by_owner", "rejected_by_owner"),
+        "on_prem_training.owner_approval_status must be pending_owner_decision, approved_by_owner, or rejected_by_owner",
+    )
+    _req(
+        not opt["allow_install"] or status == "approved_by_owner",
+        "on_prem_training.allow_install requires owner_approval_status == 'approved_by_owner'",
+    )
+    mp = opt.get("max_payback_months")
+    _req(
+        type(mp) in (int, float) and 1.0 <= float(mp) <= 120.0,
+        "on_prem_training.max_payback_months must be a number in 1.0..120.0",
+    )
+    vh = opt.get("min_vram_headroom_gib")
+    _req(
+        type(vh) in (int, float) and 0.5 <= float(vh) <= 64.0,
+        "on_prem_training.min_vram_headroom_gib must be a number in 0.5..64.0",
+    )
+    for pk in ("study_doc", "proposals_dir", "audit_log"):
+        _req(isinstance(opt.get(pk), str) and bool(opt[pk].strip()), f"on_prem_training.{pk} must be a non-empty path string")
+    ib = opt["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(type(ib.get(k)) is int and ib[k] >= 1, f"on_prem_training.io_budget.{k} must be integer >= 1")
+    _req(
+        type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+        "on_prem_training.io_budget.max_network_calls must be 0",
+    )
+
+
+_REQUIRED_CLOUD_EVIDENCE_CONTROLS = [
+    "secret_file_exclusion",
+    "exact_uploaded_file_list",
+    "transport_security",
+    "runtime_teardown",
+    "no_data_left_behind",
+    "owner_only_access",
+]
+
+
+def _validate_cloud_anonymization_evidence(c):
+    cae = c["cloud_anonymization_evidence"]
+    _req(
+        cae.get("enabled") is True,
+        "cloud_anonymization_evidence.enabled must stay true for DM-SOV evidence governance",
+    )
+    _req(
+        cae.get("allow_unproven_article_claims") is False,
+        "cloud_anonymization_evidence.allow_unproven_article_claims must stay false",
+    )
+    _req(
+        isinstance(cae.get("required_controls"), list)
+        and cae["required_controls"] == _REQUIRED_CLOUD_EVIDENCE_CONTROLS,
+        "cloud_anonymization_evidence.required_controls must equal the 6 canonical DM-SOV 8/14 controls",
+    )
+    for pk in ("evidence_doc", "packs_dir", "audit_log"):
+        _req(
+            isinstance(cae.get(pk), str) and bool(cae[pk].strip()),
+            f"cloud_anonymization_evidence.{pk} must be a non-empty path string",
+        )
+    ib = cae["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(
+            type(ib.get(k)) is int and ib[k] >= 1,
+            f"cloud_anonymization_evidence.io_budget.{k} must be integer >= 1",
+        )
+    _req(
+        type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+        "cloud_anonymization_evidence.io_budget.max_network_calls must be 0",
+    )
+
+
+_PARTITION_CODE_RE = re.compile(r"^[A-Z]{2,8}$")
+
+
+def _validate_federated_aggregation(c):
+    fa = c["federated_aggregation"]
+    _req(
+        fa.get("enabled") is True,
+        "federated_aggregation.enabled must stay true for DM-SOV 10/14 prototype governance",
+    )
+    _req(
+        fa.get("simulation_only") is True,
+        "federated_aggregation.simulation_only must stay true (simulation only)",
+    )
+    _req(
+        fa.get("synthetic_data_only") is True,
+        "federated_aggregation.synthetic_data_only must stay true (synthetic data only)",
+    )
+    parts = fa.get("allowed_partitions")
+    _req(
+        isinstance(parts, list)
+        and len(parts) >= 2
+        and len(set(parts)) == len(parts)
+        and all(isinstance(p, str) and bool(_PARTITION_CODE_RE.match(p)) for p in parts),
+        "federated_aggregation.allowed_partitions must contain >= 2 distinct uppercase partition codes",
+    )
+    min_p = fa.get("min_partitions")
+    max_p = fa.get("max_partitions")
+    _req(
+        type(min_p) is int and type(max_p) is int and 2 <= min_p <= len(parts) and min_p <= max_p <= 32,
+        "federated_aggregation.min_partitions must be 2..len(allowed_partitions) and <= max_partitions",
+    )
+    _req(
+        type(fa.get("max_lora_rank")) is int and 1 <= fa["max_lora_rank"] <= 64,
+        "federated_aggregation.max_lora_rank must be integer 1..64",
+    )
+    _req(
+        type(fa.get("max_tensor_elements")) is int and 1 <= fa["max_tensor_elements"] <= 1048576,
+        "federated_aggregation.max_tensor_elements must be integer 1..1048576",
+    )
+    _req(
+        type(fa.get("max_synthetic_records_per_partition")) is int
+        and 1 <= fa["max_synthetic_records_per_partition"] <= 10000,
+        "federated_aggregation.max_synthetic_records_per_partition must be integer 1..10000",
+    )
+    _req(
+        type(fa.get("max_memory_bytes")) is int and 65536 <= fa["max_memory_bytes"] <= 256 * 1024 * 1024,
+        "federated_aggregation.max_memory_bytes must be integer 65536..268435456",
+    )
+    for pk in ("study_doc", "runs_dir", "audit_log"):
+        _req(
+            isinstance(fa.get(pk), str) and bool(fa[pk].strip()),
+            f"federated_aggregation.{pk} must be a non-empty path string",
+        )
+    ib = fa["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(
+            type(ib.get(k)) is int and ib[k] >= 1,
+            f"federated_aggregation.io_budget.{k} must be integer >= 1",
+        )
+    _req(
+        type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+        "federated_aggregation.io_budget.max_network_calls must be 0",
+    )
+
+
+_ISO_COUNTRY_RE = re.compile(r"^[A-Z]{2}$")
+_CANONICAL_SYNC_MODES = frozenset({"synchronous", "sync_quorum"})
+
+
+def _validate_in_country_replication(c):
+    icr = c["in_country_replication"]
+    _req(
+        icr.get("enabled") is True,
+        "in_country_replication.enabled must stay true for DM-SOV 11/14 governance",
+    )
+    _req(
+        icr.get("require_synchronous_mode") is True,
+        "in_country_replication.require_synchronous_mode must stay true",
+    )
+    _req(
+        icr.get("forbid_cross_country_raw_replication") is True,
+        "in_country_replication.forbid_cross_country_raw_replication must stay true",
+    )
+    modes = icr.get("allowed_replication_modes")
+    _req(
+        isinstance(modes, list)
+        and len(modes) >= 1
+        and all(isinstance(m, str) and m in _CANONICAL_SYNC_MODES for m in modes),
+        "in_country_replication.allowed_replication_modes must be a non-empty subset of synchronous modes",
+    )
+    _req(
+        type(icr.get("max_sync_lag_ms")) is int and 0 <= icr["max_sync_lag_ms"] <= 5000,
+        "in_country_replication.max_sync_lag_ms must be integer 0..5000",
+    )
+    pairs = icr.get("country_pairs")
+    _req(
+        isinstance(pairs, list) and len(pairs) >= 1,
+        "in_country_replication.country_pairs must be a non-empty list of active-active country pairs",
+    )
+    seen_countries: set[str] = set()
+    seen_nodes: set[str] = set()
+    seen_zones: set[str] = set()
+    for pair in pairs:
+        _req(isinstance(pair, dict), "in_country_replication.country_pairs entries must be mappings")
+        cc = str(pair.get("country") or "").strip()
+        _req(
+            bool(_ISO_COUNTRY_RE.match(cc)) and cc not in seen_countries,
+            "in_country_replication.country_pairs requires distinct 2-letter uppercase ISO country codes",
+        )
+        seen_countries.add(cc)
+        az = pair.get("allowed_zones")
+        _req(
+            isinstance(az, list)
+            and len(az) >= 2
+            and len(set(az)) == len(az)
+            and all(isinstance(z, str) and _REGION_ID_RE.match(z.strip()) is not None for z in az)
+            and seen_zones.isdisjoint(az),
+            f"in_country_replication.country_pairs[{cc}] allowed_zones must contain >= 2 distinct country-exclusive zones",
+        )
+        seen_zones.update(az)
+        sa = pair.get("site_a")
+        sb = pair.get("site_b")
+        _req(
+            isinstance(sa, dict) and isinstance(sb, dict),
+            f"in_country_replication.country_pairs[{cc}] requires site_a and site_b mappings",
+        )
+        for sk, site in (("site_a", sa), ("site_b", sb)):
+            nid = str(site.get("node_id") or "").strip()
+            sc = str(site.get("country") or "").strip()
+            sz = str(site.get("zone") or "").strip()
+            _req(
+                NAME_RE.match(nid) is not None and nid not in seen_nodes,
+                f"in_country_replication.country_pairs[{cc}].{sk}.node_id must be a unique safe identifier",
+            )
+            seen_nodes.add(nid)
+            _req(
+                sc == cc,
+                f"in_country_replication.country_pairs[{cc}].{sk}.country must stay inside country {cc!r}",
+            )
+            _req(
+                sz in az,
+                f"in_country_replication.country_pairs[{cc}].{sk}.zone must be in allowed_zones for {cc!r}",
+            )
+        _req(
+            str(sa["zone"]).strip() != str(sb["zone"]).strip(),
+            f"in_country_replication.country_pairs[{cc}] site_a and site_b must reside in distinct active-active zones",
+        )
+    for pk in ("study_doc", "evidence_dir", "audit_log"):
+        _req(
+            isinstance(icr.get(pk), str) and bool(icr[pk].strip()),
+            f"in_country_replication.{pk} must be a non-empty path string",
+        )
+    ib = icr["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(
+            type(ib.get(k)) is int and ib[k] >= 1,
+            f"in_country_replication.io_budget.{k} must be integer >= 1",
+        )
+    _req(
+        type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+        "in_country_replication.io_budget.max_network_calls must be 0",
+    )
+
+
+def _validate_federated_two_country_design(c):
+    fd = c["federated_two_country_design"]
+    _req(
+        fd.get("enabled") is True,
+        "federated_two_country_design.enabled must stay true for DM-SOV 9/14 governance",
+    )
+    _req(
+        fd.get("roadmap_only") is True,
+        "federated_two_country_design.roadmap_only must stay true (marked roadmap, nothing claimed as running)",
+    )
+    _req(
+        fd.get("forbid_running_claims") is True,
+        "federated_two_country_design.forbid_running_claims must stay true",
+    )
+    _req(
+        isinstance(fd.get("deployment_stop_order_active"), bool),
+        "federated_two_country_design.deployment_stop_order_active must be true or false",
+    )
+    _req(
+        isinstance(fd.get("allow_live_deployment"), bool),
+        "federated_two_country_design.allow_live_deployment must be true or false",
+    )
+    _req(
+        not fd["allow_live_deployment"] or fd["deployment_stop_order_active"] is False,
+        "federated_two_country_design.allow_live_deployment cannot be true while deployment_stop_order_active is true",
+    )
+    _req(
+        isinstance(fd.get("base_model_id"), str) and bool(fd["base_model_id"].strip()),
+        "federated_two_country_design.base_model_id must be a non-empty model identifier",
+    )
+    countries = fd.get("countries")
+    _req(
+        isinstance(countries, list)
+        and len(countries) >= 2
+        and len(set(countries)) == len(countries)
+        and all(isinstance(cc, str) and bool(_ISO_COUNTRY_RE.match(cc)) for cc in countries),
+        "federated_two_country_design.countries must contain >= 2 distinct 2-letter uppercase ISO country codes",
+    )
+    for pk in ("design_doc", "packs_dir", "audit_log"):
+        _req(
+            isinstance(fd.get(pk), str) and bool(fd[pk].strip()),
+            f"federated_two_country_design.{pk} must be a non-empty path string",
+        )
+    ib = fd["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(
+            type(ib.get(k)) is int and ib[k] >= 1,
+            f"federated_two_country_design.io_budget.{k} must be integer >= 1",
+        )
+    _req(
+        type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+        "federated_two_country_design.io_budget.max_network_calls must be 0",
+    )
+
+
+def _validate_article_polish_gate(c):
+    ap = c["article_polish_gate"]
+    _req(
+        ap.get("enabled") is True,
+        "article_polish_gate.enabled must stay true for DM-SOV 14/14 governance",
+    )
+    _req(
+        ap.get("forbid_dates_and_times") is True,
+        "article_polish_gate.forbid_dates_and_times must stay true",
+    )
+    _req(
+        ap.get("forbid_unproven_done_claims") is True,
+        "article_polish_gate.forbid_unproven_done_claims must stay true",
+    )
+    _req(
+        ap.get("require_bidirectional_companion_links") is True,
+        "article_polish_gate.require_bidirectional_companion_links must stay true",
+    )
+    for bk in ("publication_stop_order_active", "allow_live_publication", "allow_chief_dispatch"):
+        _req(isinstance(ap.get(bk), bool), f"article_polish_gate.{bk} must be true or false")
+    _req(
+        not ap["allow_live_publication"] or ap["publication_stop_order_active"] is False,
+        "article_polish_gate.allow_live_publication cannot be true while publication_stop_order_active is true",
+    )
+    _req(
+        not ap["allow_chief_dispatch"] or ap["publication_stop_order_active"] is False,
+        "article_polish_gate.allow_chief_dispatch cannot be true while publication_stop_order_active is true",
+    )
+    _req(
+        type(ap.get("max_caption_words")) is int and 5 <= ap["max_caption_words"] <= 50,
+        "article_polish_gate.max_caption_words must be integer 5..50",
+    )
+    _req(
+        type(ap.get("max_caption_chars")) is int and 40 <= ap["max_caption_chars"] <= 300,
+        "article_polish_gate.max_caption_chars must be integer 40..300",
+    )
+    _req(
+        type(ap.get("min_key_takeaways")) is int and 1 <= ap["min_key_takeaways"] <= 10,
+        "article_polish_gate.min_key_takeaways must be integer 1..10",
+    )
+    for pk in ("polish_doc", "reports_dir", "audit_log"):
+        _req(
+            isinstance(ap.get(pk), str) and bool(ap[pk].strip()),
+            f"article_polish_gate.{pk} must be a non-empty path string",
+        )
+    ib = ap["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(
+            type(ib.get(k)) is int and ib[k] >= 1,
+            f"article_polish_gate.io_budget.{k} must be integer >= 1",
+        )
+    _req(
+        type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+        "article_polish_gate.io_budget.max_network_calls must be 0",
+    )
+
+
+def _validate_rex_stack_blueprint(c):
+    rb = c["rex_stack_blueprint"]
+    _req(rb.get("enabled") is True, "rex_stack_blueprint.enabled must stay true for ORCH-79 governance")
+    _req(rb.get("docs_only") is True, "rex_stack_blueprint.docs_only must stay true")
+    _req(
+        rb.get("allow_open_firewall_ports") is False,
+        "rex_stack_blueprint.allow_open_firewall_ports must stay false (zero open firewall ports)",
+    )
+    _req(
+        rb.get("require_owner_approval_for_install") is True,
+        "rex_stack_blueprint.require_owner_approval_for_install must stay true",
+    )
+    _req(
+        isinstance(rb.get("allow_install_execution"), bool),
+        "rex_stack_blueprint.allow_install_execution must be true or false",
+    )
+    _req(
+        rb.get("install_loop_started") is False,
+        "rex_stack_blueprint.install_loop_started must stay false until owner approves D1-D5",
+    )
+    _req(
+        rb.get("validation_slice_name") == "Chatlon",
+        "rex_stack_blueprint.validation_slice_name must be 'Chatlon'",
+    )
+    _req(
+        rb.get("validation_stack") == "java25-springboot-postgresql",
+        "rex_stack_blueprint.validation_stack must be 'java25-springboot-postgresql'",
+    )
+    _req(
+        rb.get("decisions_required") == ["D1", "D2", "D3", "D4", "D5"],
+        "rex_stack_blueprint.decisions_required must be ['D1', 'D2', 'D3', 'D4', 'D5']",
+    )
+    for pk in ("blueprint_dir", "packs_dir", "audit_log"):
+        _req(
+            isinstance(rb.get(pk), str) and bool(rb[pk].strip()),
+            f"rex_stack_blueprint.{pk} must be a non-empty path string",
+        )
+    ib = rb["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(
+            type(ib.get(k)) is int and ib[k] >= 1,
+            f"rex_stack_blueprint.io_budget.{k} must be integer >= 1",
+        )
+    _req(
+        type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+        "rex_stack_blueprint.io_budget.max_network_calls must be 0",
+    )
+
+
+def _validate_namespace_routing_migration(c):
+    nm = c["namespace_routing_migration"]
+    _req(
+        nm.get("enabled") is True,
+        "namespace_routing_migration.enabled must stay true for ORCH-81 (ADR-027)",
+    )
+    _req(
+        nm.get("agentops_read_only_archive") is True,
+        "namespace_routing_migration.agentops_read_only_archive must stay true (owner 24 Dec 07:53)",
+    )
+    _req(
+        nm.get("enforce_readable_workflow_ids") is True,
+        "namespace_routing_migration.enforce_readable_workflow_ids must stay true",
+    )
+    arch_ns = nm.get("archive_namespace")
+    _req(
+        isinstance(arch_ns, str) and bool(_VALID_TEMPORAL_NS_RE.match(arch_ns)),
+        "namespace_routing_migration.archive_namespace must be a valid Temporal namespace",
+    )
+    fam_ns = nm.get("family_namespaces")
+    _req(
+        isinstance(fam_ns, dict) and len(fam_ns) >= 2,
+        "namespace_routing_migration.family_namespaces must be a non-empty mapping",
+    )
+    for fam, target_ns in fam_ns.items():
+        _req(
+            isinstance(fam, str)
+            and bool(fam.strip())
+            and isinstance(target_ns, str)
+            and bool(_VALID_TEMPORAL_NS_RE.match(target_ns))
+            and target_ns != arch_ns,
+            f"namespace_routing_migration.family_namespaces[{fam!r}] must be a valid dedicated namespace distinct from archive_namespace",
+        )
+    for pk in ("ledger_dir", "audit_log"):
+        _req(
+            isinstance(nm.get(pk), str) and bool(nm[pk].strip()),
+            f"namespace_routing_migration.{pk} must be a non-empty path string",
+        )
+    ib = nm["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(
+            type(ib.get(k)) is int and ib[k] >= 1,
+            f"namespace_routing_migration.io_budget.{k} must be integer >= 1",
+        )
+    _req(
+        type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+        "namespace_routing_migration.io_budget.max_network_calls must be 0",
+    )
+
+
+def _validate_vm_dispatch_routing(c):
+    vdr = c["vm_dispatch_routing"]
+    _req(
+        vdr.get("enabled") is True,
+        "vm_dispatch_routing.enabled must stay true for ORCH-82 governance",
+    )
+    slug_re = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
+    for sk in ("use_case_slug", "feature_set_slug", "feature_slug"):
+        _req(
+            isinstance(vdr.get(sk), str) and bool(slug_re.match(vdr[sk])),
+            f"vm_dispatch_routing.{sk} must be a lowercase hyphenated business slug",
+        )
+    _req(
+        isinstance(vdr.get("mvp_slug"), str) and bool(re.match(r"^mvp-[1-9][0-9]*$", vdr["mvp_slug"])),
+        "vm_dispatch_routing.mvp_slug must match 'mvp-<N>'",
+    )
+    _req(
+        isinstance(vdr.get("version_slug"), str) and bool(re.match(r"^v[0-9]{2,3}$", vdr["version_slug"])),
+        "vm_dispatch_routing.version_slug must match 'vNN'",
+    )
+    for pk in ("receipts_dir", "audit_log"):
+        _req(
+            isinstance(vdr.get(pk), str) and bool(vdr[pk].strip()),
+            f"vm_dispatch_routing.{pk} must be a non-empty path string",
+        )
+    ib = vdr["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(
+            type(ib.get(k)) is int and ib[k] >= 1,
+            f"vm_dispatch_routing.io_budget.{k} must be integer >= 1",
+        )
+    _req(
+        type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+        "vm_dispatch_routing.io_budget.max_network_calls must be 0",
+    )
+
+
+def _validate_vm_task_intake(c):
+    vti = c["vm_task_intake"]
+    _req(
+        type(vti.get("enabled")) is bool,
+        "vm_task_intake.enabled must be a boolean",
+    )
+    _req(
+        vti.get("require_el_approval") is True,
+        "vm_task_intake.require_el_approval must stay true for ORCH-84 EL validation gate",
+    )
+    cli_path = vti.get("gemini_cli_path")
+    _req(
+        isinstance(cli_path, str)
+        and cli_path.startswith("/")
+        and " " not in cli_path.strip()
+        and not cli_path.startswith("/Users/"),
+        "vm_task_intake.gemini_cli_path must be an absolute Linux VM executable path without spaces",
+    )
+    for pk in ("drafts_dir", "orders_dir", "audit_log"):
+        _req(
+            isinstance(vti.get(pk), str) and bool(vti[pk].strip()),
+            f"vm_task_intake.{pk} must be a non-empty path string",
+        )
+    _req(
+        type(vti.get("approval_wait_timeout_s")) is int and vti["approval_wait_timeout_s"] >= 1,
+        "vm_task_intake.approval_wait_timeout_s must be integer >= 1",
+    )
+    ib = vti["io_budget"]
+    for k in ("max_reads", "max_writes", "max_latency_ms"):
+        _req(
+            type(ib.get(k)) is int and ib[k] >= 1,
+            f"vm_task_intake.io_budget.{k} must be integer >= 1",
+        )
+    _req(
+        type(ib.get("max_network_calls")) is int and ib["max_network_calls"] == 0,
+        "vm_task_intake.io_budget.max_network_calls must be 0",
+    )
+
+
 def _validate_subagent_sweep(c):
     sw = c["subagent_sweep"]
     _req(isinstance(sw.get("enabled"), bool), "subagent_sweep.enabled must be true or false")
@@ -818,7 +1868,7 @@ def _validate_intake(c):
     i = c["intake"]
     check_intake_queue(i["queue"], c)
     _req(isinstance(i["dry_run"], bool), "intake.dry_run must be true or false")
-    _req(i["handoff"]["mode"] in ("record", "child", "start"), "intake.handoff.mode must be record, child or start")
+    _req(i["handoff"]["mode"] in ("record", "child", "start", "chief_enqueue"), "intake.handoff.mode must be record, child, start or chief_enqueue")
     mi = i["poll"]["max_items"]
     _req(isinstance(mi, int) and not isinstance(mi, bool) and 1 <= mi <= 1000, "intake.poll.max_items must be an integer 1..1000")
     _req(i.get("colocate_on") is None or (isinstance(i["colocate_on"], str) and i["colocate_on"].startswith("chief-")),
@@ -938,7 +1988,7 @@ def acceptance_queue(c=None, pid=None) -> str:
 
 
 def _profile(doc, env):
-    """Live profile (Ali, 9 Dec 2026 15:31 Dubai): the yaml's base stays the safe Phase 0 configuration; a named profile is
+    """Live profile (the owner, 9 Dec 2026 15:31): the yaml's base stays the safe Phase 0 configuration; a named profile is
     merged on top only for the process that runs it: $CHIEF_PROFILE, or the worker queue's entry in profile_by_queue
     (the approved launchd worker com.copur.chief-orch.den runs CHIEF_QUEUE=chief-den). Test and measure queues get none."""
     profiles = doc.get("profiles") or {}
@@ -951,6 +2001,34 @@ def _profile(doc, env):
     return name
 
 
+def _resolve_vm_pg_container(doc, c, env) -> None:
+    """Resolve the VM Postgres container for non-DEN workers when base release.pg_container still carries the legacy default."""
+    if env.get("CHIEF_PG_CONTAINER"):
+        return
+    r = c.get("release")
+    if not isinstance(r, dict) or str(r.get("store") or "").lower() != "pg":
+        return
+    default_pg = DEFAULTS["release"]["pg_container"]
+    if r.get("pg_container") != default_pg:
+        return
+    profile_pgs: set[str] = set()
+    for prof in (doc.get("profiles") or {}).values():
+        if isinstance(prof, dict):
+            prel = prof.get("release")
+            if isinstance(prel, dict):
+                cand = str(prel.get("pg_container") or "").strip()
+                if cand and cand != default_pg:
+                    profile_pgs.add(cand)
+    if len(profile_pgs) == 1:
+        r["pg_container"] = next(iter(profile_pgs))
+
+
+def has_explicit_config(env=None) -> bool:
+    """Return True when CHIEF_CONFIG or CHIEF_PG_CONTAINER is explicitly configured in the environment."""
+    source = os.environ if env is None else env
+    return bool(source.get("CHIEF_CONFIG", "").strip() or source.get("CHIEF_PG_CONTAINER", "").strip())
+
+
 def load(path=None, env=None) -> dict:
     env = dict(os.environ) if env is None else env
     path = path or env.get("CHIEF_CONFIG") or DEFAULT_FILE
@@ -960,6 +2038,7 @@ def load(path=None, env=None) -> dict:
     if c["profile"]:
         c = _merge(c, doc["profiles"][c["profile"]])
     _apply_env(c, env)
+    _resolve_vm_pg_container(doc, c, env)
     c["repos"] = [_merge(REPO_DEFAULTS, r) for r in c["repos"]]
     _validate(c)
     for k in ("mac_guard", "gui_lock", "pqc_probe", "var_dir"):
@@ -1000,6 +2079,46 @@ def load(path=None, env=None) -> dict:
     an = c["anonymization"]
     an["export_dir"] = _abs(an["export_dir"])
     an["wipe_log"] = _abs(an["wipe_log"])
+    em = c["export_manifest"]
+    em["audit_log"] = _abs(em["audit_log"])
+    rs = c["runtime_sovereignty"]
+    rs["attestation_file"] = _abs(rs["attestation_file"])
+    rs["audit_log"] = _abs(rs["audit_log"])
+    rtd = c["runtime_teardown"]
+    for k in ("staging_root", "evidence_dir", "audit_log"):
+        rtd[k] = _abs(rtd[k])
+    sa = c["sovereignty_audit"]
+    sa["store_file"] = _abs(sa["store_file"])
+    opt = c["on_prem_training"]
+    for k in ("study_doc", "proposals_dir", "audit_log"):
+        opt[k] = _abs(opt[k])
+    cae = c["cloud_anonymization_evidence"]
+    for k in ("evidence_doc", "packs_dir", "audit_log"):
+        cae[k] = _abs(cae[k])
+    fa = c["federated_aggregation"]
+    for k in ("study_doc", "runs_dir", "audit_log"):
+        fa[k] = _abs(fa[k])
+    icr = c["in_country_replication"]
+    for k in ("study_doc", "evidence_dir", "audit_log"):
+        icr[k] = _abs(icr[k])
+    fd = c["federated_two_country_design"]
+    for k in ("design_doc", "packs_dir", "audit_log"):
+        fd[k] = _abs(fd[k])
+    ap = c["article_polish_gate"]
+    for k in ("polish_doc", "reports_dir", "audit_log"):
+        ap[k] = _abs(ap[k])
+    rb = c["rex_stack_blueprint"]
+    for k in ("blueprint_dir", "packs_dir", "audit_log"):
+        rb[k] = _abs(rb[k])
+    nm = c["namespace_routing_migration"]
+    for k in ("ledger_dir", "audit_log"):
+        nm[k] = _abs(nm[k])
+    vdr = c["vm_dispatch_routing"]
+    for k in ("receipts_dir", "audit_log"):
+        vdr[k] = _abs(vdr[k])
+    vti = c["vm_task_intake"]
+    for k in ("drafts_dir", "orders_dir", "audit_log"):
+        vti[k] = _abs(vti[k])
     sw = c["subagent_sweep"]
     for k in ("state_file", "dataset_dir", "economy_file"):
         sw[k] = _abs(sw[k])
@@ -1037,3 +2156,1669 @@ def repo(c, slug) -> dict:
         if r["slug"] == slug:
             return r
     raise ConfigError(f"unknown repo {slug}")
+
+
+def gate_a_quarantine_path(env: dict[str, str] | None = None) -> pathlib.Path:
+    """Return configurable writable Gate A quarantine path from env via single config loader."""
+    source = os.environ if env is None else env
+    explicit = source.get("GATE_A_QUARANTINE_PATH", "").strip()
+    if explicit:
+        return pathlib.Path(explicit)
+    state_dir = source.get("ORCHESTRATOR_STATE_DIR", "").strip() or "var/gate-a"
+    return pathlib.Path(state_dir) / "gate-a-quarantine.json"
+
+
+def gate_a_runtime_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Return Twelve-Factor Gate A worker runtime configuration from env with portable defaults."""
+    source = os.environ if env is None else env
+    return {
+        "config_path": source.get("CHIEF_CONFIG", "").strip() or str(DEFAULT_FILE),
+        "intake_dir": source.get("GATE_A_INTAKE_DIR", "").strip() or str(pathlib.Path("~/grok-handover/orders/intake").expanduser()),
+        "approvals_path": source.get("GATE_A_APPROVALS_PATH", "").strip() or "/etc/agent-host-agents/order-approvals.json",
+        "kaneo_api_url": source.get("KANEO_API_URL", "").strip() or "http://127.0.0.1:5173",
+        "kaneo_api_key": source.get("KANEO_API_KEY", "").strip(),
+        "kaneo_env_file": source.get("KANEO_ENV_FILE", "").strip() or "/etc/agent-host/kaneo-linux-agent-bot.env",
+        "credentials_dir": source.get("CREDENTIALS_DIRECTORY", "").strip(),
+    }
+
+
+def _parse_csv_tokens(raw: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    s = str(raw or "").strip()
+    if not s:
+        return default
+    sep = "|" if "|" in s else ","
+    return tuple(tok.strip() for tok in s.split(sep) if tok.strip())
+
+
+def _parse_kaneo_project_map(env: dict[str, str]) -> dict[str, str]:
+    """Build project-slug -> Kaneo projectId map from config defaults + optional env override."""
+    mapping: dict[str, str] = {}
+    owners = (DEFAULTS.get("kaneo") or {}).get("expected_owners") or {}
+    for pid, meta in owners.items():
+        if isinstance(meta, dict) and meta.get("project"):
+            mapping[str(meta["project"]).strip().upper()] = str(pid).strip()
+    raw = str(env.get("CHIEF_FEED_KANEO_PROJECT_MAP", "")).strip()
+    if raw:
+        if raw.startswith("{"):
+            import json as _json
+            parsed = _json.loads(raw)
+            if isinstance(parsed, dict):
+                for k, v in parsed.items():
+                    if str(k).strip() and str(v).strip():
+                        mapping[str(k).strip().upper()] = str(v).strip()
+        else:
+            for item in raw.split(","):
+                if "=" in item:
+                    k, v = item.split("=", 1)
+                    if k.strip() and v.strip():
+                        mapping[k.strip().upper()] = v.strip()
+    return mapping
+
+
+def _default_family_repo_roots(ba_refs_path: str, workspace_root: str, *, workspace_overridden: bool) -> dict[str, str]:
+    """Derive default per-family checkout paths from workspace_root + workspace_rel in ba-choreography-refs.yaml."""
+    out: dict[str, str] = {}
+    ws = pathlib.Path(workspace_root)
+    refs_p = pathlib.Path(ba_refs_path)
+    if refs_p.is_file():
+        try:
+            data = yaml.safe_load(refs_p.read_text(encoding="utf-8")) or {}
+            fams = data.get("families") if isinstance(data, dict) else None
+            if isinstance(fams, dict):
+                for fam, meta in fams.items():
+                    if not isinstance(meta, dict):
+                        continue
+                    fam_u = str(fam).strip().upper()
+                    rel = str(meta.get("workspace_rel") or "").strip()
+                    if rel:
+                        cand = ws / rel
+                        if fam_u == "PLT" and not workspace_overridden and (ROOT / "tests/acceptance/features/plt").is_dir():
+                            cand = ROOT
+                        out[fam_u] = str(cand)
+        except Exception:
+            pass
+    return out
+
+
+def is_orchestrator_runtime_path(path: str | pathlib.Path) -> bool:
+    """True when path is the orchestrator's own checkout or lies inside it."""
+    root = pathlib.Path(ROOT).resolve()
+    p = pathlib.Path(path).expanduser().resolve()
+    return p == root or root in p.parents
+
+
+def isolated_ba_spec_root(family: str) -> pathlib.Path:
+    """Writable spec staging root outside the orchestrator checkout."""
+    ws = pathlib.Path(chief_feed_env()["workspace_root"])
+    fam = str(family).strip().upper()
+    target = ws / fam / "ba-specs"
+    if is_orchestrator_runtime_path(target):
+        raise ConfigError("BA spec workspace must be outside the orchestrator runtime")
+    return target
+
+
+def _parse_family_repo_roots(env: dict[str, str]) -> dict[str, str]:
+    """Parse optional FAMILY=path mapping from CHIEF_FEED_FAMILY_REPO_ROOTS."""
+    out: dict[str, str] = {}
+    raw = str(env.get("CHIEF_FEED_FAMILY_REPO_ROOTS", "")).strip()
+    if not raw:
+        return out
+    if raw.startswith("{"):
+        import json as _json
+        parsed = _json.loads(raw)
+        if isinstance(parsed, dict):
+            for k, v in parsed.items():
+                if str(k).strip() and str(v).strip():
+                    out[str(k).strip().upper()] = _abs(str(v).strip())
+    else:
+        for item in raw.split(","):
+            if "=" in item:
+                k, v = item.split("=", 1)
+                if k.strip() and v.strip():
+                    out[k.strip().upper()] = _abs(v.strip())
+    return out
+
+
+def chief_feed_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor ChiefFeedWorkflow settings via single config loader."""
+    source = os.environ if env is None else env
+    raw_ba_refs = source.get("CHIEF_FEED_BA_REFS_PATH", "").strip() or "config/ba-choreography-refs.yaml"
+    ba_refs_resolved = _abs(raw_ba_refs)
+    raw_ba_features_env = source.get("CHIEF_FEED_BA_FEATURES_DIR", "").strip()
+    raw_ba_features = raw_ba_features_env or "tests/acceptance/features"
+    ba_features_resolved = _abs(raw_ba_features)
+    ba_features_dir_overridden = bool(raw_ba_features_env) and not ba_features_resolved.startswith(str(ROOT))
+    raw_ws_env = source.get("CHIEF_FEED_WORKSPACE_ROOT", "").strip()
+    workspace_root = _abs(raw_ws_env) if raw_ws_env else str(pathlib.Path("~/agent-work").expanduser())
+    explicit_family_repo_roots = _parse_family_repo_roots(source)
+    family_repo_roots = _default_family_repo_roots(
+        ba_refs_resolved,
+        workspace_root,
+        workspace_overridden=bool(raw_ws_env),
+    )
+    family_repo_roots.update(explicit_family_repo_roots)
+    hold_dir = source.get("CHIEF_FEED_HOLD_DIR", "").strip() or str(pathlib.Path("~/grok-handover/locks").expanduser())
+    ledger_path = source.get("CHIEF_FEED_LEDGER_PATH", "").strip() or str(pathlib.Path(hold_dir) / "chief-feed-ledger.json")
+    return {
+        "interval_s": int(source.get("CHIEF_FEED_INTERVAL_S", "").strip() or "300"),
+        "paused": source.get("CHIEF_FEED_PAUSED", "").strip().lower() in ("1", "true", "yes"),
+        "ba_refs_path": ba_refs_resolved,
+        "ba_features_dir": ba_features_resolved,
+        "ba_features_dir_overridden": ba_features_dir_overridden,
+        "workspace_root": workspace_root,
+        "orders_dir": source.get("CHIEF_FEED_ORDERS_DIR", "").strip() or str(pathlib.Path("~/grok-handover/orders/intake").expanduser()),
+        "approvals_path": source.get("CHIEF_FEED_APPROVALS_PATH", "").strip() or "/etc/agent-host-agents/order-approvals.json",
+        "hold_dir": hold_dir,
+        "ledger_path": ledger_path,
+        "temporal_namespace": source.get("TEMPORAL_NAMESPACE", "").strip() or "agentops",
+        "order_hold_prefixes": _parse_csv_tokens(
+            source.get("CHIEF_FEED_ORDER_HOLD_PREFIXES", ""),
+            ("Do not start until",),
+        ),
+        "approval_hold_phrases": _parse_csv_tokens(
+            source.get("CHIEF_FEED_APPROVAL_HOLD_PHRASES", ""),
+            ("not dispatched", "waits for", "waiting for", "held", "do not start"),
+        ),
+        "held_cards": _parse_csv_tokens(source.get("CHIEF_FEED_HELD_CARDS", ""), ()),
+        "released_cards": _parse_csv_tokens(source.get("CHIEF_FEED_RELEASED_CARDS", ""), ()),
+        "kaneo_base_url": (
+            source.get("CHIEF_FEED_KANEO_BASE_URL", "").strip()
+            or source.get("KANEO_API_URL", "").strip()
+            or "http://127.0.0.1:5173"
+        ).rstrip("/"),
+        "kaneo_api_key": (
+            source.get("CHIEF_FEED_KANEO_API_KEY", "").strip()
+            or source.get("KANEO_API_KEY", "").strip()
+        ),
+        "kaneo_env_file": (
+            source.get("CHIEF_FEED_KANEO_ENV_FILE", "").strip()
+            or source.get("KANEO_ENV_FILE", "").strip()
+            or "/etc/agent-host/kaneo-linux-agent-bot.env"
+        ),
+        "kaneo_project_map": _parse_kaneo_project_map(source),
+        "active_families": _parse_csv_tokens(
+            source.get("CHIEF_FEED_FAMILIES", ""),
+            ("PLT", "DEN", "CON", "OPF", "MSF", "LEND", "CBDC"),
+        ),
+        "include_architecture_feeds": not bool(source.get("CHIEF_FEED_FAMILIES", "").strip()),
+        "active_families_explicit": bool(source.get("CHIEF_FEED_FAMILIES", "").strip()),
+        "ensure_queue": source.get("CHIEF_FEED_ENSURE_QUEUE", "").strip() or "chief-plt",
+        "initial_paused_families": _parse_csv_tokens(
+            source.get("CHIEF_FEED_INITIAL_PAUSED_FAMILIES", ""),
+            ("CON",),
+        ),
+        "max_ba_redrafts": int(source.get("CHIEF_FEED_MAX_BA_REDRAFTS", "").strip() or "2"),
+        "max_open_prs_per_family": int(source.get("CHIEF_FEED_MAX_OPEN_PRS", "").strip() or "3"),
+        "cap_rework_pending_timeout_s": int(source.get("CHIEF_FEED_CAP_REWORK_PENDING_TIMEOUT_S", "").strip() or "7200"),
+        "ba_generation_paused": source.get("CHIEF_FEED_BA_PAUSED", "").strip().lower() in ("1", "true", "yes"),
+        "gate_a_verdicts_path": _abs(
+            source.get("GATE_A_VERDICTS_PATH", "").strip() or "var/gate-a/gate-a-verdicts.json"
+        ),
+        "family_repo_roots": family_repo_roots,
+        "explicit_family_repo_roots": explicit_family_repo_roots,
+        "tier_effort_map": {
+            "low": "low",
+            "standard": "low",
+            "medium": "medium",
+            "elevated": "medium",
+            "high": "high",
+            "max": "xhigh",
+        },
+    }
+
+
+def model_routing_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor RULE-GOV-05 model & effort routing settings via single config loader."""
+    source = os.environ if env is None else env
+    return {
+        "routing_table_path": _abs(source.get("MODEL_ROUTING_TABLE_PATH", "").strip() or "config/routing-table.yaml"),
+        "ledger_path": _abs(source.get("AGENT_ECONOMICS_LEDGER_PATH", "").strip() or "var/agent-economics/ledger.jsonl"),
+        "schedule_id": source.get("ROUTING_RECONCILE_SCHEDULE_ID", "").strip() or "routing-reconcile",
+        "interval_s": int(source.get("ROUTING_RECONCILE_INTERVAL_S", "").strip() or "900"),
+        "overlap_policy": (source.get("ROUTING_RECONCILE_OVERLAP_POLICY", "").strip() or "SKIP").upper(),
+        "namespace": source.get("ROUTING_TEMPORAL_NAMESPACE", "").strip() or "agentops",
+        "min_recal_samples": int(source.get("ROUTING_RECAL_MIN_SAMPLES", "").strip() or "20"),
+        "drift_threshold_pct": float(source.get("ROUTING_DRIFT_THRESHOLD_PCT", "").strip() or "15.0"),
+    }
+
+
+def gate_b_prod_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor Gate B production merge settings (production default, never dry-run)."""
+    source = os.environ if env is None else env
+    raw_iv = int(source.get("GATE_B_MERGE_INTERVAL_S", "").strip() or "900")
+    interval_s = min(900, max(600, raw_iv))
+    default_holds = (
+        "COPUR/chief-orchestrator#146",
+        "COPUR/chief-orchestrator#147",
+        "COPUR/chief-orchestrator#148",
+        "COPUR/chief-orchestrator#149",
+        "COPUR/chief-orchestrator#152",
+        "COPUR/chief-orchestrator#153",
+    )
+    held_prs = set(_parse_csv_tokens(source.get("GATE_B_HELD_PRS", ""), default_holds))
+    raw_act_to = int(source.get("GATE_B_ACTIVITY_TIMEOUT_S", "").strip() or "300")
+    activity_timeout_s = max(180, raw_act_to)
+    trusted_auditors = set(
+        _parse_csv_tokens(
+            source.get("GATE_B_TRUSTED_AUDITORS", ""),
+            ("independent-auditor", "engineering-lead", "gate-b-auditor"),
+        )
+    )
+    return {
+        "mode": "production",
+        "paused": source.get("GATE_B_MERGE_PAUSED", "").strip().lower() in ("1", "true", "yes"),
+        "schedule_id": source.get("GATE_B_MERGE_SCHEDULE_ID", "").strip() or "gate-b-merge",
+        "interval_s": interval_s,
+        "overlap_policy": (source.get("GATE_B_MERGE_OVERLAP_POLICY", "").strip() or "SKIP").upper(),
+        "namespace": source.get("TEMPORAL_NAMESPACE", "").strip() or "agentops",
+        "activity_timeout_s": activity_timeout_s,
+        "gh_app_bin": source.get("GATE_B_GH_APP_BIN", "").strip() or "/opt/agent-host/bin/gh-app",
+        "trusted_auditors": trusted_auditors,
+        "ledger_path": _abs(source.get("GATE_B_LEDGER_PATH", "").strip() or "var/gate-b/gate-b-decisions.jsonl"),
+        "decision_store_path": _abs(source.get("GATE_B_DECISION_STORE_PATH", "").strip() or "var/gate-b/decisions.json"),
+        "held_prs": held_prs,
+    }
+
+
+def agent_economics_pg_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Twelve-Factor settings for the dedicated append-only agent-economics Postgres ledger (no secrets: access is via docker exec psql)."""
+    source = os.environ if env is None else env
+    return {
+        "schema": source.get("AGENT_ECONOMICS_PG_SCHEMA", "").strip(),
+        "container": source.get("AGENT_ECONOMICS_PG_CONTAINER", "").strip(),
+        "db": source.get("AGENT_ECONOMICS_PG_DB", "").strip(),
+        "user": source.get("AGENT_ECONOMICS_PG_USER", "").strip(),
+        "admin_user": source.get("AGENT_ECONOMICS_PG_ADMIN_USER", "").strip(),
+        "backend": source.get("AGENT_ECONOMICS_LEDGER_BACKEND", "").strip().lower(),
+        "under_pytest": bool(source.get("PYTEST_CURRENT_TEST")),
+        "test_session": source.get("AGENT_ECONOMICS_TEST_SESSION", "").strip() == "1",
+    }
+
+
+def health_monitor_settings(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Optional local overrides for VM health monitoring (non-secret JSON)."""
+    import json
+
+    source = os.environ if env is None else env
+    path = pathlib.Path(source.get("VM_HEALTH_MONITOR_CONFIG", "").strip()
+                or "/opt/agent-host/vm-health-watchdog/config.json")
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("health monitor settings must be an object")
+    return data
+
+
+def quota_governor_env() -> dict[str, str]:
+    """Single-loader env configuration for the quota-aware model routing governor."""
+    return {
+        "agy_bin": os.environ.get("AGY_BIN", "").strip(),
+        "agy_home": os.environ.get("AGY_HOME", "").strip(),
+        "ssh_connection": os.environ.get("SSH_CONNECTION", "").strip(),
+        "disabled": os.environ.get("QUOTA_GOVERNOR_DISABLED", "").strip().lower(),
+        "enabled": os.environ.get("QUOTA_GOVERNOR_ENABLED", "").strip().lower(),
+        "pg_db": os.environ.get("AGENT_ECONOMICS_PG_DB", "").strip(),
+    }
+
+
+_VALID_TEMPORAL_NS_RE = re.compile(r"^[a-z][a-z0-9-]{1,62}$")
+_DEFAULT_REQUIRED_ROUTING_SA = (
+    "Chief",
+    "CardKey",
+    "Program",
+    "CardState",
+    "RoutingTier",
+    "RoutingModel",
+    "RoutingBand",
+    "RoutingEffort",
+    "RoutingThinking",
+)
+
+
+def family_namespace_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Twelve-Factor settings for Temporal family namespace registry, SA verification, change-only poll, and phased cutover (PLT-748)."""
+    source = os.environ if env is None else env
+    default_ns = source.get("TEMPORAL_NAMESPACE", "").strip() or "agentops"
+    if not _VALID_TEMPORAL_NS_RE.match(default_ns):
+        raise ValueError(f"Invalid default Temporal namespace: {default_ns!r}")
+
+    enabled_raw = source.get("FAMILY_NAMESPACE_CUTOVER_FAMILIES", "").strip()
+    cutover_enabled = {
+        tok.strip().upper() for tok in enabled_raw.split(",") if tok.strip()
+    } if enabled_raw else set()
+
+    overrides: dict[str, str] = {}
+    raw_ov = source.get("FAMILY_NAMESPACE_OVERRIDES", "").strip()
+    if raw_ov:
+        for pair in raw_ov.split(","):
+            if not pair.strip():
+                continue
+            fam, sep, ns = pair.partition("=")
+            fam_u, ns_s = fam.strip().upper(), ns.strip()
+            if not sep or not fam_u or not _VALID_TEMPORAL_NS_RE.match(ns_s):
+                raise ValueError(f"Invalid family namespace override {pair!r} (expected FAM=valid-namespace)")
+            overrides[fam_u] = ns_s
+
+    req_sa = _parse_csv_tokens(
+        source.get("FAMILY_NAMESPACE_REQUIRED_SA", ""),
+        _DEFAULT_REQUIRED_ROUTING_SA,
+    )
+    raw_iv = int(source.get("NAMESPACE_CUTOVER_INTERVAL_S", "").strip() or "900")
+    interval_s = min(3600, max(60, raw_iv))
+
+    debt_path = (
+        source.get("FAMILY_NAMESPACE_DEBT_LEDGER_PATH", "").strip()
+        or source.get("DEBT_LEDGER_PATH", "").strip()
+        or "var/debt/debt-ledger.jsonl"
+    )
+    return {
+        "default_namespace": default_ns,
+        "cutover_enabled_families": cutover_enabled,
+        "registry_overrides": overrides,
+        "required_search_attributes": req_sa,
+        "cutover_state_path": _abs(
+            source.get("FAMILY_NAMESPACE_CUTOVER_STATE_PATH", "").strip() or "var/namespace-cutover/state.json"
+        ),
+        "intake_digest_state_path": _abs(
+            source.get("INTAKE_CHANGE_ONLY_STATE_PATH", "").strip() or "var/intake/dir-digest.json"
+        ),
+        "debt_ledger_path": _abs(debt_path),
+        "cutover_schedule_id": source.get("NAMESPACE_CUTOVER_SCHEDULE_ID", "").strip() or "namespace-cutover-preflight",
+        "cutover_interval_s": interval_s,
+        "task_queue": source.get("NAMESPACE_CUTOVER_TASK_QUEUE", "").strip() or "chief-plt",
+    }
+
+
+def reliability_controls_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Single-loader settings for Temporal-native reliability controls (PLT-751 / UC-PLT-751)."""
+    source = os.environ if env is None else env
+
+    raw_ttl = source.get("RELIABILITY_STALE_LOCK_TTL_S", "").strip() or "300"
+    try:
+        stale_ttl = float(raw_ttl)
+    except ValueError as exc:
+        raise ConfigError(f"invalid RELIABILITY_STALE_LOCK_TTL_S: {raw_ttl!r}") from exc
+    if stale_ttl < 30.0 or stale_ttl > 3600.0:
+        raise ConfigError(f"RELIABILITY_STALE_LOCK_TTL_S out of bounds (30..3600): {stale_ttl}")
+
+    raw_hb = source.get("RELIABILITY_HEARTBEAT_TIMEOUT_S", "").strip() or "60"
+    try:
+        hb_timeout = float(raw_hb)
+    except ValueError as exc:
+        raise ConfigError(f"invalid RELIABILITY_HEARTBEAT_TIMEOUT_S: {raw_hb!r}") from exc
+    if hb_timeout < 10.0 or hb_timeout > 600.0:
+        raise ConfigError(f"RELIABILITY_HEARTBEAT_TIMEOUT_S out of bounds (10..600): {hb_timeout}")
+
+    raw_cap = source.get("RELIABILITY_MAX_CONCURRENT_PER_FAMILY", "").strip() or "3"
+    try:
+        max_conc = int(raw_cap)
+    except ValueError as exc:
+        raise ConfigError(f"invalid RELIABILITY_MAX_CONCURRENT_PER_FAMILY: {raw_cap!r}") from exc
+    if max_conc < 1 or max_conc > 16:
+        raise ConfigError(f"RELIABILITY_MAX_CONCURRENT_PER_FAMILY out of bounds (1..16): {max_conc}")
+
+    return {
+        "stale_lock_ttl_s": stale_ttl,
+        "heartbeat_timeout_s": hb_timeout,
+        "max_concurrent_per_family": max_conc,
+        "locks_dir": _abs(source.get("RELIABILITY_LOCKS_DIR", "").strip() or "var/locks/feed"),
+        "recovery_log": _abs(source.get("RELIABILITY_RECOVERY_LOG", "").strip() or "var/reliability/lock-recovery.jsonl"),
+        "quarantine_dir": _abs(source.get("RELIABILITY_QUARANTINE_DIR", "").strip() or "var/quarantine"),
+    }
+
+
+_DEFAULT_HOT_PATH_PATTERNS = (
+    "web.py",
+    "*web*.py",
+    "*handler*.py",
+    "*routes*.py",
+    "*server*.py",
+    "*Controller.java",
+    "*Resource.java",
+    "*Handler.ts",
+    "*Controller.ts",
+    "*handler.go",
+)
+
+
+def static_io_rules_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Single-loader settings for static I/O rules and per-stack architecture checks (ORCH-11)."""
+    source = os.environ if env is None else env
+
+    en_raw = source.get("STATIC_IO_RULES_ENABLED", "").strip().lower()
+    if not en_raw or en_raw in ("1", "true", "yes", "on"):
+        enabled = True
+    elif en_raw in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid STATIC_IO_RULES_ENABLED (expected boolean): {en_raw!r}")
+
+    java_raw = source.get("STATIC_IO_JAVA_MAJOR", "").strip() or "25"
+    try:
+        java_major = int(java_raw)
+    except ValueError as exc:
+        raise ConfigError(f"invalid STATIC_IO_JAVA_MAJOR: {java_raw!r}") from exc
+    if java_major != 25:
+        raise ConfigError(f"Java architecture tests require Java 25 LTS only (got {java_major})")
+
+    arch_raw = source.get("STATIC_IO_REQUIRE_ARCHUNIT", "").strip().lower()
+    if not arch_raw or arch_raw in ("1", "true", "yes", "on"):
+        require_archunit = True
+    elif arch_raw in ("0", "false", "no", "off"):
+        require_archunit = False
+    else:
+        raise ConfigError(f"invalid STATIC_IO_REQUIRE_ARCHUNIT: {arch_raw!r}")
+
+    raw_base = source.get("STATIC_IO_BASELINE_PATH", "").strip()
+    if "\x00" in raw_base:
+        raise ConfigError("invalid STATIC_IO_BASELINE_PATH: NUL byte forbidden")
+    baseline_path = _abs(raw_base or "policy/static-io-baseline.json")
+
+    patterns = _parse_csv_tokens(source.get("STATIC_IO_HOT_PATH_PATTERNS", ""), _DEFAULT_HOT_PATH_PATTERNS)
+    return {
+        "enabled": enabled,
+        "required_java_major": java_major,
+        "require_archunit": require_archunit,
+        "hot_path_patterns": patterns,
+        "baseline_path": baseline_path,
+    }
+
+
+def io_budget_harness_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Single-loader settings for the per-endpoint I/O budget test harness (ORCH-12)."""
+    source = os.environ if env is None else env
+
+    en_raw = source.get("IO_BUDGET_HARNESS_ENABLED", "").strip().lower()
+    if not en_raw or en_raw in ("1", "true", "yes", "on"):
+        enabled = True
+    elif en_raw in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid IO_BUDGET_HARNESS_ENABLED (expected boolean): {en_raw!r}")
+
+    raw_file = source.get("IO_BUDGET_FILE", "").strip()
+    if "\x00" in raw_file:
+        raise ConfigError("invalid IO_BUDGET_FILE: NUL byte forbidden")
+    budgets_file = _abs(raw_file or "policy/io-budgets.json")
+
+    raw_rows = source.get("IO_BUDGET_MIN_DATASET_ROWS", "").strip() or "500"
+    try:
+        min_rows = int(raw_rows)
+    except ValueError as exc:
+        raise ConfigError(f"invalid IO_BUDGET_MIN_DATASET_ROWS: {raw_rows!r}") from exc
+    if min_rows < 10 or min_rows > 1_000_000:
+        raise ConfigError(f"IO_BUDGET_MIN_DATASET_ROWS out of bounds (10..1000000): {min_rows}")
+
+    just_key = source.get("IO_BUDGET_JUSTIFICATION_KEY", "").strip() or "IO-Budget-Justification:"
+    if "\x00" in just_key:
+        raise ConfigError("invalid IO_BUDGET_JUSTIFICATION_KEY: NUL byte forbidden")
+
+    raw_min_just = source.get("IO_BUDGET_MIN_JUSTIFICATION_CHARS", "").strip() or "20"
+    try:
+        min_just_chars = int(raw_min_just)
+    except ValueError as exc:
+        raise ConfigError(f"invalid IO_BUDGET_MIN_JUSTIFICATION_CHARS: {raw_min_just!r}") from exc
+    if min_just_chars < 10 or min_just_chars > 500:
+        raise ConfigError(f"IO_BUDGET_MIN_JUSTIFICATION_CHARS out of bounds (10..500): {min_just_chars}")
+
+    return {
+        "enabled": enabled,
+        "budgets_file": budgets_file,
+        "default_dataset_min_rows": min_rows,
+        "justification_token": just_key,
+        "min_justification_chars": min_just_chars,
+    }
+
+
+def synthetic_data_gen_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Single-loader settings for seeded production-scale synthetic data generators (ORCH-13)."""
+    source = os.environ if env is None else env
+
+    def _parse_bool(key: str, default: bool) -> bool:
+        raw = source.get(key, "").strip().lower()
+        if not raw:
+            return default
+        if raw in ("1", "true", "yes", "on"):
+            return True
+        if raw in ("0", "false", "no", "off"):
+            return False
+        raise ConfigError(f"invalid {key} (expected boolean): {raw!r}")
+
+    enabled = _parse_bool("SYNTH_GEN_ENABLED", True)
+    require_container = _parse_bool("SYNTH_GEN_REQUIRE_BOUNDED_CONTAINER", True)
+
+    raw_total = source.get("SYNTH_GEN_TOTAL_RECORDS", "").strip() or "2000000"
+    try:
+        total_records = int(raw_total)
+    except ValueError as exc:
+        raise ConfigError(f"invalid SYNTH_GEN_TOTAL_RECORDS: {raw_total!r}") from exc
+    if total_records < 100 or total_records > 50_000_000:
+        raise ConfigError(f"SYNTH_GEN_TOTAL_RECORDS out of bounds (100..50000000): {total_records}")
+
+    raw_hot = source.get("SYNTH_GEN_HOT_KEY_SHARE", "").strip() or "0.45"
+    try:
+        hot_share = float(raw_hot)
+    except ValueError as exc:
+        raise ConfigError(f"invalid SYNTH_GEN_HOT_KEY_SHARE: {raw_hot!r}") from exc
+    if hot_share < 0.10 or hot_share > 0.95:
+        raise ConfigError(f"SYNTH_GEN_HOT_KEY_SHARE out of bounds (0.10..0.95): {hot_share}")
+
+    raw_fanout = source.get("SYNTH_GEN_MAX_CHILD_FANOUT", "").strip() or "6"
+    try:
+        max_fanout = int(raw_fanout)
+    except ValueError as exc:
+        raise ConfigError(f"invalid SYNTH_GEN_MAX_CHILD_FANOUT: {raw_fanout!r}") from exc
+    if max_fanout < 2 or max_fanout > 50:
+        raise ConfigError(f"SYNTH_GEN_MAX_CHILD_FANOUT out of bounds (2..50): {max_fanout}")
+
+    raw_disk_gb = source.get("SYNTH_GEN_MIN_FREE_DISK_GB", "").strip() or "5.0"
+    try:
+        min_disk_gb = float(raw_disk_gb)
+    except ValueError as exc:
+        raise ConfigError(f"invalid SYNTH_GEN_MIN_FREE_DISK_GB: {raw_disk_gb!r}") from exc
+    if min_disk_gb < 0.5 or min_disk_gb > 500.0:
+        raise ConfigError(f"SYNTH_GEN_MIN_FREE_DISK_GB out of bounds (0.5..500.0): {min_disk_gb}")
+
+    raw_cpus = source.get("SYNTH_GEN_CONTAINER_CPUS", "").strip() or "1.0"
+    try:
+        cpus = float(raw_cpus)
+    except ValueError as exc:
+        raise ConfigError(f"invalid SYNTH_GEN_CONTAINER_CPUS: {raw_cpus!r}") from exc
+    if cpus < 0.25 or cpus > 4.0:
+        raise ConfigError(f"SYNTH_GEN_CONTAINER_CPUS out of bounds (0.25..4.0): {cpus}")
+
+    raw_mem = source.get("SYNTH_GEN_CONTAINER_MEM_MB", "").strip() or "1024"
+    try:
+        mem_mb = int(raw_mem)
+    except ValueError as exc:
+        raise ConfigError(f"invalid SYNTH_GEN_CONTAINER_MEM_MB: {raw_mem!r}") from exc
+    if mem_mb < 128 or mem_mb > 4096:
+        raise ConfigError(f"SYNTH_GEN_CONTAINER_MEM_MB out of bounds (128..4096): {mem_mb}")
+
+    raw_cdisk = source.get("SYNTH_GEN_CONTAINER_DISK_MB", "").strip() or "2048"
+    try:
+        disk_mb = int(raw_cdisk)
+    except ValueError as exc:
+        raise ConfigError(f"invalid SYNTH_GEN_CONTAINER_DISK_MB: {raw_cdisk!r}") from exc
+    if disk_mb < 128 or disk_mb > 16384:
+        raise ConfigError(f"SYNTH_GEN_CONTAINER_DISK_MB out of bounds (128..16384): {disk_mb}")
+
+    raw_ws = source.get("SYNTH_GEN_WORKSPACE_DIR", "").strip()
+    if "\x00" in raw_ws:
+        raise ConfigError("invalid SYNTH_GEN_WORKSPACE_DIR: NUL byte forbidden")
+    workspace_dir = _abs(raw_ws or "var/synthetic-datasets")
+
+    return {
+        "enabled": enabled,
+        "default_total_records": total_records,
+        "hot_key_share": hot_share,
+        "max_child_fanout": max_fanout,
+        "min_free_disk_gb": min_disk_gb,
+        "require_bounded_container": require_container,
+        "container_cpu_limit": cpus,
+        "container_mem_limit_mb": mem_mb,
+        "container_disk_limit_mb": disk_mb,
+        "workspace_dir": workspace_dir,
+    }
+
+
+def daily_pr_management_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for the daily cross-repo PR management Temporal schedule (PLT-754)."""
+    source = os.environ if env is None else env
+
+    schedule_id = source.get("DAILY_PR_SCHEDULE_ID", "").strip() or "daily-cross-repo-pr-management"
+    cron_expression = source.get("DAILY_PR_CRON", "").strip() or "0 7 * * *"
+    if len(cron_expression.split()) != 5:
+        raise ConfigError(f"invalid DAILY_PR_CRON (expected 5-field cron): {cron_expression!r}")
+
+    time_zone = source.get("DAILY_PR_TIMEZONE", "").strip() or "UTC"
+    overlap_policy = (source.get("DAILY_PR_OVERLAP_POLICY", "").strip() or "SKIP").upper()
+    if overlap_policy != "SKIP":
+        raise ConfigError(f"invalid DAILY_PR_OVERLAP_POLICY (must be SKIP): {overlap_policy!r}")
+
+    raw_paused = source.get("DAILY_PR_PAUSED", "").strip().lower()
+    if raw_paused in ("", "0", "false", "no", "off"):
+        paused = False
+    elif raw_paused in ("1", "true", "yes", "on"):
+        paused = True
+    else:
+        raise ConfigError(f"invalid DAILY_PR_PAUSED (expected boolean): {raw_paused!r}")
+
+    raw_stale = source.get("DAILY_PR_STALE_DAYS", "").strip() or "14"
+    try:
+        stale_days = int(raw_stale)
+    except ValueError as exc:
+        raise ConfigError(f"invalid DAILY_PR_STALE_DAYS: {raw_stale!r}") from exc
+    if stale_days < 1 or stale_days > 365:
+        raise ConfigError(f"DAILY_PR_STALE_DAYS out of bounds (1..365): {stale_days}")
+
+    raw_timeout = source.get("DAILY_PR_ACTIVITY_TIMEOUT_S", "").strip() or "300"
+    try:
+        activity_timeout_s = int(raw_timeout)
+    except ValueError as exc:
+        raise ConfigError(f"invalid DAILY_PR_ACTIVITY_TIMEOUT_S: {raw_timeout!r}") from exc
+    if activity_timeout_s < 30 or activity_timeout_s > 3600:
+        raise ConfigError(f"DAILY_PR_ACTIVITY_TIMEOUT_S out of bounds (30..3600): {activity_timeout_s}")
+
+    task_queue = source.get("DAILY_PR_TASK_QUEUE", "").strip() or "chief-plt"
+    namespace = source.get("TEMPORAL_NAMESPACE", "").strip() or "agentops"
+    gh_app_bin = source.get("DAILY_PR_GH_APP_BIN", "").strip() or "/opt/agent-host/bin/gh-app"
+    ledger_path = _abs(source.get("DAILY_PR_LEDGER_PATH", "").strip() or "var/daily-pr/triage-ledger.jsonl")
+    handoff_store_path = _abs(source.get("DAILY_PR_HANDOFF_STORE_PATH", "").strip() or "var/daily-pr/handoffs.json")
+
+    return {
+        "schedule_id": schedule_id,
+        "cron_expression": cron_expression,
+        "time_zone": time_zone,
+        "overlap_policy": overlap_policy,
+        "paused": paused,
+        "stale_days": stale_days,
+        "activity_timeout_s": activity_timeout_s,
+        "task_queue": task_queue,
+        "namespace": namespace,
+        "gh_app_bin": gh_app_bin,
+        "ledger_path": ledger_path,
+        "handoff_store_path": handoff_store_path,
+    }
+
+
+def ops_rules_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for the EV PnC Tribe OPS-RULES policy engine (PLT-54)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_OPS_RULES_ENABLED", "").strip().lower()
+    if raw_enabled in ("", "1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_OPS_RULES_ENABLED (expected boolean): {raw_enabled!r}")
+
+    raw_wip = source.get("CHIEF_OPS_RULES_WIP_LIMIT", "").strip() or "2"
+    try:
+        wip_limit = int(raw_wip)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_OPS_RULES_WIP_LIMIT: {raw_wip!r}") from exc
+    if wip_limit < 1 or wip_limit > 10:
+        raise ConfigError(f"CHIEF_OPS_RULES_WIP_LIMIT out of bounds (1..10): {wip_limit}")
+
+    raw_dec = source.get("CHIEF_OPS_RULES_DEC_BOARD", "DEC")
+    dec_board = raw_dec.strip()
+    if not dec_board or not re.fullmatch(r"[A-Z][A-Z0-9_-]{1,15}", dec_board):
+        raise ConfigError(f"invalid CHIEF_OPS_RULES_DEC_BOARD: {raw_dec!r}")
+
+    return {
+        "enabled": enabled,
+        "wip_limit": wip_limit,
+        "dec_board": dec_board,
+        "done_roles": ("cicd-agent", "product-owner"),
+    }
+
+
+def standup_template_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for weekday daily standup card template generation (PLT-56 / UC-PLT-50)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_STANDUP_TEMPLATE_ENABLED", "").strip().lower()
+    if raw_enabled in ("", "1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_STANDUP_TEMPLATE_ENABLED (expected boolean): {raw_enabled!r}")
+
+    raw_board = source.get("CHIEF_STANDUP_TEMPLATE_BOARD")
+    board = "PLT" if raw_board is None else raw_board.strip().upper()
+    if not board or not re.fullmatch(r"[A-Z][A-Z0-9_-]{1,15}", board):
+        raise ConfigError(f"invalid CHIEF_STANDUP_TEMPLATE_BOARD: {raw_board!r}")
+
+    schedule_time = (source.get("CHIEF_STANDUP_TEMPLATE_TIME_UTC3") or "09:00").strip()
+    m_time = re.fullmatch(r"(\d{2}):(\d{2})", schedule_time)
+    if not m_time or not (0 <= int(m_time.group(1)) <= 23 and 0 <= int(m_time.group(2)) <= 59):
+        raise ConfigError(f"invalid CHIEF_STANDUP_TEMPLATE_TIME_UTC3 (expected HH:MM): {schedule_time!r}")
+
+    priority = (source.get("CHIEF_STANDUP_TEMPLATE_PRIORITY") or "no-priority").strip().lower()
+    if priority != "no-priority":
+        raise ConfigError(f"invalid CHIEF_STANDUP_TEMPLATE_PRIORITY (must be 'no-priority'): {priority!r}")
+
+    default_wf_id = (
+        "/plt/daily-tribe-standup/program-docs-governance/mvp-1/standup-rule-template/v01/create-standup-from-template"
+    )
+    workflow_id_pattern = (source.get("CHIEF_STANDUP_TEMPLATE_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_STANDUP_TEMPLATE_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "board": board,
+        "schedule_time_utc3": schedule_time,
+        "priority": priority,
+        "allowed_creators": ("kai", "po-assistant", "product-owner"),
+        "workflow_id_pattern": workflow_id_pattern,
+    }
+
+
+def plt_main_commit_audit_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for DEC-governed PLT unreviewed main commits audit (PLT-60 / UC-PLT-42)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_FIX_MAIN_PLT_ENABLED", "").strip().lower()
+    if raw_enabled in ("", "1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_FIX_MAIN_PLT_ENABLED (expected boolean): {raw_enabled!r}")
+
+    card_id = (source.get("CHIEF_FIX_MAIN_PLT_CARD_ID") or "PLT-60").strip().upper()
+    if not re.fullmatch(r"[A-Z][A-Z0-9]*-[1-9][0-9]*", card_id):
+        raise ConfigError(f"invalid CHIEF_FIX_MAIN_PLT_CARD_ID: {card_id!r}")
+
+    dec_card_id = (source.get("CHIEF_FIX_MAIN_PLT_DEC_CARD") or "DEC-41").strip().upper()
+    if not re.fullmatch(r"DEC-[1-9][0-9]*", dec_card_id):
+        raise ConfigError(f"invalid CHIEF_FIX_MAIN_PLT_DEC_CARD (expected DEC-<n>): {dec_card_id!r}")
+
+    raw_status = (source.get("CHIEF_FIX_MAIN_PLT_DEC_STATUS") or "Proposed").strip()
+    status_map = {"proposed": "Proposed", "accepted": "Accepted", "rejected": "Rejected"}
+    if raw_status.lower() not in status_map:
+        raise ConfigError(
+            f"invalid CHIEF_FIX_MAIN_PLT_DEC_STATUS (expected Proposed|Accepted|Rejected): {raw_status!r}"
+        )
+    dec_status = status_map[raw_status.lower()]
+
+    selected_option = (source.get("CHIEF_FIX_MAIN_PLT_DEC_OPTION") or "none").strip().lower()
+    if selected_option not in ("none", "retro_review_pr", "revert_and_pr"):
+        raise ConfigError(
+            f"invalid CHIEF_FIX_MAIN_PLT_DEC_OPTION (expected none|retro_review_pr|revert_and_pr): {selected_option!r}"
+        )
+    if dec_status == "Accepted" and selected_option == "none":
+        raise ConfigError("CHIEF_FIX_MAIN_PLT_DEC_OPTION must be retro_review_pr or revert_and_pr when DEC is Accepted")
+
+    default_wf_id = (
+        "/plt/legacy-commit-inventory/repo-ci-guardrails/mvp-1/plt-retro-review-commits/v01/retro-review-main-commits"
+    )
+    workflow_id_pattern = (source.get("CHIEF_FIX_MAIN_PLT_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_FIX_MAIN_PLT_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": card_id,
+        "dec_card_id": dec_card_id,
+        "dec_status": dec_status,
+        "selected_option": selected_option,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
+
+
+def local_env_inventory_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for [LOCAL-ENV] inventory and [DOCKER-REQ] safety gates (PLT-66)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_LOCAL_ENV_ENABLED", "").strip().lower()
+    if raw_enabled in ("", "1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_LOCAL_ENV_ENABLED (expected boolean): {raw_enabled!r}")
+
+    card_id = (source.get("CHIEF_LOCAL_ENV_CARD_ID") or "PLT-66").strip().upper()
+    if not re.fullmatch(r"[A-Z][A-Z0-9]*-[1-9][0-9]*", card_id):
+        raise ConfigError(f"invalid CHIEF_LOCAL_ENV_CARD_ID: {card_id!r}")
+
+    raw_max = source.get("CHIEF_LOCAL_ENV_MAX_CMDS", "").strip() or "5"
+    try:
+        max_commands = int(raw_max)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_LOCAL_ENV_MAX_CMDS: {raw_max!r}") from exc
+    if max_commands < 1 or max_commands > 5:
+        raise ConfigError(f"CHIEF_LOCAL_ENV_MAX_CMDS out of bounds (1..5): {max_commands}")
+
+    default_mem = (source.get("CHIEF_LOCAL_ENV_DEFAULT_MEM") or "512m").strip().lower()
+    m_mem = re.fullmatch(r"([1-9][0-9]*)(m|g)", default_mem)
+    if not m_mem:
+        raise ConfigError(f"invalid CHIEF_LOCAL_ENV_DEFAULT_MEM (expected <N>m or <N>g): {default_mem!r}")
+    mem_mb = int(m_mem.group(1)) * (1024 if m_mem.group(2) == "g" else 1)
+    if mem_mb < 64 or mem_mb > 4096:
+        raise ConfigError(f"CHIEF_LOCAL_ENV_DEFAULT_MEM out of bounds (64m..4096m): {default_mem}")
+
+    raw_cpus = source.get("CHIEF_LOCAL_ENV_DEFAULT_CPUS", "").strip() or "1"
+    try:
+        default_cpus = int(raw_cpus)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_LOCAL_ENV_DEFAULT_CPUS: {raw_cpus!r}") from exc
+    if default_cpus < 1 or default_cpus > 4:
+        raise ConfigError(f"CHIEF_LOCAL_ENV_DEFAULT_CPUS out of bounds (1..4): {default_cpus}")
+
+    raw_dec = source.get("CHIEF_LOCAL_ENV_DEC_BOARD")
+    dec_board = "DEC" if raw_dec is None else raw_dec.strip().upper()
+    if not dec_board or not re.fullmatch(r"[A-Z][A-Z0-9_-]{1,15}", dec_board):
+        raise ConfigError(f"invalid CHIEF_LOCAL_ENV_DEC_BOARD: {raw_dec!r}")
+
+    return {
+        "enabled": enabled,
+        "card_id": card_id,
+        "max_commands": max_commands,
+        "default_mem_limit": default_mem,
+        "default_cpus": default_cpus,
+        "dec_board": dec_board,
+    }
+
+
+def evpnc_pin_hygiene_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for EV PnC 20-repo dependency & pin hygiene (PLT-68 / UC-PLT-43)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_PIN_HYGIENE_ENABLED", "").strip().lower()
+    if raw_enabled in ("", "1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_PIN_HYGIENE_ENABLED (expected boolean): {raw_enabled!r}")
+
+    raw_signal = source.get("CHIEF_PIN_HYGIENE_CALLER_PR_EL_SIGNAL", "").strip().lower()
+    if raw_signal in ("", "0", "false", "no", "off"):
+        caller_pr_el_signal = False
+    elif raw_signal in ("1", "true", "yes", "on"):
+        caller_pr_el_signal = True
+    else:
+        raise ConfigError(
+            f"invalid CHIEF_PIN_HYGIENE_CALLER_PR_EL_SIGNAL (expected boolean): {raw_signal!r}"
+        )
+
+    raw_java = source.get("CHIEF_PIN_HYGIENE_JAVA_MAJOR", "").strip() or "25"
+    try:
+        java_major = int(raw_java)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_PIN_HYGIENE_JAVA_MAJOR: {raw_java!r}") from exc
+    if java_major != 25:
+        raise ConfigError(f"CHIEF_PIN_HYGIENE_JAVA_MAJOR must align to Java 25 LTS (got {java_major})")
+
+    go_minor = (source.get("CHIEF_PIN_HYGIENE_GO_MINOR") or "1.27").strip()
+    if go_minor != "1.27":
+        raise ConfigError(f"CHIEF_PIN_HYGIENE_GO_MINOR must align to Go 1.27 (got {go_minor!r})")
+
+    min_junit_bom = (source.get("CHIEF_PIN_HYGIENE_MIN_JUNIT_BOM") or "5.12.2").strip()
+
+    default_wf_id = (
+        "/plt/dependency-pin-hygiene/platform-security-resilience/mvp-1/dependabot-and-lock-pins/v01/enforce-dependency-pins"
+    )
+    workflow_id_pattern = (source.get("CHIEF_PIN_HYGIENE_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_PIN_HYGIENE_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-68",
+        "target_java_major": java_major,
+        "target_go_minor": go_minor,
+        "min_junit_bom": min_junit_bom,
+        "caller_pr_el_signal": caller_pr_el_signal,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
+
+
+def asp_registry_repo_gov_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for [EL-2.3] private registry repo governance (PLT-72 / UC-PLT-44)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_ASP_REPO_GOV_ENABLED", "").strip().lower()
+    if raw_enabled in ("", "1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_ASP_REPO_GOV_ENABLED (expected boolean): {raw_enabled!r}")
+
+    raw_push = source.get("CHIEF_ASP_REPO_PUSH_APPROVED", "").strip().lower()
+    if raw_push in ("", "0", "false", "no", "off"):
+        owner_push_approved = False
+    elif raw_push in ("1", "true", "yes", "on"):
+        owner_push_approved = True
+    else:
+        raise ConfigError(f"invalid CHIEF_ASP_REPO_PUSH_APPROVED (expected boolean): {raw_push!r}")
+
+    raw_plt80 = source.get("CHIEF_ASP_REPO_PLT80_SIGNED_OFF", "").strip().lower()
+    if raw_plt80 in ("", "1", "true", "yes", "on"):
+        plt80_signed_off = True
+    elif raw_plt80 in ("0", "false", "no", "off"):
+        plt80_signed_off = False
+    else:
+        raise ConfigError(f"invalid CHIEF_ASP_REPO_PLT80_SIGNED_OFF (expected boolean): {raw_plt80!r}")
+
+    visibility = (source.get("CHIEF_ASP_REPO_VISIBILITY") or "private").strip().lower()
+    if visibility != "private":
+        raise ConfigError(f"CHIEF_ASP_REPO_VISIBILITY must be 'private': {visibility!r}")
+
+    sync_bot = (source.get("CHIEF_ASP_SYNC_BOT_LOGIN") or "asp-registry-sync[bot]").strip()
+    merger = (source.get("CHIEF_ASP_MERGER_LOGIN") or "cicd-agent[bot]").strip()
+    if not sync_bot or not merger or sync_bot.lower() == merger.lower():
+        raise ConfigError("sync_bot_login and merger_login must be non-empty distinct identities")
+
+    registry_repo = (source.get("CHIEF_ASP_REPO_NAME") or ("COPUR/" + "Api-Souq-Plus")).strip()
+
+    default_wf_id = (
+        "/plt/asp-registry-platform/api-souq-plus-registry/mvp-1/registry-repo-ruleset-app/v01/configure-asp-repo"
+    )
+    workflow_id_pattern = (source.get("CHIEF_ASP_REPO_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_ASP_REPO_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-72",
+        "registry_repo": registry_repo,
+        "visibility": visibility,
+        "owner_push_approved": owner_push_approved,
+        "plt80_collision_signed_off": plt80_signed_off,
+        "sync_bot_login": sync_bot,
+        "merger_login": merger,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
+
+
+def asp_producer_sync_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for [EL-2.6] producer-to-registry sync on merge & release tag (PLT-75 / UC-PLT-46)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_ASP_SYNC_ENABLED", "").strip().lower()
+    if raw_enabled in ("", "1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_ASP_SYNC_ENABLED (expected boolean): {raw_enabled!r}")
+
+    raw_push = source.get("CHIEF_ASP_REPO_PUSH_APPROVED", "").strip().lower()
+    if raw_push in ("", "0", "false", "no", "off"):
+        owner_push_approved = False
+    elif raw_push in ("1", "true", "yes", "on"):
+        owner_push_approved = True
+    else:
+        raise ConfigError(f"invalid CHIEF_ASP_REPO_PUSH_APPROVED (expected boolean): {raw_push!r}")
+
+    raw_sla = source.get("CHIEF_ASP_SYNC_SLA_SECONDS", "").strip() or "300"
+    try:
+        max_sync_sla_seconds = int(raw_sla)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_ASP_SYNC_SLA_SECONDS: {raw_sla!r}") from exc
+    if not (30 <= max_sync_sla_seconds <= 300):
+        raise ConfigError(f"CHIEF_ASP_SYNC_SLA_SECONDS out of bounds (30..300): {max_sync_sla_seconds}")
+
+    raw_bot = source.get("CHIEF_ASP_SYNC_BOT_LOGIN")
+    sync_bot = "asp-registry-sync[bot]" if raw_bot is None else raw_bot.strip()
+    if not sync_bot:
+        raise ConfigError("CHIEF_ASP_SYNC_BOT_LOGIN must be non-empty")
+
+    registry_repo = (source.get("CHIEF_ASP_REPO_NAME") or ("COPUR/" + "Api-Souq-Plus")).strip()
+
+    default_wf_id = (
+        "/plt/asp-catalog-ingestion/api-souq-plus-registry/mvp-1/producer-merge-sync-pr/v01/sync-producer-on-merge"
+    )
+    workflow_id_pattern = (source.get("CHIEF_ASP_SYNC_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_ASP_SYNC_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-75",
+        "registry_repo": registry_repo,
+        "owner_push_approved": owner_push_approved,
+        "sync_bot_login": sync_bot,
+        "max_sync_sla_seconds": max_sync_sla_seconds,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
+
+
+def daily_tribe_standup_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for daily tribe status standup coordination (PLT-128 / UC-PLT-50)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_TRIBE_STANDUP_ENABLED", "").strip().lower()
+    if raw_enabled in ("", "1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_TRIBE_STANDUP_ENABLED (expected boolean): {raw_enabled!r}")
+
+    raw_board = source.get("CHIEF_TRIBE_STANDUP_BOARD")
+    board = "PLT" if raw_board is None else raw_board.strip().upper()
+    if not board or not re.fullmatch(r"[A-Z][A-Z0-9_-]{1,15}", board):
+        raise ConfigError(f"invalid CHIEF_TRIBE_STANDUP_BOARD: {raw_board!r}")
+
+    raw_mcp = source.get("CHIEF_TRIBE_STANDUP_EXPECTED_MCP", "").strip() or "24"
+    try:
+        expected_mcp = int(raw_mcp)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_TRIBE_STANDUP_EXPECTED_MCP: {raw_mcp!r}") from exc
+    if expected_mcp < 1:
+        raise ConfigError(f"CHIEF_TRIBE_STANDUP_EXPECTED_MCP must be >= 1: {expected_mcp}")
+
+    raw_role = source.get("CHIEF_TRIBE_STANDUP_ASSIGN_ROLE")
+    assign_role = "orchestrator-assign" if raw_role is None else raw_role.strip()
+    if not assign_role:
+        raise ConfigError("CHIEF_TRIBE_STANDUP_ASSIGN_ROLE must be non-empty")
+
+    default_wf_id = (
+        "/plt/daily-tribe-standup/program-docs-governance/mvp-1/squad-status-ceremony/v01/record-daily-standup"
+    )
+    workflow_id_pattern = (source.get("CHIEF_TRIBE_STANDUP_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_TRIBE_STANDUP_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-128",
+        "board": board,
+        "expected_mcp_containers": expected_mcp,
+        "mcp_port_range": (7100, 7124),
+        "assign_role_name": assign_role,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
+
+
+def chief_kill_switch_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for [FS-ISAC #11] tested per-chief kill switch (PLT-129 / UC-PLT-06)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_KILL_SWITCH_ENABLED", "").strip().lower()
+    if raw_enabled in ("", "1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_KILL_SWITCH_ENABLED (expected boolean): {raw_enabled!r}")
+
+    raw_ms = source.get("CHIEF_KILL_SWITCH_MAX_STOP_MS", "").strip() or "5000"
+    try:
+        max_stop_time_ms = int(raw_ms)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_KILL_SWITCH_MAX_STOP_MS: {raw_ms!r}") from exc
+    if not (50 <= max_stop_time_ms <= 60000):
+        raise ConfigError(f"CHIEF_KILL_SWITCH_MAX_STOP_MS out of bounds (50..60000): {max_stop_time_ms}")
+
+    raw_kpi = source.get("CHIEF_KILL_SWITCH_KPI_MIN_PCT", "").strip() or "100.0"
+    try:
+        kpi_min_tested_pct = float(raw_kpi)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_KILL_SWITCH_KPI_MIN_PCT: {raw_kpi!r}") from exc
+    if kpi_min_tested_pct < 100.0 or kpi_min_tested_pct > 100.0:
+        raise ConfigError(
+            f"CHIEF_KILL_SWITCH_KPI_MIN_PCT must be 100.0 (KPI tested_per_chief_kill_switches >= 100): {kpi_min_tested_pct}"
+        )
+
+    default_wf_id = (
+        "/plt/per-chief-kill-switch/platform-security-resilience/mvp-1/tested-chief-kill-switch/v01/trigger-chief-kill-switch"
+    )
+    workflow_id_pattern = (source.get("CHIEF_KILL_SWITCH_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_KILL_SWITCH_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-129",
+        "max_stop_time_ms": max_stop_time_ms,
+        "kpi_min_tested_pct": kpi_min_tested_pct,
+        "authorized_trigger_roles": ("security-officer", "release-manager", "chief-admin", "product-owner"),
+        "workflow_id_pattern": workflow_id_pattern,
+    }
+
+
+def patch_sla_prioritization_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for [FS-ISAC #3] EPSS & CISA KEV patch SLAs (PLT-131 / UC-PLT-07)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_PATCH_SLA_ENABLED", "").strip().lower()
+    if raw_enabled in ("", "1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_PATCH_SLA_ENABLED (expected boolean): {raw_enabled!r}")
+
+    def _parse_hours(var_name: str, default_val: int, max_val: int) -> int:
+        raw_val = source.get(var_name, "").strip() or str(default_val)
+        try:
+            hours = int(raw_val)
+        except ValueError as exc:
+            raise ConfigError(f"invalid {var_name}: {raw_val!r}") from exc
+        if not (1 <= hours <= max_val):
+            raise ConfigError(f"{var_name} out of bounds (1..{max_val}): {hours}")
+        return hours
+
+    kev_hours = _parse_hours("CHIEF_PATCH_SLA_KEV_HOURS", 48, 168)
+    crit_epss_hours = _parse_hours("CHIEF_PATCH_SLA_CRITICAL_EPSS_HOURS", 72, 336)
+    crit_cvss_hours = _parse_hours("CHIEF_PATCH_SLA_CRITICAL_CVSS_HOURS", 168, 720)
+    high_hours = _parse_hours("CHIEF_PATCH_SLA_HIGH_HOURS", 336, 1440)
+    medium_hours = _parse_hours("CHIEF_PATCH_SLA_MEDIUM_HOURS", 720, 2160)
+    low_hours = _parse_hours("CHIEF_PATCH_SLA_LOW_HOURS", 2160, 4320)
+
+    ordered = (kev_hours, crit_epss_hours, crit_cvss_hours, high_hours, medium_hours, low_hours)
+    if list(ordered) != sorted(ordered):
+        raise ConfigError(
+            "patch SLA tiers must be monotonically non-decreasing "
+            f"(kev <= critical_epss <= critical_cvss <= high <= medium <= low): {ordered}"
+        )
+
+    def _parse_prob(var_name: str, default_val: str) -> float:
+        raw_val = source.get(var_name, "").strip() or default_val
+        try:
+            prob = float(raw_val)
+        except ValueError as exc:
+            raise ConfigError(f"invalid {var_name}: {raw_val!r}") from exc
+        if not (0.0 < prob <= 1.0):
+            raise ConfigError(f"{var_name} must be in (0.0, 1.0]: {prob}")
+        return prob
+
+    epss_high = _parse_prob("CHIEF_PATCH_SLA_EPSS_HIGH_THRESHOLD", "0.50")
+    epss_elevated = _parse_prob("CHIEF_PATCH_SLA_EPSS_ELEVATED_THRESHOLD", "0.10")
+    if epss_elevated > epss_high:
+        raise ConfigError(
+            f"CHIEF_PATCH_SLA_EPSS_ELEVATED_THRESHOLD ({epss_elevated}) cannot exceed "
+            f"CHIEF_PATCH_SLA_EPSS_HIGH_THRESHOLD ({epss_high})"
+        )
+
+    raw_kpi = source.get("CHIEF_PATCH_SLA_KPI_MIN_KEV_PCT", "").strip() or "100.0"
+    try:
+        kpi_min_kev_pct = float(raw_kpi)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_PATCH_SLA_KPI_MIN_KEV_PCT: {raw_kpi!r}") from exc
+    if kpi_min_kev_pct != 100.0:
+        raise ConfigError(
+            f"CHIEF_PATCH_SLA_KPI_MIN_KEV_PCT must be 100.0 (KPI kev_findings_patched_within_sla_pct >= 100): {kpi_min_kev_pct}"
+        )
+
+    default_wf_id = (
+        "/plt/epss-kev-patch-sla/platform-security-resilience/mvp-1/patch-sla-prioritizer/v01/prioritize-patch-queue"
+    )
+    workflow_id_pattern = (source.get("CHIEF_PATCH_SLA_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_PATCH_SLA_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-131",
+        "kev_sla_hours": kev_hours,
+        "critical_epss_sla_hours": crit_epss_hours,
+        "critical_cvss_sla_hours": crit_cvss_hours,
+        "high_sla_hours": high_hours,
+        "medium_sla_hours": medium_hours,
+        "low_sla_hours": low_hours,
+        "epss_high_threshold": epss_high,
+        "epss_elevated_threshold": epss_elevated,
+        "kpi_min_kev_pct": kpi_min_kev_pct,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
+
+
+def eol_tracking_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for [FS-ISAC #6] EOL tracking of runtimes, frameworks, and components (PLT-132 / UC-PLT-08)."""
+    source = os.environ if env is None else env
+
+    def _parse_bool(var_name: str, default_val: bool) -> bool:
+        raw_val = source.get(var_name, "").strip().lower()
+        if raw_val == "":
+            return default_val
+        if raw_val in ("1", "true", "yes", "on"):
+            return True
+        if raw_val in ("0", "false", "no", "off"):
+            return False
+        raise ConfigError(f"invalid {var_name} (expected boolean): {raw_val!r}")
+
+    enabled = _parse_bool("CHIEF_EOL_TRACKING_ENABLED", True)
+    dry_run = _parse_bool("CHIEF_EOL_DRY_RUN", False)
+
+    raw_window = source.get("CHIEF_EOL_WARNING_WINDOW_DAYS", "").strip() or "90"
+    try:
+        warning_window_days = int(raw_window)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_EOL_WARNING_WINDOW_DAYS: {raw_window!r}") from exc
+    if not (1 <= warning_window_days <= 730):
+        raise ConfigError(
+            f"CHIEF_EOL_WARNING_WINDOW_DAYS out of bounds (1..730): {warning_window_days}"
+        )
+
+    raw_kpi = source.get("CHIEF_EOL_KPI_MIN_KNOWN_PCT", "").strip() or "100.0"
+    try:
+        kpi_min_known_eol_pct = float(raw_kpi)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_EOL_KPI_MIN_KNOWN_PCT: {raw_kpi!r}") from exc
+    if kpi_min_known_eol_pct != 100.0:
+        raise ConfigError(
+            "CHIEF_EOL_KPI_MIN_KNOWN_PCT must be 100.0 "
+            f"(KPI components_with_known_eol_date_pct >= 100): {kpi_min_known_eol_pct}"
+        )
+
+    configured_projects = {
+        str(meta["project"]).upper() for meta in DEFAULTS["kaneo"]["expected_owners"].values()
+    }
+    default_kaneo_project = (source.get("CHIEF_EOL_DEFAULT_KANEO_PROJECT") or "PLT").strip().upper()
+    if default_kaneo_project not in configured_projects:
+        raise ConfigError(
+            f"invalid CHIEF_EOL_DEFAULT_KANEO_PROJECT (must be in {sorted(configured_projects)}): "
+            f"{default_kaneo_project!r}"
+        )
+
+    default_wf_id = (
+        "/plt/eol-tracking/platform-security-resilience/mvp-1/eol-tracker/v01/evaluate-component-eol"
+    )
+    workflow_id_pattern = (source.get("CHIEF_EOL_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_EOL_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-132",
+        "warning_window_days": warning_window_days,
+        "kpi_min_known_eol_pct": kpi_min_known_eol_pct,
+        "default_kaneo_project": default_kaneo_project,
+        "dry_run": dry_run,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
+
+
+def github_polling_intake_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for GitHub polling intake into Kaneo cards (PLT-208 / UC-PLT-92)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_GH_INTAKE_ENABLED", "").strip().lower()
+    if raw_enabled == "":
+        enabled = True
+    elif raw_enabled in ("1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_GH_INTAKE_ENABLED (expected boolean): {raw_enabled!r}")
+
+    allowed_pool = {"OWNER", "MEMBER", "COLLABORATOR"}
+    raw_assoc = source.get("CHIEF_GH_INTAKE_ALLOWED_ASSOCIATIONS", "").strip()
+    if raw_assoc == "":
+        allowed_associations = ("OWNER", "MEMBER", "COLLABORATOR")
+    else:
+        tokens = [tok.strip().upper() for tok in raw_assoc.split(",") if tok.strip()]
+        if not tokens:
+            raise ConfigError("CHIEF_GH_INTAKE_ALLOWED_ASSOCIATIONS must not be empty")
+        invalid = [tok for tok in tokens if tok not in allowed_pool]
+        if invalid:
+            raise ConfigError(
+                f"invalid CHIEF_GH_INTAKE_ALLOWED_ASSOCIATIONS entries {invalid!r}; "
+                f"allowed subset is {sorted(allowed_pool)}"
+            )
+        deduped: list[str] = []
+        for tok in tokens:
+            if tok not in deduped:
+                deduped.append(tok)
+        allowed_associations = tuple(deduped)
+
+    def _bounded_int(var_name: str, default_str: str, low: int, high: int) -> int:
+        raw = source.get(var_name, "").strip() or default_str
+        try:
+            val = int(raw)
+        except ValueError as exc:
+            raise ConfigError(f"invalid {var_name} (expected integer): {raw!r}") from exc
+        if not (low <= val <= high):
+            raise ConfigError(f"{var_name} out of bounds ({low}..{high}): {val}")
+        return val
+
+    rate_limit_floor = _bounded_int("CHIEF_GH_INTAKE_RATE_LIMIT_FLOOR", "100", 1, 5000)
+    page_size = _bounded_int("CHIEF_GH_INTAKE_PAGE_SIZE", "50", 1, 100)
+    max_pages_per_sweep = _bounded_int("CHIEF_GH_INTAKE_MAX_PAGES_PER_SWEEP", "10", 1, 50)
+
+    default_wf_id = (
+        "/plt/external-intake/github-polling-intake/mvp-1/poll-issues-to-cards/v01/sweep-intake"
+    )
+    workflow_id_pattern = (source.get("CHIEF_GH_INTAKE_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_GH_INTAKE_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-208",
+        "allowed_associations": allowed_associations,
+        "rate_limit_floor": rate_limit_floor,
+        "page_size": page_size,
+        "max_pages_per_sweep": max_pages_per_sweep,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
+
+
+def pr_conflict_resolution_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for PR conflict detection and resolution agent (PLT-209 / UC-PLT-93)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_PR_CONFLICT_ENABLED", "").strip().lower()
+    if raw_enabled == "":
+        enabled = True
+    elif raw_enabled in ("1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_PR_CONFLICT_ENABLED (expected boolean): {raw_enabled!r}")
+
+    base_branch = (source.get("CHIEF_PR_CONFLICT_BASE_BRANCH") or "main").strip()
+    if not re.match(r"^[A-Za-z0-9._/-]{1,64}$", base_branch):
+        raise ConfigError(f"invalid CHIEF_PR_CONFLICT_BASE_BRANCH: {base_branch!r}")
+
+    raw_timeout = source.get("CHIEF_PR_CONFLICT_TEST_TIMEOUT_S", "").strip() or "120"
+    try:
+        test_timeout_seconds = int(raw_timeout)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_PR_CONFLICT_TEST_TIMEOUT_S: {raw_timeout!r}") from exc
+    if not (1 <= test_timeout_seconds <= 1800):
+        raise ConfigError(f"CHIEF_PR_CONFLICT_TEST_TIMEOUT_S out of bounds (1..1800): {test_timeout_seconds}")
+
+    marker_prefix = (source.get("CHIEF_PR_CONFLICT_MARKER_PREFIX") or "chief-pr-conflict").strip()
+    if not re.match(r"^[a-z0-9][a-z0-9_-]{1,63}$", marker_prefix):
+        raise ConfigError(f"invalid CHIEF_PR_CONFLICT_MARKER_PREFIX: {marker_prefix!r}")
+
+    default_wf_id = (
+        "/plt/pull-request-conflict-handling/conflict-resolution-agent/"
+        "mvp-1/resolve-conflicting-pull-request/v01/resolve-conflict"
+    )
+    workflow_id_pattern = (source.get("CHIEF_PR_CONFLICT_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_PR_CONFLICT_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    sanitized_git_env = {
+        "PATH": source.get("PATH") or "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "LC_ALL": "C.UTF-8",
+    }
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-209",
+        "base_branch": base_branch,
+        "max_agent_calls_per_pair": 1,
+        "test_timeout_seconds": test_timeout_seconds,
+        "comment_marker_prefix": marker_prefix,
+        "workflow_id_pattern": workflow_id_pattern,
+        "sanitized_git_env": sanitized_git_env,
+    }
+
+
+def function_targeted_fix_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for function-level targeted fix workflow (PLT-217 / UC-PLT-101)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_TARGETED_FIX_ENABLED", "").strip().lower()
+    if raw_enabled == "":
+        enabled = True
+    elif raw_enabled in ("1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_TARGETED_FIX_ENABLED (expected boolean): {raw_enabled!r}")
+
+    def _bounded_int(var_name: str, default_str: str, low: int, high: int) -> int:
+        raw = source.get(var_name, "").strip() or default_str
+        try:
+            val = int(raw)
+        except ValueError as exc:
+            raise ConfigError(f"invalid {var_name} (expected integer): {raw!r}") from exc
+        if not (low <= val <= high):
+            raise ConfigError(f"{var_name} out of bounds ({low}..{high}): {val}")
+        return val
+
+    max_helpers = _bounded_int("CHIEF_TARGETED_FIX_MAX_HELPERS", "3", 0, 10)
+    max_model_calls = _bounded_int("CHIEF_TARGETED_FIX_MAX_MODEL_CALLS", "2", 1, 5)
+    max_tokens = _bounded_int("CHIEF_TARGETED_FIX_MAX_TOKENS", "40000", 1000, 200000)
+
+    marker_prefix = (source.get("CHIEF_TARGETED_FIX_MARKER_PREFIX") or "chief-targeted-fix").strip()
+    if not re.match(r"^[a-z0-9][a-z0-9_-]{1,63}$", marker_prefix):
+        raise ConfigError(f"invalid CHIEF_TARGETED_FIX_MARKER_PREFIX: {marker_prefix!r}")
+
+    default_wf_id = (
+        "/plt/targeted-fix/function-scoped-fix/mvp-1/fix-single-symbol/v01/verify-symbol-scope"
+    )
+    workflow_id_pattern = (source.get("CHIEF_TARGETED_FIX_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_TARGETED_FIX_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-217",
+        "max_helpers": max_helpers,
+        "max_model_calls": max_model_calls,
+        "max_tokens": max_tokens,
+        "comment_marker_prefix": marker_prefix,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
+
+
+def evpnc_loyalty_invoicing_tc_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for [TEST-P1-12] EV_PNC_loyalty & EV_PNC_invoicing Testcontainers Kafka+Postgres gate (PLT-94 / UC-PLT-52)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_EVPNC_TC_ENABLED", "").strip().lower()
+    if raw_enabled == "":
+        enabled = True
+    elif raw_enabled in ("1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_EVPNC_TC_ENABLED (expected boolean): {raw_enabled!r}")
+
+    raw_java = source.get("CHIEF_EVPNC_TC_JAVA_MAJOR", "").strip() or "25"
+    try:
+        target_java_major = int(raw_java)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_EVPNC_TC_JAVA_MAJOR: {raw_java!r}") from exc
+    if target_java_major != 25:
+        raise ConfigError(f"CHIEF_EVPNC_TC_JAVA_MAJOR must be Java 25 LTS: {target_java_major}")
+
+    def _pinned_image(var_name: str, default_img: str) -> str:
+        img = (source.get(var_name) or default_img).strip()
+        if not img or ":" not in img or img.endswith(":latest"):
+            raise ConfigError(f"invalid {var_name} (must pin explicit non-latest version tag): {img!r}")
+        return img
+
+    postgres_image = _pinned_image("CHIEF_EVPNC_TC_POSTGRES_IMAGE", "postgres:17-alpine")
+    kafka_image = _pinned_image("CHIEF_EVPNC_TC_KAFKA_IMAGE", "apache/kafka-native:3.9.0")
+
+    raw_await = source.get("CHIEF_EVPNC_TC_AWAIT_TIMEOUT_S", "").strip() or "15"
+    try:
+        await_timeout_seconds = int(raw_await)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_EVPNC_TC_AWAIT_TIMEOUT_S: {raw_await!r}") from exc
+    if not (1 <= await_timeout_seconds <= 120):
+        raise ConfigError(f"CHIEF_EVPNC_TC_AWAIT_TIMEOUT_S out of bounds (1..120): {await_timeout_seconds}")
+
+    default_wf_id = (
+        "/plt/testcontainers-integration-gate/platform-walking-skeletons/"
+        "mvp-1/loyalty-invoicing-testcontainers/v01/enforce-container-integration"
+    )
+    workflow_id_pattern = (source.get("CHIEF_EVPNC_TC_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_EVPNC_TC_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-94",
+        "target_java_major": target_java_major,
+        "postgres_image": postgres_image,
+        "kafka_image": kafka_image,
+        "await_timeout_seconds": await_timeout_seconds,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
+
+
+def per_card_economics_ledger_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for per-card CI, agent, and inference economics ledger (PLT-221 / UC-PLT-105)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_ECON_LEDGER_ENABLED", "").strip().lower()
+    if raw_enabled == "":
+        enabled = True
+    elif raw_enabled in ("1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_ECON_LEDGER_ENABLED (expected boolean): {raw_enabled!r}")
+
+    def _bounded_int(var_name: str, default_str: str, low: int, high: int) -> int:
+        raw = source.get(var_name, "").strip() or default_str
+        try:
+            val = int(raw)
+        except ValueError as exc:
+            raise ConfigError(f"invalid {var_name} (expected integer): {raw!r}") from exc
+        if not (low <= val <= high):
+            raise ConfigError(f"{var_name} out of bounds ({low}..{high}): {val}")
+        return val
+
+    push_cap_per_pr = _bounded_int("CHIEF_ECON_PUSH_CAP_PER_PR", "3", 1, 20)
+    ci_duration_cap_seconds = _bounded_int("CHIEF_ECON_CI_DURATION_CAP_S", "1200", 60, 7200)
+    review_rounds_cap = _bounded_int("CHIEF_ECON_REVIEW_ROUNDS_CAP", "2", 1, 10)
+
+    band_token_caps = {
+        "S1": _bounded_int("CHIEF_ECON_TOKEN_CAP_S1", "30000", 1000, 2000000),
+        "S2": _bounded_int("CHIEF_ECON_TOKEN_CAP_S2", "60000", 1000, 2000000),
+        "S3": _bounded_int("CHIEF_ECON_TOKEN_CAP_S3", "120000", 1000, 2000000),
+        "S4": _bounded_int("CHIEF_ECON_TOKEN_CAP_S4", "240000", 1000, 2000000),
+    }
+
+    marker_prefix = (source.get("CHIEF_ECON_MARKER_PREFIX") or "chief-economics-breach").strip()
+    if not re.match(r"^[a-z0-9][a-z0-9_-]{1,63}$", marker_prefix):
+        raise ConfigError(f"invalid CHIEF_ECON_MARKER_PREFIX: {marker_prefix!r}")
+
+    default_wf_id = (
+        "/plt/agent-economics/per-card-budget-ledger/"
+        "mvp-1/record-card-economics/v01/record-dispatch-ledger"
+    )
+    workflow_id_pattern = (source.get("CHIEF_ECON_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_ECON_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-221",
+        "push_cap_per_pr": push_cap_per_pr,
+        "ci_duration_cap_seconds": ci_duration_cap_seconds,
+        "review_rounds_cap": review_rounds_cap,
+        "band_token_caps": band_token_caps,
+        "comment_marker_prefix": marker_prefix,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
+
+
+def installation_docs_walkthrough_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for clean-room installation docs walkthrough (PLT-223 / UC-PLT-107)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_DOCS_WALKTHROUGH_ENABLED", "").strip().lower()
+    if raw_enabled == "":
+        enabled = True
+    elif raw_enabled in ("1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_DOCS_WALKTHROUGH_ENABLED (expected boolean): {raw_enabled!r}")
+
+    guide_path = (source.get("CHIEF_DOCS_GUIDE_PATH") or "docs/installation-and-setup.md").strip()
+    if (
+        not guide_path
+        or guide_path.startswith("/")
+        or ".." in guide_path.split("/")
+        or "\\\\" in guide_path
+        or "/Users/" in guide_path
+        or "/home/" in guide_path
+    ):
+        raise ConfigError(f"invalid CHIEF_DOCS_GUIDE_PATH (expected relative repo path): {guide_path!r}")
+
+    def _bounded_int(var_name: str, default_str: str, low: int, high: int) -> int:
+        raw = source.get(var_name, "").strip() or default_str
+        try:
+            val = int(raw)
+        except ValueError as exc:
+            raise ConfigError(f"invalid {var_name} (expected integer): {raw!r}") from exc
+        if not (low <= val <= high):
+            raise ConfigError(f"{var_name} out of bounds ({low}..{high}): {val}")
+        return val
+
+    command_timeout_seconds = _bounded_int("CHIEF_DOCS_CMD_TIMEOUT_S", "30", 5, 300)
+    max_total_seconds = _bounded_int("CHIEF_DOCS_MAX_TOTAL_S", "90", 10, 600)
+
+    default_wf_id = (
+        "/plt/operator-onboarding/installation-setup-docs/"
+        "mvp-1/verify-clean-room-install/v01/run-doc-walkthrough"
+    )
+    workflow_id_pattern = (source.get("CHIEF_DOCS_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_DOCS_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-223",
+        "guide_path": guide_path,
+        "command_timeout_seconds": command_timeout_seconds,
+        "max_total_seconds": max_total_seconds,
+        "workflow_id_pattern": workflow_id_pattern,
+        "runtime_path": source.get("PATH", "/usr/bin:/bin"),
+    }
+
+
+def installation_docs_bootstrap_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Return required named config/secret presence for PLT-223 clean-room bootstrap."""
+    source = os.environ if env is None else env
+    return {
+        "CHIEF_TEMPORAL_NAMESPACE": source.get("CHIEF_TEMPORAL_NAMESPACE", "").strip(),
+        "CHIEF_KANEO_API_KEY": source.get("CHIEF_KANEO_API_KEY", "").strip(),
+        "CHIEF_GITHUB_APP_KEY": source.get("CHIEF_GITHUB_APP_KEY", "").strip(),
+        "CHIEF_AUDIT_HMAC_KEY": source.get("CHIEF_AUDIT_HMAC_KEY", "").strip(),
+    }
