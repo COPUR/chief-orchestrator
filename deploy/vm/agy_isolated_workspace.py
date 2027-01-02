@@ -32,6 +32,50 @@ READ_ONLY = {
     "check-ref-format", "count-objects", "fsck", "verify-commit", "verify-tag", "help", "version",
     "range-diff", "cherry", "show-branch",
 }
+EPHEMERAL_CACHE_DIRS = frozenset({
+    ".pytest_cache", "__pycache__", ".venv-ci", ".mypy_cache", ".ruff_cache", "htmlcov",
+})
+EPHEMERAL_ARTIFACT_FILES = frozenset({
+    ".coverage", ".workdir.json", "coverage.xml",
+})
+
+
+def strip_ephemeral_test_artifacts(repo: P) -> int:
+    """Remove untracked regenerable test/cache artifacts before evaluating saved() on finished dispatches."""
+    if not is_repo(repo) or repo.is_symlink():
+        return 0
+    tracked_proc = git(repo, "ls-files", "-z", check=False)
+    tracked = {x for x in tracked_proc.stdout.split("\0") if x} if tracked_proc.returncode == 0 else set()
+    reclaimed = 0
+    for top, dirs, files in os.walk(repo, followlinks=False):
+        if ".git" in dirs:
+            dirs.remove(".git")
+        rel_top = os.path.relpath(top, repo)
+        rel_prefix = "" if rel_top == "." else rel_top.replace("\\", "/") + "/"
+        for dname in list(dirs):
+            rel_dir = rel_prefix + dname
+            if dname in EPHEMERAL_CACHE_DIRS and not any(t == rel_dir or t.startswith(rel_dir + "/") for t in tracked):
+                cpath = P(top) / dname
+                if not cpath.is_symlink():
+                    shutil.rmtree(cpath, ignore_errors=True)
+                    reclaimed += 1
+                dirs.remove(dname)
+        for fname in files:
+            rel_file = rel_prefix + fname
+            is_ephemeral = (
+                fname in EPHEMERAL_ARTIFACT_FILES
+                or fname.startswith(".coverage.")
+                or fname.endswith((".pyc", ".pyo"))
+            )
+            if is_ephemeral and rel_file not in tracked:
+                fpath = P(top) / fname
+                if not fpath.is_symlink():
+                    try:
+                        fpath.unlink()
+                        reclaimed += 1
+                    except OSError:
+                        pass
+    return reclaimed
 
 
 def inside(path: P, parent: P) -> bool:
@@ -521,6 +565,7 @@ def finish(meta_path: P) -> bool:
     removable = work.is_dir()
     if removable:
         try:
+            strip_ephemeral_test_artifacts(work)
             removable = saved(work, meta.get("initial", {}))
             # Preserve additional repositories created by the agent alongside the primary clone.
             primary_saved = removable
@@ -533,6 +578,7 @@ def finish(meta_path: P) -> bool:
                     if ".git" in dirs:
                         dirs.remove(".git")
                     if p != work:
+                        strip_ephemeral_test_artifacts(p)
                         removable = saved(p, {}) and removable
                     dirs[:] = [d for d in dirs if d not in ("node_modules", ".venv", "build", "target", "dist")]
             removable = removable and primary_saved
