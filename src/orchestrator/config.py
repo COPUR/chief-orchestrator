@@ -3747,3 +3747,74 @@ def per_card_economics_ledger_env(env: dict[str, str] | None = None) -> dict[str
         "comment_marker_prefix": marker_prefix,
         "workflow_id_pattern": workflow_id_pattern,
     }
+
+
+def installation_docs_walkthrough_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for clean-room installation docs walkthrough (PLT-223 / UC-PLT-107)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_DOCS_WALKTHROUGH_ENABLED", "").strip().lower()
+    if raw_enabled == "":
+        enabled = True
+    elif raw_enabled in ("1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_DOCS_WALKTHROUGH_ENABLED (expected boolean): {raw_enabled!r}")
+
+    guide_path = (source.get("CHIEF_DOCS_GUIDE_PATH") or "docs/installation-and-setup.md").strip()
+    if (
+        not guide_path
+        or guide_path.startswith("/")
+        or ".." in guide_path.split("/")
+        or "\\\\" in guide_path
+        or "/Users/" in guide_path
+        or "/home/" in guide_path
+    ):
+        raise ConfigError(f"invalid CHIEF_DOCS_GUIDE_PATH (expected relative repo path): {guide_path!r}")
+
+    def _bounded_int(var_name: str, default_str: str, low: int, high: int) -> int:
+        raw = source.get(var_name, "").strip() or default_str
+        try:
+            val = int(raw)
+        except ValueError as exc:
+            raise ConfigError(f"invalid {var_name} (expected integer): {raw!r}") from exc
+        if not (low <= val <= high):
+            raise ConfigError(f"{var_name} out of bounds ({low}..{high}): {val}")
+        return val
+
+    command_timeout_seconds = _bounded_int("CHIEF_DOCS_CMD_TIMEOUT_S", "30", 5, 300)
+    max_total_seconds = _bounded_int("CHIEF_DOCS_MAX_TOTAL_S", "90", 10, 600)
+
+    default_wf_id = (
+        "/plt/operator-onboarding/installation-setup-docs/"
+        "mvp-1/verify-clean-room-install/v01/run-doc-walkthrough"
+    )
+    workflow_id_pattern = (source.get("CHIEF_DOCS_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_DOCS_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-223",
+        "guide_path": guide_path,
+        "command_timeout_seconds": command_timeout_seconds,
+        "max_total_seconds": max_total_seconds,
+        "workflow_id_pattern": workflow_id_pattern,
+        "runtime_path": source.get("PATH", "/usr/bin:/bin"),
+    }
+
+
+def installation_docs_bootstrap_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Return required named config/secret presence for PLT-223 clean-room bootstrap."""
+    source = os.environ if env is None else env
+    return {
+        "CHIEF_TEMPORAL_NAMESPACE": source.get("CHIEF_TEMPORAL_NAMESPACE", "").strip(),
+        "CHIEF_KANEO_API_KEY": source.get("CHIEF_KANEO_API_KEY", "").strip(),
+        "CHIEF_GITHUB_APP_KEY": source.get("CHIEF_GITHUB_APP_KEY", "").strip(),
+        "CHIEF_AUDIT_HMAC_KEY": source.get("CHIEF_AUDIT_HMAC_KEY", "").strip(),
+    }
