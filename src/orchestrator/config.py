@@ -3685,3 +3685,65 @@ def evpnc_loyalty_invoicing_tc_env(env: dict[str, str] | None = None) -> dict[st
         "await_timeout_seconds": await_timeout_seconds,
         "workflow_id_pattern": workflow_id_pattern,
     }
+
+
+def per_card_economics_ledger_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for per-card CI, agent, and inference economics ledger (PLT-221 / UC-PLT-105)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_ECON_LEDGER_ENABLED", "").strip().lower()
+    if raw_enabled == "":
+        enabled = True
+    elif raw_enabled in ("1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_ECON_LEDGER_ENABLED (expected boolean): {raw_enabled!r}")
+
+    def _bounded_int(var_name: str, default_str: str, low: int, high: int) -> int:
+        raw = source.get(var_name, "").strip() or default_str
+        try:
+            val = int(raw)
+        except ValueError as exc:
+            raise ConfigError(f"invalid {var_name} (expected integer): {raw!r}") from exc
+        if not (low <= val <= high):
+            raise ConfigError(f"{var_name} out of bounds ({low}..{high}): {val}")
+        return val
+
+    push_cap_per_pr = _bounded_int("CHIEF_ECON_PUSH_CAP_PER_PR", "3", 1, 20)
+    ci_duration_cap_seconds = _bounded_int("CHIEF_ECON_CI_DURATION_CAP_S", "1200", 60, 7200)
+    review_rounds_cap = _bounded_int("CHIEF_ECON_REVIEW_ROUNDS_CAP", "2", 1, 10)
+
+    band_token_caps = {
+        "S1": _bounded_int("CHIEF_ECON_TOKEN_CAP_S1", "30000", 1000, 2000000),
+        "S2": _bounded_int("CHIEF_ECON_TOKEN_CAP_S2", "60000", 1000, 2000000),
+        "S3": _bounded_int("CHIEF_ECON_TOKEN_CAP_S3", "120000", 1000, 2000000),
+        "S4": _bounded_int("CHIEF_ECON_TOKEN_CAP_S4", "240000", 1000, 2000000),
+    }
+
+    marker_prefix = (source.get("CHIEF_ECON_MARKER_PREFIX") or "chief-economics-breach").strip()
+    if not re.match(r"^[a-z0-9][a-z0-9_-]{1,63}$", marker_prefix):
+        raise ConfigError(f"invalid CHIEF_ECON_MARKER_PREFIX: {marker_prefix!r}")
+
+    default_wf_id = (
+        "/plt/agent-economics/per-card-budget-ledger/"
+        "mvp-1/record-card-economics/v01/record-dispatch-ledger"
+    )
+    workflow_id_pattern = (source.get("CHIEF_ECON_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_ECON_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-221",
+        "push_cap_per_pr": push_cap_per_pr,
+        "ci_duration_cap_seconds": ci_duration_cap_seconds,
+        "review_rounds_cap": review_rounds_cap,
+        "band_token_caps": band_token_caps,
+        "comment_marker_prefix": marker_prefix,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
