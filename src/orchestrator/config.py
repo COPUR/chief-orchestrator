@@ -3511,3 +3511,63 @@ def github_polling_intake_env(env: dict[str, str] | None = None) -> dict[str, An
         "max_pages_per_sweep": max_pages_per_sweep,
         "workflow_id_pattern": workflow_id_pattern,
     }
+
+
+def pr_conflict_resolution_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for PR conflict detection and resolution agent (PLT-209 / UC-PLT-93)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_PR_CONFLICT_ENABLED", "").strip().lower()
+    if raw_enabled == "":
+        enabled = True
+    elif raw_enabled in ("1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_PR_CONFLICT_ENABLED (expected boolean): {raw_enabled!r}")
+
+    base_branch = (source.get("CHIEF_PR_CONFLICT_BASE_BRANCH") or "main").strip()
+    if not re.match(r"^[A-Za-z0-9._/-]{1,64}$", base_branch):
+        raise ConfigError(f"invalid CHIEF_PR_CONFLICT_BASE_BRANCH: {base_branch!r}")
+
+    raw_timeout = source.get("CHIEF_PR_CONFLICT_TEST_TIMEOUT_S", "").strip() or "120"
+    try:
+        test_timeout_seconds = int(raw_timeout)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_PR_CONFLICT_TEST_TIMEOUT_S: {raw_timeout!r}") from exc
+    if not (1 <= test_timeout_seconds <= 1800):
+        raise ConfigError(f"CHIEF_PR_CONFLICT_TEST_TIMEOUT_S out of bounds (1..1800): {test_timeout_seconds}")
+
+    marker_prefix = (source.get("CHIEF_PR_CONFLICT_MARKER_PREFIX") or "chief-pr-conflict").strip()
+    if not re.match(r"^[a-z0-9][a-z0-9_-]{1,63}$", marker_prefix):
+        raise ConfigError(f"invalid CHIEF_PR_CONFLICT_MARKER_PREFIX: {marker_prefix!r}")
+
+    default_wf_id = (
+        "/plt/pull-request-conflict-handling/conflict-resolution-agent/"
+        "mvp-1/resolve-conflicting-pull-request/v01/resolve-conflict"
+    )
+    workflow_id_pattern = (source.get("CHIEF_PR_CONFLICT_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_PR_CONFLICT_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    sanitized_git_env = {
+        "PATH": source.get("PATH") or "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "LC_ALL": "C.UTF-8",
+    }
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-209",
+        "base_branch": base_branch,
+        "max_agent_calls_per_pair": 1,
+        "test_timeout_seconds": test_timeout_seconds,
+        "comment_marker_prefix": marker_prefix,
+        "workflow_id_pattern": workflow_id_pattern,
+        "sanitized_git_env": sanitized_git_env,
+    }
