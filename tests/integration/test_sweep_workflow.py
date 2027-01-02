@@ -120,7 +120,7 @@ def test_sweep_only_filter_and_coverage_block():
     assert r["prs"][0]["decision"] == "blocked" and set(r["prs"][0]["blocking"]) == {"ci", "coverage>=85"}
 
 
-# ---- report-only mode (Ali 9 Dec 07:57: another worker is changing PRs #30/#31/#32; the sweep may only READ them) ----
+# ---- report-only mode (the owner 9 Dec 07:57: another worker is changing PRs #30/#31/#32; the sweep may only READ them) ----
 def reset_ro(**kw):
     reset(report_only=[30, 31, 32], **kw)
     S["prs"] = S["prs"] + [{"number": 18, "title": "bump", "card": None, "isDraft": False}]

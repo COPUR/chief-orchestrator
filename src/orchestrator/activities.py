@@ -9,6 +9,7 @@ import yaml
 from temporalio import activity
 from . import gates, releasegate, zerosec
 from .mask import mask
+from .mirror_bootstrap import DEFAULT_CREDENTIAL_HELPER, ensure_mirror, is_valid_git_mirror
 
 from . import config as _config
 _C = _config.cfg()   # the one config loader
@@ -212,6 +213,15 @@ def _mirror(repo, snap):
     m = MIRRORS[repo]
     if snap.get("local"):  # local fixture / dry-run replays: no remote fetch
         return str(m), snap["base"]
+    if not is_valid_git_mirror(m):
+        helper = str((_C.get("vm_github") or {}).get("credential_helper") or DEFAULT_CREDENTIAL_HELPER)
+        ensure_mirror(
+            repo,
+            m,
+            credential_helper=helper,
+            configured_repos=set(MIRRORS.keys()),
+            runner=lambda cmd, t: _run(cmd, timeout=t),
+        )
     rc, _, err = _run(["git", "-C", str(m), "fetch", "-q", "origin", f"+refs/pull/{snap['pr']}/head:refs/pr/{snap['pr']}"], timeout=300)
     if rc != 0:
         raise RuntimeError(f"mirror fetch failed: {err[-200:]}")
@@ -257,8 +267,13 @@ def security_scan(chief: str, repo: str, snap: dict) -> dict:
         try:
             _run(["git", "-C", m, "worktree", "add", "-q", "--detach", wt, ref])
             activity.heartbeat(f"trivy {ref[:8]}")
-            rc, o, e = _run(["trivy", "fs", "--quiet", "--skip-db-update", "--scanners", "vuln", "--severity", sev,
-                             "--format", "json", wt], timeout=900)
+            cmd = ["trivy", "fs", "--quiet", "--skip-db-update", "--scanners", "vuln", "--severity", sev,
+                   "--format", "json", wt]
+            rc, o, e = _run(cmd, timeout=900)
+            if rc != 0 and "--skip-db-update cannot be specified on the first run" in e:
+                # Low-disk cleanup may remove the rebuildable scanner database. Download it and rescan.
+                activity.heartbeat(f"trivy download db {ref[:8]}")
+                rc, o, e = _run([a for a in cmd if a != "--skip-db-update"], timeout=900)
             if rc != 0:
                 raise RuntimeError(f"trivy failed: {e[-200:]}")
             ids = set()
@@ -272,7 +287,7 @@ def security_scan(chief: str, repo: str, snap: dict) -> dict:
 
     hb, hh = trivy(base), trivy(snap["head"])
     fresh = sorted(hh - hb)
-    new = [i for i in fresh if i.rsplit("|", 1)[1] in block]          # only these block (Ali, 9 Dec 2026: critical)
+    new = [i for i in fresh if i.rsplit("|", 1)[1] in block]          # only these block (the owner, 9 Dec 2026: critical)
     rec = [i for i in fresh if i.rsplit("|", 1)[1] in review]          # recorded and shown, never blocking
     out["cve"] = {"base": len(hb), "head": len(hh), "new": new[:50], "new_count": len(new),
                   "new_review": rec[:50], "new_review_count": len(rec)}
@@ -363,7 +378,7 @@ def escalate(chief: str, card_key: str, reason: str) -> dict:
 
 
 # ====================================================================================================================
-# Live dispatch (Ali, 9 Dec 2026 15:31 / 15:34 / 15:35 Dubai): DEN only, decided per family by the config loader.
+# Live dispatch (the owner, 9 Dec 2026 15:31 / 15:34 / 15:35): DEN only, decided per family by the config loader.
 # A card goes only to a registered, healthy chief (chief registry); the chief pulls it with next_work. Kaneo writes go
 # through the widened, allowlisted client and are dry while intake.dry_run is true or kaneo.writes_enabled is false.
 # ====================================================================================================================

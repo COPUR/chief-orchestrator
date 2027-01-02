@@ -36,3 +36,21 @@ Do **not** enable the timer during CI or automated PR verification. When the own
 sudo systemctl enable --now nightly-ml-training.timer
 sudo systemctl list-timers nightly-ml-training.timer
 ```
+
+## Leak findings
+
+Preparation redacts matched content when a leak gate finds a match, or drops the record if redaction cannot be proven safe.
+The full triple gate is then run again, and records with surviving matches are dropped.
+The same remediation runs if the pre-upload gate finds a match in prepared training data.
+Local value-free reports are written to `leak_report.json` (and, if needed, `upload_leak_report.json`) in the run directory,
+outside the upload bundle. Findings also appear in the service log and the existing run notification.
+Scanner failures, locked-evaluation integrity failures, and findings in immutable upload files still prevent an upload.
+Locked evaluation data and keep-or-revert rules are not changed by this remediation.
+
+## L4 assignment retries
+Colab L4 assignment retries transient failures for up to 12 minutes, using exponential backoff with jitter.
+Each backoff is capped at 120 seconds. No other GPU or CPU runtime is requested.
+Retries preserve the Colab CLI notebook hash so an uncertain assignment can be reconciled.
+If the assignment budget expires, the run releases any runtime belonging to that assignment,
+does not start training, and sends a notification with the failure reason.
+Runtime and assignment exceptions are logged with the exception type and a redacted message.

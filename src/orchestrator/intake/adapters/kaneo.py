@@ -1,7 +1,7 @@
 """Kaneo adapters. Source: cards of configured projects in configured statuses, read either through the READ-ONLY SQL path
 (via=sql, default_transaction_read_only=on) or through the Kaneo API with the orchestrator's allowlisted client (via=api,
-GET of the project's cards only). Sink: status write-back as a Kaneo comment through the widened client (Ali, 9 Dec 2026
-15:31 Dubai) while kaneo.writes_enabled is true; otherwise refused, and in dry run only recorded."""
+GET of the project's cards only). Sink: status write-back as a Kaneo comment through the widened client (the owner, 9 Dec 2026
+15:31) while kaneo.writes_enabled is true; otherwise refused, and in dry run only recorded."""
 from __future__ import annotations
 import re
 from .. import model as M
@@ -90,4 +90,4 @@ class KaneoSink(SinkPort):
         if c["kaneo"].get("writes_enabled") is True:
             raise SinkRefused("Kaneo write-back needs the card's task id")
         raise SinkRefused("Kaneo is assign-only for the orchestrator: commenting or creating a report card is not an allowlisted "
-                          "operation (needs Ali's approval to extend feature/kaneo-assign-only)")
+                          "operation (needs the owner's approval to extend feature/kaneo-assign-only)")

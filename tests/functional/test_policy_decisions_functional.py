@@ -1,4 +1,4 @@
-"""Functional (9 Dec 2026, Ali's decisions 1,3,5): export CLI, findings + evidence label in the GUI API, runner passthrough."""
+"""Functional (9 Dec 2026, the owner's decisions 1,3,5): export CLI, findings + evidence label in the GUI API, runner passthrough."""
 import json, pathlib, subprocess, sys, threading, urllib.request, urllib.error
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "src"))
 import pytest

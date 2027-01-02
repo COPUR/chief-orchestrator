@@ -1,6 +1,6 @@
 # Chief onboarding: register with the orchestrator and pull your work
 
-Ali, 9 Dec 2026 15:34 and 15:35 Dubai. Chiefs are no longer a static list. Each chief registers itself with the
+Owner, 9 Dec 2026 15:34 and 15:35. Chiefs are no longer a static list. Each chief registers itself with the
 chief-orchestrator, keeps itself live with heartbeats, and pulls its dispatched cards. A card is dispatched only to a
 registered, healthy chief. If your heartbeat lapses (TTL `chiefs.heartbeat_ttl_s`, default 900 s), your card goes back
 to the queue and an escalation is recorded.
@@ -19,11 +19,11 @@ to the queue and an escalation is recorded.
 {
   "mcpServers": {
     "chief-gateway": {
-      "command": "/Users/alicopur/grok-handover/worktrees/chief-orch-runtime/.venv/bin/python",
+      "command": "<agent-home>/grok-handover/worktrees/chief-orch-runtime/.venv/bin/python",
       "args": ["-m", "orchestrator.chiefs.gateway"],
       "env": {
-        "PYTHONPATH": "/Users/alicopur/grok-handover/worktrees/chief-orch-runtime/src",
-        "CHIEF_CONFIG": "/Users/alicopur/grok-handover/worktrees/chief-orch-runtime/config/orchestrator.yaml",
+        "PYTHONPATH": "<agent-home>/grok-handover/worktrees/chief-orch-runtime/src",
+        "CHIEF_CONFIG": "<agent-home>/grok-handover/worktrees/chief-orch-runtime/config/orchestrator.yaml",
         "CHIEF_GATEWAY_TOKEN_SECRET": "chief.den.orch-token"
       }
     }
@@ -64,7 +64,7 @@ regression manifest passes with no test deleted or skipped, and an architect app
 Copy `deploy/chiefs/hooks.json.template` and fill in your family. After each turn it runs:
 
 ```sh
-cd /Users/alicopur/grok-handover/worktrees/chief-orch-runtime && \
+cd <agent-home>/grok-handover/worktrees/chief-orch-runtime && \
 CHIEF_CONFIG=$PWD/config/orchestrator.yaml PYTHONPATH=$PWD/src CHIEF_GATEWAY_TOKEN_SECRET=chief.den.orch-token \
   .venv/bin/python -m orchestrator.chiefs.hook --family DEN
 ```

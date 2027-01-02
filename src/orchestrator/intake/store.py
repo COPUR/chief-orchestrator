@@ -3,6 +3,7 @@ the worker, the web GUI, the MCP server and the webhook receiver (fcntl lock acr
 from __future__ import annotations
 import contextlib, datetime as dt, fcntl, hashlib, json, os, pathlib, re, threading
 from ..mask import mask
+from .. import temporal_memory_audit as _tma
 
 ID_RE = re.compile(r"^wi-[0-9a-f]{16}$")
 STATUSES = ("received", "needs_refinement", "ready", "card_linked", "handed_off", "duplicate", "rejected")
@@ -54,12 +55,10 @@ class IntakeStore:
         os.replace(tmp, p)
 
     def _last_hash(self, f):
-        last = "0" * 64
-        if f.exists():
-            for line in f.read_text().splitlines():
-                if line.strip():
-                    last = json.loads(line)["hash"]
-        return last
+        last_line = _tma.read_last_nonempty_line(f)
+        if not last_line:
+            return "0" * 64
+        return json.loads(last_line)["hash"]
 
     def audit(self, event: str, **kw):
         f = self.root / "audit.jsonl"
@@ -72,20 +71,18 @@ class IntakeStore:
         return rec
 
     def verify_audit(self) -> bool:
-        f = self.root / "audit.jsonl"; prev = "0" * 64
-        if not f.exists():
-            return True
-        for line in f.read_text().splitlines():
-            if not line.strip():
-                continue
-            r = json.loads(line)
-            if r["prev"] != prev:
-                return False
-            h = hashlib.sha256((prev + json.dumps({k: v for k, v in r.items() if k != "hash"}, sort_keys=True)).encode()).hexdigest()
-            if h != r["hash"]:
-                return False
-            prev = r["hash"]
-        return True
+        f = self.root / "audit.jsonl"
+        return _tma.verify_hash_chain_stream(
+            f,
+            prev_field="prev",
+            hash_field="hash",
+            hash_fn=lambda prev, r: hashlib.sha256(
+                (prev + json.dumps({k: v for k, v in r.items() if k != "hash"}, sort_keys=True)).encode()
+            ).hexdigest(),
+        )
+
+    def recent_audit(self, limit: int = 50) -> list[dict]:
+        return _tma.read_recent_jsonl(self.root / "audit.jsonl", limit=limit)
 
     def get(self, wid):
         p = self._path(wid)

@@ -1,4 +1,4 @@
-"""Assign-only Kaneo client for the orchestrator (Ali approved 9 Dec 2026 10:31 Dubai, relayed by Kai).
+"""Assign-only Kaneo client for the orchestrator (the owner approved 9 Dec 2026 10:31, relayed by Kai).
 
 Kaneo's role model cannot express "assign-only" for us without an instance-admin session, so the scope is enforced
 here, in the orchestrator's own Kaneo client:
@@ -24,6 +24,7 @@ import urllib.error
 import urllib.request
 
 from . import config as _config
+from . import temporal_memory_audit as _tma
 
 _ID = r"[A-Za-z0-9_-]+"
 
@@ -51,12 +52,7 @@ def _canon(rec: dict) -> bytes:
 
 
 def _last_hash(path: pathlib.Path) -> str:
-    if not path.exists():
-        return "0" * 64
-    last = ""
-    for line in path.read_text().splitlines():
-        if line.strip():
-            last = line
+    last = _tma.read_last_nonempty_line(path)
     return json.loads(last)["hash"] if last else "0" * 64
 
 
@@ -72,19 +68,16 @@ def append_audit(path: pathlib.Path, rec: dict) -> dict:
 
 
 def verify_audit_chain(path: pathlib.Path) -> bool:
-    prev = "0" * 64
-    if not path.exists():
-        return True
-    for line in path.read_text().splitlines():
-        if not line.strip():
-            continue
-        rec = json.loads(line)
-        if rec.get("prev_hash") != prev:
-            return False
-        if hashlib.sha256(prev.encode() + _canon(rec)).hexdigest() != rec.get("hash"):
-            return False
-        prev = rec["hash"]
-    return True
+    return _tma.verify_hash_chain_stream(
+        path,
+        prev_field="prev_hash",
+        hash_field="hash",
+        hash_fn=lambda prev, rec: hashlib.sha256(prev.encode() + _canon(rec)).hexdigest(),
+    )
+
+
+def recent_audit(path: pathlib.Path, limit: int = 50) -> list[dict]:
+    return _tma.read_recent_jsonl(path, limit=limit)
 
 
 def container_transport(cfg: dict):
@@ -187,7 +180,7 @@ class ProjectRefused(PermissionError):
 
 
 class KaneoClient(AssignOnlyKaneoClient):
-    """The orchestrator's Kaneo client, widened by Ali on 9 Dec 2026 15:31 Dubai (step C): besides the assign-only
+    """The orchestrator's Kaneo client, widened by the owner on 9 Dec 2026 15:31 (step C): besides the assign-only
     operations it may list a configured project's cards, create a card, post a comment and move a card's status.
     The extra operations are allowlisted only while kaneo.writes_enabled is true; every write targets a project in
     kaneo.expected_owners (checked by reading the card first), honours dry_run and is appended to the hash-chained audit."""

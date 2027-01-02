@@ -204,14 +204,46 @@ def order_drafting_topological(
 
 CANONICAL_REPO_MAP: dict[str, set[str]] = {
     "LP": {"COPUR/LoanPayment_POC"},
-    "LEND": {"COPUR/enhanced-loan-management"},
-    "ELMS": {"COPUR/enhanced-loan-management", "COPUR/enterprise-loan-management-system"},
+    "LEND": {"COPUR/enhanced-loan-management", "COPUR/LoanPayment_POC"},
+    "ELMS": {"COPUR/enhanced-loan-management", "COPUR/enterprise-loan-management-system", "COPUR/LoanPayment_POC"},
     "CBDC": {"COPUR/enterprise-loan-management-system"},
     "OPF": {"COPUR/OPF_Agentive_Platform_V4"},
     "DEN": {"COPUR/daily-ev-news-agent"},
     "MSF": {"COPUR/MasruFi_Framework"},
-    "CON": {"COPUR/EV_PnC_Consent_decision"},
-    "PLT": {"COPUR/chief-orchestrator", "COPUR/EV_PNC_docs"},
+    "CON": {
+        "COPUR/EV_PnC_Consent_decision",
+        "COPUR/EV_PnC_Consent_registry",
+        "COPUR/EV_PnC_Consent_contracts",
+        "COPUR/EV_PnC_Consent_testkit",
+        "COPUR/EV_PnC_Consent_infra",
+        "COPUR/EV_PnC_Consent_docs",
+        "COPUR/EV_PNC_invoicing",
+        "COPUR/EV_PNC_planner",
+        "COPUR/EV_PNC_payments",
+        "COPUR/EV_PNC_ocpi-emsp",
+        "COPUR/EV_PNC_hub-gateway",
+        "COPUR/EV_PNC_hub-contracts",
+        "COPUR/EV_PNC_telemetry",
+        "COPUR/EV_PNC_pilot-analytics",
+        "COPUR/EV_PNC_docs",
+        "COPUR/EV_PNC_infra",
+        "COPUR/EV_PNC_infra-modules",
+        "COPUR/EV_PNC_ocpi-model",
+        "COPUR/EV_PNC_simulator",
+        "COPUR/EV_PNC_loyalty",
+        "COPUR/EV_PnC_contracts",
+    },
+    "PLT": {
+        "COPUR/chief-orchestrator",
+        "COPUR/EV_PNC_docs",
+        "COPUR/SmartDock",
+        "COPUR/redbank-agentive-enterprise-architecture",
+        "COPUR/EV_PNC_infra-modules",
+    },
+    "SMD": {"COPUR/SmartDock"},
+    "ORCH": {"COPUR/chief-orchestrator"},
+    "AOUI": {"COPUR/agentive-orchestrator-ui"},
+    "XBF": {"COPUR/AgentiveArchitectureFW_v3"},
 }
 
 
@@ -229,7 +261,15 @@ class RepoRegistry:
             repo = str(entry.get("repo", "")).strip()
             if chief and repo:
                 mapping.setdefault(chief, set()).add(repo)
-        return cls(mapping)
+            extra = entry.get("gate_a_prefixes") or []
+            if repo and isinstance(extra, (list, tuple)):
+                for prefix in extra:
+                    name = str(prefix).upper().strip()
+                    if name:
+                        mapping.setdefault(name, set()).add(repo)
+        registry = cls(mapping)
+        registry._routing_config = data if isinstance(data, dict) and isinstance(data.get("ev_pnc"), dict) else None
+        return registry
 
     @classmethod
     def from_orchestrator_yaml(cls, config_path: str | Path) -> "RepoRegistry":
@@ -239,6 +279,18 @@ class RepoRegistry:
     def validate(self, card_key: str, family: str, target_repo: str) -> tuple[bool, str]:
         prefix = card_key.split("-", 1)[0].upper() if "-" in card_key else ""
         fam = family.upper().strip()
+        architecture_repos = {
+            "PLT-BA": "COPUR/fintechbankx-platform-observability-sre-operations",
+            "BDAT-BA": "COPUR/fintechbankx-governance-architecture-enablement-enterprise-architecture",
+        }
+        if fam in architecture_repos:
+            expected = architecture_repos[fam]
+            if prefix == "PLT" and target_repo == expected:
+                return True, "ok"
+            allowed = self._mapping.get(fam, {expected})
+            if target_repo in allowed and prefix in ("PLT", fam):
+                return True, "ok"
+            return False, f"repo mismatch for {card_key}: got {target_repo}, allowed {sorted(allowed)}"
         allowed = self._mapping.get(prefix) or self._mapping.get(fam)
         if not allowed:
             return False, f"unknown family/prefix ({prefix or fam})"
@@ -407,6 +459,32 @@ def evaluate_checklist_gaps(
         gaps.append("incomplete_mapping_chain")
     reg = repo_registry or registry or RepoRegistry(CANONICAL_REPO_MAP)
     ok, _ = reg.validate(draft.card_key, draft.family, draft.target_repo)
+    from . import ev_pnc_registry as _ev
+
+    source = str(getattr(draft, "source_order_path", "") or "")
+    card_key_u = str(draft.card_key or "").upper()
+    if ok and (draft.family.upper() == "CON" or card_key_u.startswith("CON-")):
+        routing_data = getattr(reg, "_routing_config", None)
+        try:
+            resolved = None
+            source_read = False
+            if source:
+                sp = Path(source)
+                try:
+                    source_text = sp.read_text(encoding="utf-8")
+                    source_read = True
+                except OSError:
+                    source_text = ""
+                if source_read:
+                    resolved = _ev.resolve_text(
+                        source_text, routing_data, companion=draft.card_text or ""
+                    )
+            if not source_read and draft.card_text:
+                resolved = _ev.resolve_text(draft.card_text, routing_data)
+            if resolved is not None and resolved != draft.target_repo:
+                ok = False
+        except _ev.ContextResolutionError:
+            ok = False
     if not ok:
         gaps.append("invalid_target_repo")
     if draft.card_text is not None:
@@ -507,6 +585,7 @@ def _emit_gate_a_heartbeat(detail: str) -> None:
 
 
 GATE_A_INFRA_ATTEMPTS = 3
+GATE_A_PACE_WAIT = "pace_wait"  # RED pace bucket cannot afford the review yet; retry later
 _GATE_A_INFRA_RE = re.compile(r"^provider_(?:invalid_json|timeout|exit_-?\d+|error|unavailable)(?:$|[: ].*)")
 _GATE_A_HARD_GAPS = ("invalid_target_repo",)
 
@@ -565,7 +644,12 @@ async def _run_reviewer(checker: Any, role: RoleModelConfig, draft: CardDraft, c
     context.clear()
     token = REVIEW_CONTEXT.set(context)
     try:
-        return await asyncio.to_thread(checker.run_checklist, role, draft)
+        try:
+            return await asyncio.to_thread(checker.run_checklist, role, draft)
+        except Exception as exc:
+            if type(exc).__name__ == "PaceWaitError":
+                return [GATE_A_PACE_WAIT]
+            raise
     finally:
         REVIEW_CONTEXT.reset(token)
 
@@ -615,6 +699,14 @@ async def _execute_nonblocking_gate_a(
                     d.card_key, attempt, role.model, role.effort, ",".join(infra),
                 )
             exhausted = bool(infra) and attempt >= GATE_A_INFRA_ATTEMPTS
+
+        if GATE_A_PACE_WAIT in [str(g) for g in gaps]:
+            # Quota pacing: no provider call was made. Wait and review again; never an infra failure,
+            # never an approval without review, and the pipeline is not blocked (other drafts proceed).
+            if not direct:
+                return {"card_key": d.card_key, "status": "PACE_WAIT", "reason": GATE_A_PACE_WAIT}
+            await _infra_backoff_sleep(60.0)
+            continue
 
         if infra and not exhausted:
             if not direct:
@@ -759,6 +851,10 @@ async def execute_gate_a(
     _emit_gate_a_heartbeat(f"checklist:{inp.draft.card_key}:0")
     review_context: dict[str, Any] = {}
     gaps = await _run_reviewer(checker, inp.roles.gate_a_checker, inp.draft, review_context)
+    while GATE_A_PACE_WAIT in [str(g) for g in gaps]:
+        # Quota pacing: wait for the RED pace bucket instead of reviewing or remediating.
+        await _infra_backoff_sleep(60.0)
+        gaps = await _run_reviewer(checker, inp.roles.gate_a_checker, inp.draft, review_context)
     attempt = 0
     while gaps and attempt < inp.max_retries:
         attempt += 1
@@ -770,6 +866,9 @@ async def execute_gate_a(
                 fixed_any = True
         _emit_gate_a_heartbeat(f"checklist:{inp.draft.card_key}:{attempt}")
         gaps = await _run_reviewer(checker, inp.roles.gate_a_checker, inp.draft, review_context)
+        while GATE_A_PACE_WAIT in [str(g) for g in gaps]:
+            await _infra_backoff_sleep(60.0)
+            gaps = await _run_reviewer(checker, inp.roles.gate_a_checker, inp.draft, review_context)
         if not fixed_any:
             break
 
@@ -1052,6 +1151,10 @@ class GateAAutomationWorkflow:
                     if err_type in ("PermissionError", "KaneoAuthError", "MissingRegistryError", "KeyError"):
                         failures[-1]["error"] = err_type
             else:
+                if result.get("status") == "PACE_WAIT":
+                    # Not an attempt: sleep one pace tick and review again without counting infra failures.
+                    await workflow.sleep(timedelta(seconds=300))
+                    continue
                 if result.get("status") != "INFRA_RETRY":
                     return result
                 failures = list(result.get("infra_failures") or failures)

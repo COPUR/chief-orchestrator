@@ -1,6 +1,6 @@
 # Release management for chief-orchestrator
 
-Status: design + Phase-R1 implementation (9 Dec 2026). Scope from Ali, 9 Dec 2026 08:47–08:50 Dubai:
+Status: design + Phase-R1 implementation (9 Dec 2026). Scope from the owner, 9 Dec 2026 08:47–08:50:
 parallel repos, event-sourced features, deployable packages per MVP featureset, cross-package regression,
 differential verification, next-package planning with replay / pause / rollback, and a gamified local web GUI
 with authN + RBAC.
@@ -148,14 +148,14 @@ streaks, badges zero-regression / clean-rollback / CVE-clean).
   token. No secrets are sent to the frontend.
 * The canvas dashboard stays the shareable snapshot.
 
-## 8. Open decisions for Ali
+## 8. Open decisions for the owner
 1. Canonical event log: Postgres (proposed; append-only + hash chain, export to `.release/events.jsonl` by PR)
    or the repo file as canonical with Postgres as an index.
 2. Whether `.release/feature.yaml` becomes mandatory in every chief PR (TDD gate rule).
 3. Whether DEN's `command` test runner (full BDD stack) runs in cross-package regression, at the cost of
    heavy slots.
 
-## 9. Implementation status (9 Dec 2026, 09:35 Dubai)
+## 9. Implementation status (9 Dec 2026, 09:35)
 
 - Modules: `config.py` (single loader), `events.py`, `ingest.py`, `packages.py`, `diffverify.py`, `limiter.py`,
   `release.py`, `release_wf.py`, `release_cli.py` (`bin/release`), `auth.py`, `decisions.py`, `gamify.py`, `web.py` + `webui/`.
@@ -178,7 +178,7 @@ streaks, badges zero-regression / clean-rollback / CVE-clean).
   ready; the callback (code exchange + JWKS verification) is enabled once the ELMS Keycloak realm runs.
 - Workers: `bin/workers.sh start` runs one worker per enabled repo on `chief-<slug>`.
 
-## 10. Decisions applied (9 Dec 2026, Ali via the lead)
+## 10. Decisions applied (9 Dec 2026, the owner via the lead)
 
 1. **Canonical log and export.** Postgres `chief_release` stays canonical. `bin/release export <repo> [--to DIR] [--check]` writes a
    deterministic `.release/events.jsonl` (one `{seq, prev_hash, hash, body}` line per event, sorted keys, identical bytes on every
@@ -199,7 +199,7 @@ streaks, badges zero-regression / clean-rollback / CVE-clean).
    says `safe`: Phase 0 and canary acceptance (they target `chief-den` and kill a worker) are skipped and results go to
    `var/kpi.safe.json`; `MEASURE_FULL=1` forces the full run for a maintenance window.
 
-## 11. Phase 0 acceptance on its own queue (Ali approved 9 Dec 2026, 09:58 Dubai)
+## 11. Phase 0 acceptance on its own queue (the owner approved 9 Dec 2026, 09:58)
 
 - `tests/acceptance/test_phase0.py` reads its task queue from the one config loader: `config.acceptance_queue()`, default
   `chief-acceptance-<pytest pid>` (`acceptance.queue_prefix`). `CHIEF_ACCEPTANCE_QUEUE` overrides it; config refuses a live queue

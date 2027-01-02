@@ -59,7 +59,7 @@ Merge gate inputs (all must be true): CI green, required architect approvals on 
 ```mermaid
 sequenceDiagram
   autonumber
-  participant SC as Schedule cve-rescan (02:30 Dubai)
+  participant SC as Schedule cve-rescan (02:30)
   participant W as CveRescanWorkflow
   participant A as activities on security-cve
   participant X as antigravity-chiefs
@@ -122,8 +122,8 @@ sequenceDiagram
   ST->>AU: plan, delete, refusal or failure (hash-chained rows)
   ST-->>SW: report (unknown artifact types are flagged, never deleted)
   SW->>SW: steward_threshold: safety net when free space is low (30 min cooldown)
-  SR->>ST: steward_sweep and steward_inventory (nightly 03:30 Dubai, schedule paused until workers run)
-  SR->>ST: steward_approve: items that need Ali's approval run only after it
+  SR->>ST: steward_sweep and steward_inventory (nightly 03:30, schedule paused until workers run)
+  SR->>ST: steward_approve: items that need the owner's approval run only after it
 ```
 
 The steward refuses every live queue (`chief-*`, `security-cve`, `release`) in code. Docker volumes are always refused.
@@ -149,8 +149,8 @@ sequenceDiagram
   ACC-->>P: workflow resumes where it stopped
 ```
 
-Background: on 9 Dec 2026 the acceptance test restarted the live Temporal five times (10:40 to 11:01 Dubai) because it
-shared the live container. Ali approved the isolated Temporal at 11:16 (commits `dc15c38`, `1d038a9`). The measurement script
+Background: on 9 Dec 2026 the acceptance test restarted the live Temporal five times (10:40 to 11:01) because it
+shared the live container. Owner approved the isolated Temporal at 11:16 (commits `dc15c38`, `1d038a9`). The measurement script
 uses `chief-measure-#lt;pid#gt;` for the workers that tests start.
 
 ## 3.7 Intake: Kaneo card to work item (`intake` queue, Phase 0)

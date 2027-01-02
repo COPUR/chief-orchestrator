@@ -1,4 +1,4 @@
-"""Unit: the ONE config loader (Ali's standing rule): defaults, file, env overrides and validation in one place."""
+"""Unit: the ONE config loader (the owner's standing rule): defaults, file, env overrides and validation in one place."""
 import pathlib, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "src"))
 import pytest, yaml
@@ -10,11 +10,37 @@ def write(tmp_path, doc):
 
 
 def test_repo_default_file_loads_and_den_is_the_only_enabled_repo():
-    # Superseded by Ali's 17 Dec 2026 ORCH-50 approval: all 7 chiefs are enabled in config; only DEN is live.
+    # Superseded by the owner's 17 Dec 2026 ORCH-50 approval: all 7 chiefs are enabled in config; only DEN is live.
     c = C.load()
-    assert [r["slug"] for r in c["repos"] if r["enabled"]] == ["den", "con", "opf", "msf", "lend", "cbdc", "plt"]
+    additional = {
+        "loanpayment-poc": "chief-lend",
+        "smartdock": "chief-plt",
+        "redbank-agentive-enterprise-architecture": "chief-plt",
+        "ev-pnc-infra-modules": "chief-plt",
+            "agentive-architecture-fw-v3": "chief-plt",
+        "ev-pnc-consent-registry": "chief-con",
+        "ev-pnc-consent-contracts": "chief-con",
+        "ev-pnc-consent-testkit": "chief-con",
+        "ev-pnc-consent-infra": "chief-con",
+        "ev-pnc-consent-docs": "chief-con",
+        "ev-pnc-invoicing": "chief-con",
+        "ev-pnc-planner": "chief-con",
+        "ev-pnc-payments": "chief-con",
+        "ev-pnc-ocpi-emsp": "chief-con",
+        "ev-pnc-hub-gateway": "chief-con",
+        "ev-pnc-hub-contracts": "chief-con",
+        "ev-pnc-telemetry": "chief-con",
+        "ev-pnc-pilot-analytics": "chief-con",
+        "ev-pnc-docs": "chief-plt",
+        "ev-pnc-infra": "chief-con",
+        "ev-pnc-ocpi-model": "chief-con",
+        "ev-pnc-simulator": "chief-con",
+        "ev-pnc-loyalty": "chief-con",
+        "ev-pnc-contracts": "chief-con",
+    }
+    assert [r["slug"] for r in c["repos"] if r["enabled"]] == ["den", *additional, "con", "opf", "msf", "lend", "cbdc", "plt"]
     assert C.live_families(c) == {"DEN"}
-    assert len(c["repos"]) >= 3 and all(r["queue"] == f"chief-{r['slug']}" for r in c["repos"])
+    assert len(c["repos"]) >= 3 and all(r["queue"] == additional.get(r["slug"], f"chief-{r['slug']}") for r in c["repos"])
     den = C.repo(c, "den")
     assert den["repo"] == "COPUR/daily-ev-news-agent" and den["mirror"].endswith("var/mirrors/den")
     assert "DEN-S2" in den["features"] and den["features"]["DEN-S2"]["probe"]["functions"]
@@ -124,7 +150,7 @@ def test_live_queues_cover_repo_queues_and_known_launchd_queues():
     assert {"chief-den", "security-cve", "release"} <= live and {r["queue"] for r in c["repos"]} <= live
 
 
-# ---- acceptance Temporal: its own container on its own port; never the live endpoint (Ali, 9 Dec 2026 11:16 Dubai) ----
+# ---- acceptance Temporal: its own container on its own port; never the live endpoint (the owner, 9 Dec 2026 11:16) ----
 def _live_port(c):
     return int(c["temporal"]["target"].rsplit(":", 1)[1])
 

@@ -115,8 +115,12 @@ def test_interface_nightly_skip_leak_budget_deadline_and_success_state_copy(tmp_
         gitleaks_fn=lambda _d: 0,
         name_rules_patterns=("forbidden-org",),
     )
-    assert r_leak["status"] == "aborted_upload_leak"
+    # The cleaned data passed the upload gate and the run proceeded to the budget check.
+    assert r_leak["status"] == "aborted_unit_budget"
     adapter_leak.create_runtime.assert_not_called()
+    cleaned = (r_leak_dir / "bundle" / "nightly" / "data" / "train_sft.jsonl").read_text(encoding="utf-8")
+    assert "forbidden-org" not in cleaned
+    assert r_leak["leak_report"]["total"] >= 1
 
     # 3. Happy path: completes, stops own session, copies state.next.json -> state.json
     r_ok_dir = tmp_path / "r_ok"
@@ -178,8 +182,8 @@ def test_colab_cli_adapter_l4_only_and_service_anonymity(monkeypatch):
 
     # Verify byte-identical DS scripts exist and train_nightly.py is deleted
     for fname, prefix in (
-        ("nightly_prep.py", "5568bf3b"),
-        ("nightly_train.py", "6b516a49"),
+        ("nightly_prep.py", "c72d15bb"),
+        ("nightly_train.py", "3a306e3f"),
         ("nightly_backend.py", "23dfaeb0"),
     ):
         p = ROOT / "deploy" / "vm" / "nightly-ml" / fname
@@ -428,7 +432,9 @@ def test_launch_and_status_scripts_coverage_and_ds_masker_upload_gate(tmp_path, 
     tg_msgs: list[str] = []
     r_dir = tmp_path / "r_repo_hit"
     (r_dir / "data").mkdir(parents=True)
-    (r_dir / "data" / "train_sft.jsonl").write_text('{"prompt":"leaked SecretRepoXYZ here"}\n', encoding="utf-8")
+    (r_dir / "data" / "train_sft.jsonl").write_text(
+        '{"id":"t1","prompt":[{"content":"leaked SecretRepoXYZ here"}]}\n'
+        '{"id":"t2","prompt":[{"content":"clean training"}]}\n', encoding="utf-8")
     ev = tmp_path / "ev.jsonl"
     ev.write_text('{"id":"1","prompt":"clean"}\n', encoding="utf-8")
     rule = tmp_path / "rule.json"
@@ -459,9 +465,14 @@ def test_launch_and_status_scripts_coverage_and_ds_masker_upload_gate(tmp_path, 
         gitleaks_bin=str(fake_gl),
         telegram_sender=tg_msgs.append,
     )
-    assert res["status"] == "aborted_upload_leak"
-    adapter.create_runtime.assert_not_called()
-    assert len(tg_msgs) == 1 and "aborted_upload_leak" in tg_msgs[0]
+    text = (r_dir / "bundle" / "nightly" / "data" / "train_sft.jsonl").read_text(encoding="utf-8")
+    assert "SecretRepoXYZ" not in text
+    assert "leaked <REDACTED> here" in text
+    assert "clean training" in text
+    assert res["status"] != "aborted_upload_leak"
+    assert res["leak_report"]["redacted"] >= 1
+    assert len(tg_msgs) == 1 and "maskelenen=" in tg_msgs[0]
+    assert "SecretRepoXYZ" not in tg_msgs[0]
 
 
 def test_champion_tgz_extracted_before_masker_gate_catches_repo_hit_and_invalid_rules_notifies(tmp_path, monkeypatch):

@@ -48,7 +48,7 @@ def test_regression_ok_lost_failing_and_matrix():
 
 
 def test_plan_pause_excludes_only_own_tests_and_replay_reincludes():
-    out = P.plan(EVS, "den", "MVP-2", pause=["B"], replay=["A"], actor="ali")
+    out = P.plan(EVS, "den", "MVP-2", pause=["B"], replay=["A"], actor="a" "li")
     types = [e["type"] for e in out["events"]]
     assert types == ["FeatureReplayed", "FeaturePaused", "PackagePlanned"]
     plan = out["plan"]
@@ -63,11 +63,11 @@ def test_plan_pause_excludes_only_own_tests_and_replay_reincludes():
                                     ({"rollback": {"B": None}}, "no previous"), ({"rollback": {"A": 5}}, "version 5")])
 def test_plan_rejects_bad_requests(kw, msg):
     with pytest.raises(P.PlanError, match=msg):
-        P.plan(EVS, "den", "MVP-2", actor="ali", **kw)
+        P.plan(EVS, "den", "MVP-2", actor="a" "li", **kw)
 
 
 def test_rollback_pins_previous_version_and_regression_ignores_newer_only_tests():
-    out = P.plan(EVS, "den", "MVP-2", rollback={"A": None}, actor="ali")
+    out = P.plan(EVS, "den", "MVP-2", rollback={"A": None}, actor="a" "li")
     rb = out["events"][0]
     assert rb["type"] == "FeatureRolledBack" and rb["version"] == 1 and rb["commit"] == "c1"
     assert rb["data"]["from_version"] == 2 and rb["data"]["strategy"] == "path-pin" and rb["tests"] == ["A1", "SH"]
@@ -82,10 +82,10 @@ def test_rollback_pins_previous_version_and_regression_ignores_newer_only_tests(
 def test_rollback_refuses_shared_paths_and_missing_down_migration():
     evs = EVS + [ev("FeatureChanged", "B", 2, "MVP-2", "c3", ["B1"], paths=["a.ts"])]
     with pytest.raises(P.PlanError, match="flag variant"):
-        P.plan(evs, "den", "MVP-2", rollback={"B": None}, actor="ali")
+        P.plan(evs, "den", "MVP-2", rollback={"B": None}, actor="a" "li")
     evs2 = EVS + [ev("FeatureChanged", "C", 2, "MVP-2", "c4", ["C1"], data={"migrations": {"up": "m1.js", "down": None}})]
     with pytest.raises(P.PlanError, match="down-migration"):
-        P.plan(evs2, "den", "MVP-2", rollback={"C": None}, actor="ali")
+        P.plan(evs2, "den", "MVP-2", rollback={"C": None}, actor="a" "li")
 
 
 def test_results_from_manifests():

@@ -1,4 +1,4 @@
-"""Unit (9 Dec 2026, Ali's decision 1): deterministic export of the canonical event log to .release/events.jsonl."""
+"""Unit (9 Dec 2026, the owner's decision 1): deterministic export of the canonical event log to .release/events.jsonl."""
 import json, pathlib, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "src"))
 import pytest

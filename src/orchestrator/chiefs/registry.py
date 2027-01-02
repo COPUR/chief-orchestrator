@@ -1,4 +1,4 @@
-"""Chief registry (Ali, 9 Dec 2026 15:34 Dubai): chiefs register themselves (family, task queue, capabilities, Kaneo user,
+"""Chief registry (the owner, 9 Dec 2026 15:34): chiefs register themselves (family, task queue, capabilities, Kaneo user,
 identity reference), keep themselves live with heartbeats and pull their dispatched work from a per-chief outbox.
 A chief is healthy while its last heartbeat is younger than the configured TTL. One JSON document under an fcntl lock
 (shared by the gateway processes and the workers) plus an append-only, hash-chained audit. Deregistered chiefs stay on

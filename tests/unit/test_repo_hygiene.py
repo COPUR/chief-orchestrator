@@ -1,4 +1,4 @@
-"""Repo hygiene gates (Ali, 9 Dec 2026): .gitignore completeness, free-only self-hosted CI, authN + RBAC present, and
+"""Repo hygiene gates (the owner, 9 Dec 2026): .gitignore completeness, free-only self-hosted CI, authN + RBAC present, and
 configuration read only through the single loader."""
 from __future__ import annotations
 import pathlib, re, subprocess
@@ -43,7 +43,7 @@ def test_ci_uses_self_hosted_runners_only_and_no_paid_or_hosted_runner_labels():
         assert doc["jobs"]
         for name, job in doc["jobs"].items():
             runs_on = job["runs-on"]
-            # Ali, 30 Dec 2026: only standard GitHub-hosted Linux runners on public repositories are also free.
+            # Owner, 30 Dec 2026: only standard GitHub-hosted Linux runners on public repositories are also free.
             if runs_on == '${{ github.event.repository.visibility == \'public\' && \'ubuntu-24.04\' || fromJSON(\'["self-hosted", "copur-free", "linux", "arm64"]\') }}':
                 runs_on = ["self-hosted", "copur-free", "linux", "arm64"]
             labels = runs_on if isinstance(runs_on, list) else [runs_on]

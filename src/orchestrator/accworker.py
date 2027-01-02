@@ -1,4 +1,4 @@
-"""The worker that the Phase 0 acceptance tests start for themselves (Ali approved 9 Dec 2026 09:58 Dubai).
+"""The worker that the Phase 0 acceptance tests start for themselves (the owner approved 9 Dec 2026 09:58).
 
 It connects to the acceptance Temporal (acctemporal: own container and port) and listens on the dedicated acceptance queue (config.acceptance_queue(), default chief-acceptance-<pytest pid>).
 Its pid is tracked in var/acceptance-worker-<pytest pid>.pid. kill_tracked() sends SIGKILL only to that tracked pid and

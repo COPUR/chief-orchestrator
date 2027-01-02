@@ -174,6 +174,10 @@ def test_durable_feed_ledger_records_skipped_unscored_legacy_order_idempotently_
         severity="major",
         src_ref="PR#178",
     )
+    from orchestrator import debt_scope
+    monkeypatch.setattr(debt_scope, "known_links", lambda: {
+        ("copur/chief-orchestrator", 178): {"PLT-187", "PLT-278"}
+    })
     CF.clear_chief_feed_runtime_hooks()
     CF.set_chief_feed_runtime_hooks(debt_store=debt_store)
     monkeypatch.setenv("CHIEF_FEED_ORDERS_DIR", str(orders_dir))

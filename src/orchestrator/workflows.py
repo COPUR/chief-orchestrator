@@ -2,6 +2,7 @@
 (card lifecycle), child programs (TDD gate, Security, Policy) and a Sweep for Schedules."""
 from __future__ import annotations
 import asyncio
+import json
 from datetime import timedelta
 from temporalio import workflow
 from temporalio.exceptions import ChildWorkflowError
@@ -144,7 +145,7 @@ class CardWorkflow:
         return not self.aborted
 
     async def _live_dispatch(self, inp, card, spec) -> bool:
-        """Live (Ali, 9 Dec 2026 15:31/15:34/15:35 Dubai): only a registered, healthy chief gets the card; it pulls it with
+        """Live (the owner, 9 Dec 2026 15:31/15:34/15:35): only a registered, healthy chief gets the card; it pulls it with
         next_work. While waiting for its report the chief's heartbeat is checked every health_check_s; a lapsed chief's
         card returns to the queue (escalation recorded) and is dispatched again to the next healthy chief."""
         chief, key = inp["chief"], inp["card_key"]
@@ -275,6 +276,20 @@ class CardWorkflow:
                 "kpi_status": getattr(self, "kpi_status", "n/a"), "kpis": getattr(self, "kpis", [])}
 
 
+_MISSING_TIER_REFUSAL = "missing or unknown routed capability_tier"
+
+
+def _priority_order_name(card: dict) -> str | None:
+    """Intake filename of a prioritized stalled backlog order; pure, so replay is deterministic."""
+    name = str(card.get("order_path") or "").rsplit("/", 1)[-1]
+    return name if name.startswith("00-p0-stalled-") else None
+
+
+# Trigger rollover before TemporalChangeVersion reaches its 2048-byte limit,
+# leaving room for cards that are already running.
+CHIEF_PATCH_ROLLOVER_BYTES = 1536
+
+
 @workflow.defn
 class ChiefWorkflow:
     """Long-lived per-chief loop: WIP-capped child CardWorkflows; continue-as-new keeps history small."""
@@ -282,6 +297,55 @@ class ChiefWorkflow:
         self.queue, self.running, self.done, self.vm_dispatches, self.recoveries = [], 0, 0, [], []
         self._vm_cfg = None
         self._routing: dict = {}
+        self._stable_patches = False
+        self._rollover_to_stable_patches = False
+        self._patch_ids: set[str] = set()
+        self._auto_rollover_checks = 0
+
+    @workflow.signal
+    def rollover_to_stable_patches(self) -> None:
+        # Recorded in history, so the rollover point is deterministic on replay.
+        if not self._stable_patches:
+            self._rollover_to_stable_patches = True
+
+    @workflow.query
+    def patch_id_mode(self) -> str:
+        return "stable" if self._stable_patches else "legacy"
+
+    def _card_patch(self, prefix: str) -> bool:
+        # Legacy runs keep the exact per-card checks their history recorded.
+        # Stable runs record each patch once for the whole run.
+        if getattr(self, "_stable_patches", False):
+            return self._patched(f"{prefix}-stable")
+        return self._patched(f"{prefix}-{getattr(self, '_card_sequence', 0)}")
+
+    def _patched(self, patch_id: str) -> bool:
+        # Track only recorded patches; false means the marker was absent during replay.
+        result = workflow.patched(patch_id)
+        if result:
+            if not hasattr(self, "_patch_ids"):
+                self._patch_ids = set()
+            self._patch_ids.add(patch_id)
+        return result
+
+    def _legacy_patch_budget_reached(self) -> bool:
+        if getattr(self, "_stable_patches", False):
+            return False
+        ids = getattr(self, "_patch_ids", ())
+        # JSON array encoding matches the TemporalChangeVersion visibility attribute.
+        size = 2 + sum(len(json.dumps(p).encode("utf-8")) for p in ids) + max(0, len(ids) - 1)
+        return size >= CHIEF_PATCH_ROLLOVER_BYTES
+
+    def _maybe_auto_rollover(self) -> None:
+        if self._rollover_to_stable_patches or not self._legacy_patch_budget_reached():
+            return
+        # Historical runs may already have exceeded this budget before the upgrade.
+        # Distinct checks let such a run enable rollover when it reaches live execution.
+        # Only the check that enables rollover records a marker.
+        n = self._auto_rollover_checks
+        self._auto_rollover_checks = n + 1
+        if self._patched(f"chief-auto-rollover-v1-{n}"):
+            self._rollover_to_stable_patches = True
 
     @workflow.query
     def current_routing(self) -> dict:
@@ -293,25 +357,41 @@ class ChiefWorkflow:
 
     @workflow.query
     def board(self) -> dict:
-        return {"queued": [c["card_key"] for c in self.queue], "running": self.running, "done": self.done,
-                "vm_dispatches": list(self.vm_dispatches), "recoveries": list(self.recoveries)}
+        waiting = list(getattr(self, "_priority_waiting", []))
+        queued = [c["card_key"] for c in waiting + list(self.queue)]
+        out = {"queued": queued, "running": self.running - len(waiting), "done": self.done,
+               "vm_dispatches": list(self.vm_dispatches), "recoveries": list(self.recoveries)}
+        if waiting:
+            out["priority_waiting"] = {
+                "card_key": waiting[0]["card_key"],
+                "tier": getattr(self, "_priority_waiting_tier", ""),
+            }
+        return out
+
+    def _active_running(self) -> int:
+        return self.running - len(getattr(self, "_priority_waiting", []))
 
     async def _run_card(self, c, chief):
+        original_card = dict(c)
+        priority_card_seq = getattr(self, "_card_sequence", 0) + 1
         # self.running is incremented by the caller BEFORE this task is scheduled, so the WIP cap cannot race.
-        use_recovery_v1 = workflow.patched("chief-workflow-failure-recovery-v1") if workflow.in_workflow() else True
+        use_recovery_v1 = self._patched("chief-workflow-failure-recovery-v1") if workflow.in_workflow() else True
         if workflow.in_workflow():
             # Temporal memoizes a patch id for the whole workflow. Long-lived chiefs whose first
             # card predates v1 therefore need a distinct patch id for each later card.
             seq = getattr(self, "_card_sequence", 0) + 1
             self._card_sequence = seq
             if not use_recovery_v1:
-                use_recovery_v1 = workflow.patched(f"chief-card-failure-recovery-v2-{seq}")
+                use_recovery_v1 = self._card_patch("chief-card-failure-recovery-v2")
         completed_ok = False
         vm_cfg = self._vm_cfg if self._vm_cfg is not None else _config.cfg()
         vm_enabled = bool((vm_cfg.get("vm_dispatch") or {}).get("enabled"))
         record_routing_v1 = False
         if workflow.in_workflow() and vm_enabled:
-            record_routing_v1 = workflow.patched("chief-dispatch-routing-ledger-v1")
+            # Temporal memoizes a patch id for the whole run. Long-lived chief runs replayed after this
+            # deploy evaluate a run-wide id during replay (marker absent -> false) and keep false for every
+            # later card, so each card gets its own patch id (same pattern as chief-card-failure-recovery-v2).
+            record_routing_v1 = self._card_patch("chief-dispatch-routing-ledger-v1")
         routing_refused = False
         try:
             if vm_enabled and record_routing_v1:
@@ -327,6 +407,8 @@ class ChiefWorkflow:
                             "routing_decision": c.get("routing_decision"),
                             "role": c.get("role") or "implementer",
                             "repo": c.get("repo") or "",
+                            **({"band": c["band"]} if c.get("band") else {}),
+                            **({"debt_ids": list(c["debt_ids"])} if c.get("debt_ids") else {}),
                         },
                         start_to_close_timeout=timedelta(seconds=60),
                         schedule_to_close_timeout=timedelta(seconds=90),
@@ -341,7 +423,13 @@ class ChiefWorkflow:
                         cause_txt += " | " + str(_c)
                         _c = getattr(_c, "cause", None) or _c.__cause__
                         _depth += 1
-                    if "not registered" in cause_txt or "NotFoundError" in cause_txt:
+                    if (
+                        "not registered" in cause_txt
+                        or "NotFoundError" in cause_txt
+                        or not workflow.in_workflow()
+                        or "Not in workflow" in cause_txt
+                        or "workflow event loop" in cause_txt
+                    ):
                         # A worker that does not host the routing activity cannot record here; the dispatch
                         # activity itself still persists the ledger row fail-closed before agy starts.
                         rec = {"ok": False, "unrecorded_here": True, "reason": "routing_record_dispatch not registered"}
@@ -379,6 +467,42 @@ class ChiefWorkflow:
                         )
                     except Exception:
                         pass
+                    if (
+                        _MISSING_TIER_REFUSAL in reason or "MissingCapabilityTierError" in reason
+                    ) and self._card_patch("chief-predispatch-missing-tier-v1"):
+                        # The pre-dispatch routing step refused an unscorable card: request order re-authoring once.
+                        try:
+                            rescored = await workflow.execute_activity(
+                                "rescore_unrouted_card",
+                                {"family": chief, "card": dict(c)},
+                                start_to_close_timeout=timedelta(seconds=60),
+                                retry_policy=RetryPolicy(maximum_attempts=2),
+                            )
+                        except Exception as exc:
+                            self.recoveries.append(
+                                {"action": "reauthor_request_failed", "family": chief,
+                                 "card_key": c.get("card_key", ""), "reason": type(exc).__name__}
+                            )
+                        else:
+                            if isinstance(rescored, dict) and rescored.get("action") == "reauthor":
+                                self.recoveries.append(
+                                    {"action": "sent_for_reauthoring", "family": chief, "card_key": c.get("card_key", ""),
+                                     "reason": "missing capability tier and no scored band; order re-authoring requested"}
+                                )
+                                self.vm_dispatches.append(
+                                    {"card_key": c.get("card_key", ""), "status": "sent_for_reauthoring",
+                                     "reason": "missing_capability_tier_unscorable"}
+                                )
+                            elif (
+                                isinstance(rescored, dict) and rescored.get("action") == "scored"
+                                and isinstance(rescored.get("routing_decision"), dict)
+                                and int(c.get("recovery_attempt") or 0) < 1
+                            ):
+                                self.queue.append(
+                                    {**c, "recovery_attempt": int(c.get("recovery_attempt") or 0) + 1,
+                                     "attempt_key": f"{c.get('attempt_key') or c.get('card_key')}:rescore-1",
+                                     "routing_decision": rescored["routing_decision"]}
+                                )
                 else:
                     decision = dict(rec.get("decision") or {})
                     self._routing = decision
@@ -423,6 +547,65 @@ class ChiefWorkflow:
                         *vmd_args,
                         minutes=50,
                     )
+                if (
+                    isinstance(outcome, dict)
+                    and str(outcome.get("status") or "").lower() == "quota_wait"
+                    and self._patched("quota-floor-wait-v1")
+                ):
+                    self.recoveries.append({
+                        "action": "quota_floor_wait",
+                        "family": chief,
+                        "card_key": c.get("card_key", ""),
+                        "reason": outcome.get("reason", ""),
+                        "bucket": outcome.get("bucket"),
+                    })
+                    # Historical quota waits recorded before the release change slept for
+                    # five minutes and requeued the card. Preserve those commands on replay.
+                    # Each card gets its own patch id because Temporal memoizes patch ids.
+                    if workflow.in_workflow() and not self._card_patch("chief-quota-wait-release-v2"):
+                        await workflow.sleep(timedelta(minutes=5))
+                        self.queue.append({**c, "quota_waited_seconds": int(c.get("quota_waited_seconds") or 0) + 300})
+                        return
+                    # Keep a prioritized stalled T1/T2 card at the front of this chief's queue
+                    # while the RED pace keeper refuses it. Every retry goes through the same
+                    # scored routing and quota governor.
+                    decision_now = c.get("routing_decision") if isinstance(c.get("routing_decision"), dict) else {}
+                    floored_now = bool(
+                        original_card.get("debt_ids")
+                        or decision_now.get("debt_escalation")
+                        or decision_now.get("escalated")
+                        or int(decision_now.get("rework_round") or 0) > 0
+                    )
+                    if (
+                        workflow.in_workflow()
+                        and _priority_order_name(original_card)
+                        and not floored_now
+                        and str(outcome.get("tier") or "").upper() in ("T1", "T2")
+                        and str(outcome.get("reason") or "").startswith("pace_")
+                        and not getattr(self, "_priority_waiting", [])
+                        and (
+                            self._card_patch("chief-stalled-priority-retain-v1")
+                            # Stable patch ids are memoized across the run. A long-lived chief
+                            # replays earlier priority attempts without that marker, so each
+                            # card gets a distinct id for the live transition.
+                            or self._patched(f"chief-stalled-priority-retain-v2-{priority_card_seq}")
+                        )
+                    ):
+                        waiting_now = {**original_card, "quota_waited_seconds": int(original_card.get("quota_waited_seconds") or 0) + 300}
+                        self._priority_waiting = [waiting_now]
+                        self._priority_waiting_tier = str(outcome.get("tier") or "").upper()
+                        try:
+                            await workflow.sleep(timedelta(minutes=5))
+                        finally:
+                            self._priority_waiting = []
+                            self._priority_waiting_tier = ""
+                        key = str(original_card.get("card_key") or "").upper()
+                        self.queue = [q for q in self.queue if str(q.get("card_key") or "").upper() != key]
+                        self.queue.insert(0, waiting_now)
+                        return
+                    # Do not keep the floored card on the chief queue. The feed retries it
+                    # later and, meanwhile, can feed non-floored T1/T2 work.
+                    return
                 self.vm_dispatches.append(outcome)
                 completed_ok = True
             else:
@@ -430,14 +613,97 @@ class ChiefWorkflow:
                 completed_ok = True
         except Exception as exc:
             if not use_recovery_v1:
+                # Legacy replay path: a detached task's refusal must not surface as an unretrieved task exception
+                # on every worker restart. Record it once; no new commands, so replay stays deterministic.
+                legacy_txt = str(exc) + str(getattr(exc, "cause", "") or "")
+                if "missing or unknown routed capability_tier" in legacy_txt or "MissingCapabilityTierError" in legacy_txt:
+                    self.vm_dispatches.append(
+                        {"card_key": c.get("card_key", ""), "status": "refused", "reason": "missing_capability_tier"}
+                    )
+                    return
                 raise
             err_txt = str(exc)
+            cause_txt_q = str(getattr(exc, "cause", "") or "")
+            if (
+                vm_enabled
+                and workflow.in_workflow()
+                and self._patched("quota-backoff-v1")
+                and any(
+                    tok in (err_txt + cause_txt_q).lower()
+                    for tok in ("quotaexceedederror", "quota_backoff", "resource_exhausted", "429")
+                )
+            ):
+                quota_backoffs = int(c.get("quota_backoff_count") or 0)
+                if quota_backoffs < 3:
+                    self.recoveries.append(
+                        {
+                            "action": "quota_backoff",
+                            "family": chief,
+                            "card_key": c.get("card_key", ""),
+                            "quota_backoff_count": quota_backoffs + 1,
+                            "reason": "quota_or_429_wait_for_band_reeval",
+                        }
+                    )
+                    await workflow.sleep(timedelta(minutes=5))
+                    requeued = {
+                        **c,
+                        "quota_backoff_count": quota_backoffs + 1,
+                        "attempt_key": f"{c.get('attempt_key') or c.get('card_key')}:qbo-{quota_backoffs + 1}",
+                    }
+                    requeued.pop("routing_decision", None)
+                    self.queue.append(requeued)
+                    return
+                self.vm_dispatches.append(
+                    {"card_key": c.get("card_key", ""), "status": "quota_backoff_exhausted", "reason": err_txt[:200]}
+                )
+                return
             recovery_attempt = int(c.get("recovery_attempt") or 0)
             max_recoveries = int((vm_cfg.get("vm_dispatch") or {}).get("max_recovery_attempts", 2))
             if vm_enabled and recovery_attempt < max_recoveries:
                 is_bad_input = any(tok in err_txt.lower() for tok in ("unmapped", "invalid_spec", "missing_card", "bad_input"))
                 resolved_band = DE.resolve_recovery_band(c)
-                if not is_bad_input and not resolved_band:
+                cause_txt = str(getattr(exc, "cause", "") or "")
+                missing_tier = "missing or unknown routed capability_tier" in (err_txt + cause_txt) or (
+                    "MissingCapabilityTierError" in (err_txt + cause_txt)
+                )
+                if (
+                    missing_tier
+                    and not is_bad_input
+                    and workflow.in_workflow()
+                    and self._card_patch("chief-missing-tier-reauthor-v2")
+                ):
+                    # Dispatch already tried to re-score; an unscorable card goes to order re-authoring once.
+                    rescored = await workflow.execute_activity(
+                        "rescore_unrouted_card",
+                        {"family": chief, "card": dict(c)},
+                        start_to_close_timeout=timedelta(seconds=60),
+                        retry_policy=RetryPolicy(maximum_attempts=2),
+                    )
+                    if isinstance(rescored, dict) and rescored.get("action") == "scored" and isinstance(
+                        rescored.get("routing_decision"), dict
+                    ):
+                        self.recoveries.append(
+                            {"action": "rescored_missing_tier", "family": chief, "card_key": c.get("card_key", ""),
+                             "band": rescored.get("band"), "band_source": rescored.get("band_source")}
+                        )
+                        self.queue.append(
+                            {
+                                **c,
+                                "recovery_attempt": recovery_attempt + 1,
+                                "attempt_key": f"{c.get('attempt_key') or c.get('card_key')}:rescore-{recovery_attempt + 1}",
+                                "routing_decision": rescored["routing_decision"],
+                            }
+                        )
+                    else:
+                        self.recoveries.append(
+                            {"action": "sent_for_reauthoring", "family": chief, "card_key": c.get("card_key", ""),
+                             "reason": "missing capability tier and no scored band; order re-authoring requested"}
+                        )
+                        self.vm_dispatches.append(
+                            {"card_key": c.get("card_key", ""), "status": "sent_for_reauthoring",
+                             "reason": "missing_capability_tier_unscorable"}
+                        )
+                elif not is_bad_input and not resolved_band:
                     self.recoveries.append(
                         {
                             "action": "refused_missing_band",
@@ -502,14 +768,61 @@ class ChiefWorkflow:
             self._vm_cfg = a["vm_dispatch_cfg"]
         # signals can arrive before run() starts: keep them, behind the carried-over queue
         self.queue = list(a.get("queue", [])) + self.queue
+        # Existing runs have no marker here and keep replaying their legacy per-card patches
+        # until they continue as new. Every newly started or continued run uses stable ids.
+        self._stable_patches = (
+            a.get("stable_patch_ids") is True or self._patched("chief-stable-patch-ids-v3")
+        )
+        if self._stable_patches:
+            self._rollover_to_stable_patches = False
         workflow.upsert_search_attributes([CHIEF.value_set(chief), PROGRAM.value_set("chief-loop")])
-        while not workflow.info().is_continue_as_new_suggested():
-            await workflow.wait_condition(lambda: bool(self.queue) and self.running < wip)
+        priority_queue_seq = 0
+        while not workflow.info().is_continue_as_new_suggested() and not self._rollover_to_stable_patches:
+            self._maybe_auto_rollover()
+            if self._rollover_to_stable_patches:
+                break
+            budget_checked = self._legacy_patch_budget_reached()
+            await workflow.wait_condition(
+                lambda: self._rollover_to_stable_patches
+                or (bool(self.queue) and self._active_running() < wip)
+                or (not budget_checked and self._legacy_patch_budget_reached())
+            )
+            self._maybe_auto_rollover()
+            if self._rollover_to_stable_patches:
+                break
+            if not self.queue:
+                # The budget was crossed while the main loop was idle.
+                continue
+            priority_queue_now = False
+            if any(_priority_order_name(q) for q in self.queue) or getattr(self, "_priority_waiting", []):
+                priority_queue_seq += 1
+                priority_queue_now = (
+                    getattr(self, "_priority_queue_v2", False)
+                    or self._patched("chief-stalled-priority-queue-v1")
+                )
+                if not priority_queue_now and self._patched(f"chief-stalled-priority-queue-v2-{priority_queue_seq}"):
+                    self._priority_queue_v2 = True
+                    priority_queue_now = True
+            if priority_queue_now:
+                self._priority_queue_enabled = True
+                waiting_keys = {
+                    str(q.get("card_key") or "").upper()
+                    for q in getattr(self, "_priority_waiting", [])
+                }
+                self.queue = [q for q in self.queue if str(q.get("card_key") or "").upper() not in waiting_keys]
+                self.queue.sort(key=lambda q: (0, _priority_order_name(q)) if _priority_order_name(q) else (1, ""))
+                if not self.queue:
+                    continue
             c = self.queue.pop(0)
             self.running += 1
             asyncio.ensure_future(self._run_card(c, chief))
         await workflow.wait_condition(lambda: self.running == 0)
-        workflow.continue_as_new({"chief": chief, "wip": wip, "queue": self.queue})
+        next_input = {"chief": chief, "wip": wip, "queue": self.queue}
+        if self._rollover_to_stable_patches:
+            next_input["stable_patch_ids"] = True
+            if a.get("vm_dispatch_cfg") is not None:
+                next_input["vm_dispatch_cfg"] = a["vm_dispatch_cfg"]
+        workflow.continue_as_new(next_input)
 
 
 @workflow.defn

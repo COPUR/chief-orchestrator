@@ -83,6 +83,7 @@ def test_production_sink_is_postgres_unless_jsonl_test_double(monkeypatch, tmp_p
     monkeypatch.delenv("AGENT_ECONOMICS_LEDGER_BACKEND", raising=False)
     monkeypatch.delenv("AGENT_ECONOMICS_LEDGER_PATH", raising=False)
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.delenv("AGENT_ECONOMICS_TEST_SESSION", raising=False)
     assert isinstance(AEL.production_ledger(), AEL.PgAgentEconomicsLedger)
     monkeypatch.setenv("AGENT_ECONOMICS_LEDGER_BACKEND", "jsonl")
     monkeypatch.setenv("AGENT_ECONOMICS_LEDGER_PATH", str(tmp_path / "l.jsonl"))

@@ -1,4 +1,4 @@
-# Free-only CI: public repositories use free standard GitHub-hosted Linux runners (Ali, 30 Dec 2026); private repositories use self-hosted runners (label copur-free). Never a paid service.
+# Free-only CI: public repositories use free standard GitHub-hosted Linux runners (the owner, 30 Dec 2026); private repositories use self-hosted runners (label copur-free). Never a paid service.
 # The FULL measurement (bin/measure.sh: unit + functional + integration + acceptance on the isolated acceptance Temporal,
 # coverage >= 85 % branch, kpi.json met) needs the Mac host (keychain, mac_guard, Docker, Temporal) and is run locally on the
 # exact commit before every push; its result is pasted into the PR. These jobs are the host-independent gates.
@@ -64,10 +64,14 @@ jobs:
           for i in $(seq 1 60); do docker exec ah-postgres pg_isready -U kaneo >/dev/null 2>&1 && break; sleep 1; done
           for i in $(seq 1 30); do docker exec ah-postgres psql -U kaneo -d postgres -v ON_ERROR_STOP=1 -c "create role agent_economics_writer login nosuperuser nocreatedb nocreaterole noinherit;" -c "create database agent_economics;" && break; sleep 2; done
           docker exec ah-postgres psql -U kaneo -d agent_economics -Atc "select 1"
+      - name: Reject personal identity in tracked files
+        run: python3 bin/check-personal-identity.py
       - name: Docs check, repo hygiene, auth/RBAC, single-loader, and compose limit gates
         run: PYTHONPATH=src .venv-ci/bin/python -m pytest tests/unit/test_docs_architecture.py tests/unit/test_repo_hygiene.py tests/unit/test_auth_units.py tests/unit/test_config_units.py tests/unit/test_container_limits_units.py -q -p no:cacheprovider
       - name: Intake and reports, host-independent (unit + adapter contract + functional; fakes on loopback, no live calls)
         run: PYTHONPATH=src .venv-ci/bin/python -m pytest tests/unit/test_intake_*.py tests/functional/test_intake_*.py -q -p no:cacheprovider
+      - name: Routing ledger journey and long-lived chief replay
+        run: PYTHONPATH=src .venv-ci/bin/python -m pytest tests/journey/test_routing_ledger_dispatch_journey.py -q -p no:cacheprovider
       - name: Host-independent unit + functional coverage gate (>=85%; PLT-152 volume timing tests run in bin/measure.sh)
         run: |
           PYTHONPATH=src .venv-ci/bin/python -m pytest tests/unit \

@@ -43,6 +43,13 @@ CHIEF_FEED_FAMILIES: tuple[str, ...] = (
     "BDAT-BA",
 )
 
+ARCHITECTURE_FEED_FAMILIES: tuple[str, ...] = ("PLT-BA", "BDAT-BA")
+
+# Card families whose orders carry the host chief in "Family:" (e.g. AOUI orders say Family: PLT).
+CARD_PREFIX_FEED_FAMILIES: frozenset[str] = frozenset({"ORCH", "AOUI", "SMD", "XBF", "ELMS", "LP"})
+# Maximum host chief queue length that still lets a delegated card family enqueue its turn.
+DELEGATED_HOST_QUEUE_LIMIT = 4
+
 FEED_IDLE_SA = SearchAttributeKey.for_bool("FeedIdle")
 FEED_NEXT_CARD_SA = SearchAttributeKey.for_keyword("FeedNextCard")
 FEED_BRANCH_SA = SearchAttributeKey.for_keyword("FeedBranch")
@@ -188,17 +195,32 @@ def build_chief_feed_schedule_specs(
             "family": fam,
             "interval_s": int(interval_s),
             "paused": bool(paused),
-            "task_queue": f"chief-{fam.lower()}",
+            "task_queue": _feed_task_queue(fam),
         }
     return specs
 
 
+def _feed_task_queue(family: str) -> str:
+    from . import kaneo_backlog as _kb
+
+    return _kb.feed_task_queue(family)
+
+
 def resolve_active_feed_families(env_cfg: Mapping[str, Any] | None = None) -> tuple[str, ...]:
-    """Return config-derived active product-family feed list (excludes BA-only pseudo-families)."""
+    """Return config-derived active feed families, including the architecture chiefs by default."""
     cfg_data = dict(env_cfg) if env_cfg is not None else _cfg_mod.chief_feed_env()
     raw = cfg_data.get("active_families") or ("PLT", "DEN", "CON", "OPF", "MSF", "LEND", "CBDC")
-    excluded = {"PLT-BA", "BDAT-BA"}
-    return tuple(str(f).strip().upper() for f in raw if str(f).strip() and str(f).strip().upper() not in excluded)
+    active = [str(f).strip().upper() for f in raw if str(f).strip()]
+    # An explicit family list remains authoritative; defaults also serve the two architecture chiefs.
+    services_architecture = not cfg_data.get("active_families_explicit", False) and bool(cfg_data.get("include_architecture_feeds", not cfg_data.get("active_families")))
+    if services_architecture:
+        active.extend(f for f in ARCHITECTURE_FEED_FAMILIES if f not in active)
+    # Card families without their own chief get their own schedule on the host chief's queue.
+    from . import kaneo_backlog as _kb
+
+    if not cfg_data.get("active_families_explicit", False):
+        active.extend(f for f in _kb.CARD_FEED_FAMILIES if f not in active)
+    return tuple(active)
 
 
 async def ensure_chief_feed_schedules(
@@ -292,6 +314,8 @@ class DurableFeedLedger:
         self._skipped_unscored: dict[str, dict[str, str]] = {}
         self._cap_budgets: dict[str, dict[str, Any]] = {}
         self._cap_dirty: set[str] = set()
+        self._outage_requeue: dict[str, dict[str, Any]] = {}
+        self._outage_dirty: set[str] = set()
         self._load()
 
     def _load(self) -> None:
@@ -311,6 +335,11 @@ class DurableFeedLedger:
             if isinstance(raw_skip, dict):
                 self._skipped_unscored = {
                     str(k): dict(v) for k, v in raw_skip.items() if k and isinstance(v, dict)
+                }
+            raw_requeue = data.get("outage_requeue")
+            if isinstance(raw_requeue, dict):
+                self._outage_requeue = {
+                    str(k).strip().upper(): dict(v) for k, v in raw_requeue.items() if k and isinstance(v, dict)
                 }
 
     def _save(self) -> None:
@@ -340,6 +369,19 @@ class DurableFeedLedger:
                     merged_skip = dict(disk_skip)
                     merged_skip.update(self._skipped_unscored)
                     self._skipped_unscored = merged_skip
+                disk_requeue = disk.get("outage_requeue")
+                requeues = {str(k).strip().upper(): dict(v) for k, v in disk_requeue.items()
+                            if k and isinstance(v, dict)} if isinstance(disk_requeue, dict) else {}
+                for key in self._outage_dirty:
+                    mine = self._outage_requeue.get(key)
+                    if mine is None:
+                        continue
+                    theirs = requeues.get(key)
+                    # A consumed marker never returns to pending through a stale writer.
+                    if theirs and theirs.get("status") == "consumed" and mine.get("status") != "consumed":
+                        continue
+                    requeues[key] = dict(mine)
+                self._outage_requeue = requeues
                 disk_budget = disk.get("cap_rework_budget")
                 budgets = dict(disk_budget) if isinstance(disk_budget, dict) else {}
                 for key in self._cap_dirty:
@@ -353,6 +395,8 @@ class DurableFeedLedger:
                     payload_obj["skipped_unscored"] = dict(sorted(self._skipped_unscored.items()))
                 if budgets:
                     payload_obj["cap_rework_budget"] = budgets
+                if requeues:
+                    payload_obj["outage_requeue"] = dict(sorted(requeues.items()))
                 payload = json.dumps(payload_obj, indent=1, sort_keys=True)
                 tmp = self.path.with_name(self.path.name + "." + uuid.uuid4().hex + ".tmp")
                 try:
@@ -425,6 +469,26 @@ class DurableFeedLedger:
 
     def seen_card_keys(self) -> set[str]:
         return set(self._card_keys)
+
+    def outage_requeue_pending(self) -> dict[str, dict[str, Any]]:
+        """Cards requeued after an outage whose requeue attempt has not been enqueued yet."""
+        self._load()
+        return {k: dict(v) for k, v in self._outage_requeue.items() if v.get("status") == "pending"}
+
+    def mark_outage_requeue(self, card_key: str, entry: dict[str, Any]) -> None:
+        key = str(card_key).strip().upper()
+        self._outage_requeue[key] = dict(entry)
+        self._outage_dirty.add(key)
+        self._save()
+
+    def consume_outage_requeue(self, card_key: str, attempt_key: str) -> bool:
+        key = str(card_key).strip().upper()
+        entry = self.outage_requeue_pending().get(key)
+        if not entry:
+            return False
+        entry.update(status="consumed", consumed_attempt_key=str(attempt_key))
+        self.mark_outage_requeue(key, entry)
+        return True
 
 
 async def _async_board_querier(wf_id: str) -> dict[str, Any]:
@@ -499,6 +563,10 @@ def _normalize_board_response(family: str, board: Any, *, held: bool) -> dict[st
         "family": fam_u,
         "running": running,
         "queued": queued,
+        "queued_cards": sorted(
+            str(e.get("card_key") or e.get("card") or "").strip().upper() if isinstance(e, dict) else str(e).strip().upper()
+            for e in queued_list
+        ),
         "idle": idle,
         "held": held,
         "board_unreadable": False,
@@ -612,7 +680,24 @@ def enqueue_order_to_chief(
     sfn(wf_id, "enqueue", payload)
     if ledger is not None:
         ledger.record(card_key=payload["card_key"], attempt_key=payload["attempt_key"])
+        if ":outage-requeue-" in str(payload.get("attempt_key") or ""):
+            ledger.consume_outage_requeue(payload["card_key"], payload["attempt_key"])
     return {"enqueued": True, "family": fam_u, "workflow_id": wf_id, **payload}
+
+
+def _enqueue_claim_allowed(ledger: "DurableFeedLedger", order: Mapping[str, Any], payload: Mapping[str, Any]) -> bool:
+    """Idempotent enqueue by card key: a card already fed is not enqueued again.
+
+    Retries are explicit: outage requeues, and quota/pace waits (the feed marks them retry).
+    """
+    card = str(payload.get("card_key") or "").strip().upper()
+    attempt = str(payload.get("attempt_key") or "")
+    if not card:
+        return True
+    if order.get("feed_retry") or order.get("outage_requeue") or ":outage-requeue-" in attempt:
+        return True
+    fresh = DurableFeedLedger(ledger.path) if hasattr(ledger, "path") else ledger
+    return card not in fresh.seen_card_keys()
 
 
 async def enqueue_order_to_chief_async(
@@ -623,15 +708,21 @@ async def enqueue_order_to_chief_async(
     ledger: DurableFeedLedger | None = None,
 ) -> dict[str, Any]:
     """Async variant of enqueue_order_to_chief for Temporal async activities."""
+    from . import kaneo_backlog as _kb
+
     fam_u = str(family or "").strip().upper()
-    wf_id = f"chief-{fam_u}"
+    wf_id = f"chief-{_kb.host_chief(fam_u)}"
     payload = _build_enqueue_payload(order)
+    if ledger is not None and not _enqueue_claim_allowed(ledger, order, payload):
+        return {"enqueued": False, "duplicate": True, "family": fam_u, "workflow_id": wf_id, **payload}
     sfn = signaller or _RUNTIME_HOOKS.get("signaller") or _async_chief_signaller
     res = sfn(wf_id, "enqueue", payload)
     if inspect.isawaitable(res):
         await res
     if ledger is not None:
         ledger.record(card_key=payload["card_key"], attempt_key=payload["attempt_key"])
+        if ":outage-requeue-" in str(payload.get("attempt_key") or ""):
+            ledger.consume_outage_requeue(payload["card_key"], payload["attempt_key"])
     return {"enqueued": True, "family": fam_u, "workflow_id": wf_id, **payload}
 
 
@@ -654,6 +745,8 @@ _FAMILY_ID_SCHEMES: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str,
     "OPF": (("UC-OPF-",), ("OPF-FS-",), ("OPF-F",)),
     "MSF": (("UC-MSF-", "UC-LN-"), ("MSF-FS-",), ("MSF-F",)),
     "LEND": (("UC-LN-", "UC-ELMS-"), ("LEND-FS-", "ELMS-FS-"), ("LEND-F", "ELMS-F")),
+    "PLT-BA": (("UC-BA-",), ("BA-FS-",), ("BA-F",)),
+    "BDAT-BA": (("UC-BDAT-",), ("BDAT-FS-",), ("BDAT-F",)),
     "CBDC": (("UC-CB-", "UC-ELMS-"), ("CBDC-FS-", "ELMS-FS-"), ("CBDC-F", "ELMS-F")),
 }
 
@@ -666,14 +759,22 @@ def _is_placeholder_id(val: str) -> bool:
     return (not low) or low == "none" or any(tok in low for tok in _PLACEHOLDER_ID_TOKENS)
 
 
+_GENERATED_SPEC_DIRS = frozenset({
+    ".git", "node_modules", "build", "target", "dist", "out", "coverage",
+    ".gradle", ".venv", "venv", "__pycache__", ".next", ".tox",
+})
+
+
 def _scan_repo_spec_ids(repo_root: pathlib.Path) -> dict[str, set[str]]:
     uc_re = re.compile(r"\bUC-[A-Z]+-\d+\b")
     fs_re = re.compile(r"\b[A-Z]+-FS-\d+\b")
     f_re = re.compile(r"\b[A-Z]+-F\d+\b")
     found: dict[str, set[str]] = {"uc": set(), "fs": set(), "f": set()}
-    for pattern in ("*.feature", "*.md"):
-        for fp in repo_root.rglob(pattern):
-            if ".git" in fp.parts or "node_modules" in fp.parts:
+    for top, dirs, files in os.walk(repo_root):
+        dirs[:] = [d for d in dirs if d not in _GENERATED_SPEC_DIRS]
+        for name in files:
+            fp = pathlib.Path(top) / name
+            if fp.suffix not in (".feature", ".md") or fp.is_symlink():
                 continue
             try:
                 txt = fp.read_text(encoding="utf-8", errors="ignore")
@@ -683,6 +784,147 @@ def _scan_repo_spec_ids(repo_root: pathlib.Path) -> dict[str, set[str]]:
             except OSError:
                 continue
     return found
+
+
+def _family_git(repo_root: pathlib.Path, *args: str, timeout: float = 10.0) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(
+            ["git", "--no-optional-locks", "-C", str(repo_root), *args],
+            capture_output=True, text=True, errors="replace", timeout=timeout, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _committed_feature_spec_exists(repo_root: pathlib.Path, uc: str, fs: str, fi: str) -> dict[str, str] | None:
+    """Find one committed feature spec containing the mapped IDs, regardless of the checked-out branch.
+
+    The family checkout is shared with coding agents, which switch it between branches. Read local and
+    remote-tracking branch tips without changing the working tree or fetching.
+    """
+    if not (repo_root / ".git").exists() or not uc or not fs or not fi:
+        return None
+    refs = _family_git(repo_root, "for-each-ref", "--sort=-committerdate", "--format=%(objectname) %(refname)",
+                       "refs/heads", "refs/remotes")
+    if refs is None or refs.returncode != 0:
+        return None
+    commits: dict[str, str] = {}
+    for line in refs.stdout.splitlines():
+        parts = line.split(" ", 1)
+        if len(parts) == 2 and re.fullmatch(r"[0-9a-f]{40,64}", parts[0]):
+            commits.setdefault(parts[0], parts[1])
+    head = _family_git(repo_root, "rev-parse", "--verify", "HEAD")
+    if head is not None and head.returncode == 0:
+        h = head.stdout.strip()
+        if re.fullmatch(r"[0-9a-f]{40,64}", h):
+            commits.setdefault(h, "HEAD")
+    patterns = [re.compile(r"\b" + re.escape(v) + r"\b") for v in (uc, fs, fi)]
+    keys = list(commits)
+    seen_files: set[tuple[str, str]] = set()
+    deadline = time.monotonic() + 15.0
+    for start in range(0, len(keys), 100):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        chunk = keys[start : start + 100]
+        found = _family_git(repo_root, "grep", "-l", "-z", "-F", "-e", fs, *chunk, "--", "*.feature",
+                            timeout=min(10.0, remaining))
+        if found is None:
+            return None
+        if found.returncode not in (0, 1):
+            return None
+        # With multiple trees git grep -l -z emits <tree>:<path> followed by NUL.
+        entries = found.stdout.split("\0") if "\0" in found.stdout else found.stdout.splitlines()
+        for entry in entries:
+            entry = entry.strip("\n")
+            if ":" not in entry:
+                continue
+            commit, path = entry.split(":", 1)
+            if commit not in commits:
+                continue
+            if any(part in _GENERATED_SPEC_DIRS for part in pathlib.PurePosixPath(path).parts):
+                continue
+            key = (commit, path)
+            if key in seen_files:
+                continue
+            seen_files.add(key)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            show = _family_git(repo_root, "show", f"{commit}:{path}", timeout=min(10.0, remaining))
+            if show is None or show.returncode != 0:
+                continue
+            if all(rx.search(show.stdout) for rx in patterns):
+                return {"commit": commit, "ref": commits[commit], "path": path}
+    return None
+
+
+def _normalize_repo_remote(remote: str) -> str:
+    value = remote.strip().rstrip("/")
+    if value.endswith(".git"):
+        value = value[:-4]
+    parts = value.replace(":", "/").split("/")
+    return "/".join(parts[-2:]).lower() if len(parts) >= 2 else ""
+
+
+def _catalog_spec_exists(repo_root: pathlib.Path, family: str, repo: str, uc: str, fs: str, fi: str) -> bool:
+    """Stable, reviewed snapshot of a family feature spec; survives deletion of merged or old branches."""
+    if not repo or not (repo_root / ".git").exists():
+        return False
+    catalog = pathlib.Path(_cfg_mod.ROOT) / "config" / "ba-spec-catalog.yaml"
+    try:
+        data = yaml.safe_load(catalog.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        return False
+    # The orchestrator runtime keeps its bootstrap bundle as origin and publishes to the github remote.
+    matches = False
+    for name in ("origin", "github"):
+        remote = _family_git(repo_root, "config", "--get", f"remote.{name}.url")
+        if remote is not None and remote.returncode == 0 and _normalize_repo_remote(remote.stdout) == repo.lower():
+            matches = True
+            break
+    if not matches or not isinstance(data, dict):
+        return False
+    for item in data.get("specs") or []:
+        if (
+            isinstance(item, dict)
+            and str(item.get("family") or "").upper() == family
+            and str(item.get("repo") or "").lower() == repo.lower()
+            and (item.get("use_case_id"), item.get("feature_set_id"), item.get("feature_id")) == (uc, fs, fi)
+            and item.get("source_path")
+            and re.fullmatch(r"[0-9a-f]{40}", str(item.get("source_commit") or ""))
+        ):
+            return True
+    return False
+
+
+def _architecture_spec_root(family: str, meta: Mapping[str, Any]) -> tuple[pathlib.Path | None, dict[str, set[str]] | None]:
+    """Read the dedicated committed architecture specification for a business-architecture feed."""
+    if family not in ARCHITECTURE_FEED_FAMILIES or not meta.get("spec_source"):
+        return None, None
+    empty: dict[str, set[str]] = {"uc": set(), "fs": set(), "f": set()}
+    base = pathlib.Path(_cfg_mod.ROOT).resolve()
+    rel = str(meta.get("spec_source_path") or "")
+    source = (base / rel).resolve()
+    allowed = (base / "docs" / "architecture" / "ba-backlog").resolve()
+    if meta.get("spec_source") != "orchestrator" or allowed not in source.parents or source.suffix != ".feature":
+        return base, empty
+    try:
+        rel_source = source.relative_to(base).as_posix()
+    except ValueError:
+        return base, empty
+    if (base / ".git").exists():
+        shown = _family_git(base, "show", f"HEAD:{rel_source}")
+        if shown is None or shown.returncode != 0:
+            return base, empty
+        txt = shown.stdout
+    else:
+        return base, empty
+    return base, {
+        "uc": set(re.findall(r"\bUC-[A-Z]+-\d+\b", txt)),
+        "fs": set(re.findall(r"\b[A-Z]+-FS-\d+\b", txt)),
+        "f": set(re.findall(r"\b[A-Z]+-F\d+\b", txt)),
+    }
 
 
 def verify_ba_refs_ids(
@@ -701,6 +943,7 @@ def verify_ba_refs_ids(
         return {"ok": False, "errors": ["missing families section"], "families": []}
     roots = {str(k).upper(): pathlib.Path(v) for k, v in (family_repo_roots or {}).items() if v}
     errors: list[str] = []
+    missing_specs: list[str] = []
     verified_fams: list[str] = []
     for fam, meta in fams.items():
         fam_u = str(fam).upper()
@@ -714,29 +957,57 @@ def verify_ba_refs_ids(
             errors.append(f"{fam_u}: no increments")
             continue
         repo_spec_ids: dict[str, set[str]] | None = None
+        architecture_root, architecture_ids = _architecture_spec_root(fam_u, meta or {})
         if fam_u in roots:
             if not roots[fam_u].is_dir():
                 errors.append(f"{fam_u}: family repo checkout missing")
                 continue
-            repo_spec_ids = _scan_repo_spec_ids(roots[fam_u])
+            repo_spec_ids = architecture_ids if architecture_root is not None else _scan_repo_spec_ids(roots[fam_u])
+        fallback_cache: dict[tuple[str, str, str], bool] = {}
         for inc in incs:
             uc = str(inc.get("use_case_id") or "").strip()
             fs = str(inc.get("feature_set_id") or "").strip()
             fi = str(inc.get("feature_id") or "").strip()
+            if str(inc.get("spec_status") or "").strip():
+                reason = " ".join(str(inc.get("spec_missing_reason") or "").split())
+                state = str(inc.get("spec_status")).strip()
+                if state != "available":
+                    message = f"{fam_u}: spec missing for use_case_id {uc}"
+                    if reason:
+                        message += f": {reason}"
+                    errors.append(message)
+                    missing_specs.append(message)
+                    continue
             if any(_is_placeholder_id(x) for x in (uc, fs, fi)):
                 errors.append(f"{fam_u}: placeholder ID forbidden ({uc}, {fs}, {fi})")
                 continue
             if not (uc.startswith(uc_ps) and fs.startswith(fs_ps) and fi.startswith(f_ps)):
                 errors.append(f"{fam_u}: invalid IDs ({uc}, {fs}, {fi})")
             if repo_spec_ids is not None:
+                inc_errors: list[str] = []
                 if uc not in repo_spec_ids["uc"]:
-                    errors.append(f"{fam_u}: use_case_id {uc} not found in family specs")
+                    inc_errors.append(f"{fam_u}: use_case_id {uc} not found in family specs")
                 if repo_spec_ids["fs"] and fs not in repo_spec_ids["fs"]:
-                    errors.append(f"{fam_u}: feature_set_id {fs} not found in family specs")
+                    inc_errors.append(f"{fam_u}: feature_set_id {fs} not found in family specs")
                 if repo_spec_ids["f"] and fi not in repo_spec_ids["f"]:
-                    errors.append(f"{fam_u}: feature_id {fi} not found in family specs")
+                    inc_errors.append(f"{fam_u}: feature_id {fi} not found in family specs")
+                if inc_errors and architecture_root is not None:
+                    errors.extend(inc_errors)
+                elif inc_errors:
+                    repo_root = roots[fam_u]
+                    cache_key = (uc, fs, fi)
+                    if cache_key not in fallback_cache:
+                        fallback_cache[cache_key] = (
+                            _catalog_spec_exists(repo_root, fam_u, str((meta or {}).get("repo") or ""), uc, fs, fi)
+                            or _committed_feature_spec_exists(repo_root, uc, fs, fi) is not None
+                        )
+                    if not fallback_cache[cache_key]:
+                        errors.extend(inc_errors)
         verified_fams.append(fam_u)
-    return {"ok": len(errors) == 0, "errors": errors, "families": verified_fams}
+    result: dict[str, Any] = {"ok": len(errors) == 0, "errors": errors, "families": verified_fams}
+    if missing_specs:
+        result["missing_specs"] = missing_specs
+    return result
 
 
 def _http_call_with_503_retry(
@@ -772,6 +1043,7 @@ def _http_call_with_503_retry(
             continue
         return status_code, resp
     return 503, {}
+
 
 
 def confirm_kaneo_task(
@@ -853,6 +1125,166 @@ def create_kaneo_ba_card(
     return {"card_key": card_key, "task_id": task_id, "project": proj_u}
 
 
+_CARD_KEY_TOKEN = re.compile(r"(?<![A-Za-z0-9])([A-Za-z][A-Za-z0-9]*)[-_]([0-9]+)(?![0-9])")
+_CARD_KEY_LINE = re.compile(r"(?im)^Card:\s*([A-Za-z][A-Za-z0-9]*-[0-9]+)\s*$")
+_CARD_KEY_ALLOC_ATTEMPTS = 10
+
+
+def _card_key_tokens(text: str) -> set[str]:
+    return {f"{m.group(1).upper()}-{int(m.group(2))}" for m in _CARD_KEY_TOKEN.finditer(str(text or ""))}
+
+
+def _card_keys_in_dir(directory: pathlib.Path) -> set[str]:
+    keys: set[str] = set()
+    if not directory.is_dir():
+        return keys
+    for p in directory.rglob("*"):
+        if not p.is_file() or p.name.startswith("._"):
+            continue
+        keys |= _card_key_tokens(p.name)
+        if p.suffix == ".md":
+            try:
+                for m in _CARD_KEY_LINE.finditer(p.read_text(encoding="utf-8", errors="replace")):
+                    keys |= _card_key_tokens(m.group(1))
+            except OSError:
+                continue
+    return keys
+
+
+def collect_used_card_keys(
+    intake_dir: str | pathlib.Path,
+    *,
+    approvals_path: str | pathlib.Path | None = None,
+    ledger_path: str | pathlib.Path | None = None,
+) -> set[str]:
+    """Card keys already taken by intake orders, quarantine, the feed ledger, or Gate A approvals."""
+    root = pathlib.Path(intake_dir)
+    used: set[str] = set()
+    for d in (root, root / ".debt-dispatched", root.parent / "intake-quarantine"):
+        used |= _card_keys_in_dir(d)
+    env_cfg = _cfg_mod.chief_feed_env()
+    default_orders = pathlib.Path(str(env_cfg.get("orders_dir") or "")).expanduser()
+    try:
+        is_live_intake = root.resolve() == default_orders.resolve()
+    except OSError:
+        is_live_intake = False
+    ap = approvals_path
+    lp = ledger_path
+    if is_live_intake:
+        ap = ap or env_cfg.get("approvals_path")
+        lp = lp or env_cfg.get("ledger_path")
+    if ap:
+        try:
+            data = json.loads(pathlib.Path(ap).read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                for k in data:
+                    used |= _card_key_tokens(str(k))
+        except (OSError, json.JSONDecodeError):
+            pass
+    if lp:
+        try:
+            data = json.loads(pathlib.Path(lp).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            data = {}
+        if isinstance(data, dict):
+            for k in data.get("card_keys") or []:
+                used |= _card_key_tokens(str(k))
+            oq = data.get("outage_requeue") or {}
+            if isinstance(oq, dict):
+                for k in oq:
+                    used |= _card_key_tokens(str(k))
+            for a in data.get("attempt_keys") or []:
+                used |= _card_key_tokens(str(a).split(":", 1)[0])
+    return used
+
+
+def list_kaneo_project_card_keys(
+    project: str,
+    *,
+    exclude_task_id: str = "",
+    env_cfg: Mapping[str, Any] | None = None,
+    transport: Callable[[str, str, dict[str, Any] | None, dict[str, str]], tuple[int, dict[str, Any]]] | None = None,
+) -> set[str]:
+    """Card keys of every existing Kaneo task in the project, except the task just created."""
+    cfg_data = dict(env_cfg) if env_cfg is not None else _cfg_mod.chief_feed_env()
+    proj_u = str(project or "").strip().upper()
+    project_id = str((cfg_data.get("kaneo_project_map") or {}).get(proj_u) or "").strip()
+    if not project_id:
+        raise RuntimeError(f"Kaneo project id not configured for project {proj_u}")
+    api_key = _resolve_kaneo_api_key(cfg_data)
+    if not api_key:
+        raise RuntimeError("Kaneo API credentials not configured")
+    base_url = str(cfg_data.get("kaneo_base_url") or "http://127.0.0.1:5173").rstrip("/")
+    headers = {"x-api-key": api_key, "content-type": "application/json"}
+    keys: set[str] = set()
+    page = 1
+    while True:
+        try:
+            status, resp = _http_call_with_503_retry(
+                "GET", f"{base_url}/api/task/tasks/{project_id}?page={page}&pageSize=50", None, headers, transport=transport
+            )
+        except Exception as exc:
+            raise RuntimeError(_redact_error(f"Kaneo task list failed: {type(exc).__name__}: {exc}", api_key)) from None
+        if status != 200 or not isinstance(resp, dict):
+            raise RuntimeError(f"Kaneo task list returned HTTP {status} for project {proj_u}")
+        data = resp.get("data")
+        columns = data.get("columns") if isinstance(data, dict) else data
+        for col in columns or []:
+            tasks = col.get("tasks") if isinstance(col, dict) and "tasks" in col else [col]
+            for t in tasks or []:
+                if not isinstance(t, dict) or t.get("number") is None:
+                    continue
+                if exclude_task_id and str(t.get("id") or "") == exclude_task_id:
+                    continue
+                keys.add(f"{proj_u}-{int(t['number'])}")
+        pag = resp.get("pagination") or {}
+        total_pages = int(pag.get("totalPages") or 1) if isinstance(pag, dict) else 1
+        if page >= total_pages:
+            return keys
+        page += 1
+
+
+def allocate_unique_card_key(
+    creator: Callable[..., dict[str, Any]],
+    *,
+    family: str,
+    project: str,
+    title: str,
+    description: str,
+    intake_dir: str | pathlib.Path,
+    approvals_path: str | pathlib.Path | None = None,
+    check_kaneo: bool = False,
+    kaneo_lister: Callable[..., set[str]] | None = None,
+) -> dict[str, Any]:
+    """Create a Kaneo card whose key is not already used in intake, the feed ledger, approvals, or Kaneo.
+
+    A Kaneo project counter can hand out a number that an order written outside Kaneo already
+    uses. Such a key is never reused: another Kaneo card is created until the key is free.
+    """
+    used = collect_used_card_keys(intake_dir, approvals_path=approvals_path)
+    rejected: list[str] = []
+    for _ in range(_CARD_KEY_ALLOC_ATTEMPTS):
+        created = creator(family=family, project=project, title=title, description=description)
+        if not isinstance(created, dict) or not str(created.get("card_key") or "").strip():
+            raise RuntimeError("Kaneo creator returned invalid card result")
+        key = str(created["card_key"]).strip().upper()
+        taken = set(used)
+        if check_kaneo or kaneo_lister is not None:
+            lister = kaneo_lister or list_kaneo_project_card_keys
+            taken |= {str(k).upper() for k in lister(project, exclude_task_id=str(created.get("task_id") or ""))}
+        if key not in taken and key not in rejected:
+            out = dict(created)
+            out["card_key"] = key
+            if rejected:
+                out["rejected_colliding_keys"] = list(rejected)
+            return out
+        rejected.append(key)
+    raise RuntimeError("card key allocation kept colliding with existing keys: " + ",".join(rejected))
+
+
+create_kaneo_ba_card._live_kaneo = True  # type: ignore[attr-defined]
+
+
 def _approved_sha_map(approvals_path: pathlib.Path | None) -> set[str]:
     if approvals_path is None or not approvals_path.is_file():
         return set()
@@ -869,10 +1301,14 @@ def _approved_sha_map(approvals_path: pathlib.Path | None) -> set[str]:
     }
 
 
+def _other_architecture_draft(path: pathlib.Path, family: str) -> bool:
+    return family.lower() == "plt" and path.name.startswith("ba-mvp-plt-ba-")
+
+
 def _find_pending_ba_draft(intake_dir: pathlib.Path, fam_l: str, approvals_path: pathlib.Path | None) -> tuple[pathlib.Path, str] | None:
     approved_shas = _approved_sha_map(approvals_path)
     for p in sorted(intake_dir.glob(f"ba-mvp-{fam_l}-*.md")):
-        if p.name.endswith(".card.md") or p.name.startswith("._"):
+        if p.name.endswith(".card.md") or p.name.startswith("._") or _other_architecture_draft(p, fam_l):
             continue
         sha = hashlib.sha256(p.read_bytes()).hexdigest().lower()
         if sha in approved_shas:
@@ -988,7 +1424,7 @@ def _collect_in_flight_ba_keys(
     if not intake_dir.is_dir():
         return slugs, keys
     for p in sorted(intake_dir.glob(f"ba-mvp-{fam_l}-*.md")):
-        if p.name.endswith(".card.md") or p.name.startswith("._"):
+        if p.name.endswith(".card.md") or p.name.startswith("._") or _other_architecture_draft(p, fam_l):
             continue
         if exclude_path is not None and p.resolve() == exclude_path.resolve():
             continue
@@ -1127,6 +1563,22 @@ def generate_ba_mvp_iteration(
     mandate_ref = str(fam_meta.get("mandate_ref") or f"{fam_u} MVP backlog iteration").strip()
     mvp_track = str(fam_meta.get("mvp_track") or f"{fam_u} MVP domain increment").strip()
 
+    missing = [
+        inc for inc in (fam_meta.get("increments") or [])
+        if isinstance(inc, dict) and str(inc.get("spec_status") or "").strip() not in ("", "available")
+    ]
+    if missing:
+        return {
+            "status": "spec_missing",
+            "family": fam_u,
+            "error": "; ".join(
+                f"{fam_u}: spec missing for use_case_id {inc.get('use_case_id') or ''}: "
+                + " ".join(str(inc.get("spec_missing_reason") or "").split())
+                for inc in missing
+            ),
+            "route_via_gate_a": False,
+        }
+
     existing_feats: set[str] = set()
     resolved_fam_root: pathlib.Path | None = pathlib.Path(family_repo_root) if family_repo_root is not None else None
     if require_family_checkout and (resolved_fam_root is None or not resolved_fam_root.is_dir()):
@@ -1137,7 +1589,9 @@ def generate_ba_mvp_iteration(
             "route_via_gate_a": False,
         }
     feature_root = resolved_fam_root
-    if resolved_fam_root is not None and _cfg_mod.is_orchestrator_runtime_path(resolved_fam_root):
+    if resolved_fam_root is not None and fam_u in ARCHITECTURE_FEED_FAMILIES and fam_meta.get("stage_generated_specs") is True:
+        feature_root = _cfg_mod.isolated_ba_spec_root(fam_u)
+    elif resolved_fam_root is not None and _cfg_mod.is_orchestrator_runtime_path(resolved_fam_root):
         # Read mapping specifications from the orchestrator, but never write generated features into it.
         feature_root = _cfg_mod.isolated_ba_spec_root(fam_u)
 
@@ -1248,7 +1702,7 @@ def generate_ba_mvp_iteration(
         family=fam_u,
         existing_dedupe_keys=open_pr_keys | intake_keys,
     )
-    if inc == {} and inc_status == "ba_no_novel_increment" and exhausted_fallback:
+    if inc == {} and inc_status == "ba_no_novel_increment" and (exhausted_fallback or fam_meta.get("continuous_backlog") is True):
         followup = _cap_fallback_increment(
             fam_meta, fam_u, existing_feats | open_pr_slugs | intake_slugs, open_pr_keys | intake_keys
         )
@@ -1327,19 +1781,22 @@ def generate_ba_mvp_iteration(
     else:
         creator = kaneo_creator or _RUNTIME_HOOKS.get("kaneo_creator")
         task_id = ""
-        if creator is not None:
-            k_res = creator(family=fam_u, project=kaneo_project, title=title, description=card_summary)
-            if not isinstance(k_res, dict) or not str(k_res.get("card_key") or "").strip():
-                raise RuntimeError("Kaneo creator returned invalid card result")
+        # Only the real Kaneo creator talks to Kaneo; injected or patched creators are checked against files only.
+        live_kaneo = creator is None and require_kaneo and getattr(create_kaneo_ba_card, "_live_kaneo", False)
+        if creator is not None or require_kaneo:
+            k_res = allocate_unique_card_key(
+                creator or create_kaneo_ba_card,
+                family=fam_u,
+                project=kaneo_project,
+                title=title,
+                description=card_summary,
+                intake_dir=out_dir,
+                approvals_path=app_p,
+                check_kaneo=live_kaneo,
+            )
             card_key = str(k_res["card_key"]).strip().upper()
             task_id = str(k_res.get("task_id") or "").strip()
             if require_kaneo and not task_id:
-                raise RuntimeError(f"Kaneo card {card_key} missing confirmed TaskId")
-        elif require_kaneo:
-            k_res = create_kaneo_ba_card(family=fam_u, project=kaneo_project, title=title, description=card_summary)
-            card_key = str(k_res["card_key"]).strip().upper()
-            task_id = str(k_res.get("task_id") or "").strip()
-            if not task_id:
                 raise RuntimeError(f"Kaneo card {card_key} missing confirmed TaskId")
         else:
             card_key = f"{kaneo_project}-1"
@@ -1406,8 +1863,17 @@ def generate_ba_mvp_iteration(
     redraft_line = f"RedraftAttempt: {redraft_attempt}\n" if redraft_attempt else ""
     gaps_note = f"RefinedGaps: {','.join(redraft_gaps)}\n" if redraft_gaps else ""
 
-    open_debts: list[dict[str, Any]] = _read_open_debts(fam_u, repo, debt_store=debt_store)
+    from .debt_scope import DebtScope
+    open_debts: list[dict[str, Any]] = DebtScope(
+        repo=str(repo or ""), card=str(card_key or ""), order=inc or {}
+    ).filter(_read_open_debts(fam_u, repo, debt_store=debt_store))
     open_debts, _debt_sel = _select_dispatch_debt(open_debts)
+    if family_floored_slot_busy(fam_u, str(card_key or "")):
+        open_debts = [
+            d for d in open_debts
+            if str(d.get("severity") or "").strip().lower() in ("minor", "info", "low")
+            and "block" not in str(d.get("finding") or "").lower()
+        ]
     debt_ids: list[str] = [str(d["debt_id"]) for d in open_debts if d.get("debt_id")]
     routed_decision: dict[str, Any] | None = None
     scored_band: str | None = None
@@ -1619,6 +2085,22 @@ def _card_in_held_list(card_key: str, held_cards: tuple[str, ...]) -> bool:
     return False
 
 
+def card_owner_feed(card_key: str, order_family: str = "") -> str:
+    """Feed family that exclusively owns a card."""
+    card_u = str(card_key or "").strip().upper()
+    prefix = card_u.partition("-")[0]
+    declared = str(order_family or "").strip().upper()
+    if prefix in CARD_PREFIX_FEED_FAMILIES:
+        from . import kaneo_backlog as _kb
+        # ELMS-nnn cards declared Family: CBDC belong to the CBDC feed, not to the ELMS card feed.
+        if declared and declared not in (prefix, _kb.host_chief(prefix)):
+            return declared
+        return prefix
+    # Cards numbered in a host project (BDAT-BA/PLT-BA cards are PLT-nnn) belong to the family
+    # declared by their order.
+    return declared or prefix
+
+
 def find_next_approved_order_for_family(
     family: str,
     *,
@@ -1667,7 +2149,10 @@ def find_next_approved_order_for_family(
     released_set = {str(c).strip().upper() for c in (released_cards or ()) if str(c).strip()}
     fam_u = family.upper()
 
-    for p in sorted(o_dir.glob("*.md")):
+    # Prioritized stalled backlog orders precede ordinary orders of the same family.
+    # All approval, hold and ownership checks below still apply.
+    ordered_paths = sorted(o_dir.glob("*.md"), key=lambda path: (not path.name.startswith("00-p0-stalled-"), path.name))
+    for p in ordered_paths:
         if p.name.endswith(".card.md") or p.name.startswith("._"):
             continue
         raw_bytes = p.read_bytes()
@@ -1683,6 +2168,15 @@ def find_next_approved_order_for_family(
         card_u = card_key.upper()
         order_fam = (fam_m.group(1).strip().upper() if fam_m else card_u.partition("-")[0])
         if order_fam != fam_u:
+            # Card families with their own feed schedule select orders by card prefix.
+            delegated = fam_u in CARD_PREFIX_FEED_FAMILIES and card_u.partition("-")[0] == fam_u
+            if not delegated:
+                continue
+            if hold_dir is not None and _is_family_held(pathlib.Path(hold_dir), order_fam):
+                continue
+        if card_owner_feed(card_u, order_fam) != fam_u:
+            # Exactly one feed owns a card: the card-prefix feed when the prefix is a card
+            # family (ELMS/LP on LEND, ORCH/AOUI/SMD/XBF on PLT), otherwise the order's family feed.
             continue
         attempt_key = f"{card_key}:{sha[:12]}"
         if attempt_key in seen_att or card_u in seen_cards:
@@ -1710,6 +2204,27 @@ def find_next_approved_order_for_family(
         }
         if repo_m:
             out["repo"] = repo_m.group(1).strip()
+        if order_fam == "CON":
+            from . import ev_pnc_registry as _ev
+
+            companion = _ev.companion_text(p)
+            try:
+                meta = _ev.metadata(text)
+                comp_meta = _ev.metadata(companion)
+                has_context = any(
+                    m[k] for m in (meta, comp_meta) for k in ("contexts", "repo_labels", "sources")
+                )
+                if has_context:
+                    resolved_repo = _ev.resolve_text(text, _cfg_mod.cfg(), companion=companion)
+                    if resolved_repo:
+                        out["repo"] = resolved_repo
+            except _ev.ContextResolutionError as exc:
+                import logging as _logging
+
+                _logging.getLogger(__name__).warning(
+                    "skipping order with unresolved EV PnC context card=%s reason=%s", card_key, exc
+                )
+                continue
         if band_m:
             out["band"] = band_m.group(1).strip().upper()
         if tier_m:
@@ -1720,6 +2235,36 @@ def find_next_approved_order_for_family(
             out.setdefault("capability_tier", eff_val)
         return out
     return None
+
+
+
+def family_floored_slot_busy(family: str, card_key: str = "") -> bool:
+    """True when this family already has another floored job waiting or running."""
+    fam = str(family or "").strip().upper()
+    ck = str(card_key or "").strip().upper()
+    try:
+        from . import quota_budget as _qb
+        waiting = _qb.PgBudgetStore().waiting_cards(family=fam, window_minutes=90)
+    except Exception:
+        waiting = set()
+    if ck and ck in waiting:
+        return False
+    if waiting:
+        return True
+    try:
+        import subprocess
+        ps = subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        ps = ""
+    for line in ps.splitlines():
+        if "agy -p" not in line or "DebtEscalation: true" not in line:
+            continue
+        if f"Family: {fam}" not in line:
+            continue
+        if ck and f"Card: {ck}" in line:
+            return False
+        return True
+    return False
 
 
 def attach_open_debt_to_approved_order(
@@ -1735,12 +2280,36 @@ def attach_open_debt_to_approved_order(
     A dispatch whose debt is only voided, stale or trivial is returned unchanged and scored normally.
     """
     fam_u = str(family or "").strip().upper()
+    if fam_u in CARD_PREFIX_FEED_FAMILIES:
+        # A card-prefix feed may select an order owned by its host chief.
+        # Debt and the family debt slot belong to the family declared in that order.
+        from .order_debt_floor import read_order
+        declared = re.search(r"(?im)^Family:\s*(\S+)", read_order(order.get("order_path")))
+        if declared:
+            fam_u = declared.group(1).strip().upper()
+    from .debt_scope import DebtScope
+    scope = DebtScope(order=order)
     repo = str(order.get("repo") or "").strip() or None
-    open_debts = _read_open_debts(fam_u, repo, debt_store=debt_store)
+    open_debts = scope.filter(_read_open_debts(fam_u, repo, debt_store=debt_store))
+    if _RUNTIME_HOOKS.get("recheck_dispatch_debt"):
+        from . import debt_reconcile as _dr
+        open_debts = _dr.active_dispatch_debt(open_debts)
     open_debts, _debt_sel = _select_dispatch_debt(open_debts, pr_state=pr_state)
     debt_ids = [str(d["debt_id"]) for d in open_debts if d.get("debt_id")]
     if not debt_ids:
         return order
+    # Major/critical debt is attached to at most one job per family at a time.
+    # Other candidates stay unfloored and are routed by their own score.
+    if family_floored_slot_busy(fam_u, str(order.get("card_key") or "")):
+        minor = [
+            d for d in open_debts
+            if str(d.get("severity") or "").strip().lower() in ("minor", "info", "low")
+            and "block" not in str(d.get("finding") or "").lower()
+        ]
+        if not minor:
+            return order
+        open_debts = minor
+        debt_ids = [str(d["debt_id"]) for d in minor if d.get("debt_id")]
 
     from . import debt_escalation as _de
     from . import model_routing as _mr
@@ -1794,7 +2363,54 @@ def attach_open_debt_to_approved_order(
 @activity.defn(name="chief_feed_inspect_board")
 async def chief_feed_inspect_board(family: str) -> dict[str, Any]:
     env_cfg = _cfg_mod.chief_feed_env()
-    return await inspect_chief_board_async(family, hold_dir=env_cfg["hold_dir"])
+    from . import kaneo_backlog as _kb
+
+    fam_u = str(family or "").strip().upper()
+    host = _kb.host_chief(fam_u)
+    board = await inspect_chief_board_async(host, hold_dir=env_cfg["hold_dir"])
+    if host == "CBDC" and board.get("chief_not_running"):
+        started = await _ensure_chief_workflow("CBDC", "chief-cbdc")
+        if started:
+            board = await inspect_chief_board_async(host, hold_dir=env_cfg["hold_dir"])
+    if host != fam_u and isinstance(board, dict):
+        board = {**board, "family": fam_u, "host_chief": host}
+        queued_raw = board.get("queued")
+        queued = len(queued_raw) if isinstance(queued_raw, list) else int(queued_raw or 0)
+        # A delegated family may place one order behind the host chief's running card.
+        if not board.get("board_unreadable") and not board.get("held") and queued == 0:
+            board["idle"] = True
+        # Fair turns: a delegated card family that has no card of its own waiting on the host queue
+        # may enqueue one, while the host queue stays bounded.
+        queued_cards = [str(c).upper() for c in (board.get("queued_cards") or []) if c]
+        own_waiting = any(card_owner_feed(c) == fam_u for c in queued_cards)
+        if (
+            not board.get("board_unreadable")
+            and not board.get("held")
+            and isinstance(board.get("queued_cards"), list)
+            and not own_waiting
+            and queued < DELEGATED_HOST_QUEUE_LIMIT
+        ):
+            board["idle"] = True
+        board["family_held"] = _is_family_held(pathlib.Path(env_cfg["hold_dir"]), fam_u)
+        if board["family_held"]:
+            board["idle"] = False
+            board["held"] = True
+    return board
+
+
+async def _ensure_chief_workflow(chief: str, task_queue: str) -> bool:
+    """Start the long-lived chief-<CHIEF> ChiefWorkflow when it has never run (idempotent)."""
+    try:
+        cli = await _client_mod.connect()
+        await cli.start_workflow(
+            "ChiefWorkflow",
+            {"chief": chief, "wip": 1, "queue": []},
+            id=f"chief-{chief}",
+            task_queue=task_queue,
+        )
+        return True
+    except Exception as exc:  # already started by a concurrent tick, or Temporal unavailable
+        return "already" in str(exc).lower()
 
 
 @activity.defn(name="chief_feed_next_approved_order")
@@ -1808,41 +2424,203 @@ async def chief_feed_next_approved_order(
     board_cards: set[str] = set()
     board_attempts: set[str] = set()
     if board_seen_card_keys is None and board_seen_attempt_keys is None:
-        board = await inspect_chief_board_async(family, hold_dir=env_cfg["hold_dir"])
+        board = await chief_feed_inspect_board(family)
         if board.get("board_unreadable") or not board.get("idle", False):
             return None
         board_cards = {str(c).strip().upper() for c in (board.get("seen_card_keys") or []) if c}
         board_attempts = {str(a).strip() for a in (board.get("seen_attempt_keys") or []) if a}
+        board_history: dict[str, Any] = board if isinstance(board, dict) else {}
     else:
         board_cards = {str(c).strip().upper() for c in (board_seen_card_keys or []) if c}
         board_attempts = {str(a).strip() for a in (board_seen_attempt_keys or []) if a}
+        board_history = {}
 
     from . import model_routing as _mr
+    from . import quota_governor as _qg
+
+    qstate = _qg.get_current_quota_state()
+    in_red = isinstance(qstate, dict) and str(qstate.get("band") or "").upper() == _qg.BAND_RED
 
     skipped_attempts: set[str] = set()
     skipped_cards: set[str] = set()
+    deferred_floored: dict[str, Any] | None = None
+    quota_waiting_cards: set[str] = set()
+    try:
+        from . import quota_budget as _qb_wait
+        quota_waiting_cards = _qb_wait.PgBudgetStore().waiting_cards(family=str(family).strip().upper(), window_minutes=180)
+    except Exception:
+        quota_waiting_cards = set()
+    try:
+        from . import quota_budget as _qb_pace
+        # Pace waits are released from the chief queue; retry them like quota waits.
+        quota_waiting_cards = set(quota_waiting_cards) | _qb_pace.PgBudgetStore().pace_waiting_cards(window_minutes=180)
+    except Exception:
+        pass
+    # Outage requeue: cards marked pending are eligible again even though the ledger, the chief board
+    # history and the idempotency store still remember their failed outage attempts. They are fed with a
+    # fresh attempt key so the dispatcher does not replay the stored failure, and normal routing
+    # (including the quota governor band caps) and per-family concurrency apply unchanged.
+    requeue_pending = ledger.outage_requeue_pending()
+    active_cards: set[str] = set()
+    for group in ("queued", "running"):
+        entries = board_history.get(group)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if isinstance(entry, dict):
+                entry = entry.get("card_key") or entry.get("card") or ""
+            if entry:
+                active_cards.add(str(entry).strip().upper())
+    requeue_cards = {c for c in requeue_pending if c not in active_cards}
+    idem_store: dict[str, Any] = {}
     # Do not consume a feed tick on an attempt the dispatcher would only replay idempotently.
     vm_cfg = _cfg_mod.cfg().get("vm_dispatch") or {}
     if vm_cfg.get("enabled"):
         state_file = pathlib.Path(os.path.expanduser(str(vm_cfg.get("state_file") or "var/vm_dispatch/idempotency.json")))
-        skipped_attempts.update(str(k) for k in _vmd_mod._load_idempotency_store(state_file))
+        idem_store = dict(_vmd_mod._load_idempotency_store(state_file))
+        skipped_attempts.update(str(k) for k in idem_store)
     for _ in range(50):
+        seen_attempts_all = ledger.seen_attempt_keys() | ledger.skipped_unscored_attempt_keys() | board_attempts | skipped_attempts
+        seen_cards_all = ledger.seen_card_keys() | board_cards | skipped_cards
+        if quota_waiting_cards:
+            seen_cards_all = (seen_cards_all - quota_waiting_cards) | skipped_cards
+            seen_attempts_all = {
+                a for a in seen_attempts_all
+                if str(a).split(":", 1)[0].strip().upper() not in quota_waiting_cards
+            } | skipped_attempts
+        if requeue_cards:
+            # Keep cards skipped during this tick (quota cap, budget wait, missing routing) unseen only
+            # for the historical markers; otherwise the same skipped card is selected until the loop ends.
+            eligible_requeue = requeue_cards - skipped_cards
+            seen_cards_all = seen_cards_all - eligible_requeue
+            seen_attempts_all = {a for a in seen_attempts_all
+                                 if str(a).split(":", 1)[0].strip().upper() not in eligible_requeue}
         nxt = find_next_approved_order_for_family(
             family,
             orders_dir=env_cfg["orders_dir"],
             approvals_path=env_cfg["approvals_path"],
             hold_dir=env_cfg["hold_dir"],
-            seen_attempt_keys=ledger.seen_attempt_keys() | ledger.skipped_unscored_attempt_keys() | board_attempts | skipped_attempts,
-            seen_card_keys=ledger.seen_card_keys() | board_cards | skipped_cards,
+            seen_attempt_keys=seen_attempts_all,
+            seen_card_keys=seen_cards_all,
             order_hold_prefixes=tuple(env_cfg["order_hold_prefixes"]),
             approval_hold_phrases=tuple(env_cfg["approval_hold_phrases"]),
             held_cards=tuple(env_cfg["held_cards"]),
             released_cards=tuple(env_cfg["released_cards"]),
         )
         if nxt is None:
+            if deferred_floored is not None:
+                return deferred_floored
             return None
+        nxt_card = str(nxt.get("card_key") or "").strip().upper()
+        if nxt_card in quota_waiting_cards:
+            nxt = {**nxt, "feed_retry": True}
+        if nxt_card in requeue_cards:
+            gen = int(requeue_pending[nxt_card].get("generation") or 1)
+            base_attempt = str(nxt.get("attempt_key") or "")
+            requeue_attempt = f"{base_attempt}:outage-requeue-{gen}"
+            if requeue_attempt in idem_store or requeue_attempt in ledger.seen_attempt_keys():
+                # Already dispatched once; never feed the same requeue attempt twice.
+                ledger.consume_outage_requeue(nxt_card, requeue_attempt)
+                requeue_cards.discard(nxt_card)
+                skipped_cards.add(nxt_card)
+                continue
+            nxt = {**nxt, "attempt_key": requeue_attempt, "outage_requeue": True}
         try:
-            return attach_open_debt_to_approved_order(family, nxt)
+            enriched = attach_open_debt_to_approved_order(family, nxt)
+            from .order_debt_floor import declared_floor, preserve_order_debt_floor, read_order
+            order_file = enriched.get("order_path")
+            if declared_floor(order_file):
+                current_rd = enriched.get("routing_decision")
+                if not isinstance(current_rd, dict) or not current_rd:
+                    from . import debt_escalation as _de_floor
+                    floor_band = _de_floor.resolve_recovery_band(enriched)
+                    if not floor_band:
+                        raise _mr.MissingRoutingDecisionError(
+                            f"refusing declared debt routing for {nxt_card}: order has no scored band"
+                        )
+                    owner = re.search(r"(?im)^Family:\s*(\S+)", read_order(order_file))
+                    current_rd = _mr.compute_routing_decision(
+                        card_key=str(enriched.get("card_key") or family),
+                        family=owner.group(1).strip().upper() if owner else str(family),
+                        role=str(enriched.get("role") or "implementer"),
+                        band=floor_band,
+                        quota_band="RED" if in_red else None,
+                    )
+                preserved = preserve_order_debt_floor(current_rd, order_file)
+                enriched = {
+                    **enriched,
+                    "routing_decision": preserved,
+                    "capability_tier": str(preserved["effort"]),
+                    "effort": str(preserved["effort"]),
+                }
+                if preserved.get("debt_ids"):
+                    enriched["debt_ids"] = list(preserved["debt_ids"])
+            rd_budget = enriched.get("routing_decision") if isinstance(enriched.get("routing_decision"), dict) else {}
+            if rd_budget:
+                from . import quota_budget as _qb
+                verdict = _qb.evaluate_admission({**rd_budget, "family": rd_budget.get("family") or str(family), "card_key": rd_budget.get("card_key") or enriched.get("card_key")})
+                if verdict.get("wait"):
+                    # Pace waits are logged in quota_pace_events; they are not floored waits.
+                    pace_wait = str(verdict.get("reason") or "").startswith("pace_")
+                    try:
+                        if not pace_wait:
+                            _qb.PgBudgetStore().record_wait(
+                                family=str(family),
+                                card_key=str(enriched.get("card_key") or ""),
+                                tier=str(verdict.get("tier") or ""),
+                                band=str(verdict.get("band") or ""),
+                                reason=str(verdict.get("reason") or ""),
+                            )
+                    except Exception:
+                        pass
+                    if deferred_floored is None and not pace_wait:
+                        deferred_floored = enriched
+                    ak = str(nxt.get("attempt_key") or "")
+                    ck = str(nxt.get("card_key") or "").strip().upper()
+                    if ak:
+                        skipped_attempts.add(ak)
+                    if ck:
+                        skipped_cards.add(ck)
+                    continue
+            from .order_debt_floor import declared_floor as _declared_order_floor
+            if in_red and not enriched.get("debt_ids") and not _declared_order_floor(enriched.get("order_path")):
+                # Owner 19:08: in RED, keep families busy on T1/T2. Do not pause unfloored work.
+                rd = enriched.get("routing_decision") if isinstance(enriched.get("routing_decision"), dict) else None
+                if rd is None:
+                    from . import debt_escalation as _de
+                    base_band = _de.resolve_recovery_band(enriched)
+                    if base_band:
+                        rd = _mr.compute_routing_decision(
+                            card_key=str(enriched.get("card_key") or family),
+                            family=str(family),
+                            role=str(enriched.get("role") or "implementer"),
+                            band=base_band,
+                            quota_band="RED",
+                        )
+                        enriched = {
+                            **enriched,
+                            "routing_decision": rd,
+                            "capability_tier": str(rd["effort"]),
+                            "effort": str(rd["effort"]),
+                        }
+                elif str(rd.get("quota_band") or "").upper() != "RED" or str(rd.get("tier") or "").upper() not in ("T1", "T2"):
+                    # Re-score through the quota cap without debt so the tier is T1/T2.
+                    base_band = str(rd.get("band") or enriched.get("band") or "").strip().upper()
+                    if base_band in ("S1", "S2", "S3", "S4"):
+                        rd = _mr.compute_routing_decision(
+                            card_key=str(enriched.get("card_key") or family),
+                            family=str(family),
+                            role=str(rd.get("role") or "implementer"),
+                            band=base_band,
+                            quota_band="RED",
+                        )
+                        enriched = {
+                            **enriched,
+                            "routing_decision": rd,
+                            "capability_tier": str(rd["effort"]),
+                            "effort": str(rd["effort"]),
+                        }
+            return enriched
         except _mr.MissingRoutingDecisionError as exc:
             ck = str(nxt.get("card_key") or "").strip().upper()
             ak = str(nxt.get("attempt_key") or "")
@@ -1868,6 +2646,22 @@ async def chief_feed_enqueue_order(family: str, order: dict[str, Any]) -> dict[s
 def ba_mvp_iteration_generate(payload: dict[str, Any]) -> dict[str, Any]:
     env_cfg = _cfg_mod.chief_feed_env()
     fam_u = str(payload.get("family") or "").strip().upper()
+    from . import kaneo_backlog as _kb
+    if _kb.is_delegated(fam_u):
+        # Card families are fed from their Kaneo backlog cards, not from new BA increments.
+        return {"status": "card_family_backlog_feed", "family": fam_u, "route_via_gate_a": False}
+    from . import quota_governor as _qg
+    qstate = _qg.get_current_quota_state()
+    if isinstance(qstate, dict) and str(qstate.get("band") or "").upper() == _qg.BAND_RED:
+        # RED pauses new BA increments for every family. Open gate debt is carried by the
+        # family's next dispatched job; it does not justify drafting new increments, each of
+        # which costs a Gate A review and later a chief run.
+        return {
+            "status": "paused_quota_red",
+            "family": fam_u,
+            "reason": "new feature sets paused during RED quota band",
+            "route_via_gate_a": False,
+        }
     refs_path = str(payload.get("ba_refs_path") or "").strip() or env_cfg["ba_refs_path"]
     explicit_roots = env_cfg.get("explicit_family_repo_roots") or {}
     sandbox_features_mode = bool(env_cfg.get("ba_features_dir_overridden")) and not payload.get("family_repo_root") and fam_u not in explicit_roots
@@ -1974,6 +2768,31 @@ class ChiefFeedWorkflow:
             self._upsert_visibility()
             return self.state()
 
+        if workflow.patched("feed-missing-tier-reconcile-v1"):
+            # Past routing refusals (legacy cards with no tier) are re-scored or sent for re-authoring once.
+            try:
+                await workflow.execute_activity(
+                    "reconcile_missing_tier_refusals",
+                    self._family,
+                    start_to_close_timeout=timedelta(seconds=60),
+                    retry_policy=RetryPolicy(maximum_attempts=2),
+                )
+            except Exception:
+                pass
+
+        if workflow.patched("feed-kaneo-backlog-conversion-v1"):
+            # Queued Kaneo cards without an intake order become Gate A drafts (Gate A stays non-blocking).
+            try:
+                conv = await workflow.execute_activity(
+                    "chief_feed_convert_kaneo_backlog",
+                    self._family,
+                    start_to_close_timeout=timedelta(minutes=2),
+                    retry_policy=RetryPolicy(maximum_attempts=2),
+                )
+                self._converted = list((conv or {}).get("converted") or [])
+            except Exception:
+                self._converted = []
+
         board = await workflow.execute_activity(
             "chief_feed_inspect_board",
             self._family,
@@ -1993,6 +2812,17 @@ class ChiefFeedWorkflow:
         held = bool(board.get("held", False))
         explicit_idle = (board["idle"] is True) if "idle" in board else (running == 0 and queued == 0)
         self._idle = bool(explicit_idle and running == 0 and queued == 0 and not held)
+        if (
+            workflow.patched("feed-kaneo-backlog-conversion-v1")
+            and isinstance(board, dict)
+            and board.get("host_chief")
+            and not board.get("board_unreadable", False)
+        ):
+            # Delegated card family: one order may wait behind the host chief's running card.
+            self._idle = bool(explicit_idle and queued == 0 and not held)
+            if board.get("idle") is True and not held:
+                # Fair turns decided by the inspect activity (deterministic for replay).
+                self._idle = True
 
         if not self._idle or held:
             self._branch = "none"
@@ -2171,7 +3001,7 @@ def _family_mapping_fields(intake_dir: pathlib.Path, family: str) -> dict[str, s
     if intake_dir.is_dir():
         files = sorted(intake_dir.glob("ba-mvp-" + fam_l + "-*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
         for p in files:
-            if p.name.endswith(".card.md"):
+            if p.name.endswith(".card.md") or _other_architecture_draft(p, fam_l):
                 continue
             text = p.read_text(encoding="utf-8", errors="replace")
             for field in ("UseCaseId", "FeatureSetId", "FeatureId", "Gherkin", "ChoreographyRef"):
@@ -2438,6 +3268,7 @@ def plan_cap_rework_intake(
     dispatched_cards: set[str] | None = None,
     gate_b_reasons: Mapping[str, list[str]] | None = None,
     family_has_open_debt: bool = False,
+    open_debts: list[Mapping[str, Any]] | None = None,
     kaneo_creator: Callable[..., dict[str, Any]] | None = None,
     debt_recorder: Callable[..., Any] | None = None,
     kaneo_project: str | None = None,
@@ -2617,7 +3448,15 @@ def plan_cap_rework_intake(
 
     creator = kaneo_creator or _RUNTIME_HOOKS.get("kaneo_creator") or create_kaneo_ba_card
     title = fam_u + " cap rework PR #" + str(int(chosen["number"])) + ": rebase, fix CI, clear Gate B debt"
-    created = creator(family=fam_u, project=str(kaneo_project or fam_u), title=title, description=title)
+    created = allocate_unique_card_key(
+        creator,
+        family=fam_u,
+        project=str(kaneo_project or fam_u),
+        title=title,
+        description=title,
+        intake_dir=out_dir,
+        check_kaneo=getattr(creator, "_live_kaneo", False),
+    )
     card_key = str(created.get("card_key") or "").strip().upper()
     task_id = str(created.get("task_id") or "").strip()
     if not re.fullmatch(r"[A-Z][A-Z0-9]*-[1-9][0-9]*", card_key):
@@ -2631,6 +3470,11 @@ def plan_cap_rework_intake(
     branch = str(chosen.get("headRefName") or "")
     head = str(chosen.get("headRefOid") or "")
     num = int(chosen["number"])
+    if open_debts is not None:
+        from .debt_scope import DebtScope
+        family_has_open_debt = bool(DebtScope(
+            repo=str(repo), card=str(chosen.get("card_key") or ""), prs=[int(chosen["number"])]
+        ).filter(open_debts))
     if family_has_open_debt:
         band_line = _CAP_TIER_PREBUMP_BAND.get(target_tier, "S3")
     else:
@@ -2772,9 +3616,39 @@ def chief_feed_cap_rework_intake(payload: dict[str, Any]) -> dict[str, Any]:
         dispatched_cards=dispatched,
         gate_b_reasons=reasons,
         family_has_open_debt=bool(open_debts),
+        open_debts=open_debts,
         debt_recorder=store.record_debt,
         kaneo_project=str(fam_meta.get("kaneo_project") or fam_u.split("-", 1)[0]).strip().upper(),
         budget_ledger=ledger,
         outcome_reader=lambda fam, pending: read_cap_rework_outcome(fam, pending, env_cfg),
         pending_timeout_s=float(env_cfg.get("cap_rework_pending_timeout_s", 7200)),
     )
+
+
+@activity.defn(name="chief_feed_convert_kaneo_backlog")
+def chief_feed_convert_kaneo_backlog(family: str) -> dict[str, Any]:
+    """Turn queued Kaneo cards of this family that have no intake order into Gate A order drafts."""
+    from . import kaneo_backlog as _kb
+
+    env_cfg = _cfg_mod.chief_feed_env()
+    fam_u = str(family or "").strip().upper()
+    quota_band = None
+    try:
+        from . import quota_governor as _qg
+
+        qstate = _qg.get_current_quota_state()
+        if isinstance(qstate, dict) and qstate.get("band"):
+            quota_band = str(qstate.get("band")).upper()
+    except Exception:
+        quota_band = None
+    ledger = DurableFeedLedger(env_cfg["ledger_path"])
+    try:
+        return _kb.convert_backlog_cards(
+            fam_u,
+            orders_dir=env_cfg["orders_dir"],
+            approvals_path=env_cfg["approvals_path"],
+            seen_card_keys=ledger.seen_card_keys(),
+            quota_band=quota_band if quota_band in ("GREEN", "AMBER", "RED") else None,
+        )
+    except Exception as exc:  # conversion failure never blocks dispatch of approved orders
+        return {"status": "conversion_failed", "family": fam_u, "error": _redact_error(f"{type(exc).__name__}: {exc}")[:300]}

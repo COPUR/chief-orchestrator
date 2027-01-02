@@ -27,7 +27,7 @@ def merge_report_only(*lists) -> list:
 
 
 def findings_summary(sec_metrics) -> dict:
-    """Security findings for the dashboard (Ali, 9 Dec 2026): CRITICAL blocks; HIGH is recorded and shown, never blocks."""
+    """Security findings for the dashboard (the owner, 9 Dec 2026): CRITICAL blocks; HIGH is recorded and shown, never blocks."""
     zs = (sec_metrics or {}).get("zerosec", {})
     fox, sbom, ac = zs.get("foxguard", {}), zs.get("sbom", {}), zs.get("agent_config", {})
     cve = (sec_metrics or {}).get("cve", {})

@@ -14,7 +14,7 @@ def _latest_mvp(s, repo):
 
 
 def _cli_identity():
-    # Local shell operator on Ali's Mac; feature/agent-aaa can replace this with its identity context.
+    # Local shell operator on the owner's Mac; feature/agent-aaa can replace this with its identity context.
     return {"user": f"cli:{getpass.getuser()}", "role": "release-manager", "via": "cli"}
 
 

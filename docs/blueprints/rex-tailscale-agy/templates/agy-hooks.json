@@ -1,0 +1,48 @@
+{
+  "_comment": "ORCH-79 agy hooks template (docs-only blueprint; install only after owner approves D1-D5). Replace __FAMILY__, __family__, and __RUNTIME__. Credentials stay in vault via CHIEF_GATEWAY_TOKEN_SECRET.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 .agents/hooks/gate-guard.py",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 .agents/hooks/gate-guard.py",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 .agents/hooks/gate-guard.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd __RUNTIME__ && CHIEF_CONFIG=__RUNTIME__/config/orchestrator.yaml PYTHONPATH=__RUNTIME__/src CHIEF_GATEWAY_TOKEN_SECRET=chief.__family__.orch-token __RUNTIME__/.venv/bin/python -m orchestrator.chiefs.hook --family __FAMILY__",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -173,7 +173,7 @@ def test_dispatch_caps_attached_debt_and_real_debt_still_escalates(tmp_path):
 
     store = DE.DebtLedgerStore(tmp_path / "debt.jsonl")
     for i in range(8):
-        _rec(store, finding=f"gate_b:finding_{i}", src="COPUR/example-framework#45")
+        _rec(store, card="MSF-66", finding=f"gate_b:finding_{i}", src="COPUR/example-framework#45")
     order = _approved_order(tmp_path, band="S2")
     out = CF.attach_open_debt_to_approved_order(
         "MSF", order, debt_store=store, pr_state=lambda repo, num: "open"

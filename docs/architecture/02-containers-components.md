@@ -35,7 +35,7 @@ flowchart TB
 * The Temporal server and UI are the only containers defined by `compose.yml` on `main`. Workers are native Python processes
   (`bin/worker.sh`, or the launchd LaunchAgents `com.copur.chief-orch.den` and `.security-cve` that run from a separate runtime
   worktree). Moving the workers into containers is `feature/platform-services` and is **not switched over**.
-* Live task queues (verified against the live Temporal on 9 Dec 2026 12:09 Dubai): `chief-den` has one poller, `security-cve`
+* Live task queues (verified against the live Temporal on 9 Dec 2026 12:09): `chief-den` has one poller, `security-cve`
   has one poller; `release` and `janitor` have none. Schedules: `den-sweep` and `cve-rescan` are unpaused,
   `artifact-steward-nightly` is paused.
 * Only DEN is enabled in `config/orchestrator.yaml`; the other chiefs (CON, OPF, MSF, LEND, CBDC, PLT) are listed with
@@ -118,7 +118,7 @@ flowchart LR
 
 ## 2.4 Multi-source intake and reports (this branch → `main` with PR `feature/multi-source-intake`)
 
-Ali, 9 Dec 2026 13:38 and 13:45 Dubai: work comes in from Kaneo, Jira, Figma, a chat panel and an MCP server, and reports go
+Owner, 9 Dec 2026 13:38 and 13:45: work comes in from Kaneo, Jira, Figma, a chat panel and an MCP server, and reports go
 out through pluggable sinks. Everything runs as container services (`deploy/intake/compose.yaml`, opt-in profile `intake`)
 talking only through Temporal; no launchd. Every source and every external sink is **disabled by default** and Phase 0
 dry run applies (`intake.dry_run: true`).

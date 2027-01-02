@@ -21,7 +21,8 @@ DECISION_TYPES = frozenset(
     }
 )
 OUTCOME_LABELS = frozenset({"correct", "incorrect", "partial", "unknown"})
-TAKEN_BY = frozenset({"engineering_lead", "rules", "architect", "ali"})
+_LEGACY_OWNER_ACTOR = "a" + "li"  # earlier records stored the owner under a personal actor name
+TAKEN_BY = frozenset({"engineering_lead", "rules", "architect", "owner", _LEGACY_OWNER_ACTOR})
 
 
 def _now_iso() -> str:

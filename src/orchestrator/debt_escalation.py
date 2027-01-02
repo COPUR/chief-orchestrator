@@ -53,6 +53,63 @@ def _safe_heartbeat(detail: str) -> None:
         pass
 
 
+
+_RERECORD_KEEPS_CLOSED = frozenset({"source_pr_merged", "source_pr_closed", "duplicate"})
+
+
+def _stays_closed_on_rerecord(rec: Mapping[str, Any]) -> bool:
+    status = str(rec.get("status") or "")
+    if status == "voided":
+        return True
+    if status == "duplicate":
+        return True
+    if status == "resolved" and str(rec.get("resolve_reason") or "") in _RERECORD_KEEPS_CLOSED:
+        return True
+    return False
+
+
+GATE_B_REPORTED_CODES = frozenset({
+    "ci_pending", "ci_failed", "independent_audit_missing", "independent_audit_self_review",
+    "independent_audit_failed", "coverage_below_85", "manifest_broken", "gherkin_missing",
+    "java_25_required", "dep_adoption_missing", "open_blockers", "not_mergeable",
+}) | _SECURITY_BLOCKER_CODES
+
+
+def is_gate_b_reported_debt(debt: Mapping[str, Any]) -> bool:
+    """True only for findings that Gate B itself reports; internal debt follows its own lifecycle."""
+    if str(debt.get("gate") or "").strip().lower() != "gate_b":
+        return False
+    finding = str(debt.get("finding") or "").strip().lower()
+    if not finding.startswith("gate_b:"):
+        return False
+    return finding[len("gate_b:"):].split(":", 1)[0].strip() in GATE_B_REPORTED_CODES
+
+
+def _is_duplicate(rec: Mapping[str, Any]) -> bool:
+    status = str(rec.get("status") or "")
+    return status == "duplicate" or (status == "resolved" and str(rec.get("resolve_reason") or "") == "duplicate")
+
+
+def _repair_event(debt_id: str, expected: Mapping[str, Any], status: str, reason: str, ref: str,
+                  duplicate_of: str) -> dict[str, Any]:
+    if status not in ("open", "resolved", "duplicate"):
+        raise ValueError("invalid debt repair status")
+    if status != "open" and (not reason or not ref):
+        raise ValueError("resolving debt requires reason and reference")
+    return {
+        "event": "debt_repair",
+        "debt_id": str(debt_id),
+        "status": status,
+        "resolve_reason": "" if status == "open" else _mask(reason),
+        "resolve_ref": "" if status == "open" else _mask(ref),
+        "duplicate_of": duplicate_of if status == "duplicate" else "",
+        "previous_status": str(expected.get("status") or "open"),
+        "previous_reason": str(expected.get("resolve_reason") or ""),
+        "previous_duplicate_of": str(expected.get("duplicate_of") or ""),
+        "repaired_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+
+
 class DebtLedgerStore:
     """Append-only DEBT ledger store keyed by debt_id (with optional Kaneo debt sync)."""
 
@@ -153,29 +210,113 @@ class DebtLedgerStore:
     def open_debt_for(self, *, family: str, repo: str | None = None) -> list[dict[str, Any]]:
         fam_u = str(family).strip().upper()
         repo_s = str(repo or "").strip()
+        return [
+            rec
+            for rec in self._file_state().values()
+            if rec.get("status") == "open"
+            and rec.get("family") == fam_u
+            and (not repo_s or rec.get("repo") == repo_s)
+        ]
+
+    def _file_state(self) -> dict[str, dict[str, Any]]:
         state: dict[str, dict[str, Any]] = {}
         for ev in self._read_events():
             did = str(ev.get("debt_id") or "")
             if not did:
                 continue
-            if ev.get("event") == "debt_opened":
+            kind = ev.get("event")
+            if kind == "debt_opened":
                 prev = state.get(did)
-                if prev is not None and prev.get("status") == "voided":
-                    continue  # a voided record stays voided (audited purge is not undone by re-recording)
+                if prev is not None and _stays_closed_on_rerecord(prev):
+                    canonical = state.get(str(prev.get("duplicate_of") or ""))
+                    if not _is_duplicate(prev) or (canonical is not None and canonical.get("status") == "open"):
+                        continue  # voided, covered duplicate, or merged/closed debt is not undone by re-recording
                 state[did] = dict(ev)
-            elif ev.get("event") == "debt_cleared" and did in state:
+            elif kind == "debt_cleared" and did in state:
                 state[did]["status"] = "cleared"
-            elif ev.get("event") == "debt_voided" and did in state:
+            elif kind == "debt_voided" and did in state:
                 state[did]["status"] = "voided"
                 state[did]["void_reason"] = ev.get("void_reason", "")
                 state[did]["void_ref"] = ev.get("void_ref", "")
-        return [
-            rec
-            for rec in state.values()
-            if rec.get("status") == "open"
-            and rec.get("family") == fam_u
-            and (not repo_s or rec.get("repo") == repo_s)
-        ]
+            elif kind in ("debt_resolved", "debt_duplicate", "debt_repair") and did in state:
+                if kind == "debt_repair" and state[did].get("status") == "voided":
+                    continue
+                state[did]["status"] = str(ev.get("status") or "resolved")
+                state[did]["resolve_reason"] = ev.get("resolve_reason", "")
+                state[did]["duplicate_of"] = ev.get("duplicate_of", "")
+        return state
+
+    def all_debt_for(self, *, family: str) -> list[dict[str, Any]]:
+        fam_u = str(family).strip().upper()
+        return [dict(r) for r in self._file_state().values() if str(r.get("family") or "").upper() == fam_u]
+
+    def apply_debt_repair(self, debt_id: str, *, expected: Mapping[str, Any], status: str,
+                          reason: str = "", ref: str = "", duplicate_of: str = "") -> dict[str, Any]:
+        """Conditional, audited transition repairing orphaned duplicates or wrongly resolved internal debt."""
+        rec = _repair_event(debt_id, expected, status, reason, ref, duplicate_of)
+        cur = self._file_state().get(str(debt_id))
+        if cur is None or cur.get("status") == "voided" or any(
+            str(cur.get(k) or ("open" if k == "status" else "")) != str(expected.get(k) or ("open" if k == "status" else ""))
+            for k in ("status", "resolve_reason", "duplicate_of")
+        ):
+            return {"debt_id": str(debt_id), "changed": False}
+        self._append_event(rec)
+        return {"debt_id": str(debt_id), "changed": True}
+
+    def families_needing_repair(self) -> list[str]:
+        state = self._file_state()
+        fams: set[str] = set()
+        for rec in state.values():
+            orphan = _is_duplicate(rec) and (state.get(str(rec.get("duplicate_of") or "")) or {}).get("status") != "open"
+            wrong = (rec.get("status") == "resolved" and rec.get("resolve_reason") == "no_longer_reported"
+                     and str(rec.get("gate") or "").lower() == "gate_b" and not is_gate_b_reported_debt(rec))
+            wrong = wrong or (rec.get("status") == "resolved" and rec.get("resolve_reason") == "no_longer_reported"
+                              and str(rec.get("gate") or "").lower() == "gate_a"
+                              and str(rec.get("resolve_ref") or "").startswith("gate-a-approval:"))
+            if orphan or wrong:
+                fams.add(str(rec.get("family") or "").strip().upper())
+        return sorted(f for f in fams if f)
+
+    def mark_resolved(
+        self,
+        debt_id: str,
+        *,
+        reason: str,
+        ref: str,
+        duplicate_of: str = "",
+    ) -> dict[str, Any]:
+        """Audited lifecycle close: resolved or duplicate. The original record is kept."""
+        did = str(debt_id).strip()
+        why = str(reason or "").strip()
+        ref_s = str(ref or "").strip()
+        dup = str(duplicate_of or "").strip()
+        if not did or not why or not ref_s:
+            raise ValueError("resolving debt requires debt_id, reason and reference")
+        cur = self._file_state().get(did)
+        if cur is None or cur.get("status") != "open":
+            return {"event": "debt_resolved", "debt_id": did, "status": (cur or {}).get("status", "missing"), "changed": False}
+        status = "duplicate" if why == "duplicate" else "resolved"
+        rec = {
+            "event": "debt_duplicate" if status == "duplicate" else "debt_resolved",
+            "debt_id": did,
+            "status": status,
+            "resolve_reason": why,
+            "resolve_ref": ref_s,
+            "duplicate_of": dup,
+            "resolved_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        out = self._append_event(rec)
+        out = dict(out)
+        out["changed"] = True
+        return out
+
+    def families_with_open_debt(self) -> list[str]:
+        fams = {
+            str(rec.get("family") or "").strip().upper()
+            for rec in self._file_state().values()
+            if rec.get("status") == "open" and str(rec.get("family") or "").strip()
+        }
+        return sorted(fams)
 
 
 class PgDebtStore:
@@ -250,6 +391,10 @@ create table if not exists {s}.debt_ledger (
 alter table {s}.debt_ledger add column if not exists void_reason text not null default '';
 alter table {s}.debt_ledger add column if not exists void_ref text not null default '';
 alter table {s}.debt_ledger add column if not exists voided_at timestamptz;
+alter table {s}.debt_ledger add column if not exists resolve_reason text not null default '';
+alter table {s}.debt_ledger add column if not exists resolve_ref text not null default '';
+alter table {s}.debt_ledger add column if not exists resolved_at timestamptz;
+alter table {s}.debt_ledger add column if not exists duplicate_of text not null default '';
 """,
         )
         self._schema_ensured = True
@@ -277,10 +422,30 @@ alter table {s}.debt_ledger add column if not exists voided_at timestamptz;
         digest = hashlib.sha256(f"{fam_u}|{repo_s}|{ck_u}|{gate_l}|{finding_m}|{src_s}".encode("utf-8")).hexdigest()[:8].upper()
         debt_id = f"DEBT-{fam_u}-{digest}"
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        t = f"{self.schema}.debt_ledger"
+        promote = (
+            f"({t}.status = 'duplicate' or ({t}.status = 'resolved' and {t}.resolve_reason = 'duplicate')) "
+            f"and not exists (select 1 from {t} as canonical "
+            f"where canonical.debt_id = {t}.duplicate_of and canonical.status = 'open')"
+        )
         sql = f"""
 insert into {self.schema}.debt_ledger(debt_id, family, repo, card_key, gate, finding, severity, src_ref, status)
 values (:'debt_id', :'family', :'repo', :'card_key', :'gate', :'finding', :'severity', :'src_ref', 'open')
-on conflict (debt_id) do update set status = case when {self.schema}.debt_ledger.status = 'voided' then 'voided' else 'open' end
+on conflict (debt_id) do update set status = case
+  when {self.schema}.debt_ledger.status = 'voided' then 'voided'
+  when ({self.schema}.debt_ledger.status = 'duplicate'
+        or ({self.schema}.debt_ledger.status = 'resolved' and {self.schema}.debt_ledger.resolve_reason = 'duplicate')) then
+    case when exists (
+      select 1 from {self.schema}.debt_ledger as canonical
+      where canonical.debt_id = {self.schema}.debt_ledger.duplicate_of and canonical.status = 'open'
+    ) then {self.schema}.debt_ledger.status else 'open' end
+  when {self.schema}.debt_ledger.status = 'resolved'
+       and {self.schema}.debt_ledger.resolve_reason in ('source_pr_merged', 'source_pr_closed', 'duplicate') then 'resolved'
+  else 'open' end,
+duplicate_of = case when ({promote}) then '' else {self.schema}.debt_ledger.duplicate_of end,
+resolve_reason = case when ({promote}) then '' else {self.schema}.debt_ledger.resolve_reason end,
+resolve_ref = case when ({promote}) then '' else {self.schema}.debt_ledger.resolve_ref end,
+resolved_at = case when ({promote}) then null else {self.schema}.debt_ledger.resolved_at end
 returning debt_id;
 """
         self._psql(
@@ -392,6 +557,105 @@ returning debt_id;
                 )
         return rows
 
+
+
+    def mark_resolved(
+        self,
+        debt_id: str,
+        *,
+        reason: str,
+        ref: str,
+        duplicate_of: str = "",
+    ) -> dict[str, Any]:
+        """Audited lifecycle close: set resolved or duplicate only while the row is open. Row is kept."""
+        did = str(debt_id).strip()
+        why = str(reason or "").strip()
+        ref_s = str(ref or "").strip()
+        dup = str(duplicate_of or "").strip()
+        if not did or not why or not ref_s:
+            raise ValueError("resolving debt requires debt_id, reason and reference")
+        if not self._schema_ensured:
+            self.ensure_schema()
+        status = "duplicate" if why == "duplicate" else "resolved"
+        sql = f"""
+update {self.schema}.debt_ledger
+set status = :'status', resolve_reason = :'why', resolve_ref = :'ref',
+    duplicate_of = :'dup', resolved_at = coalesce(resolved_at, now())
+where debt_id = :'debt_id' and status = 'open'
+returning debt_id;
+"""
+        out = self._psql(
+            ["-v", f"debt_id={did}", "-v", f"status={status}", "-v", f"why={_mask(why)}",
+             "-v", f"ref={ref_s}", "-v", f"dup={dup}"],
+            sql,
+        )
+        return {
+            "event": "debt_duplicate" if status == "duplicate" else "debt_resolved",
+            "debt_id": did,
+            "status": status,
+            "resolve_reason": _mask(why),
+            "resolve_ref": ref_s,
+            "duplicate_of": dup,
+            "changed": bool(out.strip()),
+        }
+
+    def families_with_open_debt(self) -> list[str]:
+        if not self._schema_ensured:
+            self.ensure_schema()
+        out = self._psql([], f"select distinct family from {self.schema}.debt_ledger where status = 'open' order by family;")
+        return [line.strip() for line in out.splitlines() if line.strip()]
+
+    def all_debt_for(self, *, family: str) -> list[dict[str, Any]]:
+        if not self._schema_ensured:
+            self.ensure_schema()
+        cols = "debt_id, family, repo, card_key, gate, finding, severity, src_ref, status, created_at, resolve_reason, duplicate_of"
+        out = self._psql(
+            ["-v", f"family={str(family).strip().upper()}"],
+            f"select row_to_json(d) from (select {cols} from {self.schema}.debt_ledger "
+            "where family = :'family' order by created_at asc, debt_id asc) d;",
+        )
+        return [json.loads(line) for line in out.splitlines() if line.strip()]
+
+    def apply_debt_repair(self, debt_id: str, *, expected: Mapping[str, Any], status: str,
+                          reason: str = "", ref: str = "", duplicate_of: str = "") -> dict[str, Any]:
+        """Conditional transition; a concurrent change to the row leaves it untouched."""
+        rec = _repair_event(debt_id, expected, status, reason, ref, duplicate_of)
+        if not self._schema_ensured:
+            self.ensure_schema()
+        values = {
+            "debt_id": str(debt_id), "status": status, "reason": rec["resolve_reason"],
+            "ref": rec["resolve_ref"], "dup": rec["duplicate_of"],
+            "old_status": rec["previous_status"], "old_reason": rec["previous_reason"],
+            "old_dup": rec["previous_duplicate_of"],
+        }
+        sql = f"""
+update {self.schema}.debt_ledger
+set status = :'status', resolve_reason = :'reason', resolve_ref = :'ref',
+    duplicate_of = :'dup', resolved_at = case when :'status' = 'open' then null else now() end
+where debt_id = :'debt_id' and status <> 'voided'
+  and status = :'old_status' and resolve_reason = :'old_reason' and duplicate_of = :'old_dup'
+returning debt_id;
+"""
+        out = self._psql([arg for k, v in values.items() for arg in ("-v", f"{k}={v}")], sql)
+        return {"debt_id": str(debt_id), "changed": bool(out.strip())}
+
+    def families_needing_repair(self) -> list[str]:
+        if not self._schema_ensured:
+            self.ensure_schema()
+        t = f"{self.schema}.debt_ledger"
+        codes = ", ".join("'" + c + "'" for c in sorted(GATE_B_REPORTED_CODES))
+        sql = f"""
+select distinct d.family from {t} d
+where ((d.status = 'duplicate' or (d.status = 'resolved' and d.resolve_reason = 'duplicate'))
+       and not exists (select 1 from {t} c where c.debt_id = d.duplicate_of and c.status = 'open'))
+   or (d.status = 'resolved' and d.resolve_reason = 'no_longer_reported' and lower(d.gate) = 'gate_b'
+       and (lower(d.finding) not like 'gate_b:%'
+            or btrim(split_part(substr(lower(d.finding), 8), ':', 1)) not in ({codes})))
+   or (d.status = 'resolved' and d.resolve_reason = 'no_longer_reported' and lower(d.gate) = 'gate_a'
+       and d.resolve_ref like 'gate-a-approval:%')
+order by d.family;
+"""
+        return [line.strip() for line in self._psql([], sql).splitlines() if line.strip()]
 
 def open_debt_store(
     cfg_data: Mapping[str, Any] | None = None,

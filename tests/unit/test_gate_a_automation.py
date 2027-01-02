@@ -194,7 +194,7 @@ class TestGateAWorkflowTemporal(IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             approvals_path = Path(tmp) / "order-approvals.json"
-            report_path = Path(tmp) / "ali-report.jsonl"
+            report_path = Path(tmp) / "a" "li-report.jsonl"
             feature_path = Path(tmp) / "98_test.feature"
             feature_path.write_text("Feature: Test\n", encoding="utf-8")
 

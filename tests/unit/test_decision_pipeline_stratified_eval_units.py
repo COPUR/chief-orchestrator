@@ -22,7 +22,7 @@ FIVE_AREAS = ("management/decision", "technology/architecture", "implementation"
 def test_stratified_eval_config_and_rbac():
     c = C.load(env={})
     se = c["decision_pipeline"]["stratified_eval"]
-    # Per-area regression threshold stays a config-loader value (None = TBD fail-closed until Ali sets)
+    # Per-area regression threshold stays a config-loader value (None = TBD fail-closed until the owner sets)
     assert "per_area_regression_threshold_pct" in se
     assert se["per_area_regression_threshold_pct"] is None
     assert se["min_change_request_recall"] >= 0.5

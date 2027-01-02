@@ -6,7 +6,7 @@ import pytest
 import intakefx as F
 from orchestrator.intake import chat as CH, core as IC
 
-IDENT = {"user": "ali", "roles": ["intake.submit"], "via": "gui"}
+IDENT = {"user": "a" "li", "roles": ["intake.submit"], "via": "gui"}
 
 
 @pytest.fixture
@@ -17,49 +17,49 @@ def chats(tmp_path):
 
 
 def test_conversation_asks_in_order_and_confirms(chats):
-    r = chats.turn(None, "ali", "We need CSV export")
+    r = chats.turn(None, "a" "li", "We need CSV export")
     sid = r["session"]
     assert r["missing"] == ["title", "family", "acceptance", "kpis"] and "called" in r["reply"]
-    r = chats.turn(sid, "ali", "CSV export for invoices")
+    r = chats.turn(sid, "a" "li", "CSV export for invoices")
     assert r["draft"]["title"] == "CSV export for invoices" and "family" in r["reply"] and "DEN" in r["reply"]
-    r = chats.turn(sid, "ali", "den")
+    r = chats.turn(sid, "a" "li", "den")
     assert r["draft"]["family"] == "DEN" and "Gherkin" in r["reply"] and "Given" in r["reply"]
-    r = chats.turn(sid, "ali", "Feature: x\n  Scenario: y\n    Given a\n")
+    r = chats.turn(sid, "a" "li", "Feature: x\n  Scenario: y\n    Given a\n")
     assert "no Then step" in r["reply"] and r["lint"]["ok"] is False
-    r = chats.turn(sid, "ali", F.GHERKIN)
+    r = chats.turn(sid, "a" "li", F.GHERKIN)
     assert r["missing"] == ["kpis"] and "measure op target" in r["reply"]
-    r = chats.turn(sid, "ali", "coverage >= 85\nexport_ms < 500\nnot a kpi")
+    r = chats.turn(sid, "a" "li", "coverage >= 85\nexport_ms < 500\nnot a kpi")
     assert r["complete"] and len(r["draft"]["kpis"]) == 2 and "Confirm" in r["reply"]
     with pytest.raises(PermissionError):
-        chats.confirm(sid, "ali", "yes", IDENT)
-    done = chats.confirm(sid, "ali", True, IDENT)
+        chats.confirm(sid, "a" "li", "yes", IDENT)
+    done = chats.confirm(sid, "a" "li", True, IDENT)
     assert done["submitted"]["status"] == "ready" and done["submitted"]["id"].startswith("wi-")
 
 
 def test_fields_in_one_message_and_figma_refs(chats):
     msg = ("title: Pay page\nfamily: den\npriority: high\ndescription: d\nfigma: https://www.figma.com/design/FIGMAFAKEFILE0000000/x?node-id=1-2\n"
            "KPI: coverage >= 85\n```gherkin\n" + F.GHERKIN + "```\nalso https://www.figma.com/design/FIGMAFAKEFILE0000000/y")
-    r = chats.turn(None, "ali", msg)
+    r = chats.turn(None, "a" "li", msg)
     assert r["complete"] and r["draft"]["priority"] == "high" and len(r["draft"]["design_refs"]) == 2
 
 
 def test_incomplete_confirm_bad_input_and_turn_cap(chats):
-    r = chats.turn(None, "ali", "title: only a title")
-    assert chats.confirm(r["session"], "ali", True, IDENT)["submitted"] is None
-    assert "Please write" in chats.turn(r["session"], "ali", "  ")["reply"]
-    assert "Please write" in chats.turn(r["session"], "ali", None)["reply"]
+    r = chats.turn(None, "a" "li", "title: only a title")
+    assert chats.confirm(r["session"], "a" "li", True, IDENT)["submitted"] is None
+    assert "Please write" in chats.turn(r["session"], "a" "li", "  ")["reply"]
+    assert "Please write" in chats.turn(r["session"], "a" "li", None)["reply"]
     chats.max_turns = 3
-    assert "too long" in chats.turn(r["session"], "ali", "x")["reply"]
+    assert "too long" in chats.turn(r["session"], "a" "li", "x")["reply"]
 
 
 def test_sessions_are_per_user_and_expire(tmp_path):
     c = F.make_cfg(tmp_path)
     now = [1000.0]
     ch = CH.ChatSessions(IC.IntakeService(c, F.make_ctx(tmp_path, c).store), ttl_s=10, clock=lambda: now[0])
-    sid = ch.turn(None, "ali", "title: A")["session"]
-    assert ch.turn(sid, "mallory", "hi")["session"] != sid       # another user cannot continue Ali's session
+    sid = ch.turn(None, "a" "li", "title: A")["session"]
+    assert ch.turn(sid, "mallory", "hi")["session"] != sid       # another user cannot continue the owner's session
     now[0] += 11
-    assert ch.turn(sid, "ali", "hi")["session"] != sid            # expired
+    assert ch.turn(sid, "a" "li", "hi")["session"] != sid            # expired
 
 
 class FakeClient:

@@ -1,4 +1,4 @@
-"""EL-127: chief agy runs inside the family's named Rex session (Ali, 24 Dec 2026 14:32 TSI).
+"""EL-127: chief agy runs inside the family's named Rex session (the owner, 24 Dec 2026 14:32 TSI).
 
 The wrapper deploy/chiefs/agy-in-rex replaces agy in /opt/agent-host/bin/agy_dispatch.sh. These tests use
 fake rex and fake agy binaries, so they run anywhere (no Rex server needed) and never call a model.

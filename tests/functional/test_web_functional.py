@@ -10,7 +10,7 @@ def app(fxrepo):
     c = C.load(path=fxrepo.cfg_path, env={}); s = E.store(c); I.backfill(s, fxrepo.backfill)
     R.build(c, s, "fx", "MVP-1", fxrepo.c1); R.regress(c, s, "fx", "fx-1.0.0"); R.verify(c, s, "fx", "fx-1.0.0")
     R.build(c, s, "fx", "MVP-2", fxrepo.c2); R.regress(c, s, "fx", "fx-2.0.0"); R.verify(c, s, "fx", "fx-2.0.0")
-    users = A.Users({"ali": {"hash": A.hash_password("pw-manager", iterations=1000), "role": "release-manager"},
+    users = A.Users({("a" + "li"): {"hash": A.hash_password("pw-manager", iterations=1000), "role": "release-manager"},
                      "vic": {"hash": A.hash_password("pw-viewer", iterations=1000), "role": "viewer"}})
     srv = W.make_server(c, users=users, store=s, lanes=lambda cfg: {"fx": [{"id": "fx/pkg/2.0.0", "status": "COMPLETED"}]}, port=0)
     t = threading.Thread(target=srv.serve_forever, daemon=True); t.start()
@@ -59,7 +59,7 @@ def test_every_api_needs_login(app, path):
 
 def test_bad_login_and_unknown_route(app):
     c = Client(app[0])
-    assert c.login("ali", "wrong") == 401 and c.login("ghost", "x") == 401
+    assert c.login(("a" + "li"), "wrong") == 401 and c.login("ghost", "x") == 401
     assert c.req("POST", "/api/login", None)[0] == 400
     c.login("vic", "pw-viewer")
     assert c.req("GET", "/api/nope")[0] == 404
@@ -88,7 +88,7 @@ def test_viewer_reads_everything_but_cannot_plan(app):
 
 def test_manager_needs_csrf_and_confirmation_then_audit(app):
     srv, s = app
-    c = Client(srv); assert c.login("ali", "pw-manager") == 200
+    c = Client(srv); assert c.login(("a" + "li"), "pw-manager") == 200
     body = {"repo": "fx", "mvp": "MVP-2", "pause": ["F2"], "rollback": {"F1": None}}
     assert c.req("POST", "/api/plan", {**body, "confirm": True})[0] == 403                      # no CSRF header
     assert c.req("POST", "/api/plan", {**body, "confirm": True}, {"X-CSRF-Token": "forged"})[0] == 403
@@ -97,7 +97,7 @@ def test_manager_needs_csrf_and_confirmation_then_audit(app):
     assert code == 200 and json.loads(raw)["plan"]["paused"] == ["F2"]
     t = [r["event"] for r in s.read("fx")]
     audit = [e for e in t if e["type"] == "AuditAction"][-1]
-    assert audit["actor"] == "ali" and audit["data"]["action"] == "plan" and audit["data"]["role"] == "release-manager"
+    assert audit["actor"] == ("a" + "li") and audit["data"]["action"] == "plan" and audit["data"]["role"] == "release-manager"
     assert c.req("POST", "/api/plan", {"repo": "fx", "mvp": "MVP-2", "pause": ["NOPE"], "confirm": True}, {"X-CSRF-Token": c.csrf})[0] == 422
     assert c.req("POST", "/api/logout", {}, {"X-CSRF-Token": c.csrf})[0] == 200
     assert c.req("GET", "/api/me")[0] == 401

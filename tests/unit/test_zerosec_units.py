@@ -75,6 +75,7 @@ def test_evaluate_disabled_fails_closed_when_required():
 
 
 def test_tool_path_resolution(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setattr(zerosec, "BIN_DIRS", [tmp_path])
     assert zerosec.tool_path("foxguard") is None
     p = tmp_path / "foxguard-darwin-arm64"; p.write_text("#!/bin/sh\n"); p.chmod(0o755)
@@ -195,7 +196,7 @@ def test_scan_all_clean_with_scripted_tools(monkeypatch):
     assert r["ok"] and r["metrics"]["sbom"]["new_total"] == 0 and r["new_advisories"] == []
 
 
-# ---- 9 Dec 2026 (Ali's decision 5): only CRITICAL blocks; HIGH is recorded for the dashboard
+# ---- 9 Dec 2026 (the owner's decision 5): only CRITICAL blocks; HIGH is recorded for the dashboard
 ZS5 = {**ZS, "sbom": {"block_severities": ["critical"], "review_severities": ["high"], "block_malicious": True},
        "agent_config": {"block_severities": ["critical"], "review_severities": ["high"]}}
 

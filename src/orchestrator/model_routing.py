@@ -41,6 +41,7 @@ ROUTING_BAND_SA = SearchAttributeKey.for_text("RoutingBand")
 ROUTING_EFFORT_SA = SearchAttributeKey.for_keyword("RoutingEffort")
 ROUTING_THINKING_SA = SearchAttributeKey.for_keyword_list("RoutingThinking")
 ROUTING_DEBT_SA = SearchAttributeKey.for_keyword_list("RoutingDebtEscalation")
+ROUTING_QUOTA_BAND_SA = SearchAttributeKey.for_keyword("RoutingQuotaBand")
 
 TIER_ORDER: tuple[str, ...] = ("T1", "T2", "T3", "T4")
 REQUIRED_ROUTING_ATTRS: tuple[str, ...] = (
@@ -278,6 +279,10 @@ def build_routing_memo(decision: Mapping[str, Any]) -> dict[str, Any]:
         "debt_escalation": bool(valid.get("debt_escalation", False)),
         "debt_ids": list(valid.get("debt_ids") or []),
         "tier_uplift": int(valid.get("tier_uplift") or 0),
+        "original_tier": str(valid.get("original_tier") or valid["tier"]),
+        "quota_band": str(valid.get("quota_band") or "GREEN"),
+        "capped_tier": str(valid.get("capped_tier") or valid["tier"]),
+        "quota_capped": bool(valid.get("quota_capped", False)),
     }
 
 
@@ -338,9 +343,12 @@ def compute_routing_decision(
     request_changes: int = 0,
     input_spec_sound: bool = True,
     debt_ids: list[str] | None = None,
+    debt_severities: Mapping[str, Any] | None = None,
     routing_table_path: str | pathlib.Path | None = None,
     visibility_store: Any = None,
     ledger: AgentEconomicsLedger | None = None,
+    quota_band: str | None = None,
+    quota_state: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute autonomous fail-closed routing decision, persist to Temporal visibility/state and agent_economics ledger."""
     table = load_routing_table(routing_table_path)
@@ -378,7 +386,39 @@ def compute_routing_decision(
         _, chosen, chosen_q = candidates[0]
 
     clean_debt_ids = [str(d).strip() for d in (debt_ids or []) if str(d).strip()]
-    debt_escalation = len(clean_debt_ids) > 0
+    from . import quota_budget as _qb
+
+    severity_notes: list[str] = []
+    escalating_ids: list[str] = []
+    looked_up: dict[str, dict[str, str]] = {}
+    if clean_debt_ids and debt_severities is None:
+        try:
+            looked_up = _qb.lookup_debt_severities(clean_debt_ids)
+        except Exception:
+            looked_up = {}
+    for did in clean_debt_ids:
+        info: Any = None
+        if isinstance(debt_severities, Mapping) and did in debt_severities:
+            info = debt_severities[did]
+        elif did in looked_up:
+            info = looked_up[did]
+        if isinstance(info, Mapping):
+            sev = str(info.get("severity") or "")
+            finding = str(info.get("finding") or "")
+        elif info is None:
+            sev = "unknown"
+            finding = ""
+        else:
+            sev = str(info)
+            finding = ""
+        severity_notes.append(f"{did}:{sev or 'unknown'}")
+        if sev == "unknown" and info is None:
+            # Lookup unavailable: keep the floor rather than silently dropping escalation.
+            escalating_ids.append(did)
+        elif _qb.debt_severity_escalates(sev, finding):
+            escalating_ids.append(did)
+    debt_escalation = len(escalating_ids) > 0
+    debt_attached = len(clean_debt_ids) > 0
     base_rank = tier_rank(chosen["tier"])
     escalate = (input_spec_sound and (failed_rounds >= 2 or grader_hash_mismatch or request_changes >= 2)) or debt_escalation
     rework_round = max(failed_rounds, request_changes)
@@ -400,6 +440,52 @@ def compute_routing_decision(
                     break
     tier_uplift = max(0, tier_rank(chosen["tier"]) - base_rank)
 
+    from . import quota_governor as _qg
+
+    original_tier = str(chosen["tier"])
+    resolved_qband = str(quota_band or "").strip().upper()
+    if not resolved_qband:
+        qstate = quota_state if quota_state is not None else _qg.get_current_quota_state()
+        if isinstance(qstate, Mapping) and str(qstate.get("band") or "").strip():
+            resolved_qband = str(qstate["band"]).strip().upper()
+    has_floor = bool(debt_escalation or escalate or rework_round > 0)
+    capped_tier = original_tier
+    quota_capped = False
+    quota_cap_note = ""
+    effective_thinking_mode = str(chosen["thinking_mode"])
+    effective_thinking_budget = int(chosen["thinking_budget"])
+    effective_max_output = int(chosen["max_output_tokens"])
+
+    if resolved_qband in _qg.VALID_BANDS:
+        cap_res = _qg.apply_quota_cap(
+            scored_tier=original_tier,
+            quota_band=resolved_qband,
+            role=role_l,
+            risk_flags=flags,
+            has_floor=has_floor,
+            floor_tier=original_tier if has_floor else None,
+        )
+        capped_tier = str(cap_res["capped_tier"])
+        quota_capped = bool(cap_res["quota_capped"])
+        if quota_capped:
+            for prof in table["profiles"]:
+                if prof.get("tier") == capped_tier and prof.get("provider_available", False):
+                    chosen = prof
+                    chosen_q = _compute_quality_score(prof)
+                    break
+        effective_thinking_mode, effective_thinking_budget, effective_max_output = _qg.scale_thinking_and_output(
+            str(chosen["thinking_mode"]),
+            int(chosen["thinking_budget"]),
+            int(chosen["max_output_tokens"]),
+            resolved_qband,
+        )
+        quota_cap_note = (
+            f" quota_band={resolved_qband} orig_tier={original_tier} "
+            f"capped_tier={capped_tier} cap_reason={cap_res['reason']}"
+        )
+    else:
+        resolved_qband = _qg.BAND_GREEN
+
     concrete_model = resolve_adapter_model(str(chosen["model"]), str(chosen["effort"]), table=table)
     now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
     prompt_sha = hashlib.sha256(str(prompt_text or card_key).encode("utf-8")).hexdigest()
@@ -408,6 +494,10 @@ def compute_routing_decision(
         if debt_escalation
         else ""
     )
+    if debt_attached:
+        debt_note += f" debt_severities={','.join(severity_notes)}"
+        if not debt_escalation:
+            debt_note += " debt_escalation=false severity_below_major"
     decision: dict[str, Any] = {
         "card_key": str(card_key).strip().upper(),
         "family": str(family or "PLT").strip().upper(),
@@ -415,14 +505,18 @@ def compute_routing_decision(
         "band": band_u,
         "flags": flags,
         "tier": str(chosen["tier"]),
+        "original_tier": original_tier,
+        "quota_band": resolved_qband,
+        "capped_tier": capped_tier,
+        "quota_capped": quota_capped,
         "model": str(chosen["model"]),
         "concrete_model": concrete_model,
         "provider": str(chosen["provider"]),
         "effort": str(chosen["effort"]),
-        "thinking_mode": str(chosen["thinking_mode"]),
-        "thinking_budget": int(chosen["thinking_budget"]),
+        "thinking_mode": effective_thinking_mode,
+        "thinking_budget": effective_thinking_budget,
         "temperature": float(chosen["temperature"]),
-        "max_output_tokens": int(chosen["max_output_tokens"]),
+        "max_output_tokens": effective_max_output,
         "context_window": int(chosen["context_window"]),
         "latency_ms": int(chosen["latency_ms"]),
         "rate_limit_remaining": int(chosen["rate_limit_remaining"]),
@@ -436,7 +530,7 @@ def compute_routing_decision(
         "debt_escalation": debt_escalation,
         "debt_ids": clean_debt_ids,
         "tier_uplift": tier_uplift,
-        "rationale": f"band={band_u} role={role_l} floor={quality_floor} Q={chosen_q} tier={chosen['tier']} escalate={escalate}{debt_note}",
+        "rationale": f"band={band_u} role={role_l} floor={quality_floor} Q={chosen_q} tier={chosen['tier']} escalate={escalate}{debt_note}{quota_cap_note}",
         "prompt_sha256": prompt_sha,
         "status": "running",
         "updated_at": now_iso,
@@ -694,14 +788,24 @@ def _upsert_routing_search_attributes(decision: Mapping[str, Any]) -> None:
     valid = validate_routing_decision(decision)
     if not str(valid.get("band") or "").strip():
         raise InvalidRoutingAttributeError("missing required routing attribute: band")
-    thinking_val = f"{valid['thinking_mode']}:{valid['thinking_budget']}"
+    thinking_vals = [f"{valid['thinking_mode']}:{valid['thinking_budget']}"]
+    qband = str(valid.get("quota_band") or "").strip().upper()
+    quota_capped = bool(valid.get("quota_capped", False))
+    if qband and (qband != "GREEN" or quota_capped):
+        thinking_vals.append(f"quota_band:{qband}")
+        orig_tier = str(valid.get("original_tier") or "").strip().upper()
+        capped_tier = str(valid.get("capped_tier") or valid["tier"]).strip().upper()
+        if orig_tier:
+            thinking_vals.append(f"orig_tier:{orig_tier}")
+        if capped_tier:
+            thinking_vals.append(f"capped_tier:{capped_tier}")
     workflow.upsert_search_attributes(
         [
             ROUTING_TIER_SA.value_set(str(valid["tier"])),
             ROUTING_MODEL_SA.value_set(str(valid["model"])),
             ROUTING_BAND_SA.value_set(str(valid["band"])),
             ROUTING_EFFORT_SA.value_set(str(valid["effort"])),
-            ROUTING_THINKING_SA.value_set([thinking_val]),
+            ROUTING_THINKING_SA.value_set(thinking_vals),
         ]
     )
 

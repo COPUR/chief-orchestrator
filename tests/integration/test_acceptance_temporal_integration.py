@@ -1,6 +1,6 @@
 """Integration (real docker + real Temporal): the acceptance Temporal comes up in its own compose project on its own
 port, serves namespace/search attributes, survives its own restart with the run intact, and the LIVE chief-orch-temporal
-is provably untouched (same StartedAt, no restart) while all of that happens. Ali, 9 Dec 2026 11:16 Dubai."""
+is provably untouched (same StartedAt, no restart) while all of that happens. Owner, 9 Dec 2026 11:16."""
 import asyncio, json, os, pathlib, subprocess, sys, uuid
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "src"))
 import pytest

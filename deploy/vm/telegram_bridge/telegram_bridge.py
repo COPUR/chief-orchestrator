@@ -10,11 +10,11 @@ passed through sanitize(), which redacts token-like strings and truncates.
 Tool-level approvals: a request is a JSON file in $BRIDGE_STATE_DIR/approvals/pending/.
 The bridge posts it with [Onayla] [Reddet]; the answer is written to
 $BRIDGE_STATE_DIR/approvals/decided/<id>.json, which the Temporal worker polls.
-AIDLC Gate A / Gate B are NOT handled here: they stay Ali's own words in the Grok chat.
+AIDLC Gate A / Gate B are NOT handled here: they stay the owner's own words in the Grok chat.
 
 Configuration (environment only, Twelve-Factor; nothing secret in this file):
   TELEGRAM_BOT_TOKEN          existing BotFather token (required unless dry run)
-  TELEGRAM_ALLOWED_CHAT_ID    Ali's chat id (required)
+  TELEGRAM_ALLOWED_CHAT_ID    the owner's chat id (required)
   BRIDGE_STATE_DIR            default ~/.local/state/agent-bridge
   BRIDGE_APPROVAL_TTL_SEC     default 3600
   BRIDGE_POLL_TIMEOUT_SEC     default 50
@@ -277,6 +277,12 @@ def handle_update(tg: Telegram, upd: dict, llm_controller=None) -> None:
         tg.send(status_text())
     elif text.split("@")[0] in ("/start", "/help"):
         tg.send("Commands: /status, /llm_on, /llm, /llm_off, /llm_status, /think. Approvals arrive with Onayla / Reddet buttons. Gates A/B stay in the Grok chat.")
+    elif text and not text.startswith("/") and llm_controller is not None:
+        try:
+            llm_controller.handle_command(str(chat), text)
+        except Exception as exc:
+            print(f"update error: {type(exc).__name__}", file=sys.stderr)
+            tg.send(f"LLM bridge error ({type(exc).__name__}); please retry.")
 
 
 def _connect_temporal_client():
@@ -320,6 +326,8 @@ def build_default_llm_controller(tg: Telegram, temporal_client=None):
         workflow_bridge=wf_bridge,
         require_workflow_bridge=True,
         daily_ledger=ledger,
+        prompt_queue=mod.DurablePromptQueue(state_dir() / "llm_queue.json"),
+        health_checker=cli.check_health,
     )
     holder["ctrl"] = ctrl
     return ctrl
@@ -328,6 +336,8 @@ def build_default_llm_controller(tg: Telegram, temporal_client=None):
 def run() -> None:
     tg = Telegram()
     llm_ctrl = build_default_llm_controller(tg)
+    if llm_ctrl is not None and not tg.dry_run:
+        llm_ctrl.resume_pending_queue()
     offset_file = state_dir() / "offset"
     offset = int(offset_file.read_text().strip() or 0) if offset_file.exists() else 0
     poll = int(os.environ.get("BRIDGE_POLL_TIMEOUT_SEC", "50"))
@@ -335,6 +345,8 @@ def run() -> None:
         flush_outbox(tg)
         post_pending_approvals(tg)
         expire_approvals()
+        if llm_ctrl is not None:
+            llm_ctrl.check_idle_timeout()
         res = tg.call("getUpdates", {"offset": offset, "timeout": poll,
                                      "allowed_updates": ["message", "callback_query"]}, timeout=poll + 15)
         if not res.get("ok"):

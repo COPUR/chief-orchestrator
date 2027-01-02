@@ -1,4 +1,4 @@
-"""Gherkin journeys for chief self-onboarding and pull-based live dispatch (Ali, 9 Dec 2026 15:34 + 15:35 Dubai).
+"""Gherkin journeys for chief self-onboarding and pull-based live dispatch (the owner, 9 Dec 2026 15:34 + 15:35).
 
 The .feature file is parsed with the official Gherkin parser and every step must match a definition below (an unmatched
 step FAILS). Each scenario runs the PRODUCTION CardWorkflow and the production live activities (chief_select,

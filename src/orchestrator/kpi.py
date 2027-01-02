@@ -1,4 +1,4 @@
-"""Measured success KPIs for this repo's own TDD rules (Ali, 9 Dec 2026): real coverage, no skips/failures, no
+"""Measured success KPIs for this repo's own TDD rules (the owner, 9 Dec 2026): real coverage, no skips/failures, no
 inherited test missing, every suite still present, locked acceptance files unmodified. Writes var/kpi.json."""
 from __future__ import annotations
 import hashlib, json, pathlib, sys
@@ -18,7 +18,7 @@ def parse_junit(text: str) -> dict:
 
 
 def canon_id(tid: str) -> str:
-    """Canonical test id (Ali, 9 Dec 2026 10:50 Dubai): '/' -> '.' ONLY inside the parametrize brackets '[...]'.
+    """Canonical test id (the owner, 9 Dec 2026 10:50): '/' -> '.' ONLY inside the parametrize brackets '[...]'.
     Older manifest lines were written with '/' replaced by '.' inside the brackets; junit keeps the real '/'."""
     out, depth = [], 0
     for ch in tid:
