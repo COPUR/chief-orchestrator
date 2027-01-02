@@ -3868,3 +3868,64 @@ def agentevents_projection_view_env(env: dict[str, str] | None = None) -> dict[s
         "timeout_seconds": timeout_seconds,
         "max_batch_events": max_batch_events,
     }
+
+
+def agent_host_disk_emergency_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for agent-host Tier 3 disk emergency GC (PLT-290)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_DISK_GC_ENABLED", "").strip().lower()
+    if raw_enabled == "":
+        enabled = True
+    elif raw_enabled in ("1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_DISK_GC_ENABLED (expected boolean): {raw_enabled!r}")
+
+    def _bounded_float(var_name: str, default_str: str, low: float, high: float) -> float:
+        raw = source.get(var_name, "").strip() or default_str
+        try:
+            val = float(raw)
+        except ValueError as exc:
+            raise ConfigError(f"invalid {var_name} (expected float): {raw!r}") from exc
+        if not (low <= val <= high):
+            raise ConfigError(f"{var_name} out of bounds ({low}..{high}): {val}")
+        return round(val, 2)
+
+    def _bounded_int(var_name: str, default_str: str, low: int, high: int) -> int:
+        raw = source.get(var_name, "").strip() or default_str
+        try:
+            val = int(raw)
+        except ValueError as exc:
+            raise ConfigError(f"invalid {var_name} (expected integer): {raw!r}") from exc
+        if not (low <= val <= high):
+            raise ConfigError(f"{var_name} out of bounds ({low}..{high}): {val}")
+        return val
+
+    tier2_used_pct = _bounded_float("CHIEF_DISK_GC_TIER2_PCT", "88.0", 50.0, 98.0)
+    tier3_used_pct = _bounded_float("CHIEF_DISK_GC_TIER3_PCT", "95.0", 60.0, 99.5)
+    resume_below_pct = _bounded_float("CHIEF_DISK_GC_RESUME_BELOW_PCT", "90.0", 40.0, 98.0)
+
+    if tier2_used_pct >= tier3_used_pct:
+        raise ConfigError(
+            f"CHIEF_DISK_GC_TIER2_PCT ({tier2_used_pct}) must be < CHIEF_DISK_GC_TIER3_PCT ({tier3_used_pct})"
+        )
+    if resume_below_pct >= tier3_used_pct:
+        raise ConfigError(
+            f"CHIEF_DISK_GC_RESUME_BELOW_PCT ({resume_below_pct}) must be < CHIEF_DISK_GC_TIER3_PCT ({tier3_used_pct})"
+        )
+
+    stale_workspace_hours = _bounded_int("CHIEF_DISK_GC_STALE_WORKSPACE_HOURS", "2", 1, 720)
+    stale_steplog_hours = _bounded_int("CHIEF_DISK_GC_STALE_STEPLOG_HOURS", "6", 1, 720)
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-290",
+        "tier2_used_pct": tier2_used_pct,
+        "tier3_used_pct": tier3_used_pct,
+        "resume_below_pct": resume_below_pct,
+        "stale_workspace_hours": stale_workspace_hours,
+        "stale_steplog_hours": stale_steplog_hours,
+    }
