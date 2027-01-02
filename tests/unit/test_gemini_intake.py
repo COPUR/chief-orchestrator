@@ -89,3 +89,30 @@ def test_handoff_respects_flag_off_and_el_approval_and_hold_marker(tmp_path):
     cfg["vm_dispatch"]["enabled"] = True
     with pytest.raises(Exception):
         GI.handoff_after_el_approval(cfg, SAMPLE_MAPPING, order_path="/tmp/o.md", el_approved=True)
+
+
+def test_gemini_intake_gherkin_feature_and_locked_eval_digests():
+    import hashlib
+    from gherkin.parser import Parser
+
+    feat_path = ROOT / "tests" / "acceptance" / "features" / "plt" / "03_gemini_task_intake.feature"
+    assert feat_path.is_file(), f"missing Gherkin spec: {feat_path}"
+    raw = feat_path.read_text(encoding="utf-8")
+    doc = Parser().parse(raw)
+    feat = doc["feature"]
+    tags = {t["name"] for t in feat["tags"]}
+    assert {"@ORCH-84", "@UC-PLT-03", "@PLT-FS-03", "@PLT-F03", "@mvp-1", "@regression"} <= tags
+    scenarios = [c["scenario"]["name"] for c in feat["children"] if "scenario" in c]
+    assert len(scenarios) == 3
+
+    # Locked evaluator SHA-256 digests stay intact
+    sha_lines = [
+        ln.strip()
+        for ln in (ROOT / "eval" / ".eval.sha256").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert len(sha_lines) == 4
+    for ln in sha_lines:
+        expected_sha, rel_path = ln.split(None, 1)
+        actual_sha = hashlib.sha256((ROOT / rel_path.strip()).read_bytes()).hexdigest()
+        assert actual_sha == expected_sha, f"locked eval drift in {rel_path}"
