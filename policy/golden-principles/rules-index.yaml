@@ -67,16 +67,20 @@ rules:
   - generator (module front matter -> id, description, paths, always_apply)
 - id: RULE-DB-02
   severity: CRITICAL
-  module: module skill; Gate A check; Gate B check; journey test
+  module: 'module skill; Gate A check; Gate B check; CI rule (ArchUnit: readOnly =
+    true on reads); journey test'
   aliases: []
   targets:
-  - module skill; Gate A check; Gate B check; journey test
+  - 'module skill; Gate A check; Gate B check; CI rule (ArchUnit: readOnly = true
+    on reads); journey test'
 - id: RULE-DB-03
   severity: BLOCKER
-  module: module skill; Gate A check; Gate B check; journey test
+  module: 'module skill; Gate A check; Gate B check; CI rule (Semgrep: gp-rule-db-03-external-call-in-tx);
+    journey test'
   aliases: []
   targets:
-  - module skill; Gate A check; Gate B check; journey test
+  - 'module skill; Gate A check; Gate B check; CI rule (Semgrep: gp-rule-db-03-external-call-in-tx);
+    journey test'
 - id: RULE-DB-04
   severity: CRITICAL
   module: module skill; Gate A check; Gate B check; journey test
@@ -349,7 +353,8 @@ rules:
   aliases:
   - RULE-MT-08
   targets:
-  - module skill; Gate A check; Gate B check; journey test
+  - 'module skill; Gate A check; Gate B check; CI rule (Semgrep: gp-rule-db-14-unsafe-rls-or-role);
+    journey test'
 - id: RULE-SEC-10
   severity: CRITICAL
   module: 40-security-oidc-k8s

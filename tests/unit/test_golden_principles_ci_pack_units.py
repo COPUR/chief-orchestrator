@@ -200,6 +200,27 @@ def test_semgrep_pack_and_gitleaks_config_map_to_rules_index_and_emit_normalized
     pack_errors = gpci.validate_ci_pack_artifacts(POLICY_DIR)
     assert pack_errors == [], f"unexpected CI pack errors: {pack_errors}"
 
+    # Verify rules-index.yaml & traceability.csv link back CI rules and traceability stays green
+    from orchestrator import golden_principles as gp
+    import yaml
+
+    assert gp.validate_traceability(POLICY_DIR) == []
+    idx_rules = {
+        r["id"]: " ".join(str(t) for t in (r.get("targets") or []))
+        for r in yaml.safe_load((POLICY_DIR / "rules-index.yaml").read_text(encoding="utf-8"))["rules"]
+    }
+    for enforced_id in (
+        "RULE-DB-01",
+        "RULE-DB-02",
+        "RULE-DB-03",
+        "RULE-DB-05",
+        "RULE-DB-07",
+        "RULE-DB-14",
+        "RULE-AUTH-01",
+        "RULE-SEC-01",
+    ):
+        assert "CI rule" in idx_rules[enforced_id], f"{enforced_id} missing CI rule target in rules-index.yaml"
+
     # Evaluate synthetic fixture with RULE-DB-03, RULE-AUTH-01, and RULE-SEC-01 (synthetic non-real values)
     repo = tmp_path / "mixed-repo"
     repo.mkdir()
