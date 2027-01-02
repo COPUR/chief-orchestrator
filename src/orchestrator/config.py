@@ -3511,3 +3511,58 @@ def github_polling_intake_env(env: dict[str, str] | None = None) -> dict[str, An
         "max_pages_per_sweep": max_pages_per_sweep,
         "workflow_id_pattern": workflow_id_pattern,
     }
+
+
+def workflow_history_replay_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for CI replay tests against recorded Temporal histories (PLT-213 / UC-PLT-97)."""
+    source = os.environ if env is None else env
+
+    def _parse_bool(var_name: str, default_val: bool) -> bool:
+        raw = source.get(var_name, "").strip().lower()
+        if raw == "":
+            return default_val
+        if raw in ("1", "true", "yes", "on"):
+            return True
+        if raw in ("0", "false", "no", "off"):
+            return False
+        raise ConfigError(f"invalid {var_name} (expected boolean): {raw!r}")
+
+    enabled = _parse_bool("CHIEF_HISTORY_REPLAY_ENABLED", True)
+    require_full_inventory = _parse_bool("CHIEF_HISTORY_REPLAY_REQUIRE_FULL_INVENTORY", True)
+
+    corpus_dir = (source.get("CHIEF_HISTORY_REPLAY_CORPUS_DIR") or "regression/workflow_histories").strip()
+    if (
+        not corpus_dir
+        or "\x00" in corpus_dir
+        or corpus_dir.startswith("/")
+        or ".." in pathlib.PurePosixPath(corpus_dir).parts
+    ):
+        raise ConfigError(f"invalid CHIEF_HISTORY_REPLAY_CORPUS_DIR (expected safe relative path): {corpus_dir!r}")
+
+    raw_timeout = source.get("CHIEF_HISTORY_REPLAY_TIMEOUT_S", "").strip() or "25"
+    try:
+        replay_timeout_seconds = int(raw_timeout)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_HISTORY_REPLAY_TIMEOUT_S: {raw_timeout!r}") from exc
+    if not (1 <= replay_timeout_seconds <= 120):
+        raise ConfigError(f"CHIEF_HISTORY_REPLAY_TIMEOUT_S out of bounds (1..120): {replay_timeout_seconds}")
+
+    default_wf_id = (
+        "/plt/workflow-determinism-assurance/recorded-history-replay/"
+        "mvp-1/replay-recorded-histories/v01/run-history-replayer"
+    )
+    workflow_id_pattern = (source.get("CHIEF_HISTORY_REPLAY_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_HISTORY_REPLAY_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-213",
+        "corpus_dir": corpus_dir,
+        "replay_timeout_seconds": replay_timeout_seconds,
+        "require_full_inventory": require_full_inventory,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
