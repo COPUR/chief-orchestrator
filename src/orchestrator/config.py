@@ -2398,6 +2398,39 @@ def kaneo_backlog_emergency_env(env: dict[str, str] | None = None) -> dict[str, 
     }
 
 
+def disk_emergency_dispatch_coalescer_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for dispatch-time Tier 3 disk-emergency order coalescing (PLT-759)."""
+    source = os.environ if env is None else env
+
+    raw_suppress = source.get("CHIEF_FEED_SUPPRESS_DUPLICATE_DISK_ORDERS", "").strip().lower()
+    if raw_suppress == "":
+        suppress = True
+    elif raw_suppress in ("1", "true", "yes", "on"):
+        suppress = True
+    elif raw_suppress in ("0", "false", "no", "off"):
+        suppress = False
+    else:
+        raise ConfigError(
+            f"invalid CHIEF_FEED_SUPPRESS_DUPLICATE_DISK_ORDERS (expected boolean): {raw_suppress!r}"
+        )
+
+    hold_path = source.get("CHIEF_FEED_DISK_ORDER_HOLD_PATH", "").strip()
+    ledger_name = (
+        source.get("CHIEF_FEED_DISK_ORDER_LEDGER_NAME") or "disk-emergency-dispatch-coalesced.json"
+    ).strip()
+    if not ledger_name or "/" in ledger_name or "\\" in ledger_name or ".." in ledger_name:
+        raise ConfigError(
+            f"invalid CHIEF_FEED_DISK_ORDER_LEDGER_NAME (expected plain filename): {ledger_name!r}"
+        )
+
+    return {
+        "card_id": "PLT-759",
+        "suppress_duplicate_disk_orders": suppress,
+        "disk_order_hold_path": hold_path,
+        "ledger_filename": ledger_name,
+    }
+
+
 def model_routing_env(env: dict[str, str] | None = None) -> dict[str, Any]:
     """Return Twelve-Factor RULE-GOV-05 model & effort routing settings via single config loader."""
     source = os.environ if env is None else env
