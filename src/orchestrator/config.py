@@ -3283,3 +3283,93 @@ def chief_kill_switch_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "authorized_trigger_roles": ("security-officer", "release-manager", "chief-admin", "product-owner"),
         "workflow_id_pattern": workflow_id_pattern,
     }
+
+
+def patch_sla_prioritization_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for [FS-ISAC #3] EPSS & CISA KEV patch SLAs (PLT-131 / UC-PLT-07)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_PATCH_SLA_ENABLED", "").strip().lower()
+    if raw_enabled in ("", "1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_PATCH_SLA_ENABLED (expected boolean): {raw_enabled!r}")
+
+    def _parse_hours(var_name: str, default_val: int, max_val: int) -> int:
+        raw_val = source.get(var_name, "").strip() or str(default_val)
+        try:
+            hours = int(raw_val)
+        except ValueError as exc:
+            raise ConfigError(f"invalid {var_name}: {raw_val!r}") from exc
+        if not (1 <= hours <= max_val):
+            raise ConfigError(f"{var_name} out of bounds (1..{max_val}): {hours}")
+        return hours
+
+    kev_hours = _parse_hours("CHIEF_PATCH_SLA_KEV_HOURS", 48, 168)
+    crit_epss_hours = _parse_hours("CHIEF_PATCH_SLA_CRITICAL_EPSS_HOURS", 72, 336)
+    crit_cvss_hours = _parse_hours("CHIEF_PATCH_SLA_CRITICAL_CVSS_HOURS", 168, 720)
+    high_hours = _parse_hours("CHIEF_PATCH_SLA_HIGH_HOURS", 336, 1440)
+    medium_hours = _parse_hours("CHIEF_PATCH_SLA_MEDIUM_HOURS", 720, 2160)
+    low_hours = _parse_hours("CHIEF_PATCH_SLA_LOW_HOURS", 2160, 4320)
+
+    ordered = (kev_hours, crit_epss_hours, crit_cvss_hours, high_hours, medium_hours, low_hours)
+    if list(ordered) != sorted(ordered):
+        raise ConfigError(
+            "patch SLA tiers must be monotonically non-decreasing "
+            f"(kev <= critical_epss <= critical_cvss <= high <= medium <= low): {ordered}"
+        )
+
+    def _parse_prob(var_name: str, default_val: str) -> float:
+        raw_val = source.get(var_name, "").strip() or default_val
+        try:
+            prob = float(raw_val)
+        except ValueError as exc:
+            raise ConfigError(f"invalid {var_name}: {raw_val!r}") from exc
+        if not (0.0 < prob <= 1.0):
+            raise ConfigError(f"{var_name} must be in (0.0, 1.0]: {prob}")
+        return prob
+
+    epss_high = _parse_prob("CHIEF_PATCH_SLA_EPSS_HIGH_THRESHOLD", "0.50")
+    epss_elevated = _parse_prob("CHIEF_PATCH_SLA_EPSS_ELEVATED_THRESHOLD", "0.10")
+    if epss_elevated > epss_high:
+        raise ConfigError(
+            f"CHIEF_PATCH_SLA_EPSS_ELEVATED_THRESHOLD ({epss_elevated}) cannot exceed "
+            f"CHIEF_PATCH_SLA_EPSS_HIGH_THRESHOLD ({epss_high})"
+        )
+
+    raw_kpi = source.get("CHIEF_PATCH_SLA_KPI_MIN_KEV_PCT", "").strip() or "100.0"
+    try:
+        kpi_min_kev_pct = float(raw_kpi)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_PATCH_SLA_KPI_MIN_KEV_PCT: {raw_kpi!r}") from exc
+    if kpi_min_kev_pct != 100.0:
+        raise ConfigError(
+            f"CHIEF_PATCH_SLA_KPI_MIN_KEV_PCT must be 100.0 (KPI kev_findings_patched_within_sla_pct >= 100): {kpi_min_kev_pct}"
+        )
+
+    default_wf_id = (
+        "/plt/epss-kev-patch-sla/platform-security-resilience/mvp-1/patch-sla-prioritizer/v01/prioritize-patch-queue"
+    )
+    workflow_id_pattern = (source.get("CHIEF_PATCH_SLA_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_PATCH_SLA_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-131",
+        "kev_sla_hours": kev_hours,
+        "critical_epss_sla_hours": crit_epss_hours,
+        "critical_cvss_sla_hours": crit_cvss_hours,
+        "high_sla_hours": high_hours,
+        "medium_sla_hours": medium_hours,
+        "low_sla_hours": low_hours,
+        "epss_high_threshold": epss_high,
+        "epss_elevated_threshold": epss_elevated,
+        "kpi_min_kev_pct": kpi_min_kev_pct,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
