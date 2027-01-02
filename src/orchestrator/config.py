@@ -3511,3 +3511,63 @@ def github_polling_intake_env(env: dict[str, str] | None = None) -> dict[str, An
         "max_pages_per_sweep": max_pages_per_sweep,
         "workflow_id_pattern": workflow_id_pattern,
     }
+
+
+def workflow_reset_saga_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for workflow reset to a chosen event and reverse saga compensation (PLT-214 / UC-PLT-98)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_WF_RESET_ENABLED", "").strip().lower()
+    if raw_enabled == "":
+        enabled = True
+    elif raw_enabled in ("1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_WF_RESET_ENABLED (expected boolean): {raw_enabled!r}")
+
+    default_namespace = (source.get("CHIEF_WF_RESET_DEFAULT_NAMESPACE") or "fam-plt").strip()
+    if not re.match(r"^[a-z0-9][a-z0-9_-]{1,62}$", default_namespace):
+        raise ConfigError(f"invalid CHIEF_WF_RESET_DEFAULT_NAMESPACE: {default_namespace!r}")
+
+    raw_roles = source.get("CHIEF_WF_RESET_ALLOWED_ROLES", "").strip()
+    if raw_roles == "":
+        allowed_operator_roles = ("owner", "engineering-lead", "platform-operator")
+    else:
+        tokens = [tok.strip() for tok in raw_roles.split(",") if tok.strip()]
+        if not tokens:
+            raise ConfigError("CHIEF_WF_RESET_ALLOWED_ROLES must not be empty")
+        deduped: list[str] = []
+        for tok in tokens:
+            if tok not in deduped:
+                deduped.append(tok)
+        allowed_operator_roles = tuple(deduped)
+
+    archive_branch_prefix = (source.get("CHIEF_WF_RESET_ARCHIVE_BRANCH_PREFIX") or "archive/superseded").strip()
+    if (
+        not re.match(r"^[A-Za-z0-9._/-]{2,64}$", archive_branch_prefix)
+        or ".." in archive_branch_prefix
+        or archive_branch_prefix.startswith("/")
+    ):
+        raise ConfigError(f"invalid CHIEF_WF_RESET_ARCHIVE_BRANCH_PREFIX: {archive_branch_prefix!r}")
+
+    default_wf_id = (
+        "/plt/workflow-recovery/reset-saga-compensation/"
+        "mvp-1/reset-workflow-run/v01/execute-reset-compensation"
+    )
+    workflow_id_pattern = (source.get("CHIEF_WF_RESET_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_WF_RESET_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-214",
+        "default_namespace": default_namespace,
+        "allowed_operator_roles": allowed_operator_roles,
+        "archive_branch_prefix": archive_branch_prefix,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
