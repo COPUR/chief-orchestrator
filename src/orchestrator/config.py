@@ -3373,3 +3373,72 @@ def patch_sla_prioritization_env(env: dict[str, str] | None = None) -> dict[str,
         "kpi_min_kev_pct": kpi_min_kev_pct,
         "workflow_id_pattern": workflow_id_pattern,
     }
+
+
+def eol_tracking_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for [FS-ISAC #6] EOL tracking of runtimes, frameworks, and components (PLT-132 / UC-PLT-08)."""
+    source = os.environ if env is None else env
+
+    def _parse_bool(var_name: str, default_val: bool) -> bool:
+        raw_val = source.get(var_name, "").strip().lower()
+        if raw_val == "":
+            return default_val
+        if raw_val in ("1", "true", "yes", "on"):
+            return True
+        if raw_val in ("0", "false", "no", "off"):
+            return False
+        raise ConfigError(f"invalid {var_name} (expected boolean): {raw_val!r}")
+
+    enabled = _parse_bool("CHIEF_EOL_TRACKING_ENABLED", True)
+    dry_run = _parse_bool("CHIEF_EOL_DRY_RUN", False)
+
+    raw_window = source.get("CHIEF_EOL_WARNING_WINDOW_DAYS", "").strip() or "90"
+    try:
+        warning_window_days = int(raw_window)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_EOL_WARNING_WINDOW_DAYS: {raw_window!r}") from exc
+    if not (1 <= warning_window_days <= 730):
+        raise ConfigError(
+            f"CHIEF_EOL_WARNING_WINDOW_DAYS out of bounds (1..730): {warning_window_days}"
+        )
+
+    raw_kpi = source.get("CHIEF_EOL_KPI_MIN_KNOWN_PCT", "").strip() or "100.0"
+    try:
+        kpi_min_known_eol_pct = float(raw_kpi)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_EOL_KPI_MIN_KNOWN_PCT: {raw_kpi!r}") from exc
+    if kpi_min_known_eol_pct != 100.0:
+        raise ConfigError(
+            "CHIEF_EOL_KPI_MIN_KNOWN_PCT must be 100.0 "
+            f"(KPI components_with_known_eol_date_pct >= 100): {kpi_min_known_eol_pct}"
+        )
+
+    configured_projects = {
+        str(meta["project"]).upper() for meta in DEFAULTS["kaneo"]["expected_owners"].values()
+    }
+    default_kaneo_project = (source.get("CHIEF_EOL_DEFAULT_KANEO_PROJECT") or "PLT").strip().upper()
+    if default_kaneo_project not in configured_projects:
+        raise ConfigError(
+            f"invalid CHIEF_EOL_DEFAULT_KANEO_PROJECT (must be in {sorted(configured_projects)}): "
+            f"{default_kaneo_project!r}"
+        )
+
+    default_wf_id = (
+        "/plt/eol-tracking/platform-security-resilience/mvp-1/eol-tracker/v01/evaluate-component-eol"
+    )
+    workflow_id_pattern = (source.get("CHIEF_EOL_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_EOL_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-132",
+        "warning_window_days": warning_window_days,
+        "kpi_min_known_eol_pct": kpi_min_known_eol_pct,
+        "default_kaneo_project": default_kaneo_project,
+        "dry_run": dry_run,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
