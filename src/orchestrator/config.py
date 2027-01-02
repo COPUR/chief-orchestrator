@@ -3624,3 +3624,54 @@ def function_targeted_fix_env(env: dict[str, str] | None = None) -> dict[str, An
         "comment_marker_prefix": marker_prefix,
         "workflow_id_pattern": workflow_id_pattern,
     }
+
+
+def asp_github_actions_ci_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for [TEST-P1-22] Api-Souq-Plus GitHub Actions CI & registry contract gate (PLT-95 / UC-PLT-45)."""
+    source = os.environ if env is None else env
+
+    def _parse_bool(var_name: str, default_val: bool) -> bool:
+        raw = source.get(var_name, "").strip().lower()
+        if raw == "":
+            return default_val
+        if raw in ("1", "true", "yes", "on"):
+            return True
+        if raw in ("0", "false", "no", "off"):
+            return False
+        raise ConfigError(f"invalid {var_name} (expected boolean): {raw!r}")
+
+    enabled = _parse_bool("CHIEF_ASP_CI_ENABLED", True)
+    owner_push_approved = _parse_bool("CHIEF_ASP_REPO_PUSH_APPROVED", False)
+
+    raw_check = source.get("CHIEF_ASP_CI_REQUIRED_CHECK_NAME")
+    required_check_name = "registry / validate-and-build" if raw_check is None or raw_check == "" else raw_check.strip()
+    if not required_check_name:
+        raise ConfigError("CHIEF_ASP_CI_REQUIRED_CHECK_NAME must not be empty")
+
+    raw_cov = source.get("CHIEF_ASP_CI_MIN_COVERAGE_PCT", "").strip() or "85.0"
+    try:
+        min_coverage_pct = float(raw_cov)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_ASP_CI_MIN_COVERAGE_PCT: {raw_cov!r}") from exc
+    if not (85.0 <= min_coverage_pct <= 100.0):
+        raise ConfigError(f"CHIEF_ASP_CI_MIN_COVERAGE_PCT must be in [85.0, 100.0]: {min_coverage_pct}")
+
+    default_wf_id = (
+        "/plt/asp-contract-ci-gate/api-souq-plus-registry/"
+        "mvp-1/asp-github-actions-ci/v01/enforce-asp-pr-ci"
+    )
+    workflow_id_pattern = (source.get("CHIEF_ASP_CI_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_ASP_CI_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-95",
+        "owner_push_approved": owner_push_approved,
+        "required_check_name": required_check_name,
+        "min_coverage_pct": min_coverage_pct,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
