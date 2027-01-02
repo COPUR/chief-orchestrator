@@ -3571,3 +3571,67 @@ def pr_conflict_resolution_env(env: dict[str, str] | None = None) -> dict[str, A
         "workflow_id_pattern": workflow_id_pattern,
         "sanitized_git_env": sanitized_git_env,
     }
+
+
+def evpnc_fleet_coverage_gate_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for [TEST-P1-11] EV PnC 9-repo >= 85% JaCoCo / go-cover CI coverage gate (PLT-93 / UC-PLT-52)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_EVPNC_COV_ENABLED", "").strip().lower()
+    if raw_enabled == "":
+        enabled = True
+    elif raw_enabled in ("1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_EVPNC_COV_ENABLED (expected boolean): {raw_enabled!r}")
+
+    raw_pct = source.get("CHIEF_EVPNC_COV_MIN_PCT", "").strip() or "85.0"
+    try:
+        min_coverage_pct = float(raw_pct)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_EVPNC_COV_MIN_PCT: {raw_pct!r}") from exc
+    if not (85.0 <= min_coverage_pct <= 100.0):
+        raise ConfigError(f"CHIEF_EVPNC_COV_MIN_PCT must be in [85.0, 100.0]: {min_coverage_pct}")
+
+    raw_wip = source.get("CHIEF_EVPNC_COV_WIP_MAX", "").strip() or "2"
+    try:
+        wip_max = int(raw_wip)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_EVPNC_COV_WIP_MAX: {raw_wip!r}") from exc
+    if not (1 <= wip_max <= 2):
+        raise ConfigError(f"CHIEF_EVPNC_COV_WIP_MAX out of bounds (1..2): {wip_max}")
+
+    raw_java = source.get("CHIEF_EVPNC_COV_JAVA_MAJOR", "").strip() or "25"
+    try:
+        target_java_major = int(raw_java)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_EVPNC_COV_JAVA_MAJOR: {raw_java!r}") from exc
+    if target_java_major != 25:
+        raise ConfigError(f"CHIEF_EVPNC_COV_JAVA_MAJOR must be Java 25 LTS: {target_java_major}")
+
+    target_go_minor = (source.get("CHIEF_EVPNC_COV_GO_MINOR") or "1.27").strip()
+    if target_go_minor != "1.27":
+        raise ConfigError(f"CHIEF_EVPNC_COV_GO_MINOR must be 1.27: {target_go_minor!r}")
+
+    default_wf_id = (
+        "/plt/fleet-coverage-gate/platform-walking-skeletons/"
+        "mvp-1/evpnc-coverage-gate/v01/enforce-fleet-coverage"
+    )
+    workflow_id_pattern = (source.get("CHIEF_EVPNC_COV_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_EVPNC_COV_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-93",
+        "min_coverage_pct": min_coverage_pct,
+        "wip_max": wip_max,
+        "target_java_major": target_java_major,
+        "target_go_minor": target_go_minor,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
