@@ -3818,3 +3818,62 @@ def installation_docs_bootstrap_env(env: dict[str, str] | None = None) -> dict[s
         "CHIEF_GITHUB_APP_KEY": source.get("CHIEF_GITHUB_APP_KEY", "").strip(),
         "CHIEF_AUDIT_HMAC_KEY": source.get("CHIEF_AUDIT_HMAC_KEY", "").strip(),
     }
+
+
+def harness_compat_probe_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for acceptance-only Temporal Agent Kit probe (PLT-238 / UC-PLT-121)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_HARNESS_PROBE_ENABLED", "").strip().lower()
+    if raw_enabled == "":
+        enabled = True
+    elif raw_enabled in ("1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_HARNESS_PROBE_ENABLED (expected boolean): {raw_enabled!r}")
+
+    target_role = (source.get("CHIEF_HARNESS_PROBE_TARGET_ROLE") or "acceptance").strip().lower()
+    if target_role not in ("acceptance", "live"):
+        raise ConfigError(
+            f"invalid CHIEF_HARNESS_PROBE_TARGET_ROLE (expected 'acceptance' or 'live'): {target_role!r}"
+        )
+
+    namespace = (source.get("CHIEF_HARNESS_PROBE_NAMESPACE") or "fam-den").strip()
+    if not re.match(r"^[a-z0-9][a-z0-9_-]{1,63}$", namespace):
+        raise ConfigError(f"invalid CHIEF_HARNESS_PROBE_NAMESPACE: {namespace!r}")
+
+    raw_timeout = source.get("CHIEF_HARNESS_PROBE_TIMEOUT_S", "").strip() or "20"
+    try:
+        timeout_seconds = int(raw_timeout)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_HARNESS_PROBE_TIMEOUT_S (expected integer): {raw_timeout!r}") from exc
+    if not (5 <= timeout_seconds <= 120):
+        raise ConfigError(f"CHIEF_HARNESS_PROBE_TIMEOUT_S out of bounds (5..120): {timeout_seconds}")
+
+    provider_key_names = (
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "AZURE_OPENAI_API_KEY",
+        "COHERE_API_KEY",
+        "MISTRAL_API_KEY",
+    )
+    detected_provider_key_names = [k for k in provider_key_names if source.get(k, "").strip()]
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-238",
+        "target_role": target_role,
+        "namespace": namespace,
+        "server_version": (source.get("CHIEF_HARNESS_PROBE_SERVER_VERSION") or "1.32.2").strip(),
+        "kit_version": (source.get("CHIEF_HARNESS_PROBE_KIT_VERSION") or "0.17.0").strip(),
+        "sdk_version": (source.get("CHIEF_HARNESS_PROBE_SDK_VERSION") or "1.37.0").strip(),
+        "workflow_id_prefix": (source.get("CHIEF_HARNESS_PROBE_WORKFLOW_PREFIX") or "shadow-harness-probe-").strip(),
+        "target_address": (source.get("CHIEF_HARNESS_PROBE_TARGET_ADDRESS") or "acceptance-temporal:7234").strip(),
+        "live_address": (source.get("CHIEF_HARNESS_PROBE_LIVE_ADDRESS") or "live-temporal:7233").strip(),
+        "timeout_seconds": timeout_seconds,
+        "detected_provider_key_names": detected_provider_key_names,
+    }
