@@ -3818,3 +3818,53 @@ def installation_docs_bootstrap_env(env: dict[str, str] | None = None) -> dict[s
         "CHIEF_GITHUB_APP_KEY": source.get("CHIEF_GITHUB_APP_KEY", "").strip(),
         "CHIEF_AUDIT_HMAC_KEY": source.get("CHIEF_AUDIT_HMAC_KEY", "").strip(),
     }
+
+
+def agentevents_projection_view_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for masked read-only AgentEvents projection view (PLT-240 / UC-PLT-123)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_AGENTEVENTS_VIEW_ENABLED", "").strip().lower()
+    if raw_enabled == "":
+        enabled = True
+    elif raw_enabled in ("1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_AGENTEVENTS_VIEW_ENABLED (expected boolean): {raw_enabled!r}")
+
+    namespace = (source.get("CHIEF_AGENTEVENTS_NAMESPACE") or "orch").strip()
+    if not re.match(r"^[a-z0-9][a-z0-9_-]{1,63}$", namespace):
+        raise ConfigError(f"invalid CHIEF_AGENTEVENTS_NAMESPACE: {namespace!r}")
+
+    workflow_id_prefix = (source.get("CHIEF_AGENTEVENTS_WORKFLOW_PREFIX") or "shadow-harness-events-").strip()
+    if not re.match(r"^[a-z0-9][a-z0-9_-]{1,63}-$", workflow_id_prefix):
+        raise ConfigError(f"invalid CHIEF_AGENTEVENTS_WORKFLOW_PREFIX: {workflow_id_prefix!r}")
+
+    bind_host = (source.get("CHIEF_AGENTEVENTS_BIND_HOST") or "::1").strip()
+
+    def _bounded_int(var_name: str, default_str: str, low: int, high: int) -> int:
+        raw = source.get(var_name, "").strip() or default_str
+        try:
+            val = int(raw)
+        except ValueError as exc:
+            raise ConfigError(f"invalid {var_name} (expected integer): {raw!r}") from exc
+        if not (low <= val <= high):
+            raise ConfigError(f"{var_name} out of bounds ({low}..{high}): {val}")
+        return val
+
+    bind_port = _bounded_int("CHIEF_AGENTEVENTS_BIND_PORT", "0", 0, 65535)
+    timeout_seconds = _bounded_int("CHIEF_AGENTEVENTS_TIMEOUT_S", "20", 5, 120)
+    max_batch_events = _bounded_int("CHIEF_AGENTEVENTS_MAX_BATCH_EVENTS", "32", 1, 256)
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-240",
+        "namespace": namespace,
+        "workflow_id_prefix": workflow_id_prefix,
+        "bind_host": bind_host,
+        "bind_port": bind_port,
+        "timeout_seconds": timeout_seconds,
+        "max_batch_events": max_batch_events,
+    }
