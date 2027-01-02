@@ -3571,3 +3571,83 @@ def pr_conflict_resolution_env(env: dict[str, str] | None = None) -> dict[str, A
         "workflow_id_pattern": workflow_id_pattern,
         "sanitized_git_env": sanitized_git_env,
     }
+
+
+def trusted_push_publisher_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for credential-free sandboxes and trusted pre-push validation (PLT-219 / UC-PLT-103)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_TRUSTED_PUSH_ENABLED", "").strip().lower()
+    if raw_enabled == "":
+        enabled = True
+    elif raw_enabled in ("1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_TRUSTED_PUSH_ENABLED (expected boolean): {raw_enabled!r}")
+
+    def _csv_tuple(var_name: str, defaults: tuple[str, ...]) -> tuple[str, ...]:
+        raw = source.get(var_name)
+        if raw is None or raw == "":
+            return defaults
+        tokens = [tok.strip() for tok in raw.split(",") if tok.strip()]
+        if not tokens:
+            raise ConfigError(f"{var_name} must not be empty")
+        deduped: list[str] = []
+        for tok in tokens:
+            if tok not in deduped:
+                deduped.append(tok)
+        return tuple(deduped)
+
+    allowed_branch_prefixes = _csv_tuple(
+        "CHIEF_TRUSTED_PUSH_BRANCH_PREFIXES",
+        ("feat/", "fix/", "chore/", "docs/"),
+    )
+    protected_ci_paths = _csv_tuple(
+        "CHIEF_TRUSTED_PUSH_PROTECTED_CI_PATHS",
+        (".github/workflows/", "policy/", "bin/check-"),
+    )
+
+    raw_ttl = source.get("CHIEF_TRUSTED_PUSH_TOKEN_TTL_MAX_S", "").strip() or "300"
+    try:
+        token_ttl_max_seconds = int(raw_ttl)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_TRUSTED_PUSH_TOKEN_TTL_MAX_S: {raw_ttl!r}") from exc
+    if not (30 <= token_ttl_max_seconds <= 3600):
+        raise ConfigError(
+            f"CHIEF_TRUSTED_PUSH_TOKEN_TTL_MAX_S out of bounds (30..3600): {token_ttl_max_seconds}"
+        )
+
+    marker_prefix = (source.get("CHIEF_TRUSTED_PUSH_MARKER_PREFIX") or "chief-trusted-push").strip()
+    if not re.match(r"^[a-z0-9][a-z0-9_-]{1,63}$", marker_prefix):
+        raise ConfigError(f"invalid CHIEF_TRUSTED_PUSH_MARKER_PREFIX: {marker_prefix!r}")
+
+    default_wf_id = (
+        "/plt/credential-isolation/trusted-push-publisher/"
+        "mvp-1/publish-validated-commits/v01/validate-and-push"
+    )
+    workflow_id_pattern = (source.get("CHIEF_TRUSTED_PUSH_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_TRUSTED_PUSH_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    sanitized_git_env = {
+        "PATH": source.get("PATH") or "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "LC_ALL": "C.UTF-8",
+    }
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-219",
+        "allowed_branch_prefixes": allowed_branch_prefixes,
+        "protected_ci_paths": protected_ci_paths,
+        "token_ttl_max_seconds": token_ttl_max_seconds,
+        "comment_marker_prefix": marker_prefix,
+        "workflow_id_pattern": workflow_id_pattern,
+        "sanitized_git_env": sanitized_git_env,
+    }
