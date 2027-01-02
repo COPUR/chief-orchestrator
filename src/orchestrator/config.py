@@ -3954,6 +3954,19 @@ def agent_host_disk_emergency_env(env: dict[str, str] | None = None) -> dict[str
 
     stale_workspace_hours = _bounded_int("CHIEF_DISK_GC_STALE_WORKSPACE_HOURS", "2", 1, 720)
     stale_steplog_hours = _bounded_int("CHIEF_DISK_GC_STALE_STEPLOG_HOURS", "6", 1, 720)
+    tier3_stale_workspace_minutes = _bounded_int("CHIEF_DISK_GC_TIER3_STALE_WORKSPACE_MINUTES", "15", 1, 1440)
+
+    raw_sync_remote = source.get("CHIEF_DISK_GC_SYNC_REMOTE_BEFORE_RECLAIM", "").strip().lower()
+    if raw_sync_remote == "":
+        sync_remote_before_reclaim = True
+    elif raw_sync_remote in ("1", "true", "yes", "on"):
+        sync_remote_before_reclaim = True
+    elif raw_sync_remote in ("0", "false", "no", "off"):
+        sync_remote_before_reclaim = False
+    else:
+        raise ConfigError(
+            f"invalid CHIEF_DISK_GC_SYNC_REMOTE_BEFORE_RECLAIM (expected boolean): {raw_sync_remote!r}"
+        )
 
     return {
         "enabled": enabled,
@@ -3963,4 +3976,6 @@ def agent_host_disk_emergency_env(env: dict[str, str] | None = None) -> dict[str
         "resume_below_pct": resume_below_pct,
         "stale_workspace_hours": stale_workspace_hours,
         "stale_steplog_hours": stale_steplog_hours,
+        "tier3_stale_workspace_minutes": tier3_stale_workspace_minutes,
+        "sync_remote_before_reclaim": sync_remote_before_reclaim,
     }
