@@ -3571,3 +3571,56 @@ def pr_conflict_resolution_env(env: dict[str, str] | None = None) -> dict[str, A
         "workflow_id_pattern": workflow_id_pattern,
         "sanitized_git_env": sanitized_git_env,
     }
+
+
+def function_targeted_fix_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for function-level targeted fix workflow (PLT-217 / UC-PLT-101)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_TARGETED_FIX_ENABLED", "").strip().lower()
+    if raw_enabled == "":
+        enabled = True
+    elif raw_enabled in ("1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_TARGETED_FIX_ENABLED (expected boolean): {raw_enabled!r}")
+
+    def _bounded_int(var_name: str, default_str: str, low: int, high: int) -> int:
+        raw = source.get(var_name, "").strip() or default_str
+        try:
+            val = int(raw)
+        except ValueError as exc:
+            raise ConfigError(f"invalid {var_name} (expected integer): {raw!r}") from exc
+        if not (low <= val <= high):
+            raise ConfigError(f"{var_name} out of bounds ({low}..{high}): {val}")
+        return val
+
+    max_helpers = _bounded_int("CHIEF_TARGETED_FIX_MAX_HELPERS", "3", 0, 10)
+    max_model_calls = _bounded_int("CHIEF_TARGETED_FIX_MAX_MODEL_CALLS", "2", 1, 5)
+    max_tokens = _bounded_int("CHIEF_TARGETED_FIX_MAX_TOKENS", "40000", 1000, 200000)
+
+    marker_prefix = (source.get("CHIEF_TARGETED_FIX_MARKER_PREFIX") or "chief-targeted-fix").strip()
+    if not re.match(r"^[a-z0-9][a-z0-9_-]{1,63}$", marker_prefix):
+        raise ConfigError(f"invalid CHIEF_TARGETED_FIX_MARKER_PREFIX: {marker_prefix!r}")
+
+    default_wf_id = (
+        "/plt/targeted-fix/function-scoped-fix/mvp-1/fix-single-symbol/v01/verify-symbol-scope"
+    )
+    workflow_id_pattern = (source.get("CHIEF_TARGETED_FIX_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_TARGETED_FIX_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-217",
+        "max_helpers": max_helpers,
+        "max_model_calls": max_model_calls,
+        "max_tokens": max_tokens,
+        "comment_marker_prefix": marker_prefix,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
