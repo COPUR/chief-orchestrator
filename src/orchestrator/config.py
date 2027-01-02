@@ -3233,3 +3233,53 @@ def daily_tribe_standup_env(env: dict[str, str] | None = None) -> dict[str, Any]
         "assign_role_name": assign_role,
         "workflow_id_pattern": workflow_id_pattern,
     }
+
+
+def chief_kill_switch_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for [FS-ISAC #11] tested per-chief kill switch (PLT-129 / UC-PLT-06)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_KILL_SWITCH_ENABLED", "").strip().lower()
+    if raw_enabled in ("", "1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_KILL_SWITCH_ENABLED (expected boolean): {raw_enabled!r}")
+
+    raw_ms = source.get("CHIEF_KILL_SWITCH_MAX_STOP_MS", "").strip() or "5000"
+    try:
+        max_stop_time_ms = int(raw_ms)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_KILL_SWITCH_MAX_STOP_MS: {raw_ms!r}") from exc
+    if not (50 <= max_stop_time_ms <= 60000):
+        raise ConfigError(f"CHIEF_KILL_SWITCH_MAX_STOP_MS out of bounds (50..60000): {max_stop_time_ms}")
+
+    raw_kpi = source.get("CHIEF_KILL_SWITCH_KPI_MIN_PCT", "").strip() or "100.0"
+    try:
+        kpi_min_tested_pct = float(raw_kpi)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_KILL_SWITCH_KPI_MIN_PCT: {raw_kpi!r}") from exc
+    if kpi_min_tested_pct < 100.0 or kpi_min_tested_pct > 100.0:
+        raise ConfigError(
+            f"CHIEF_KILL_SWITCH_KPI_MIN_PCT must be 100.0 (KPI tested_per_chief_kill_switches >= 100): {kpi_min_tested_pct}"
+        )
+
+    default_wf_id = (
+        "/plt/per-chief-kill-switch/platform-security-resilience/mvp-1/tested-chief-kill-switch/v01/trigger-chief-kill-switch"
+    )
+    workflow_id_pattern = (source.get("CHIEF_KILL_SWITCH_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_KILL_SWITCH_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-129",
+        "max_stop_time_ms": max_stop_time_ms,
+        "kpi_min_tested_pct": kpi_min_tested_pct,
+        "authorized_trigger_roles": ("security-officer", "release-manager", "chief-admin", "product-owner"),
+        "workflow_id_pattern": workflow_id_pattern,
+    }
