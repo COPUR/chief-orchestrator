@@ -59,7 +59,12 @@ class RentedNotebookGpuAdapter(RuntimeTrainingPort):
 
     @staticmethod
     def _default_run(cmd: list[str], timeout: int = 120) -> tuple[int, str, str]:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeLost(masking.mask_text(f"cli command timed out after {timeout}s")) from exc
+        except OSError as exc:
+            raise TrainingPortError(masking.mask_text(f"cli execution error: {exc}")) from exc
         return p.returncode, p.stdout, p.stderr
 
     def _exec_cli(self, args: list[str], *, timeout: int = 120) -> tuple[int, str, str]:
@@ -220,7 +225,12 @@ class RentedNotebookGpuAdapter(RuntimeTrainingPort):
 
     def fetch_artifacts(self, handle: RuntimeHandle, names: Iterable[str]) -> dict:
         self._require_session(handle)
-        run_dir = (self._work_root / handle.run_id).resolve()
+        if not _is_safe_rel_path(handle.run_id) or "/" in handle.run_id:
+            raise ValueError(f"unsafe run_id {handle.run_id!r}")
+        work_root = self._work_root.resolve()
+        run_dir = (work_root / handle.run_id).resolve()
+        if not run_dir.is_relative_to(work_root):
+            raise ValueError(f"run_id escapes work_root: {handle.run_id!r}")
         run_dir.mkdir(parents=True, exist_ok=True)
         files: dict[str, bytes] = {}
         checksums: dict[str, str] = {}
@@ -260,8 +270,9 @@ class RentedNotebookGpuAdapter(RuntimeTrainingPort):
                 raw_evidence_ref="",
             )
         wall = sess.get("wall_seconds")
-        if wall is None:
-            wall = 0.0 if point in ("before", "session_start") else 10.0
+        if wall is None and point in ("before", "session_start"):
+            wall = 0.0
+        wall_val = float(wall) if wall is not None else None
         neutral = round(float(units) / self._rate_per_hour, 6) if self._rate_per_hour > 0 else 0.0
         return CostRecord(
             adapter_id="rented_notebook_gpu",
@@ -270,23 +281,26 @@ class RentedNotebookGpuAdapter(RuntimeTrainingPort):
             provider_amount=float(units),
             provider_unit="compute_units",
             neutral_units=neutral,
-            wall_seconds=float(wall),
-            accelerator_seconds=float(wall),
+            wall_seconds=wall_val,
+            accelerator_seconds=wall_val,
             point=point,
             measured=True,
             raw_evidence_ref=f"colab:{handle.session_id}:{point}",
         )
 
     def release(self, handle: RuntimeHandle) -> dict:
+        stopped = False
         for _ in range(2):
             rc, _, _ = self._exec_cli(["stop", "-s", handle.session_id])
             if rc == 0:
+                stopped = True
                 break
-        if handle.session_id in self._sessions:
-            self._sessions[handle.session_id]["released"] = True
-            self._sessions[handle.session_id]["billing_rate"] = 0.0
-        handle.released = True
-        return {"released": True, "session_id": handle.session_id}
+        if stopped:
+            if handle.session_id in self._sessions:
+                self._sessions[handle.session_id]["released"] = True
+                self._sessions[handle.session_id]["billing_rate"] = 0.0
+            handle.released = True
+        return {"released": stopped, "session_id": handle.session_id}
 
     def verify_released(self, handle: RuntimeHandle) -> dict:
         usage = self._read_usage()
