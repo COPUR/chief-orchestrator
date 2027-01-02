@@ -3868,3 +3868,56 @@ def agentevents_projection_view_env(env: dict[str, str] | None = None) -> dict[s
         "timeout_seconds": timeout_seconds,
         "max_batch_events": max_batch_events,
     }
+
+
+def runner_dind_emergency_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for Tier 3 multi-runner DinD GC & incident coalescing (PLT-292)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_RUNNER_DIND_GC_ENABLED", "").strip().lower()
+    if raw_enabled == "":
+        enabled = True
+    elif raw_enabled in ("1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_RUNNER_DIND_GC_ENABLED (expected boolean): {raw_enabled!r}")
+
+    runner_prefix = (source.get("CHIEF_RUNNER_DIND_PREFIX") or "copur-runner-").strip()
+    if not re.match(r"^[a-z0-9][a-z0-9_-]{1,63}$", runner_prefix):
+        raise ConfigError(f"invalid CHIEF_RUNNER_DIND_PREFIX: {runner_prefix!r}")
+
+    def _bounded_float(var_name: str, default_str: str, low: float, high: float) -> float:
+        raw = source.get(var_name, "").strip() or default_str
+        try:
+            val = float(raw)
+        except ValueError as exc:
+            raise ConfigError(f"invalid {var_name} (expected float): {raw!r}") from exc
+        if not (low <= val <= high):
+            raise ConfigError(f"{var_name} out of bounds ({low}..{high}): {val}")
+        return round(val, 2)
+
+    tier3_used_pct = _bounded_float("CHIEF_RUNNER_DIND_TIER3_PCT", "95.0", 60.0, 99.5)
+    resume_below_pct = _bounded_float("CHIEF_RUNNER_DIND_RESUME_PCT", "90.0", 40.0, 98.0)
+    if resume_below_pct >= tier3_used_pct:
+        raise ConfigError(
+            f"CHIEF_RUNNER_DIND_RESUME_PCT ({resume_below_pct}) must be < CHIEF_RUNNER_DIND_TIER3_PCT ({tier3_used_pct})"
+        )
+
+    raw_age = source.get("CHIEF_RUNNER_DIND_STOPPED_AGE_MIN", "").strip() or "30"
+    try:
+        stopped_age_min = int(raw_age)
+    except ValueError as exc:
+        raise ConfigError(f"invalid CHIEF_RUNNER_DIND_STOPPED_AGE_MIN (expected integer): {raw_age!r}") from exc
+    if not (5 <= stopped_age_min <= 10080):
+        raise ConfigError(f"CHIEF_RUNNER_DIND_STOPPED_AGE_MIN out of bounds (5..10080): {stopped_age_min}")
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-292",
+        "runner_prefix": runner_prefix,
+        "tier3_used_pct": tier3_used_pct,
+        "resume_below_pct": resume_below_pct,
+        "stopped_container_min_age_minutes": stopped_age_min,
+    }
