@@ -3442,3 +3442,72 @@ def eol_tracking_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "dry_run": dry_run,
         "workflow_id_pattern": workflow_id_pattern,
     }
+
+
+def github_polling_intake_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for GitHub polling intake into Kaneo cards (PLT-208 / UC-PLT-92)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_GH_INTAKE_ENABLED", "").strip().lower()
+    if raw_enabled == "":
+        enabled = True
+    elif raw_enabled in ("1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_GH_INTAKE_ENABLED (expected boolean): {raw_enabled!r}")
+
+    allowed_pool = {"OWNER", "MEMBER", "COLLABORATOR"}
+    raw_assoc = source.get("CHIEF_GH_INTAKE_ALLOWED_ASSOCIATIONS", "").strip()
+    if raw_assoc == "":
+        allowed_associations = ("OWNER", "MEMBER", "COLLABORATOR")
+    else:
+        tokens = [tok.strip().upper() for tok in raw_assoc.split(",") if tok.strip()]
+        if not tokens:
+            raise ConfigError("CHIEF_GH_INTAKE_ALLOWED_ASSOCIATIONS must not be empty")
+        invalid = [tok for tok in tokens if tok not in allowed_pool]
+        if invalid:
+            raise ConfigError(
+                f"invalid CHIEF_GH_INTAKE_ALLOWED_ASSOCIATIONS entries {invalid!r}; "
+                f"allowed subset is {sorted(allowed_pool)}"
+            )
+        deduped: list[str] = []
+        for tok in tokens:
+            if tok not in deduped:
+                deduped.append(tok)
+        allowed_associations = tuple(deduped)
+
+    def _bounded_int(var_name: str, default_str: str, low: int, high: int) -> int:
+        raw = source.get(var_name, "").strip() or default_str
+        try:
+            val = int(raw)
+        except ValueError as exc:
+            raise ConfigError(f"invalid {var_name} (expected integer): {raw!r}") from exc
+        if not (low <= val <= high):
+            raise ConfigError(f"{var_name} out of bounds ({low}..{high}): {val}")
+        return val
+
+    rate_limit_floor = _bounded_int("CHIEF_GH_INTAKE_RATE_LIMIT_FLOOR", "100", 1, 5000)
+    page_size = _bounded_int("CHIEF_GH_INTAKE_PAGE_SIZE", "50", 1, 100)
+    max_pages_per_sweep = _bounded_int("CHIEF_GH_INTAKE_MAX_PAGES_PER_SWEEP", "10", 1, 50)
+
+    default_wf_id = (
+        "/plt/external-intake/github-polling-intake/mvp-1/poll-issues-to-cards/v01/sweep-intake"
+    )
+    workflow_id_pattern = (source.get("CHIEF_GH_INTAKE_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_GH_INTAKE_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-208",
+        "allowed_associations": allowed_associations,
+        "rate_limit_floor": rate_limit_floor,
+        "page_size": page_size,
+        "max_pages_per_sweep": max_pages_per_sweep,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
