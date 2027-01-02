@@ -3442,3 +3442,59 @@ def eol_tracking_env(env: dict[str, str] | None = None) -> dict[str, Any]:
         "dry_run": dry_run,
         "workflow_id_pattern": workflow_id_pattern,
     }
+
+
+def red_verification_draft_pr_env(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Return Twelve-Factor settings for red verification draft PR & failure comment visibility (PLT-210 / UC-PLT-94)."""
+    source = os.environ if env is None else env
+
+    raw_enabled = source.get("CHIEF_RED_VERIFY_ENABLED", "").strip().lower()
+    if raw_enabled == "":
+        enabled = True
+    elif raw_enabled in ("1", "true", "yes", "on"):
+        enabled = True
+    elif raw_enabled in ("0", "false", "no", "off"):
+        enabled = False
+    else:
+        raise ConfigError(f"invalid CHIEF_RED_VERIFY_ENABLED (expected boolean): {raw_enabled!r}")
+
+    base_branch = (source.get("CHIEF_RED_VERIFY_BASE_BRANCH") or "main").strip()
+    if not re.match(r"^[A-Za-z0-9._/-]{1,64}$", base_branch):
+        raise ConfigError(f"invalid CHIEF_RED_VERIFY_BASE_BRANCH: {base_branch!r}")
+
+    raw_checks = source.get("CHIEF_RED_VERIFY_REQUIRED_CHECKS", "").strip()
+    if raw_checks == "":
+        required_checks = ("unit-tests", "coverage-gate", "golden-principles")
+    else:
+        tokens = [tok.strip() for tok in raw_checks.split(",") if tok.strip()]
+        if not tokens:
+            raise ConfigError("CHIEF_RED_VERIFY_REQUIRED_CHECKS must not be empty")
+        deduped: list[str] = []
+        for tok in tokens:
+            if tok not in deduped:
+                deduped.append(tok)
+        required_checks = tuple(deduped)
+
+    marker_prefix = (source.get("CHIEF_RED_VERIFY_MARKER_PREFIX") or "chief-red-verification").strip()
+    if not re.match(r"^[a-z0-9][a-z0-9_-]{1,63}$", marker_prefix):
+        raise ConfigError(f"invalid CHIEF_RED_VERIFY_MARKER_PREFIX: {marker_prefix!r}")
+
+    default_wf_id = (
+        "/plt/verification-failure-visibility/draft-pull-request-failure-report/"
+        "mvp-1/report-red-verification/v01/publish-failure-status"
+    )
+    workflow_id_pattern = (source.get("CHIEF_RED_VERIFY_WORKFLOW_ID") or default_wf_id).strip()
+    segments = [seg for seg in workflow_id_pattern.split("/") if seg]
+    if not workflow_id_pattern.startswith("/") or len(segments) != 7:
+        raise ConfigError(
+            f"invalid CHIEF_RED_VERIFY_WORKFLOW_ID (expected 7-segment path): {workflow_id_pattern!r}"
+        )
+
+    return {
+        "enabled": enabled,
+        "card_id": "PLT-210",
+        "base_branch": base_branch,
+        "required_checks": required_checks,
+        "comment_marker_prefix": marker_prefix,
+        "workflow_id_pattern": workflow_id_pattern,
+    }
