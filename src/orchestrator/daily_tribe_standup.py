@@ -307,3 +307,35 @@ def validate_daily_tribe_standup_markdown(markdown_text: str) -> list[str]:
     if _PII_RE.search(markdown_text):
         errors.append("anonymity violation: personal email or host path detected")
     return errors
+
+
+def validate_tribe_standup_ceremony_markdown(
+    markdown_text: str,
+    *,
+    card_id: str,
+    ceremony_date: str,
+) -> list[str]:
+    """Validate completeness and strict anonymity of a dated EV PnC Tribe standup ceremony dossier."""
+    errors: list[str] = []
+    required_patterns: tuple[tuple[str, re.Pattern[str]], ...] = (
+        (f"{card_id} traceability", re.compile(rf"\b{re.escape(card_id)}\b")),
+        (f"{ceremony_date} ceremony date", re.compile(re.escape(ceremony_date))),
+        (
+            "workflow ID pattern",
+            re.compile(
+                r"/plt/daily-tribe-standup/program-docs-governance/mvp-1/squad-status-ceremony/v01/record-daily-standup"
+            ),
+        ),
+        (
+            "4-line standup format",
+            re.compile(r"Tuttuğum kart.*Son standup.*Sıradaki.*Engel", re.IGNORECASE | re.DOTALL),
+        ),
+        ("WIP card routing contract", re.compile(rf"wip_card:.*standup_card:{re.escape(card_id)}", re.DOTALL)),
+        ("evidence-only and no self-Done rule", re.compile(r"bulunamadı.*STANDUP_SELF_DONE_FORBIDDEN|OPS-RULES", re.DOTALL)),
+    )
+    for label, pattern in required_patterns:
+        if not pattern.search(markdown_text):
+            errors.append(f"missing required {card_id} section: {label}")
+    if _PII_RE.search(markdown_text):
+        errors.append("anonymity violation: personal email or host path detected")
+    return errors
